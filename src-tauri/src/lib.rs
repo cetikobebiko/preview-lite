@@ -54,7 +54,9 @@ pub mod secure_redaction;
 pub mod secure_redaction_inspection;
 pub mod secure_redaction_raster;
 pub mod secure_redaction_verifier;
+pub mod signature_signing;
 pub mod signature_verification;
+pub mod signing_broker;
 pub mod tts;
 pub mod worker;
 pub mod xfdf;
@@ -1592,6 +1594,8 @@ pub fn run() {
             redaction::sanitize_pdf_document,
             sanitization::inspect_document_sanitization,
             signature_verification::inspect_session_signatures,
+            signature_signing::publication::inspect_pkcs12_signing_identity,
+            signature_signing::publication::create_session_pades_signature,
             sanitization_publication::execute_document_sanitization,
             redaction::scan_sensitive_data,
             ocr::export_as_searchable_pdf,

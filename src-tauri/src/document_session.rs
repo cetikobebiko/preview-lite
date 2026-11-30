@@ -478,6 +478,27 @@ pub(crate) struct SessionEntry {
     pub(crate) state: Mutex<DocumentSession>,
 }
 
+/// See [`DocumentSessionStore::session_generation_probe`].
+pub(crate) struct SessionGenerationProbe {
+    entry: Arc<SessionEntry>,
+}
+
+impl SessionGenerationProbe {
+    /// `Ok` if the session is still readable at `expected` generation.
+    pub(crate) fn check(&self, expected: u64) -> Result<(), DocumentSessionError> {
+        let state = self.entry.state.lock();
+        session_read_path(&state, Some(expected)).map(|_| ())
+    }
+
+    /// TEST ONLY: changes `content_generation` behind the operation lease, the drift that
+    /// rule 5 must catch. Compiled only with `signing-test-support`.
+    #[cfg(feature = "signing-test-support")]
+    pub(crate) fn drift_for_test(&self) {
+        let mut state = self.entry.state.lock();
+        state.content_generation = state.content_generation.saturating_add(1);
+    }
+}
+
 /// Holds the session operation read lease from verified-artifact target
 /// preflight through publication. Save and Save As use the corresponding write
 /// lease, so they cannot change persistence identity while this guard exists.
@@ -5956,6 +5977,18 @@ impl DocumentSessionStore {
                 jobs_root: self.jobs_root(),
             },
             _operation_lease: operation_lease,
+        })
+    }
+
+    /// Reads the session's current `content_generation` without a lease: the signing chain
+    /// (Prompt 11 G3, design §6.6 rule 5) re-checks it immediately before publication. The
+    /// export guard's read lease already keeps mutations out; this is the explicit check.
+    pub(crate) fn session_generation_probe(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionGenerationProbe, DocumentSessionError> {
+        Ok(SessionGenerationProbe {
+            entry: self.entry(session_id)?,
         })
     }
 

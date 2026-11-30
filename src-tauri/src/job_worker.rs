@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
-pub const JOB_WORKER_PROTOCOL_VERSION: u16 = 11;
+pub const JOB_WORKER_PROTOCOL_VERSION: u16 = 12;
 pub const SECURE_REDACTION_TRANSFORM_OUTPUT_NAME: &str = "secure-redaction-transform.pdf";
 const PREPRESS_CANCELLATION_MARKER: &str = "prepress-cancel.requested";
 const MAX_JOB_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -339,6 +339,40 @@ pub enum JobCommand {
         schema_version: u32,
         content_generation: u64,
     },
+    /// PAdES B-B step 1 (Prompt 11 G3, protocol 12): append the invisible signature field
+    /// and placeholder to a copy of the snapshot. Carries no secret.
+    PrepareSignature {
+        content_generation: u64,
+        /// The broker's nonce (64 hex), echoed in the result.
+        nonce: String,
+        placeholder_bytes: u64,
+        /// `/M`, from the broker's clock.
+        signing_time_pdf: String,
+        staged_name: String,
+    },
+    /// PAdES B-B step 3: write the CMS built from the broker's public outputs.
+    FinalizeSignature {
+        staged_name: String,
+        byte_range: [u64; 4],
+        snapshot_len: u64,
+        placeholder_bytes: u64,
+        /// Base64 DER of the SignedAttributes `SET` the broker signed.
+        signed_attributes_der: String,
+        /// Base64 signature value.
+        signature_value: String,
+        signer_certificate_der: String,
+        chain_der: Vec<String>,
+        algorithm: crate::signing_broker::SignatureAlgorithm,
+        output_name: String,
+        #[cfg(feature = "signing-test-support")]
+        #[serde(default)]
+        test_behavior: crate::signature_signing::SigningWorkerTestBehavior,
+    },
+    /// PAdES B-B step 4: reopen the finalized output and verify it with the G2 verifier.
+    VerifySignedOutput {
+        content_generation: u64,
+        output_name: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -418,6 +452,9 @@ pub enum JobResult {
         report: crate::searchable_pdf::SearchableCopyReport,
     },
     SignatureInspection(crate::signature_verification::PdfSignatureVerificationReport),
+    SignaturePrepared(crate::signature_signing::PreparedSignature),
+    SignatureFinalized(crate::signature_signing::FinalizeOutcome),
+    SignedOutputVerification(crate::signature_signing::SignedOutputVerification),
 }
 
 /// One OCR'd page of a `SearchableCopy` request: the OCR bitmap size and the job-directory
@@ -778,6 +815,87 @@ fn execute_command(
             .map(JobResult::SignatureInspection)
             .map_err(|(code, message)| JobFailure::new(code, message))
         }
+        JobCommand::PrepareSignature {
+            content_generation,
+            nonce,
+            placeholder_bytes,
+            signing_time_pdf,
+            staged_name,
+        } => crate::signature_signing::prepare::prepare_signature(
+            crate::signature_signing::prepare::PrepareRequest {
+                snapshot: snapshot_path,
+                credential,
+                job_dir,
+                session_id: authoritative_session_id,
+                content_generation,
+                nonce: &nonce,
+                placeholder_bytes,
+                signing_time_pdf: &signing_time_pdf,
+                staged_name: &staged_name,
+            },
+        )
+        .map(JobResult::SignaturePrepared)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
+        JobCommand::FinalizeSignature {
+            staged_name,
+            byte_range,
+            snapshot_len,
+            placeholder_bytes,
+            signed_attributes_der,
+            signature_value,
+            signer_certificate_der,
+            chain_der,
+            algorithm,
+            output_name,
+            #[cfg(feature = "signing-test-support")]
+            test_behavior,
+        } => {
+            #[cfg(feature = "signing-test-support")]
+            if test_behavior == crate::signature_signing::SigningWorkerTestBehavior::Crash {
+                std::process::abort();
+            }
+            let decode = |text: &str| {
+                crate::signature_signing::base64_decode(text).ok_or_else(|| {
+                    job_failed(
+                        crate::signature_signing::SIGNATURE_PROTOCOL_ERROR,
+                        "İmza sonlandırma isteği çözülemedi",
+                    )
+                })
+            };
+            let chain = chain_der
+                .iter()
+                .map(|text| decode(text))
+                .collect::<Result<Vec<_>, _>>()?;
+            crate::signature_signing::finalize::finalize_signature(
+                crate::signature_signing::finalize::FinalizeRequest {
+                    job_dir,
+                    staged_name: &staged_name,
+                    byte_range,
+                    snapshot_len,
+                    placeholder_bytes,
+                    signed_attributes_der: &decode(&signed_attributes_der)?,
+                    signature_value: &decode(&signature_value)?,
+                    signer_certificate_der: &decode(&signer_certificate_der)?,
+                    chain_der: &chain,
+                    algorithm,
+                    output_name: &output_name,
+                },
+            )
+            .map(JobResult::SignatureFinalized)
+            .map_err(|(code, message)| JobFailure::new(code, message))
+        }
+        JobCommand::VerifySignedOutput {
+            content_generation,
+            output_name,
+        } => crate::signature_signing::verify_output::verify_signed_output(
+            snapshot_path,
+            job_dir,
+            &output_name,
+            authoritative_session_id,
+            content_generation,
+        )
+        .map(JobResult::SignedOutputVerification)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
         JobCommand::MutatePdf {
             recipe,
             output_name,
@@ -2740,7 +2858,7 @@ mod tests {
             scale: 1.25,
         } if request_id == "preview-request")
         );
-        assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 11);
+        assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 12);
     }
 
     #[test]
