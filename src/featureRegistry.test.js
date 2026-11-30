@@ -125,18 +125,26 @@ describe("feature policy", () => {
     expect(isFeatureRunnable("page_merge_direct", developmentMac)).toBe(true);
   });
 
-  it("keeps signing, LTV and signature settings disabled and not runnable", () => {
-    for (const id of [
-      "pades_signing",
-      "ltv",
-      "signature_settings",
-    ]) {
+  it("keeps LTV and signature settings disabled and not runnable", () => {
+    for (const id of ["ltv", "signature_settings"]) {
       const feature = getFeature(id);
       expect(feature.status).toBe("disabled");
       expect(feature.enabled).toBe(false);
       expect(isFeatureRunnable(id, productionMac)).toBe(false);
       expect(isFeatureRunnable(id, developmentMac)).toBe(false);
     }
+  });
+
+  it("ships PAdES B-B signing as experimental without timestamp, LTV or trust claims (Prompt 11 G3)", () => {
+    const feature = getFeature("pades_signing");
+    expect(feature.status).toBe("experimental");
+    expect(feature.enabled).toBe(true);
+    for (const phrase of ["PAdES B-B", "bağımsız olarak doğrulanır", "zaman damgası", "LTV", "güvenilirliği", "PKCS#12"]) {
+      expect(feature.warning).toContain(phrase);
+    }
+    expect(feature.warning).not.toMatch(/güvenilir imza|zaman damgalı imza/);
+    expect(isFeatureRunnable("pades_signing", productionMac)).toBe(true);
+    expect(isFeatureRunnable("pades_signing", developmentMac)).toBe(true);
   });
 
   it("runs offline signature verification as experimental without a trust claim (Prompt 11 G2)", () => {
@@ -151,7 +159,7 @@ describe("feature policy", () => {
 
   it("evaluates enabled separately from runtime platform for disabled features", () => {
     // Platform matches, but the feature is disabled: not runnable.
-    const disabled = getFeature("pades_signing");
+    const disabled = getFeature("ltv");
     expect(disabled).toMatchObject({ status: "disabled", enabled: false });
     expect(disabled.platform).toContain("macos");
     expect(isFeatureRunnable(disabled.id, productionMac)).toBe(false);

@@ -173,9 +173,10 @@ const RAW_FEATURES = [
   {
     id: "pades_signing",
     label: "PAdES signing",
-    status: "disabled",
-    enabled: false,
-    warning: "Kriptografik PDF imzalama henüz uygulanmamıştır.",
+    status: "experimental",
+    enabled: true,
+    warning:
+      "Deneysel: görünmez bir PAdES B-B onay imzası ayrı bir dosyaya eklenir ve imzadan sonra bağımsız olarak doğrulanır. Yalnız modern şifreli PKCS#12 (.p12/.pfx) dosyaları kullanılabilir. İmzaya zaman damgası ve LTV eklenmez; imzalayanın güvenilirliği değerlendirilmez. Şifreli PDF'ler imzalanamaz.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },

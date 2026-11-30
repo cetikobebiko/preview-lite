@@ -1101,6 +1101,21 @@ export const CONTRACTS = Object.freeze({
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
   }),
+  // PAdES B-B signing (Prompt 11 G3). The PKCS#12 password crosses this boundary once per
+  // call and goes straight to the main-process broker; the PKCS#12 file is passed by path,
+  // its bytes never enter the WebView. Validation errors name the field, never the value.
+  inspectPkcs12SigningIdentity: command("inspect_pkcs12_signing_identity", {
+    pkcs12Path: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    password: Object.freeze({ type: "string", maxLength: 1024 }),
+  }),
+  createSessionPadesSignature: command("create_session_pades_signature", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    pkcs12Path: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    password: Object.freeze({ type: "string", maxLength: 1024 }),
+    targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+  }),
   inspectDocumentSanitization: command("inspect_document_sanitization", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,
@@ -1195,6 +1210,8 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "inspectDocumentSanitization",
   "executeDocumentSanitization",
   "inspectSessionSignatures",
+  "inspectPkcs12SigningIdentity",
+  "createSessionPadesSignature",
   "scanSensitiveData",
   "inspectPluginPackage",
   "installPluginPackage",

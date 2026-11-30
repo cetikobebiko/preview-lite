@@ -14,9 +14,9 @@ describe("feature action guard", () => {
     const state = { dirty: true, completed: false };
 
     await expect(
-      guardFeatureAction("pades_signing", developmentMac, async () => {
-        await invoke("sign_pdf_pades");
-        showSuccessToast("İmzalandı");
+      guardFeatureAction("ltv", developmentMac, async () => {
+        await invoke("enable_ltv");
+        showSuccessToast("LTV eklendi");
         closeModal();
         state.dirty = false;
         state.completed = true;
