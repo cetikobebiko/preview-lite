@@ -21,6 +21,7 @@ pub mod attrs;
 pub mod error;
 mod kdf;
 pub mod key;
+pub mod keychain;
 pub mod pkcs12;
 pub mod policy;
 pub mod range_hash;
@@ -98,4 +99,15 @@ pub fn private_key_der_for_leak_test(pkcs12: &[u8], password: &str) -> Option<Ve
     pkcs12::decode(pkcs12, &Password::new(password.to_string()))
         .ok()
         .map(|decoded| decoded.key.as_bytes().to_vec())
+}
+
+/// TEST ONLY (`signing-test-support`): the signer certificate of a PKCS#12 file, so the Keychain
+/// tests can compute the fingerprint the listing reports. Not compiled into production builds.
+#[cfg(feature = "signing-test-support")]
+#[doc(hidden)]
+pub fn signer_certificate_der_for_test(pkcs12: &[u8], password: &str) -> Option<Vec<u8>> {
+    let decoded = pkcs12::decode(pkcs12, &Password::new(password.to_string())).ok()?;
+    SigningKeyHandle::from_pkcs12(decoded)
+        .ok()
+        .map(|handle| handle.identity().certificate_der.clone())
 }

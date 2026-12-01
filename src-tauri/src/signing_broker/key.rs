@@ -1,6 +1,7 @@
 //! `SigningKeyHandle` (design §2.7): the only holder of a private key in the application.
 //!
-//! The key comes from a decoded PKCS#12 file and lives for one signing operation. The handle
+//! The key comes from a decoded PKCS#12 file, or (macOS, G3b) is a reference to a Keychain key
+//! that never leaves the Keychain, and lives for one signing operation. The handle
 //! exposes the public identity and one operation, [`SigningKeyHandle::sign_signed_attributes`],
 //! whose input is the DER the broker built itself (`attrs`). There is no export, no `Clone`,
 //! no `Debug`, no `Serialize`. The key types zero their memory on drop.
@@ -76,6 +77,104 @@ enum KeyMaterial {
     Rsa(rsa::pkcs1v15::SigningKey<sha2::Sha256>),
     P256(ecdsa::SigningKey<p256::NistP256>),
     P384(ecdsa::SigningKey<p384::NistP384>),
+    /// G3b: a Keychain key reference. The key is used through `SecKeyCreateSignature` only;
+    /// it is never exported. The system performs RSA blinding and may show its own
+    /// authentication prompt (Touch ID or the login password); the app never sees it.
+    #[cfg(target_os = "macos")]
+    Keychain(security_framework::key::SecKey),
+}
+
+/// The signature algorithm of a certificate's public key, under the G2/G3 key policy.
+pub(crate) fn algorithm_of_certificate(
+    certificate_der: &[u8],
+) -> Result<SignatureAlgorithm, BrokerError> {
+    let certificate = Certificate::from_der(certificate_der)
+        .map_err(|_| unsupported("İmzalayan sertifikası okunamadı"))?;
+    let spki = certificate.tbs_certificate().subject_public_key_info();
+    if spki.algorithm.oid == RSA_ENCRYPTION {
+        let public = spki
+            .to_der()
+            .ok()
+            .and_then(|der| {
+                <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&der).ok()
+            })
+            .ok_or_else(|| unsupported("RSA açık anahtarı okunamadı"))?;
+        let bits = rsa::traits::PublicKeyParts::size(&public).saturating_mul(8);
+        if bits < MIN_RSA_BITS {
+            return Err(BrokerError::new(
+                SIGNATURE_ALGORITHM_FORBIDDEN,
+                "RSA anahtarı 2048 bitten kısa",
+            ));
+        }
+        if bits > MAX_RSA_BITS {
+            return Err(unsupported("RSA anahtarı 8192 bitten uzun"));
+        }
+        let bits = u32::try_from(bits).map_err(|_| unsupported("RSA anahtarı okunamadı"))?;
+        return Ok(SignatureAlgorithm::RsaPkcs1v15Sha256 { bits });
+    }
+    if spki.algorithm.oid == EC_PUBLIC_KEY {
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|parameters| parameters.decode_as::<ObjectIdentifier>().ok());
+        return match curve {
+            Some(curve) if curve == CURVE_P256 => Ok(SignatureAlgorithm::EcdsaP256Sha256),
+            Some(curve) if curve == CURVE_P384 => Ok(SignatureAlgorithm::EcdsaP384Sha384),
+            _ => Err(unsupported("Yalnız P-256 ve P-384 eğrileri desteklenir")),
+        };
+    }
+    Err(unsupported(
+        "Yalnız RSA ve ECDSA (P-256, P-384) anahtarları desteklenir",
+    ))
+}
+
+/// Verifies `signature` over `message` with the certificate's public key (fault check of a
+/// signature produced outside this process, e.g. by the Keychain).
+pub(crate) fn verify_with_certificate(
+    certificate_der: &[u8],
+    algorithm: SignatureAlgorithm,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), BrokerError> {
+    let certificate = Certificate::from_der(certificate_der).map_err(|_| signing_failed())?;
+    let spki = certificate.tbs_certificate().subject_public_key_info();
+    match algorithm {
+        SignatureAlgorithm::RsaPkcs1v15Sha256 { .. } => {
+            let public = spki
+                .to_der()
+                .ok()
+                .and_then(|der| {
+                    <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&der).ok()
+                })
+                .ok_or_else(signing_failed)?;
+            let signature =
+                rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| signing_failed())?;
+            rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(public)
+                .verify(message, &signature)
+                .map_err(|_| signing_failed())
+        }
+        SignatureAlgorithm::EcdsaP256Sha256 => {
+            let key = ecdsa::VerifyingKey::<p256::NistP256>::from_sec1_bytes(
+                spki.subject_public_key.raw_bytes(),
+            )
+            .map_err(|_| signing_failed())?;
+            let signature = ecdsa::der::Signature::<p256::NistP256>::try_from(signature)
+                .map_err(|_| signing_failed())?;
+            key.verify(message, &signature)
+                .map_err(|_| signing_failed())
+        }
+        SignatureAlgorithm::EcdsaP384Sha384 => {
+            let key = ecdsa::VerifyingKey::<p384::NistP384>::from_sec1_bytes(
+                spki.subject_public_key.raw_bytes(),
+            )
+            .map_err(|_| signing_failed())?;
+            let signature = ecdsa::der::Signature::<p384::NistP384>::try_from(signature)
+                .map_err(|_| signing_failed())?;
+            key.verify(message, &signature)
+                .map_err(|_| signing_failed())
+        }
+    }
 }
 
 /// Public part of a signing identity: never secret.
@@ -252,6 +351,18 @@ impl SigningKeyHandle {
         })
     }
 
+    /// G3b: a handle over a Keychain key whose certificate (and chain) the caller found.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn from_keychain(
+        key: security_framework::key::SecKey,
+        identity: SigningIdentity,
+    ) -> Self {
+        Self {
+            material: KeyMaterial::Keychain(key),
+            identity,
+        }
+    }
+
     pub fn identity(&self) -> &SigningIdentity {
         &self.identity
     }
@@ -294,6 +405,31 @@ impl SigningKeyHandle {
                     .verify(signed_attributes_der, &signature)
                     .map_err(|_| signing_failed())?;
                 Ok(signature.as_bytes().to_vec())
+            }
+            #[cfg(target_os = "macos")]
+            KeyMaterial::Keychain(key) => {
+                use security_framework::key::Algorithm;
+                let algorithm = match self.identity.algorithm {
+                    SignatureAlgorithm::RsaPkcs1v15Sha256 { .. } => {
+                        Algorithm::RSASignatureMessagePKCS1v15SHA256
+                    }
+                    SignatureAlgorithm::EcdsaP256Sha256 => {
+                        Algorithm::ECDSASignatureMessageX962SHA256
+                    }
+                    SignatureAlgorithm::EcdsaP384Sha384 => {
+                        Algorithm::ECDSASignatureMessageX962SHA384
+                    }
+                };
+                let signature = key
+                    .create_signature(algorithm, signed_attributes_der)
+                    .map_err(|error| super::keychain::signing_error(error.code()))?;
+                verify_with_certificate(
+                    &self.identity.certificate_der,
+                    self.identity.algorithm,
+                    signed_attributes_der,
+                    &signature,
+                )?;
+                Ok(signature)
             }
         }
     }

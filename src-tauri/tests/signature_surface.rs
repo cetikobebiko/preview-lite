@@ -120,6 +120,10 @@ const KEY_APIS: &[&str] = &[
     "pbkdf2",
     "hmac::",
     "Zeroizing",
+    // G3b: the Keychain API is a key source too.
+    "security_framework",
+    "SecKey",
+    "SecIdentity",
 ];
 
 /// Prompt 11 G3 boundary (design §5.1, v1.4.0). G2 forbade every private-key and signing API
@@ -157,7 +161,7 @@ fn private_key_and_signing_apis_live_only_in_the_signing_broker() {
             assert!(!content.contains(identifier), "{path:?} uses {identifier}");
         }
     }
-    assert!(broker_files >= 8, "the broker modules were not scanned");
+    assert!(broker_files >= 9, "the broker modules were not scanned");
 
     let mut broker_rs = Vec::new();
     collect_rs_files(&broker, &mut broker_rs);
@@ -188,6 +192,19 @@ fn private_key_and_signing_apis_live_only_in_the_signing_broker() {
             "Pkcs12ImportOptions",
             "SecPKCS12Import",
             "CMSEncoder",
+            // G3b Keychain: the key never leaves it; nothing is imported, added, deleted,
+            // unlocked or created by the application.
+            "external_representation",
+            "ImportOptions",
+            "ItemAddOptions",
+            "add_to_keychain",
+            ".delete()",
+            "CreateOptions",
+            "SecKeychain::create",
+            "set_unlock",
+            ".unlock(",
+            "SecPolicy",
+            "SecTrust",
             // Key material never goes to disk.
             "fs::write",
             "File::create",
