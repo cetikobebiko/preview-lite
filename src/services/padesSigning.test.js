@@ -11,9 +11,20 @@ import {
   signedFileName,
   signingErrorMessage,
   signingResultDetails,
+  keychainListingNote,
 } from "./padesSigning.js";
-import { inspectSigningIdentity, startPadesSigning } from "./backend/signing.js";
-import { inspectSigningIdentityAction, startPadesSigningAction } from "./actions.js";
+import {
+  inspectSigningIdentity,
+  listKeychainIdentities,
+  startPadesKeychainSigning,
+  startPadesSigning,
+} from "./backend/signing.js";
+import {
+  inspectSigningIdentityAction,
+  listKeychainIdentitiesAction,
+  startPadesKeychainSigningAction,
+  startPadesSigningAction,
+} from "./actions.js";
 import { FeatureUnavailableError } from "../featureActionGuard.js";
 
 describe("PAdES signing texts", () => {
@@ -79,5 +90,32 @@ describe("PAdES signing backend wrappers and guarded actions", () => {
     await expect(inspectSigningIdentityAction("/k.p12", "pw", blocked)).rejects.toBeInstanceOf(FeatureUnavailableError);
     expect(() => startPadesSigningAction("s", 1, "/k.p12", "pw", "/o.pdf", blocked)).toThrow(FeatureUnavailableError);
     expect(clientMocks.callBackend).not.toHaveBeenCalled();
+  });
+
+  it("G3b: Keychain wrappers carry no password and are gated on macOS", async () => {
+    clientMocks.callBackend.mockReset().mockResolvedValue({ identities: [], skipped_count: 0 });
+    await listKeychainIdentities();
+    expect(clientMocks.callBackend).toHaveBeenCalledWith("listKeychainSigningIdentities");
+    clientMocks.callBackend.mockReset().mockResolvedValue({ status: "completed", value: {}, cleanup: null });
+    const handle = startPadesKeychainSigning("s", 3, "ab".repeat(32), "/o.pdf");
+    await handle.promise;
+    const [, payload] = clientMocks.callBackend.mock.calls[0];
+    expect(payload).toEqual({ jobId: handle.jobId, sessionId: "s", expectedContentGeneration: 3, certificateSha256: "ab".repeat(32), targetPath: "/o.pdf" });
+    expect(JSON.stringify(payload)).not.toMatch(/password/i);
+
+    clientMocks.callBackend.mockReset();
+    const windows = { build: "production", platform: "windows" };
+    await expect(listKeychainIdentitiesAction(windows)).rejects.toBeInstanceOf(FeatureUnavailableError);
+    expect(() => startPadesKeychainSigningAction("s", 1, "ab".repeat(32), "/o.pdf", windows)).toThrow(FeatureUnavailableError);
+    expect(clientMocks.callBackend).not.toHaveBeenCalled();
+    const mac = { build: "production", platform: "macos" };
+    clientMocks.callBackend.mockResolvedValue({ identities: [], skipped_count: 2 });
+    await expect(listKeychainIdentitiesAction(mac)).resolves.toEqual({ identities: [], skipped_count: 2 });
+  });
+
+  it("G3b: explains the Keychain listing", () => {
+    expect(keychainListingNote({ identities: [], skipped_count: 0 })).toContain("bulunamadı");
+    expect(keychainListingNote({ identities: [], skipped_count: 3 })).toContain("3 kimlik");
+    expect(keychainListingNote({ identities: [{}], skipped_count: 0 })).toBe("");
   });
 });

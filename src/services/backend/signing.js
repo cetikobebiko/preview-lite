@@ -8,6 +8,33 @@ export function inspectSigningIdentity(pkcs12Path, password) {
   return callBackend("inspectPkcs12SigningIdentity", { pkcs12Path, password });
 }
 
+// G3b: identities of the macOS Keychain. Listing opens no key and shows no system prompt.
+export function listKeychainIdentities() {
+  return callBackend("listKeychainSigningIdentities");
+}
+
+export function startPadesKeychainSigning(
+  sessionId,
+  expectedContentGeneration,
+  certificateSha256,
+  targetPath,
+) {
+  const handle = runSessionJob(sessionId, (jobId) =>
+    callBackend("createSessionPadesSignatureKeychain", {
+      jobId,
+      sessionId,
+      expectedContentGeneration,
+      certificateSha256,
+      targetPath,
+    }),
+  );
+  return Object.freeze({
+    jobId: handle.jobId,
+    promise: handle.promise,
+    cancel: handle.cancel,
+  });
+}
+
 export function startPadesSigning(
   sessionId,
   expectedContentGeneration,

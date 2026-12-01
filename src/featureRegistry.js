@@ -181,6 +181,16 @@ const RAW_FEATURES = [
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },
   {
+    id: "pades_signing_keychain",
+    label: "PAdES signing with macOS Keychain",
+    status: "experimental",
+    enabled: true,
+    warning:
+      "Deneysel: Anahtar Zinciri'ndeki imza kimliğiyle görünmez bir PAdES B-B onay imzası eklenir. Özel anahtar Anahtar Zinciri'nden çıkmaz; erişim izni sistemin kendi penceresiyle istenir. Zaman damgası ve LTV eklenmez; imzalayanın güvenilirliği değerlendirilmez.",
+    platform: ["macos"],
+    documentation: "docs/engineering/feature-matrix.md#signature--pades",
+  },
+  {
     id: "signature_verification",
     label: "Signature verification",
     status: "experimental",

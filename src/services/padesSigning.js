@@ -20,7 +20,7 @@ const ERROR_TEXT = Object.freeze({
   SIGNATURE_PKCS12_LEGACY_UNSUPPORTED:
     "Bu PKCS#12 dosyası eski şifreleme kullanıyor (3DES/RC2/SHA-1). Dosyayı modern şifrelemeyle (AES-256, SHA-256) yeniden dışa aktarın.",
   SIGNATURE_PKCS12_INVALID: "Dosya kullanılabilir bir PKCS#12 (.p12/.pfx) dosyası değil.",
-  SIGNATURE_KEY_NOT_AVAILABLE: "PKCS#12 dosyasında özel anahtar yok.",
+  SIGNATURE_KEY_NOT_AVAILABLE: "Özel anahtar kullanılamıyor (PKCS#12 dosyasında yok ya da Anahtar Zinciri kilitli).",
   SIGNATURE_KEY_CERT_MISMATCH: "PKCS#12 dosyasındaki sertifika özel anahtarla eşleşmiyor.",
   SIGNATURE_ALGORITHM_FORBIDDEN: "Anahtar çok kısa (RSA en az 2048 bit olmalı).",
   SIGNATURE_ALGORITHM_UNSUPPORTED: "Anahtar türü desteklenmiyor (RSA ya da ECDSA P-256/P-384).",
@@ -39,6 +39,10 @@ const ERROR_TEXT = Object.freeze({
   SIGNATURE_PLACEHOLDER_TOO_SMALL: "İmza ayrılan alana sığmadı; hiçbir dosya yazılmadı.",
   SIGNATURE_SIGNING_IN_PROGRESS: "Bu belge için başka bir imzalama işlemi sürüyor.",
   SESSION_JOB_CANCELLED: "İmzalama iptal edildi; hiçbir dosya yazılmadı.",
+  SIGNATURE_USER_CANCELLED: "Anahtar Zinciri erişimi iptal edildi; hiçbir dosya yazılmadı.",
+  SIGNATURE_PIN_INVALID: "Anahtar Zinciri kimlik doğrulaması başarısız oldu; hiçbir dosya yazılmadı.",
+  SIGNATURE_SIGNER_NOT_FOUND: "Seçilen imza kimliği Anahtar Zinciri'nde bulunamadı. Listeyi yenileyin.",
+  SIGNATURE_KEY_SOURCE_UNAVAILABLE: "Anahtar Zinciri şu an kullanılamıyor.",
 });
 
 /** Backend hatasını kullanıcıya gösterilecek metne çevirir. Parola hiçbir zaman eklenmez. */
@@ -71,6 +75,16 @@ export function signingResultDetails(report) {
     lines.push(`Önceki ${report.preserved_signature_count} imza korundu ve yeniden doğrulandı.`);
   }
   return lines;
+}
+
+/** Anahtar Zinciri listesinin özeti: boşsa ya da bazı kimlikler elendiyse açıklar. */
+export function keychainListingNote(listing) {
+  const count = listing?.identities?.length ?? 0;
+  const skipped = listing?.skipped_count ?? 0;
+  if (count === 0 && skipped === 0) return "Anahtar Zinciri'nde imzalamaya uygun bir kimlik bulunamadı.";
+  if (count === 0) return `Anahtar Zinciri'nde ${skipped} kimlik bulundu ama hiçbiri imza politikasına uymuyor (geçerlilik, anahtar kullanımı ya da algoritma).`;
+  if (skipped > 0) return `${skipped} kimlik imza politikasına uymadığı için listelenmedi.`;
+  return "";
 }
 
 /** Kaydetme diyaloğu için varsayılan ad. */
