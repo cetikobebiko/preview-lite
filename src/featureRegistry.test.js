@@ -176,13 +176,8 @@ describe("feature policy", () => {
     expect(isFeatureRunnable("page_merge_direct", developmentMac)).toBe(true);
   });
 
-  it("keeps all four signature features disabled and not runnable", () => {
-    for (const id of [
-      "pades_signing",
-      "signature_verification",
-      "ltv",
-      "signature_settings",
-    ]) {
+  it("keeps LTV and signature settings disabled and not runnable", () => {
+    for (const id of ["ltv", "signature_settings"]) {
       const feature = getFeature(id);
       expect(feature.status).toBe("disabled");
       expect(feature.enabled).toBe(false);
@@ -191,12 +186,59 @@ describe("feature policy", () => {
     }
   });
 
+  it("ships PAdES B-B signing as experimental without timestamp, LTV or trust claims (Prompt 11 G3)", () => {
+    const feature = getFeature("pades_signing");
+    expect(feature.status).toBe("experimental");
+    expect(feature.enabled).toBe(true);
+    for (const phrase of ["PAdES B-B", "bağımsız olarak doğrulanır", "zaman damgası", "LTV", "güvenilirliği", "PKCS#12"]) {
+      expect(feature.warning).toContain(phrase);
+    }
+    expect(feature.warning).not.toMatch(/güvenilir imza|zaman damgalı imza/);
+    expect(isFeatureRunnable("pades_signing", productionMac)).toBe(true);
+    expect(isFeatureRunnable("pades_signing", developmentMac)).toBe(true);
+  });
+
+  it("ships Keychain signing as experimental on macOS only, without trust claims (Prompt 11 G3b)", () => {
+    const feature = getFeature("pades_signing_keychain");
+    expect(feature).toMatchObject({ status: "experimental", enabled: true, platform: ["macos"] });
+    for (const phrase of ["Anahtar Zinciri", "çıkmaz", "sistemin", "LTV", "güvenilirliği"]) {
+      expect(feature.warning).toContain(phrase);
+    }
+    expect(isFeatureRunnable("pades_signing_keychain", productionMac)).toBe(true);
+    expect(isFeatureRunnable("pades_signing_keychain", { build: "production", platform: "windows" })).toBe(false);
+    expect(isFeatureRunnable("pades_signing_keychain", { build: "production", platform: "linux" })).toBe(false);
+  });
+
+  it("runs offline signature verification as experimental without a trust claim (Prompt 11 G2)", () => {
+    const feature = getFeature("signature_verification");
+    expect(feature.status).toBe("experimental");
+    expect(feature.enabled).toBe(true);
+    expect(feature.warning).toContain("güvenilirliği");
+    expect(feature.warning).toContain("değerlendirilmez");
+    expect(isFeatureRunnable("signature_verification", productionMac)).toBe(true);
+    expect(isFeatureRunnable("signature_verification", developmentMac)).toBe(true);
+  });
+
   it("evaluates enabled separately from runtime platform for disabled features", () => {
+    // Platform matches, but the feature is disabled: not runnable.
+    const disabled = getFeature("ltv");
+    expect(disabled).toMatchObject({ status: "disabled", enabled: false });
+    expect(disabled.platform).toContain("macos");
+    expect(isFeatureRunnable(disabled.id, productionMac)).toBe(false);
+  });
+
+  it("ships Continuity Camera scan as an experimental macOS-only feature", () => {
+    // Session-native scan + insert (continuity_scan.rs) ships as experimental, macOS only.
     const continuityCamera = getFeature("macos_continuity_camera");
-    expect(continuityCamera.enabled).toBe(false);
-    expect(continuityCamera.status).toBe("disabled");
+    expect(continuityCamera.enabled).toBe(true);
+    expect(continuityCamera.status).toBe("experimental");
     expect(continuityCamera.platform).toEqual(["macos"]);
-    expect(isFeatureRunnable(continuityCamera.id, productionMac)).toBe(false);
+    expect(isFeatureRunnable(continuityCamera.id, productionMac)).toBe(true);
+    expect(isFeatureRunnable(continuityCamera.id, { build: "production", platform: "windows" })).toBe(false);
+    expect(isFeatureRunnable(continuityCamera.id, { build: "production", platform: "linux" })).toBe(false);
+    for (const requirement of ["Apple hesabı", "Wi-Fi", "Bluetooth", "geri alınabilir"]) {
+      expect(continuityCamera.warning).toContain(requirement);
+    }
   });
 
   it("shows and runs a macOS feature only on macOS", () => {

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
 
-pub const JOB_WORKER_PROTOCOL_VERSION: u16 = 10;
+pub const JOB_WORKER_PROTOCOL_VERSION: u16 = 12;
 pub const SECURE_REDACTION_TRANSFORM_OUTPUT_NAME: &str = "secure-redaction-transform.pdf";
 const PREPRESS_CANCELLATION_MARKER: &str = "prepress-cancel.requested";
 const MAX_JOB_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -333,6 +333,46 @@ pub enum JobCommand {
         #[serde(default)]
         test_behavior: crate::sanitization_verifier::SanitizationVerificationTestBehavior,
     },
+    /// Read-only offline signature verification of the immutable snapshot (Prompt 11 G2).
+    /// CMS/DER is parsed only here, never in the main process or the viewer worker.
+    InspectSignatures {
+        schema_version: u32,
+        content_generation: u64,
+    },
+    /// PAdES B-B step 1 (Prompt 11 G3, protocol 12): append the invisible signature field
+    /// and placeholder to a copy of the snapshot. Carries no secret.
+    PrepareSignature {
+        content_generation: u64,
+        /// The broker's nonce (64 hex), echoed in the result.
+        nonce: String,
+        placeholder_bytes: u64,
+        /// `/M`, from the broker's clock.
+        signing_time_pdf: String,
+        staged_name: String,
+    },
+    /// PAdES B-B step 3: write the CMS built from the broker's public outputs.
+    FinalizeSignature {
+        staged_name: String,
+        byte_range: [u64; 4],
+        snapshot_len: u64,
+        placeholder_bytes: u64,
+        /// Base64 DER of the SignedAttributes `SET` the broker signed.
+        signed_attributes_der: String,
+        /// Base64 signature value.
+        signature_value: String,
+        signer_certificate_der: String,
+        chain_der: Vec<String>,
+        algorithm: crate::signing_broker::SignatureAlgorithm,
+        output_name: String,
+        #[cfg(feature = "signing-test-support")]
+        #[serde(default)]
+        test_behavior: crate::signature_signing::SigningWorkerTestBehavior,
+    },
+    /// PAdES B-B step 4: reopen the finalized output and verify it with the G2 verifier.
+    VerifySignedOutput {
+        content_generation: u64,
+        output_name: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -391,11 +431,30 @@ pub enum JobResult {
         path: PathBuf,
         report: crate::pdf_optimizer::OptimizeReport,
     },
+    SecurityCopy {
+        path: PathBuf,
+        report: crate::copy_jobs::CopySignatureReport,
+    },
+    /// Split outputs; the pages are copied into new documents, so the snapshot's
+    /// signatures are not valid in them.
+    SplitCopies {
+        paths: Vec<PathBuf>,
+        report: crate::copy_jobs::CopySignatureReport,
+    },
+    /// Merge output; `report` covers the snapshot and every added input.
+    MergedCopy {
+        path: PathBuf,
+        report: crate::copy_jobs::CopySignatureReport,
+    },
     SearchablePlan(crate::searchable_pdf::SearchablePlan),
     SearchableCopy {
         path: PathBuf,
         report: crate::searchable_pdf::SearchableCopyReport,
     },
+    SignatureInspection(crate::signature_verification::PdfSignatureVerificationReport),
+    SignaturePrepared(crate::signature_signing::PreparedSignature),
+    SignatureFinalized(crate::signature_signing::FinalizeOutcome),
+    SignedOutputVerification(crate::signature_signing::SignedOutputVerification),
 }
 
 /// One OCR'd page of a `SearchableCopy` request: the OCR bitmap size and the job-directory
@@ -737,6 +796,106 @@ fn execute_command(
             Ok(JobResult::SnapshotValid)
         }
         JobCommand::InspectBatchInput => inspect_batch_input(snapshot_path, credential),
+        JobCommand::InspectSignatures {
+            schema_version,
+            content_generation,
+        } => {
+            if schema_version != crate::signature_verification::SIGNATURE_REPORT_SCHEMA_VERSION {
+                return Err(job_failed(
+                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                    "İmza raporu şema sürümü eşleşmedi",
+                ));
+            }
+            crate::signature_verification::inspect::inspect_signatures(
+                snapshot_path,
+                credential,
+                authoritative_session_id,
+                content_generation,
+            )
+            .map(JobResult::SignatureInspection)
+            .map_err(|(code, message)| JobFailure::new(code, message))
+        }
+        JobCommand::PrepareSignature {
+            content_generation,
+            nonce,
+            placeholder_bytes,
+            signing_time_pdf,
+            staged_name,
+        } => crate::signature_signing::prepare::prepare_signature(
+            crate::signature_signing::prepare::PrepareRequest {
+                snapshot: snapshot_path,
+                credential,
+                job_dir,
+                session_id: authoritative_session_id,
+                content_generation,
+                nonce: &nonce,
+                placeholder_bytes,
+                signing_time_pdf: &signing_time_pdf,
+                staged_name: &staged_name,
+            },
+        )
+        .map(JobResult::SignaturePrepared)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
+        JobCommand::FinalizeSignature {
+            staged_name,
+            byte_range,
+            snapshot_len,
+            placeholder_bytes,
+            signed_attributes_der,
+            signature_value,
+            signer_certificate_der,
+            chain_der,
+            algorithm,
+            output_name,
+            #[cfg(feature = "signing-test-support")]
+            test_behavior,
+        } => {
+            #[cfg(feature = "signing-test-support")]
+            if test_behavior == crate::signature_signing::SigningWorkerTestBehavior::Crash {
+                std::process::abort();
+            }
+            let decode = |text: &str| {
+                crate::signature_signing::base64_decode(text).ok_or_else(|| {
+                    job_failed(
+                        crate::signature_signing::SIGNATURE_PROTOCOL_ERROR,
+                        "İmza sonlandırma isteği çözülemedi",
+                    )
+                })
+            };
+            let chain = chain_der
+                .iter()
+                .map(|text| decode(text))
+                .collect::<Result<Vec<_>, _>>()?;
+            crate::signature_signing::finalize::finalize_signature(
+                crate::signature_signing::finalize::FinalizeRequest {
+                    job_dir,
+                    staged_name: &staged_name,
+                    byte_range,
+                    snapshot_len,
+                    placeholder_bytes,
+                    signed_attributes_der: &decode(&signed_attributes_der)?,
+                    signature_value: &decode(&signature_value)?,
+                    signer_certificate_der: &decode(&signer_certificate_der)?,
+                    chain_der: &chain,
+                    algorithm,
+                    output_name: &output_name,
+                },
+            )
+            .map(JobResult::SignatureFinalized)
+            .map_err(|(code, message)| JobFailure::new(code, message))
+        }
+        JobCommand::VerifySignedOutput {
+            content_generation,
+            output_name,
+        } => crate::signature_signing::verify_output::verify_signed_output(
+            snapshot_path,
+            job_dir,
+            &output_name,
+            authoritative_session_id,
+            content_generation,
+        )
+        .map(JobResult::SignedOutputVerification)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
         JobCommand::MutatePdf {
             recipe,
             output_name,
@@ -781,22 +940,25 @@ fn execute_command(
             Ok(JobResult::MutationValidated)
         }
         JobCommand::SplitPdf { ranges } => {
-            let outputs = split_pdf(snapshot_path, credential, job_dir, &ranges)?;
-            Ok(JobResult::Files(outputs))
+            let (paths, report) = split_pdf(snapshot_path, credential, job_dir, &ranges)?;
+            Ok(JobResult::SplitCopies { paths, report })
         }
         JobCommand::MergePdf {
             additional_input_names,
             output_name,
         } => {
             let output_path = checked_output_path(job_dir, &output_name)?;
-            merge_pdf(
+            let report = merge_pdf(
                 snapshot_path,
                 credential,
                 job_dir,
                 &additional_input_names,
                 &output_path,
             )?;
-            Ok(JobResult::File(output_path))
+            Ok(JobResult::MergedCopy {
+                path: output_path,
+                report,
+            })
         }
         JobCommand::InspectPageLabels => {
             let ranges =
@@ -852,7 +1014,7 @@ fn execute_command(
         JobCommand::SecurityCopy { op, output_name } => {
             let output_path = checked_output_path(job_dir, &output_name)?;
             let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
-            crate::document_security::write_security_copy(
+            let report = crate::document_security::write_security_copy(
                 pdfium.bindings(),
                 snapshot_path,
                 credential,
@@ -860,7 +1022,10 @@ fn execute_command(
                 &output_path,
             )
             .map_err(|message| job_failed("SESSION_SECURITY_COPY_FAILED", message))?;
-            Ok(JobResult::File(output_path))
+            Ok(JobResult::SecurityCopy {
+                path: output_path,
+                report,
+            })
         }
         JobCommand::OptimizedCopy {
             settings,
@@ -1943,7 +2108,7 @@ fn split_pdf(
     credential: Option<&str>,
     job_dir: &Path,
     ranges: &[(u32, u32)],
-) -> Result<Vec<PathBuf>, JobFailure> {
+) -> Result<(Vec<PathBuf>, crate::copy_jobs::CopySignatureReport), JobFailure> {
     if ranges.is_empty() || ranges.len() > MAX_JOB_PAGES {
         return Err(job_failed(
             "SESSION_JOB_INVALID_SPLIT_RANGES",
@@ -1955,6 +2120,15 @@ fn split_pdf(
         crate::pdf_engine::open_pdfium_doc(&pdfium, &snapshot_path.to_string_lossy(), credential)
             .map_err(pdf_open_failed)?;
     let page_count = u32::from(document.pages().len());
+    // Only pages are copied: the signature fields' AcroForm and the signed bytes
+    // stay behind, so no output carries a valid signature of the snapshot.
+    let report = crate::copy_jobs::CopySignatureReport {
+        signatures_invalidated: crate::signature_verification::discovery::copy_loses_signatures(
+            pdfium.bindings(),
+            snapshot_path,
+            credential,
+        ),
+    };
     let mut outputs = Vec::with_capacity(ranges.len());
     for (range_index, &(start, end)) in ranges.iter().enumerate() {
         if start > end || end >= page_count {
@@ -1991,7 +2165,7 @@ fn split_pdf(
         })?;
         outputs.push(output_path);
     }
-    Ok(outputs)
+    Ok((outputs, report))
 }
 
 fn merge_pdf(
@@ -2000,7 +2174,7 @@ fn merge_pdf(
     job_dir: &Path,
     additional_input_names: &[String],
     output_path: &Path,
-) -> Result<(), JobFailure> {
+) -> Result<crate::copy_jobs::CopySignatureReport, JobFailure> {
     if additional_input_names.len() >= MAX_JOB_PAGES {
         return Err(job_failed(
             "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
@@ -2017,6 +2191,13 @@ fn merge_pdf(
     let source =
         crate::pdf_engine::open_pdfium_doc(&pdfium, &snapshot_path.to_string_lossy(), credential)
             .map_err(pdf_open_failed)?;
+    // Pages are copied into a new document: no input's signatures stay valid.
+    // CAP-01 canonical discovery (Prompt 11 G2), for the snapshot and every added input.
+    let mut signed = crate::signature_verification::discovery::copy_loses_signatures(
+        pdfium.bindings(),
+        snapshot_path,
+        credential,
+    );
     copy_all_pages(&source, &mut output, "Session snapshot")?;
     for name in additional_input_names {
         let path = checked_existing_output_path(job_dir, name)?;
@@ -2026,6 +2207,11 @@ fn merge_pdf(
                 format!("Ek merge girdisi açılamadı: {error}"),
             )
         })?;
+        signed |= crate::signature_verification::discovery::copy_loses_signatures(
+            pdfium.bindings(),
+            &path,
+            None,
+        );
         copy_all_pages(&document, &mut output, "Ek PDF")?;
     }
     if output.pages().is_empty() {
@@ -2039,6 +2225,9 @@ fn merge_pdf(
             "SESSION_JOB_OUTPUT_WRITE_FAILED",
             format!("Merge çıktısı kaydedilemedi: {error}"),
         )
+    })?;
+    Ok(crate::copy_jobs::CopySignatureReport {
+        signatures_invalidated: signed,
     })
 }
 
@@ -2669,7 +2858,7 @@ mod tests {
             scale: 1.25,
         } if request_id == "preview-request")
         );
-        assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 10);
+        assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 12);
     }
 
     #[test]
@@ -3448,5 +3637,132 @@ mod tests {
             prepare(Some(vec![5]), Some(booklet)).unwrap_err().code,
             "SESSION_JOB_INVALID_PAGE_SELECTION"
         );
+    }
+
+    fn signature_fixture(directory: &Path, relative: &str, as_name: &str) -> PathBuf {
+        let target = directory.join(as_name);
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(relative),
+            &target,
+        )
+        .unwrap();
+        target
+    }
+
+    /// The worker answers over JSON IPC; the report must survive the round trip.
+    fn through_ipc(result: JobResult) -> JobResult {
+        serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap()
+    }
+
+    fn pdfium_signature_count(path: &Path) -> usize {
+        let pdfium = crate::pdf_engine::get_pdfium().unwrap();
+        let document =
+            crate::pdf_engine::open_pdfium_doc(&pdfium, &path.to_string_lossy(), None).unwrap();
+        usize::from(document.signatures().len())
+    }
+
+    const SIGNED: &str = "sanitization/signature.pdf";
+    const UNSIGNED: &str = "pdf/minimal.pdf";
+
+    #[test]
+    fn split_reports_that_the_snapshot_signatures_do_not_survive() {
+        for (source, expected) in [(SIGNED, true), (UNSIGNED, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let snapshot = signature_fixture(directory.path(), source, "snapshot.pdf");
+            let result = execute_command(
+                directory.path(),
+                &snapshot,
+                None,
+                "split-signature-job",
+                "split-signature-session",
+                JobCommand::SplitPdf {
+                    ranges: vec![(0, 0)],
+                },
+            )
+            .unwrap();
+            let JobResult::SplitCopies { paths, report } = through_ipc(result) else {
+                panic!("expected split copies");
+            };
+            assert_eq!(report.signatures_invalidated, expected, "{source}");
+            assert_eq!(paths.len(), 1);
+            assert_eq!(pdfium_signature_count(&paths[0]), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn merge_reports_signatures_of_the_snapshot_and_of_added_inputs() {
+        for (snapshot_source, added_source, expected) in [
+            (SIGNED, UNSIGNED, true),
+            (UNSIGNED, SIGNED, true),
+            (UNSIGNED, UNSIGNED, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let snapshot = signature_fixture(directory.path(), snapshot_source, "snapshot.pdf");
+            signature_fixture(directory.path(), added_source, "merge-input-0.pdf");
+            let result = execute_command(
+                directory.path(),
+                &snapshot,
+                None,
+                "merge-signature-job",
+                "merge-signature-session",
+                JobCommand::MergePdf {
+                    additional_input_names: vec!["merge-input-0.pdf".to_string()],
+                    output_name: "merge-output.pdf".to_string(),
+                },
+            )
+            .unwrap();
+            let JobResult::MergedCopy { path, report } = through_ipc(result) else {
+                panic!("expected a merged copy");
+            };
+            let case = format!("{snapshot_source} + {added_source}");
+            assert_eq!(report.signatures_invalidated, expected, "{case}");
+            assert_eq!(pdfium_signature_count(&path), 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn security_copy_job_reports_invalidated_signatures() {
+        use crate::document_security::{
+            EncryptionMethod, PermissionSet, PrintPermission, ProtectionSettings, SecurityOp,
+        };
+        let protect = SecurityOp::Protect {
+            settings: ProtectionSettings {
+                user_password: "acma".into(),
+                owner_password: String::new(),
+                method: EncryptionMethod::Aes256,
+                permissions: PermissionSet {
+                    print: PrintPermission::HighResolution,
+                    modify: true,
+                    copy: true,
+                    annotate: true,
+                    fill_forms: true,
+                    assemble: true,
+                },
+                encrypt_metadata: true,
+            },
+        };
+        for (source, expected) in [(SIGNED, true), (UNSIGNED, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let snapshot = signature_fixture(directory.path(), source, "snapshot.pdf");
+            let result = execute_command(
+                directory.path(),
+                &snapshot,
+                None,
+                "security-signature-job",
+                "security-signature-session",
+                JobCommand::SecurityCopy {
+                    op: protect.clone(),
+                    output_name: "security-copy.pdf".to_string(),
+                },
+            )
+            .unwrap();
+            let JobResult::SecurityCopy { path, report } = through_ipc(result) else {
+                panic!("expected a security copy");
+            };
+            assert_eq!(path, directory.path().join("security-copy.pdf"));
+            assert_eq!(report.signatures_invalidated, expected, "{source}");
+        }
     }
 }

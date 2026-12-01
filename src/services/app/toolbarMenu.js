@@ -74,6 +74,7 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
           featureUi("print_resource_inspection").visible || featureUi("rgb_derived_print_preview").visible),
         feature("sensitive_data_scan", "Hassas veri taraması", () => ui.togglePanel("sensitiveDataScan"), panel("sensitiveDataScan")),
         feature("redaction", "Güvenli redaksiyon", () => ui.togglePanel("secureRedaction"), panel("secureRedaction")),
+        feature("signature_verification", "İmzaları incele", () => ui.togglePanel("signatureVerification"), panel("signatureVerification")),
         feature("document_compare", "Belgeyi karşılaştır…", () => ui.togglePanel("documentCompare"), panel("documentCompare")),
       ],
     });
@@ -88,6 +89,7 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
       isPdf ? item("security", "Güvenlik (parola)…", () => ui.openModal("security")) : null,
       isPdf ? item("optimize", "Dosya boyutunu küçült…", () => ui.openModal("optimize")) : null,
       isPdf ? feature("searchable_pdf_export", "Aranabilir PDF olarak kaydet…", () => ui.openModal("searchable_pdf"), { id: "searchable_pdf" }) : null,
+      isPdf ? feature("pades_signing", "Belgeyi imzala…", () => ui.openModal("pades_signing"), { id: "pades_signing" }) : null,
       feature("batch_processing", "Toplu işlem…", () => ui.openModal("batch"), { id: "batch" }),
       isPdf ? item("xfdf", "Açıklamalar ve form verisi (XFDF)…", () => ui.openModal("xfdf")) : null,
       // Destructive export: listed only while the feature can actually run, never as a disabled preview.

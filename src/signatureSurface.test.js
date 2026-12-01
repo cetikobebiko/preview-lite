@@ -59,10 +59,13 @@ describe("Signature Surface Invariants (Gate 1)", () => {
     }
   });
 
-  it("ensures backend signatures wrapper module does not exist", () => {
-    expect(
-      existsSync(resolve(sourceRoot, "services/backend/signatures.js")),
-    ).toBe(false);
+  it("allows only the read-only offline verification wrapper (Prompt 11 G2)", () => {
+    const wrapper = readFileSync(resolve(sourceRoot, "services/backend/signatures.js"), "utf8");
+    expect(wrapper).toContain('callBackend("inspectSessionSignatures"');
+    for (const forbidden of ["signPdfPades", "verifyPdfSignatures", "enableLtv", "listSystemCertificates"]) {
+      expect(wrapper).not.toContain(forbidden);
+    }
+    expect(CONTRACTS.inspectSessionSignatures.command).toBe("inspect_session_signatures");
   });
 
   it("ensures no signature actions are exported from actions.js", () => {
@@ -102,13 +105,20 @@ describe("Signature Surface Invariants (Gate 1)", () => {
     expect(appModalHost).not.toContain("signature_verification");
     expect(appModalHost).not.toContain("pades_signing");
 
+    // G2 adds the verification panel entry; G3 adds one gated menu entry for signing (the
+    // dialog mounts in AppPresentationHost behind `featureUi("pades_signing").runnable`).
+    // LTV and settings stay absent.
     for (const file of ["components/AppToolbar.svelte", "services/app/toolbarMenu.js"]) {
       const toolbar = readFileSync(resolve(sourceRoot, file), "utf8");
-      expect(toolbar, file).not.toContain("pades_signing");
-      expect(toolbar, file).not.toContain("signature_verification");
       expect(toolbar, file).not.toContain("signature_settings");
       expect(toolbar, file).not.toContain("signature_wizard");
+      expect(toolbar, file).toContain("signature_verification");
     }
+    const toolbar = readFileSync(resolve(sourceRoot, "components/AppToolbar.svelte"), "utf8");
+    expect(toolbar).not.toContain("pades_signing");
+    const menu = readFileSync(resolve(sourceRoot, "services/app/toolbarMenu.js"), "utf8");
+    expect(menu.match(/pades_signing/g)).toHaveLength(3);
+    expect(menu).toContain('feature("pades_signing", "Belgeyi imzala…", () => ui.openModal("pades_signing")');
   });
 
   it("ensures uiState does not contain signature panel or modal properties", () => {
@@ -119,13 +129,14 @@ describe("Signature Surface Invariants (Gate 1)", () => {
     expect(ui).not.toHaveProperty("isSignatureSettingsOpen");
   });
 
-  it("ensures all four signature features are disabled and not runnable", () => {
-    const signatureFeatureIds = [
-      "pades_signing",
-      "signature_verification",
-      "ltv",
-      "signature_settings",
-    ];
+  it("keeps LTV and signature settings disabled; verification (G2) and B-B signing (G3) are experimental", () => {
+    const verification = getFeature("signature_verification");
+    expect(verification.status).toBe("experimental");
+    expect(isFeatureRunnable("signature_verification", productionMac)).toBe(true);
+    const signing = getFeature("pades_signing");
+    expect(signing.status).toBe("experimental");
+    expect(isFeatureRunnable("pades_signing", productionMac)).toBe(true);
+    const signatureFeatureIds = ["ltv", "signature_settings"];
     for (const id of signatureFeatureIds) {
       const record = getFeature(id);
       expect(record).toBeDefined();

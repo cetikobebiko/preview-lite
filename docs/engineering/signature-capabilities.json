@@ -1,0 +1,371 @@
+{
+  "schemaVersion": 1,
+  "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.3.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
+  "designDoc": "docs/engineering/pades-architecture-design.md",
+  "designDocVersion": "1.5.0",
+  "reconciledAgainst": "origin/main 267027b + feat/pades-keychain-signing (G3b, 2026-12-01)",
+  "targetProfile": {
+    "id": "OPTION_2",
+    "label": "Çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4)",
+    "decidedBy": "user",
+    "decidedOn": "2026-11-29",
+    "previous": {
+      "id": "OPTION_1",
+      "decidedOn": "2026-11-24"
+    },
+    "firstDelivery": [
+      "G2",
+      "G3 (PKCS#12)",
+      "G3b (macOS Keychain)",
+      "G6 (doğrulama)",
+      "G7"
+    ],
+    "outOfScope": [
+      "G4",
+      "G5",
+      "P9 (görünür imza, PKCS#11, CNG)",
+      "DocMDP sertifikasyon imzası oluşturma",
+      "G3b-2 native PKCS#12 parola istemi"
+    ]
+  },
+  "statusValues": [
+    "NOT_IMPLEMENTED",
+    "PLANNED",
+    "IMPLEMENTED",
+    "OUT_OF_SCOPE"
+  ],
+  "capabilities": [
+    {
+      "id": "SIG-PRESENCE-COUNT",
+      "title": "İmza varlığı sayımı (PDFium)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "existing",
+      "corpusGap": null,
+      "designSection": "§18.1",
+      "evidence": [
+        "src-tauri/src/forms.rs read_form_info",
+        "src-tauri/src/incremental_save.rs save_mutation"
+      ]
+    },
+    {
+      "id": "SIG-INCREMENTAL-PRESERVATION",
+      "title": "İmzalı baytları koruyan artımlı yazım; başarısızlıkta yeniden yazım yok",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "existing",
+      "corpusGap": null,
+      "designSection": "§18.1",
+      "evidence": [
+        "src-tauri/src/incremental_save.rs",
+        "src-tauri/src/manipulation.rs reorder_pdf_to_target_report",
+        "src/services/signatureLossGuard.js"
+      ]
+    },
+    {
+      "id": "SIG-INVALIDATION-REPORTING",
+      "title": "İmzayı geçersiz kılan kopya yollarında tespit ve bildirim",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "existing",
+      "corpusGap": null,
+      "designSection": "§18.2",
+      "evidence": [
+        "src-tauri/src/searchable_pdf.rs",
+        "src-tauri/src/pdf_optimizer/mod.rs",
+        "src-tauri/src/sanitization_transform.rs",
+        "src-tauri/src/document_security.rs",
+        "src-tauri/src/copy_jobs.rs CopySignatureReport",
+        "src-tauri/src/job_worker.rs split_pdf / merge_pdf",
+        "src-tauri/src/batch.rs",
+        "src/services/copySignatures.js",
+        "src-tauri/tests/job_worker_process.rs",
+        "G2: security copy, split, merge, searchable copy and optimizer use CAP-01 copy_loses_signatures; G2b: sanitization and secure redaction decide from CAP-01 (conservative union)"
+      ],
+      "rationale": "PR #34 (e29a76c) güvenlik kopyası, bölme, birleştirme ve toplu işlemi ekledi; uygulama içi test NOT RUN. Optimizer, sanitization ve güvenli redaksiyon hâlâ lopdf tabanlı tespit kullanıyor; tek kanonik fonksiyon CAP-01 (G2)."
+    },
+    {
+      "id": "CAP-01",
+      "title": "Signature discovery — kanonik worker-içi tespit (PDFium-first)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§2.3, §18.3",
+      "evidence": [
+        "src-tauri/src/signature_verification/discovery.rs (combine, discover_at_path, copy_loses_signatures)",
+        "src-tauri/src/signature_verification/structure.rs",
+        "rust_unit signature_verification::discovery::tests::canonical_discovery_classifies_the_spike_structures",
+        "src-tauri/tests/signature_verification_native.rs canonical_discovery_finds_what_pdfium_does_not_list",
+        "src-tauri/src/pdf_optimizer/tests.rs optimized_copies_report_signature_loss_from_the_canonical_discovery",
+        "src-tauri/src/signature_verification/discovery.rs SignatureMaterial, signature_material_at (G2b)",
+        "rust_unit sanitization_inspection::tests::canonical_signature_structures_require_the_signature_acknowledgement",
+        "rust_unit secure_redaction_inspection::tests::canonical_signature_discovery_raises_the_signature_facts"
+      ]
+    },
+    {
+      "id": "CAP-02",
+      "title": "ByteRange validation",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§7",
+      "evidence": [
+        "src-tauri/src/signature_verification/byte_range.rs",
+        "src-tauri/tests/signature_verification_native.rs hostile_byte_ranges_are_invalid",
+        "src-tauri/tests/signature_verification_native.rs existing_signature_marked_fixtures_have_an_uncovered_gap"
+      ]
+    },
+    {
+      "id": "CAP-03",
+      "title": "Revision analysis & incremental walk",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§2.3, §3.1 notu",
+      "evidence": [
+        "src-tauri/src/signature_verification/revisions.rs",
+        "src-tauri/tests/signature_verification_native.rs later_revisions_and_trailing_bytes_do_not_break_the_signature",
+        "src-tauri/tests/signature_verification_native.rs two_signatures_are_verified_independently"
+      ]
+    },
+    {
+      "id": "CAP-04",
+      "title": "Digest calculation (SHA-256/384/512)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§8",
+      "evidence": [
+        "src-tauri/src/signature_verification/digest.rs (streamed, bounded buffer)",
+        "src-tauri/tests/signature_verification_native.rs tampering_is_invalid"
+      ]
+    },
+    {
+      "id": "CAP-05",
+      "title": "CMS parsing (worker-only)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§6.1, §8",
+      "evidence": [
+        "src-tauri/src/signature_verification/cms_verify.rs (prescan, verify_cms; job worker only)",
+        "src-tauri/tests/signature_verification_native.rs hostile_contents_are_malformed",
+        "src-tauri/tests/job_worker_process.rs signature_inspection_worker_returns_a_typed_read_only_report"
+      ]
+    },
+    {
+      "id": "CAP-06",
+      "title": "Signed attribute verification",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§8",
+      "evidence": [
+        "src-tauri/src/signature_verification/cms_verify.rs signed_attributes (raw DER, canonical check, ESS v2)",
+        "src-tauri/tests/signature_verification_native.rs tampering_is_invalid"
+      ]
+    },
+    {
+      "id": "CAP-07",
+      "title": "Signature value verification (RSA PKCS#1 v1.5 / PSS, ECDSA P-256/P-384) + algorithm policy",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§8, §20",
+      "evidence": [
+        "src-tauri/src/signature_verification/cms_verify.rs Scheme::verify (RSA PKCS#1 v1.5 / PSS, ECDSA P-256/P-384)",
+        "src-tauri/tests/signature_verification_native.rs valid_signatures_of_every_supported_algorithm_verify",
+        "src-tauri/tests/signature_verification_native.rs weak_algorithms_are_reported_not_verified",
+        "OpenSSL 4.1.0 cms -verify cross-check of sig-09/10/11/12/09b (valid) and sig-19/21/wrong-key (invalid), 2026-11-24 local"
+      ]
+    },
+    {
+      "id": "CAP-08",
+      "title": "Signer certificate extraction & matching",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§2.3",
+      "evidence": [
+        "src-tauri/src/signature_verification/cms_verify.rs matching_certificates, identity",
+        "src-tauri/tests/signature_verification_native.rs signer_certificate_must_be_found_exactly_once"
+      ]
+    },
+    {
+      "id": "CAP-09",
+      "title": "Trust anchor & path validation (offline)",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "G4",
+      "corpusGap": "gap-signature-settings-trust-store",
+      "designSection": "§17.1 (P6a)",
+      "rationale": "OPTION 1 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır."
+    },
+    {
+      "id": "CAP-10",
+      "title": "Revocation checking (OCSP/CRL)",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "G5",
+      "corpusGap": "gap-ltv-timestamp-dss",
+      "designSection": "§17.1 (P6b)",
+      "rationale": "OPTION 1 ağsızdır; TSA/OCSP/CRL ve LTV ağ gerektirir."
+    },
+    {
+      "id": "CAP-11",
+      "title": "Timestamp token verification (RFC 3161)",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "G5",
+      "corpusGap": "gap-ltv-timestamp-dss",
+      "designSection": "§9",
+      "rationale": "OPTION 1 ağsızdır; TSA/OCSP/CRL ve LTV ağ gerektirir."
+    },
+    {
+      "id": "CAP-12",
+      "title": "DocMDP & certification permissions check",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§2.3",
+      "evidence": [
+        "src-tauri/src/signature_verification/inspect.rs docmdp_report",
+        "src-tauri/tests/signature_verification_native.rs docmdp_is_reported_and_later_changes_are_not_classified"
+      ]
+    },
+    {
+      "id": "CAP-13",
+      "title": "PAdES level classification (G2: yalnız algılanan seviye)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G2",
+      "corpusGap": "gap-signature-verification-crypto",
+      "designSection": "§19",
+      "rationale": "pades_validated_level G4/G5 olmadan None kalır.",
+      "evidence": [
+        "src-tauri/src/signature_verification/inspect.rs pades_detected_level (structural markers only; validated level None)",
+        "src-tauri/tests/signature_verification_native.rs timestamps_are_detected_not_verified"
+      ]
+    },
+    {
+      "id": "CAP-14",
+      "title": "Platform identity & key discovery (PKCS#12 / Keychain / CNG)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G3",
+      "corpusGap": "gap-pades-cryptographic-signing",
+      "designSection": "§2.7, §2.8",
+      "scope": "PKCS#12 (macOS, Windows, Linux) + macOS Keychain (G3b, security-framework, key never exported); CNG/PKCS#11 = P9",
+      "evidence": [
+        "src-tauri/src/signing_broker/pkcs12.rs decode (PBES2 + HMAC-SHA-256/PBMAC1; legacy refused)",
+        "src-tauri/src/signing_broker/key.rs SigningKeyHandle::from_pkcs12",
+        "src-tauri/src/signing_broker/policy.rs evaluate",
+        "src-tauri/src/signing_broker unit tests (27)",
+        "src-tauri/tests/signature_signing_native.rs bad_credentials_are_refused_before_any_job_starts",
+        "src-tauri/src/signing_broker/keychain.rs list_identities, open_identity, issuer_chain",
+        "src-tauri/src/signing_broker/key.rs KeyMaterial::Keychain (SecKeyCreateSignature + verify_with_certificate)",
+        "src-tauri/tests/signature_keychain_native.rs (3, temporary TEST ONLY keychain)"
+      ]
+    },
+    {
+      "id": "CAP-15",
+      "title": "Incremental update generator (signature placeholder)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G3",
+      "corpusGap": "gap-pades-cryptographic-signing",
+      "designSection": "§7 notu",
+      "evidence": [
+        "src-tauri/src/signature_signing/prepare.rs (lopdf IncrementalDocument, fixed-width ByteRange marker, nonce-tagged /Contents placeholder)",
+        "src-tauri/src/signature_signing/publication.rs estimate_placeholder + single resize",
+        "src-tauri/tests/job_worker_process.rs signature_preparation_worker_writes_only_the_staged_revision",
+        "src-tauri/tests/signature_signing_native.rs a_small_placeholder_is_resized_once, docmdp_p1_is_refused_and_p2_accepts_an_approval_signature"
+      ]
+    },
+    {
+      "id": "CAP-16",
+      "title": "Detached CMS construction",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G3",
+      "corpusGap": "gap-pades-cryptographic-signing",
+      "designSection": "§5.1, §8",
+      "evidence": [
+        "src-tauri/src/signing_broker/attrs.rs encode_signed_attributes (content-type, message-digest, signing-certificate-v2; no signing-time: ETSI EN 319 142-1, user decision 2026-11-29)",
+        "src-tauri/src/signing_broker/range_hash.rs hash_staged (prefix bound to the snapshot)",
+        "src-tauri/src/signature_signing/finalize.rs build_cms (cms types + der Encode, no builder)",
+        "openssl cms -verify (OpenSSL 4.1.0) PASS on RSA/P-256/P-384 outputs: signature_signing_native::openssl_cms_verify_accepts_every_signed_output (--ignored, run locally 2026-11-29)"
+      ]
+    },
+    {
+      "id": "CAP-17",
+      "title": "DSS / VRI injection, archive timestamp",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "G5",
+      "corpusGap": "gap-ltv-timestamp-dss",
+      "designSection": "§9",
+      "rationale": "OPTION 1 ağsızdır; TSA/OCSP/CRL ve LTV ağ gerektirir."
+    },
+    {
+      "id": "CAP-18",
+      "title": "Independent output verifier (verification-after-signing)",
+      "status": "IMPLEMENTED",
+      "ownerPhase": "G3",
+      "corpusGap": "gap-pades-cryptographic-signing",
+      "designSection": "§12",
+      "evidence": [
+        "src-tauri/src/signature_signing/verify_output.rs (separate job worker process, G2 verifier on the file reopened from disk)",
+        "src-tauri/src/signature_signing/publication.rs accept (new signature VALID/B-B, earlier signatures unchanged, prefix equality, trust NotChecked)",
+        "src-tauri/tests/signature_signing_native.rs unsigned_documents_are_signed_and_verify_with_every_algorithm, a_second_signature_preserves_the_first"
+      ]
+    },
+    {
+      "id": "SIG-VISIBLE-SIGNATURE",
+      "title": "Görünür imza (/AP)",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "P9",
+      "corpusGap": "gap-pades-cryptographic-signing",
+      "designSection": "§16",
+      "rationale": "P9'a ertelendi (görünür imza / PKCS#11 / platform adaptörleri)."
+    },
+    {
+      "id": "SIG-PKCS11",
+      "title": "PKCS#11 donanım jetonları",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "P9",
+      "corpusGap": "gap-pades-cryptographic-signing",
+      "designSection": "§2.8",
+      "rationale": "P9'a ertelendi (görünür imza / PKCS#11 / platform adaptörleri)."
+    },
+    {
+      "id": "SIG-TRUST-STORE-SETTINGS",
+      "title": "Güven deposu ve TSA ayarları kalıcılığı",
+      "status": "OUT_OF_SCOPE",
+      "ownerPhase": "G4",
+      "corpusGap": "gap-signature-settings-trust-store",
+      "designSection": "§19",
+      "rationale": "OPTION 1 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır."
+    }
+  ],
+  "corpusGapBindings": [
+    {
+      "gapId": "gap-signature-verification-crypto",
+      "signaturePhase": "G2",
+      "targetProfileStatus": "IMPLEMENTED",
+      "scopeRationale": "OPTION 1 hedef profili (2026-11-24): çevrimdışı yapı ve kripto doğrulama; trust = NotChecked. Sertifika güven kontrolleri gap-signature-settings-trust-store'a (G4) taşındı. G2 2026-11-24: uygulandi; gap G6 corpus ve harici oracle (pdfsig/pyHanko NOT RUN) capraz testlerine kadar acik.",
+      "plannedPrompt": "11I-G"
+    },
+    {
+      "gapId": "gap-pades-cryptographic-signing",
+      "signaturePhase": "G3",
+      "targetProfileStatus": "IMPLEMENTED",
+      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1) ve PKCS#12 anahtar kaynağı uygulandı. Kapsam değişikliği: Keychain G3b'de eklendi (2026-12-01, kullanıcı kararı), CNG/PKCS#11 P9'a; sertifikasyon (DocMDP) imzası oluşturma kapsam dışı. Gap G6 imzalama corpus'u ve harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) çapraz testlerine kadar açık.",
+      "plannedPrompt": "11I-G"
+    },
+    {
+      "gapId": "gap-signature-settings-trust-store",
+      "signaturePhase": "G4",
+      "targetProfileStatus": "OUT_OF_SCOPE",
+      "scopeRationale": "OPTION 1 güven değerlendirmesini kapsamıyor (trust = NotChecked); çevrimdışı güven deposu P6a/G4.",
+      "plannedPrompt": "11I-G"
+    },
+    {
+      "gapId": "gap-ltv-timestamp-dss",
+      "signaturePhase": "G5",
+      "targetProfileStatus": "OUT_OF_SCOPE",
+      "scopeRationale": "OPTION 1 ağsızdır; TSA, OCSP/CRL ve DSS/VRI/LTA ağ gerektirir (P5, P6b, P7, P8).",
+      "plannedPrompt": "11I-G"
+    }
+  ],
+  "corpusBindingNote": "pdf-corpus-coverage.json gap şeması katıdır (src-tauri/tests/pdf_corpus_coverage.rs deny_unknown_fields; plannedPrompt allowlist'i scripts/validate-pdf-corpus-coverage.mjs). Bu yüzden G sahipliği corpus'ta yalnız description önekiyle, ayrıntısıyla burada tutulur."
+}

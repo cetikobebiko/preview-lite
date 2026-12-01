@@ -2849,6 +2849,1007 @@
         "verificationType": "pdfium_assertion",
         "notes": "DetectScannedPages no longer reports a /Rotate 270 page with a text layer as scanned"
       }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::scanned_pdf_is_inserted_as_one_undoable_mutation",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "pdfium_worker_page_count_assertion",
+        "notes": "Fake helper returns a scanned PDF; one ImportPages mutation adds its 3 pages after page 1 via the real job/mutation workers, scan dir removed, one undo restores 3 pages"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::scanned_photos_become_pages_fitted_to_the_given_paper",
+      "relation": "helper_indirect",
+      "dimensions": [
+        "positive",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "pdfium_worker_page_size_assertion",
+        "notes": "Two JPEGs become pages fitted to A4 turned with each image (842x595 and 595x842) at the end; undo restores"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::closing_the_menu_without_a_choice_cancels_without_touching_the_document",
+      "relation": "helper_indirect",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "session_job_outcome_assertion",
+        "notes": "Helper exit 2 maps to a UserRequested cancellation; page count unchanged, no scan dir left"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::helper_errors_leave_the_document_and_no_scan_directory",
+      "relation": "helper_indirect",
+      "dimensions": [
+        "negative",
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "session_job_outcome_assertion",
+        "notes": "Exit codes 68/66/73/75/9, an unreported extra file, a symlink, a path-escaping name and non-PDF content are all rejected; document unchanged, no scan dir left"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::timeout_kills_the_helper_and_cleans_up",
+      "relation": "helper_indirect",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "child_process_assertion",
+        "notes": "Hard timeout kills the helper process (kill -0 fails) and maps to CONTINUITY_SCAN_TIMEOUT"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::cancelling_the_job_kills_the_waiting_helper",
+      "relation": "helper_indirect",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "child_process_assertion",
+        "notes": "cancel_session_job kills the waiting helper; a second scan is refused with CONTINUITY_SCAN_BUSY"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::a_document_change_during_the_scan_rejects_the_result",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "pdfium_worker_page_count_assertion",
+        "notes": "A rotation while the helper waits advances the generation; the scan result is rejected with STALE_GENERATION and not inserted"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust:continuity_scan_session::a_stale_generation_is_rejected_before_the_helper_runs",
+      "relation": "helper_indirect",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/continuity_scan_session.rs",
+        "verificationType": "session_job_outcome_assertion",
+        "notes": "A stale expected generation fails job reservation before the helper starts"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-minimal",
+      "testId": "rust_unit:macos_helper::tests::compiled_helper_normalizes_scan_pasteboard_content_without_a_device",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/macos_helper.rs",
+        "verificationType": "compiled_helper_output_assertion",
+        "notes": "Compiled helper normalize-pasteboard: PDF kept byte-identical as scan.pdf, opaque image to JPEG, transparent to PNG, two-page TIFF to two files"
+      }
+    },
+    {
+      "featureId": "macos_continuity_camera",
+      "fixtureId": "core-minimal",
+      "testId": "rust_unit:macos_helper::tests::compiled_helper_rejects_unsupported_scan_content_and_unsafe_directories",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/macos_helper.rs",
+        "verificationType": "compiled_helper_output_assertion",
+        "notes": "Unsupported UTI, header-less PDF and broken image exit 66; occupied, symlinked, missing or file output dirs exit 65 before writing"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-09b-adbe-pkcs7-no-signed-attributes",
+      "testId": "rust:signature_verification_native::adbe_pkcs7_without_signed_attributes_verifies_but_is_not_pades",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "adbe_pkcs7_without_signed_attributes_verifies_but_is_not_pades on sig-09b-adbe-pkcs7-no-signed-attributes.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-signed-kid-field",
+      "testId": "rust:signature_verification_native::canonical_discovery_finds_what_pdfium_does_not_list",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "canonical_discovery_finds_what_pdfium_does_not_list on sig-signed-kid-field.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-unreferenced-signature-dictionary",
+      "testId": "rust:signature_verification_native::canonical_discovery_finds_what_pdfium_does_not_list",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "canonical_discovery_finds_what_pdfium_does_not_list on sig-unreferenced-signature-dictionary.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-39-docmdp-p1",
+      "testId": "rust:signature_verification_native::docmdp_is_reported_and_later_changes_are_not_classified",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "docmdp_is_reported_and_later_changes_are_not_classified on sig-39-docmdp-p1.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-39b-docmdp-p1-later-revision",
+      "testId": "rust:signature_verification_native::docmdp_is_reported_and_later_changes_are_not_classified",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "docmdp_is_reported_and_later_changes_are_not_classified on sig-39b-docmdp-p1-later-revision.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-49-byterange-overlapping",
+      "testId": "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_byte_ranges_are_invalid on sig-49-byterange-overlapping.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-50-byterange-out-of-bounds",
+      "testId": "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_byte_ranges_are_invalid on sig-50-byterange-out-of-bounds.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-51-byterange-negative",
+      "testId": "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_byte_ranges_are_invalid on sig-51-byterange-negative.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-52-byterange-uncovered-gap",
+      "testId": "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_byte_ranges_are_invalid on sig-52-byterange-uncovered-gap.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-53-byterange-two-exclusions",
+      "testId": "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_byte_ranges_are_invalid on sig-53-byterange-two-exclusions.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-54-empty-contents",
+      "testId": "rust:signature_verification_native::hostile_contents_are_malformed",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_contents_are_malformed on sig-54-empty-contents.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-55-malformed-der",
+      "testId": "rust:signature_verification_native::hostile_contents_are_malformed",
+      "relation": "direct",
+      "dimensions": [
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "hostile_contents_are_malformed on sig-55-malformed-der.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-trailing-bytes",
+      "testId": "rust:signature_verification_native::later_revisions_and_trailing_bytes_do_not_break_the_signature",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "later_revisions_and_trailing_bytes_do_not_break_the_signature on sig-trailing-bytes.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-unsigned-revision-after-signing",
+      "testId": "rust:signature_verification_native::later_revisions_and_trailing_bytes_do_not_break_the_signature",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "later_revisions_and_trailing_bytes_do_not_break_the_signature on sig-unsigned-revision-after-signing.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-16-two-signatures",
+      "testId": "rust:signature_verification_native::reports_are_deterministic",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "reports_are_deterministic on sig-16-two-signatures.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-signer-certificate-ambiguous",
+      "testId": "rust:signature_verification_native::signer_certificate_must_be_found_exactly_once",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "signer_certificate_must_be_found_exactly_once on sig-signer-certificate-ambiguous.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-signer-certificate-missing",
+      "testId": "rust:signature_verification_native::signer_certificate_must_be_found_exactly_once",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "signer_certificate_must_be_found_exactly_once on sig-signer-certificate-missing.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-19-modified-after-signing",
+      "testId": "rust:signature_verification_native::tampering_is_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "tampering_is_invalid on sig-19-modified-after-signing.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-21-bad-signature-value",
+      "testId": "rust:signature_verification_native::tampering_is_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "tampering_is_invalid on sig-21-bad-signature-value.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-22-message-digest-mismatch",
+      "testId": "rust:signature_verification_native::tampering_is_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "tampering_is_invalid on sig-22-message-digest-mismatch.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-24-content-type-missing",
+      "testId": "rust:signature_verification_native::tampering_is_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "tampering_is_invalid on sig-24-content-type-missing.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-wrong-key",
+      "testId": "rust:signature_verification_native::tampering_is_invalid",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "tampering_is_invalid on sig-wrong-key.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-doc-timestamp",
+      "testId": "rust:signature_verification_native::timestamps_are_detected_not_verified",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "timestamps_are_detected_not_verified on sig-doc-timestamp.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-signature-timestamp-attribute",
+      "testId": "rust:signature_verification_native::timestamps_are_detected_not_verified",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "timestamps_are_detected_not_verified on sig-signature-timestamp-attribute.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-16-two-signatures",
+      "testId": "rust:signature_verification_native::two_signatures_are_verified_independently",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "two_signatures_are_verified_independently on sig-16-two-signatures.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_verification_native::unsigned_documents_have_no_signatures",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "unsigned_documents_have_no_signatures on sig-01-unsigned.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-03-empty-signature-field",
+      "testId": "rust:signature_verification_native::unsigned_documents_have_no_signatures",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "unsigned_documents_have_no_signatures on sig-03-empty-signature-field.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-09-rsa-pkcs1-sha256",
+      "testId": "rust:signature_verification_native::valid_signatures_of_every_supported_algorithm_verify",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "valid_signatures_of_every_supported_algorithm_verify on sig-09-rsa-pkcs1-sha256.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-10-rsa-pss-sha384",
+      "testId": "rust:signature_verification_native::valid_signatures_of_every_supported_algorithm_verify",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "valid_signatures_of_every_supported_algorithm_verify on sig-10-rsa-pss-sha384.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-11-ecdsa-p256-sha256",
+      "testId": "rust:signature_verification_native::valid_signatures_of_every_supported_algorithm_verify",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "valid_signatures_of_every_supported_algorithm_verify on sig-11-ecdsa-p256-sha256.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-12-ecdsa-p384-sha384",
+      "testId": "rust:signature_verification_native::valid_signatures_of_every_supported_algorithm_verify",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "valid_signatures_of_every_supported_algorithm_verify on sig-12-ecdsa-p384-sha384.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-27-sha1-digest",
+      "testId": "rust:signature_verification_native::weak_algorithms_are_reported_not_verified",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "weak_algorithms_are_reported_not_verified on sig-27-sha1-digest.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-rsa-1024-weak-key",
+      "testId": "rust:signature_verification_native::weak_algorithms_are_reported_not_verified",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "weak_algorithms_are_reported_not_verified on sig-rsa-1024-weak-key.pdf (real PDFium, real cryptography)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "sanitization-signature",
+      "testId": "rust:signature_verification_native::existing_signature_marked_fixtures_have_an_uncovered_gap",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "ByteRange [0 100 200 300] does not cover the file: SIGNATURE_BYTE_RANGE_GAP_DETECTED (design §7 note)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "redaction-signature-marked-byterange",
+      "testId": "rust:signature_verification_native::existing_signature_marked_fixtures_have_an_uncovered_gap",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "ByteRange [0 100 200 300] does not cover the file: SIGNATURE_BYTE_RANGE_GAP_DETECTED (design §7 note)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "core-encrypted",
+      "testId": "rust:signature_verification_native::encrypted_documents_need_the_session_credential",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_verification_native.rs",
+        "verificationType": "offline_signature_verification",
+        "notes": "Without the session credential the report is Indeterminate; with it the document is inspected (unsigned encrypted input; signed encrypted class 45 is G6)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-16-two-signatures",
+      "testId": "rust:job_worker_process::signature_inspection_worker_returns_a_typed_read_only_report",
+      "relation": "direct",
+      "dimensions": [
+        "worker",
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "JobCommand::InspectSignatures in a fresh --run-job-worker process, protocol 12 (G3)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-03-empty-signature-field",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-09-rsa-pkcs1-sha256",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-signed-kid-field",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-unreferenced-signature-dictionary",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-doc-timestamp",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "signature_verification",
+      "fixtureId": "signature-sig-16-two-signatures",
+      "testId": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
+        "verificationType": "canonical_signature_discovery",
+        "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::unsigned_documents_are_signed_and_verify_with_every_algorithm",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "RSA, P-256, P-384 signed through the real chain (prepare/finalize/verify workers), reopened by the G2 verifier; session and source unchanged (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-09-rsa-pkcs1-sha256",
+      "testId": "rust:signature_signing_native::a_second_signature_preserves_the_first",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Second and third approval signatures; earlier signatures keep their G2 result (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-39-docmdp-p1",
+      "testId": "rust:signature_signing_native::docmdp_p1_is_refused_and_p2_accepts_an_approval_signature",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "DocMDP P=1 refused (SIGNATURE_PERMISSION_DENIED); P=2 certified input accepts an approval signature (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "core-encrypted",
+      "testId": "rust:signature_signing_native::encrypted_input_is_refused",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "User-password input refused fail-closed (SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED) (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::bad_credentials_are_refused_before_any_job_starts",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Legacy PKCS#12, wrong password, key/cert mismatch, expired, KeyUsage, RSA-1024 refused before a snapshot exists (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::protected_targets_are_refused",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Source, working.pdf, session and jobs directories refused (SIGNATURE_TARGET_PROTECTED_PATH) (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::a_small_placeholder_is_resized_once",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "CMS larger than the placeholder: one resize, then success (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::the_broker_refuses_replays_foreign_nonces_late_nonces_and_bad_ranges",
+      "relation": "direct",
+      "dimensions": [
+        "malformed",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Foreign/expired nonce, ByteRange inside the snapshot or not to EOF, swapped staged file: broker refuses (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::one_signing_operation_per_session",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "SIGNATURE_SIGNING_IN_PROGRESS while the session slot is held (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::a_generation_change_before_publication_publishes_nothing",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Design §6.6 rule 5: generation drift before publication -> SIGNATURE_SOURCE_CHANGED, target not created (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::a_mutation_waits_for_the_signing_job_and_does_not_change_its_result",
+      "relation": "direct",
+      "dimensions": [
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "A rotation needs the write lease and cannot run while the signing job holds the read lease (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::cancellation_and_worker_crash_clean_up_and_publish_nothing",
+      "relation": "direct",
+      "dimensions": [
+        "worker",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Finalization worker abort and user cancellation: typed outcome, job directory cleaned, no staged/final file left (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::no_secret_reaches_job_files_requests_logs_or_errors",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "unicode"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Unicode PKCS#12 password and PKCS#8 key bytes searched in job files, worker requests, the output, captured tracing logs and errors (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:job_worker_process::signature_preparation_worker_writes_only_the_staged_revision",
+      "relation": "direct",
+      "dimensions": [
+        "worker",
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "JobCommand::PrepareSignature in a fresh --run-job-worker process, protocol 12: append-only staged revision, nothing else written"
+      }
+    },
+    {
+      "featureId": "pades_signing_keychain",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_keychain_native::unsigned_documents_are_signed_with_keychain_keys",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_keychain_native.rs",
+        "verificationType": "pades_signing_keychain_chain",
+        "notes": "RSA and P-256 Keychain identities (temporary TEST ONLY keychain) signed through the real chain; G2 reopens the output: VALID, B-B, signer fingerprint matches; session and source unchanged (real Keychain, real PDFium, real job worker processes)"
+      }
+    },
+    {
+      "featureId": "pades_signing_keychain",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_keychain_native::an_unknown_or_malformed_identity_is_refused_before_any_job",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_keychain_native.rs",
+        "verificationType": "pades_signing_keychain_chain",
+        "notes": "Unknown, malformed and upper-case fingerprints: SIGNATURE_SIGNER_NOT_FOUND before a snapshot exists (real Keychain, real PDFium, real job worker processes)"
+      }
     }
   ],
   "features": [
@@ -3328,20 +4329,66 @@
     {
       "id": "pades_signing",
       "name": "Pades Signing",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "core-encrypted",
+        "signature-sig-01-unsigned",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-39-docmdp-p1"
+      ],
+      "testIds": [
+        "rust:job_worker_process::signature_preparation_worker_writes_only_the_staged_revision",
+        "rust:signature_signing_native::a_generation_change_before_publication_publishes_nothing",
+        "rust:signature_signing_native::a_mutation_waits_for_the_signing_job_and_does_not_change_its_result",
+        "rust:signature_signing_native::a_second_signature_preserves_the_first",
+        "rust:signature_signing_native::a_small_placeholder_is_resized_once",
+        "rust:signature_signing_native::bad_credentials_are_refused_before_any_job_starts",
+        "rust:signature_signing_native::cancellation_and_worker_crash_clean_up_and_publish_nothing",
+        "rust:signature_signing_native::docmdp_p1_is_refused_and_p2_accepts_an_approval_signature",
+        "rust:signature_signing_native::encrypted_input_is_refused",
+        "rust:signature_signing_native::no_secret_reaches_job_files_requests_logs_or_errors",
+        "rust:signature_signing_native::one_signing_operation_per_session",
+        "rust:signature_signing_native::protected_targets_are_refused",
+        "rust:signature_signing_native::the_broker_refuses_replays_foreign_nonces_late_nonces_and_bad_ranges",
+        "rust:signature_signing_native::unsigned_documents_are_signed_and_verify_with_every_algorithm"
+      ],
       "dimensions": {
-        "positive": "planned",
-        "negative": "planned",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
-        "unicode": "not_applicable",
-        "persistence": "planned",
-        "worker": "planned"
+        "positive": "partial",
+        "negative": "covered",
+        "malformed": "partial",
+        "encrypted": "partial",
+        "unicode": "partial",
+        "persistence": "covered",
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
+        "macos": "source_only",
+        "linux": "source_only",
+        "windows": "source_only"
+      }
+    },
+    {
+      "id": "pades_signing_keychain",
+      "name": "Pades Signing Keychain",
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "signature-sig-01-unsigned"
+      ],
+      "testIds": [
+        "rust:signature_keychain_native::an_unknown_or_malformed_identity_is_refused_before_any_job",
+        "rust:signature_keychain_native::unsigned_documents_are_signed_with_keychain_keys"
+      ],
+      "dimensions": {
+        "positive": "partial",
+        "negative": "covered",
+        "malformed": "partial",
+        "encrypted": "not_applicable",
+        "unicode": "not_applicable",
+        "persistence": "covered",
+        "worker": "covered"
+      },
+      "platformEvidence": {
+        "macos": "source_only",
         "linux": "not_run",
         "windows": "not_run"
       }
@@ -3349,23 +4396,74 @@
     {
       "id": "signature_verification",
       "name": "Signature Verification",
-      "statusObservation": "disabled",
+      "statusObservation": "experimental",
       "fixtureIds": [
+        "core-encrypted",
         "redaction-signature-marked-byterange",
-        "sanitization-signature"
+        "sanitization-signature",
+        "signature-sig-01-unsigned",
+        "signature-sig-03-empty-signature-field",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-09b-adbe-pkcs7-no-signed-attributes",
+        "signature-sig-10-rsa-pss-sha384",
+        "signature-sig-11-ecdsa-p256-sha256",
+        "signature-sig-12-ecdsa-p384-sha384",
+        "signature-sig-16-two-signatures",
+        "signature-sig-19-modified-after-signing",
+        "signature-sig-21-bad-signature-value",
+        "signature-sig-22-message-digest-mismatch",
+        "signature-sig-24-content-type-missing",
+        "signature-sig-27-sha1-digest",
+        "signature-sig-39-docmdp-p1",
+        "signature-sig-39b-docmdp-p1-later-revision",
+        "signature-sig-49-byterange-overlapping",
+        "signature-sig-50-byterange-out-of-bounds",
+        "signature-sig-51-byterange-negative",
+        "signature-sig-52-byterange-uncovered-gap",
+        "signature-sig-53-byterange-two-exclusions",
+        "signature-sig-54-empty-contents",
+        "signature-sig-55-malformed-der",
+        "signature-sig-doc-timestamp",
+        "signature-sig-rsa-1024-weak-key",
+        "signature-sig-signature-timestamp-attribute",
+        "signature-sig-signed-kid-field",
+        "signature-sig-signer-certificate-ambiguous",
+        "signature-sig-signer-certificate-missing",
+        "signature-sig-trailing-bytes",
+        "signature-sig-unreferenced-signature-dictionary",
+        "signature-sig-unsigned-revision-after-signing",
+        "signature-sig-wrong-key"
       ],
       "testIds": [
+        "rust:job_worker_process::signature_inspection_worker_returns_a_typed_read_only_report",
         "rust:sanitization_capabilities::signature_byte_range_docmdp_and_fieldmdp_are_structurally_visible",
-        "rust:secure_redaction_raster_primitives::test_61_signed_fixture_raster_blocked"
+        "rust:secure_redaction_raster_primitives::test_61_signed_fixture_raster_blocked",
+        "rust:signature_verification_native::adbe_pkcs7_without_signed_attributes_verifies_but_is_not_pades",
+        "rust:signature_verification_native::canonical_discovery_finds_what_pdfium_does_not_list",
+        "rust:signature_verification_native::docmdp_is_reported_and_later_changes_are_not_classified",
+        "rust:signature_verification_native::encrypted_documents_need_the_session_credential",
+        "rust:signature_verification_native::existing_signature_marked_fixtures_have_an_uncovered_gap",
+        "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+        "rust:signature_verification_native::hostile_contents_are_malformed",
+        "rust:signature_verification_native::later_revisions_and_trailing_bytes_do_not_break_the_signature",
+        "rust:signature_verification_native::reports_are_deterministic",
+        "rust:signature_verification_native::signer_certificate_must_be_found_exactly_once",
+        "rust:signature_verification_native::tampering_is_invalid",
+        "rust:signature_verification_native::timestamps_are_detected_not_verified",
+        "rust:signature_verification_native::two_signatures_are_verified_independently",
+        "rust:signature_verification_native::unsigned_documents_have_no_signatures",
+        "rust:signature_verification_native::valid_signatures_of_every_supported_algorithm_verify",
+        "rust:signature_verification_native::weak_algorithms_are_reported_not_verified",
+        "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures"
       ],
       "dimensions": {
-        "positive": "planned",
+        "positive": "partial",
         "negative": "covered",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
+        "malformed": "covered",
+        "encrypted": "partial",
         "unicode": "not_applicable",
         "persistence": "not_applicable",
-        "worker": "not_covered"
+        "worker": "covered"
       },
       "platformEvidence": {
         "macos": "source_only",
@@ -3702,20 +4800,34 @@
     {
       "id": "macos_continuity_camera",
       "name": "Macos Continuity Camera",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "core-minimal",
+        "core-three-distinct-pages"
+      ],
+      "testIds": [
+        "rust:continuity_scan_session::a_document_change_during_the_scan_rejects_the_result",
+        "rust:continuity_scan_session::a_stale_generation_is_rejected_before_the_helper_runs",
+        "rust:continuity_scan_session::cancelling_the_job_kills_the_waiting_helper",
+        "rust:continuity_scan_session::closing_the_menu_without_a_choice_cancels_without_touching_the_document",
+        "rust:continuity_scan_session::helper_errors_leave_the_document_and_no_scan_directory",
+        "rust:continuity_scan_session::scanned_pdf_is_inserted_as_one_undoable_mutation",
+        "rust:continuity_scan_session::scanned_photos_become_pages_fitted_to_the_given_paper",
+        "rust:continuity_scan_session::timeout_kills_the_helper_and_cleans_up",
+        "rust_unit:macos_helper::tests::compiled_helper_normalizes_scan_pasteboard_content_without_a_device",
+        "rust_unit:macos_helper::tests::compiled_helper_rejects_unsupported_scan_content_and_unsafe_directories"
+      ],
       "dimensions": {
-        "positive": "planned",
-        "negative": "not_covered",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
+        "positive": "partial",
+        "negative": "covered",
+        "malformed": "covered",
+        "encrypted": "not_covered",
         "unicode": "not_applicable",
-        "persistence": "not_applicable",
-        "worker": "not_covered"
+        "persistence": "covered",
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
+        "macos": "source_only",
         "linux": "not_run",
         "windows": "not_run"
       }
@@ -5091,6 +6203,276 @@
       "kind": "unit_test",
       "state": "current",
       "sourcePath": "src-tauri/src/job_worker.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::scanned_pdf_is_inserted_as_one_undoable_mutation",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::scanned_photos_become_pages_fitted_to_the_given_paper",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::closing_the_menu_without_a_choice_cancels_without_touching_the_document",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::helper_errors_leave_the_document_and_no_scan_directory",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::timeout_kills_the_helper_and_cleans_up",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::cancelling_the_job_kills_the_waiting_helper",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::a_document_change_during_the_scan_rejects_the_result",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust:continuity_scan_session::a_stale_generation_is_rejected_before_the_helper_runs",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/continuity_scan_session.rs"
+    },
+    {
+      "id": "rust_unit:macos_helper::tests::compiled_helper_normalizes_scan_pasteboard_content_without_a_device",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/macos_helper.rs"
+    },
+    {
+      "id": "rust_unit:macos_helper::tests::compiled_helper_rejects_unsupported_scan_content_and_unsafe_directories",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/macos_helper.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::adbe_pkcs7_without_signed_attributes_verifies_but_is_not_pades",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::canonical_discovery_finds_what_pdfium_does_not_list",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::docmdp_is_reported_and_later_changes_are_not_classified",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::hostile_byte_ranges_are_invalid",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::hostile_contents_are_malformed",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::later_revisions_and_trailing_bytes_do_not_break_the_signature",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::reports_are_deterministic",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::signer_certificate_must_be_found_exactly_once",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::tampering_is_invalid",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::timestamps_are_detected_not_verified",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::two_signatures_are_verified_independently",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::unsigned_documents_have_no_signatures",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::valid_signatures_of_every_supported_algorithm_verify",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::weak_algorithms_are_reported_not_verified",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::existing_signature_marked_fixtures_have_an_uncovered_gap",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:signature_verification_native::encrypted_documents_need_the_session_credential",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_verification_native.rs"
+    },
+    {
+      "id": "rust:job_worker_process::signature_inspection_worker_returns_a_typed_read_only_report",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust_unit:signature_verification::canonical_discovery_classifies_the_spike_structures",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/signature_verification/discovery.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::unsigned_documents_are_signed_and_verify_with_every_algorithm",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_second_signature_preserves_the_first",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::docmdp_p1_is_refused_and_p2_accepts_an_approval_signature",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::encrypted_input_is_refused",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::bad_credentials_are_refused_before_any_job_starts",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::protected_targets_are_refused",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_small_placeholder_is_resized_once",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::the_broker_refuses_replays_foreign_nonces_late_nonces_and_bad_ranges",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::one_signing_operation_per_session",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_generation_change_before_publication_publishes_nothing",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_mutation_waits_for_the_signing_job_and_does_not_change_its_result",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::cancellation_and_worker_crash_clean_up_and_publish_nothing",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::no_secret_reaches_job_files_requests_logs_or_errors",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:job_worker_process::signature_preparation_worker_writes_only_the_staged_revision",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:signature_keychain_native::unsigned_documents_are_signed_with_keychain_keys",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
+    },
+    {
+      "id": "rust:signature_keychain_native::an_unknown_or_malformed_identity_is_refused_before_any_job",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
+    },
+    {
+      "id": "rust:signature_keychain_native::keychain_identities_are_listed_under_the_signing_policy",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
     }
   ],
   "gaps": [
@@ -5162,7 +6544,7 @@
       "requiredLayer": "native_runtime",
       "plannedPrompt": "11V-B",
       "releaseBlocking": false,
-      "description": "Verify Continuity Camera native integration on macOS"
+      "description": "Verify Continuity Camera with a real iPhone/iPad on macOS (menu anchored to the window, Scan Documents, Take Photo, Add Sketch, cancel on device); pasteboard types and selection detection are DEVICE: NOT RUN"
     },
     {
       "id": "gap-macos-share-runtime",
@@ -5282,7 +6664,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "Implement PAdES cryptographic digital signature workflow"
+      "description": "[G3 · OPTION 2 IMPLEMENTED 2026-11-29: PAdES B-B invisible approval signature, PKCS#12 key source; open until the G6 signing corpus and external oracles (pdfsig/pyHanko/EU DSS NOT RUN; openssl cms -verify PASS locally); Keychain = G3b, CNG/PKCS#11 = P9] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-verification-crypto",
@@ -5292,7 +6674,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "Implement cryptographic signature validation and certificate trust checks"
+      "description": "[G2 · OPTION 1 IMPLEMENTED 2026-11-24; open until G6 corpus and external oracle cross-tests (pdfsig/pyHanko NOT RUN)] Offline structural and cryptographic signature validation (trust NOT_EVALUATED; certificate trust checks tracked by gap-signature-settings-trust-store). See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-ltv-timestamp-dss",
@@ -5302,7 +6684,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": false,
-      "description": "Implement LTV DSS/VRI timestamp embedding"
+      "description": "[G5 · OUT_OF_SCOPE for OPTION 1] Implement LTV DSS/VRI timestamp embedding. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-settings-trust-store",
@@ -5312,7 +6694,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": false,
-      "description": "Implement trust store and signature certificate management"
+      "description": "[G4 · OUT_OF_SCOPE for OPTION 1] Implement offline trust store, certificate path validation and signature certificate management. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-redaction-release-certification",

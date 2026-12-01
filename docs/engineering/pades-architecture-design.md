@@ -1,8 +1,13 @@
 # PAdES ve Dijital İmza Mimari Tasarım Belgesi
 
-**Belge Sürümü:** 1.2.0 (Kapı 2 / Prompt 10A Nihai Acceptance Closure)  
-**Tarih:** 2026-08-16  
-**Durum:** Onaylanmış Tasarım Belgesi — Üretim İmplementasyonu Öncesi Kanonik Mimari Otorite  
+**Belge Sürümü:** 1.5.0 (Prompt 11 G3b — macOS Anahtar Zinciri anahtar kaynağı; 1.4.0: G3 PAdES B-B, PKCS#12; 1.3.3: G2b; 1.3.2: G2)  
+**Tarih:** 2026-12-01 (1.4.0: 2026-11-29; 1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
+**Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; G2 ve G3 uygulandı  
+**Uzlaştırma tabanı:** `origin/main` 267027b  
+**Hedef profil (kullanıcı kararı, 2026-11-29):** OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4). Önceki: OPTION 1 (2026-11-24). Ayrıntı: §19.
+
+> [!NOTE]
+> 1.3.0 değişiklikleri §21 değişiklik günlüğündedir. Bölüm içinde **"v1.3.0"** etiketiyle işaretlenen notlar 1.2.0 metnini düzeltir ve çelişki halinde önceliklidir. **"v1.3.2"** notları G2 uygulamasını kaydeder ve öncekilere göre önceliklidir. **"v1.4.0"** notları G3, **"v1.5.0"** notları G3b uygulamasını kaydeder; en yeni not önceliklidir.
 
 ---
 
@@ -22,6 +27,9 @@ Antigravity PDF Reader, Tauri v2 ve Rust tabanlı bir masaüstü uygulamasıdır
 4. **Tek "is_valid" İllüzyonunun Reddi**: Kriptografik doğrulama asla tek bir boolean (`is_valid: true/false`) veya tek bir yeşil onay kutusuna indirgenemez. Doğrulama; yapısal bütünlük, ByteRange kapsamı, kriptografik özet eşleşmesi, sertifika zinciri, zaman damgası ve iptal (revocation) kanıtlarını içeren zengin ve tipli bir rapor (`PdfSignatureVerificationReport`) üretir.
 5. **Zorunlu İmza Sonrası Bağımsız Doğrulama (Verification-After-Signing)**: Bir imzanın başarıyla atılmış sayılması CMS'in bayt alanına yazılması ile tamamlanmaz. Dosya diske atomik olarak yazılmadan önce bağımsız bir doğrulama sürecinden geçirilir; imza geçerliliği, ByteRange bütünlüğü ve incremental revizyon yapısı onaylanmadan harici dosya sistemine yayınlanmaz.
 6. **Atomik Yayın ve Dayanıklılık**: İmzalanan veya LTV uygulanan PDF belgelerinin diske yazılması `document_io.rs` ve `sanitization_publication.rs` standartlarına birebir uygun olarak, geçici dosya izolasyonu, hedef doğrulama, atomik rename ve dizin senkronizasyonu ile gerçekleştirilir.
+
+> [!IMPORTANT]
+> **v1.3.0 — İzolasyonun gerçek kapsamı.** Bugünkü worker'lar ayrı süreçlerdir ama ayrı yetkiyle çalışmaz. Job worker uygulamanın kendi binary'sidir (`--run-job-worker`, `src-tauri/src/job_worker.rs`). Kullanıcı yetkisiyle çalışır ve OS düzeyinde sandbox'ı yoktur (kodda `sandbox_init` / seccomp yok; `reqwest` aynı binary'ye bağlıdır). Bu belgede worker'lar için geçen "unprivileged" ve "network: forbidden" ifadeleri **kod yolu düzeyinde** bir kuraldır: imza worker komutları ağ kodu çağırmaz ve testlerle bu gösterilir. OS tarafından zorlanan bir sınır değildir. OS sandbox'ı ayrı bir iş olarak önerilmiştir (§18.4).
 
 ---
 
@@ -94,6 +102,28 @@ Tüm standart ve yazılım sürümleri aşağıdaki katı hiyerarşiye göre do�
 16. **CAP-16 (Detached CMS Construction)**: ETSI EN 319 142-1 B-B / B-T standartlarına tam uyumlu, DER kodlu `SignedData` CMS yapısını oluşturma.
 17. **CAP-17 (DSS / VRI Injection)**: LTV (B-LT/B-LTA) için gerekli Document Security Store (`/DSS`) ve Validation-Related Information (`/VRI`) sözlüklerini artımlı güncelleme olarak yazma.
 18. **CAP-18 (Independent Output Verifier)**: İmzalanan veya LTV uygulanan PDF dosyasını harici yayından önce bağımsız olarak açıp baştan sona doğrulayan otomatik kapı mekanizması.
+
+> [!NOTE]
+> **v1.3.0 — CAP-01 ve kanonik imza varlığı tespiti.** Bugün imza varlığı üç farklı yoldan tespit ediliyor (§18.2):
+> - PDFium `FPDF_GetSignatureCount`,
+> - lopdf ile `/Type /Sig` veya `/FT /Sig` + `/V`,
+> - lopdf ile `/FT /Sig` veya `/ByteRange`.
+>
+> Aynı belge bu yollarda farklı sonuç verebilir. Örneğin imzasız, boş bir imza alanı birinde "imzalı", PDFium'da 0 sayılır.
+>
+> CAP-01 G2'de tek bir kanonik tespit fonksiyonu olarak uygulanır. Bu fonksiyon worker'da çalışır ve PDFium-first'tür. lopdf yalnız PDFium'un görmediği yapılar için yardımcıdır: AcroForm dışında kalan `/Sig` sözlükleri, `/DocTimeStamp` ve revizyon zinciri. Kopya ve yeniden yazım yollarının hepsi bu fonksiyona taşınır.
+>
+> **v1.3.2 — G2 spike (2026-11-24, vendored PDFium) ve uygulama:**
+>
+> | Yapı | `FPDF_GetSignatureCount` |
+> |---|---|
+> | `/V`'siz boş `/FT /Sig` alanı | sayılır; nesnenin ByteRange'i ve `/Contents`'ı yoktur |
+> | `/FT /Sig` ebeveyn altında imzalı alt alan | ebeveyn olarak sayılır, ByteRange/`/Contents` boştur |
+> | `/FT`'siz ebeveyn altında imzalı alt alan | sayılmaz |
+> | `/DocTimeStamp` alan değeri | sayılır |
+> | AcroForm dışı `/Sig` sözlüğü | sayılmaz |
+>
+> Bu yüzden ByteRange'i ve `/Contents`'ı olmayan bir PDFium nesnesi imza sayılmaz; boş alan mı, imzalı alt alanların ebeveyni mi olduğunu lopdf söyler. PDFium'un listelemediği imzalı alanlar `SIGNATURE_NOT_VISIBLE_TO_PDFIUM` bulgusuyla eklenir; iki kaynak uyuşmazsa `DISCOVERY_SOURCE_MISMATCH`. Uygulama: `src-tauri/src/signature_verification/discovery.rs` (`combine`, `discover_at_path`, `copy_loses_signatures`), `structure.rs`. Kopya yolları G2'de taşındı (§18.2); bu, PR #34'ün PDFium sayısının alt alandaki imzayı kaçırdığı ve boş alanı "imzalı" saydığı iki hatayı da kapatır.
 
 ---
 
@@ -336,6 +366,13 @@ pub enum FindingSeverity {
 }
 ```
 
+> [!NOTE]
+> **v1.3.2 — Uygulanan alt küme ve bilinçli sapmalar (G2; `src-tauri/src/signature_verification/report.rs`):**
+> - Doldurulanlar: rapor kimliği (`session_id`, `content_generation`, `document_digest`), `byte_range(_status)`, `cryptographic_integrity`, `document_modification` (`ModificationScope`), `signer_identity`, `claimed_signing_time`, `pades_detected_level`, `algorithm_policy`, `docmdp`, bulgular.
+> - Sabitler (OPTION 1): `trust_status` = `not_checked`, `revocation_status` = `not_checked`, `pades_validated_level` = `none`. Ana süreç (`validate_report`) ve frontend (`signatureReport.js`) aksini taşıyan raporu reddeder.
+> - Sapmalar: `TimestampStatus::NotVerified` eklendi; `TimestampReport` yalnız tür ve durumu taşır. `verified_at_utc` raporda yoktur (aynı girdi aynı raporu üretir). `SignerIdentityReport.email` kaldırıldı (kişisel veri azaltımı); `common_name` opsiyonel, `CertificateMatch` (`found`/`missing`/`ambiguous`/`not_evaluated`) eklendi. Eklenen alanlar: `inspection_status`, `discovery`, `revisions`, `kind`, `revision_index`, `contents_digest`, `sub_filter`, `digest_algorithm`, `signature_algorithm`, `later_revisions`, `docmdp`, `reason`. `PdfSignatureReport.document_timestamps` yerine DocTimeStamp'lar `kind = document_timestamp` ile ayrı girdidir.
+> - İmza kimliği: sha256(alan adı ‖ revizyon ‖ ByteRange ‖ sha256(`/Contents`)) ilk 16 bayt; sıralama (revizyon, ByteRange, alan adı).
+
 ---
 
 ### §2.5 Validation-Time Modeli
@@ -385,6 +422,14 @@ pub trait SigningKeyHandle: Send + Sync {
 - Özel anahtarlar asla WebView, JavaScript katmanı, PDF ayrıştırma worker'ı, loglar, hata mesajları veya işletim sistemi geçici dosyalarına sızdırılamaz.
 - `SigningKeyHandle` yalnız özet (`digest`) imzalama çağrısını destekler; ham PDF içeriğini görmez.
 
+> [!IMPORTANT]
+> **v1.3.0 — PKCS#12 dosya sağlayıcısı (G3 adayı; OPTION 1 kapsamı dışında).** 1.2.0, PKCS#12 (`.p12` / `.pfx`) dosyasını bir anahtar kaynağı olarak hiç ele almıyordu. Bu kaynak üç platformda çalışır ve CI'da donanımsız test edilebilir. Kurallar:
+> - PKCS#12 baytları ve parolası **yalnız broker'a** (ana süreç) girer. Job istek JSON'una, PDF worker'ına, loglara, hata mesajlarına veya WebView'da tutulan state'e girmez. Bugünkü job istekleri PDF parolasını job dizinindeki JSON dosyasına yazar (`job_worker.rs` `JobRequest.credential`). Bu kanal PKCS#12 parolası için **yasaktır**.
+> - Çözülmüş özel anahtar ve parola, sıfırlanan tiplerde tutulur (`zeroize`; G3'te onaya tabidir). İşlemin sonunda ve hata yolunda bellekten silinir.
+> - Anahtar materyali geçici dosyaya yazılmaz. Bu, geçici keychain dosyasını da kapsar.
+> - macOS'ta `SecPKCS12Import` (security-framework `Pkcs12ImportOptions`) hedef keychain verilmezse kimliği varsayılan (login) keychain'e **kalıcı olarak içe aktarır**. Bu yan etki kabul edilemez. Bu nedenle PKCS#12, Security.framework ile değil, saf Rust bir PKCS#12 ayrıştırıcısıyla açılır. Crate seçimi §20'de G3'e ertelenmiştir.
+> - Security.framework `CMSEncoder` imzalanacak içeriğin baytlarını ister. Kullanılırsa broker'a PDF baytları girer. Bu nedenle CMSEncoder kullanılmaz.
+
 ---
 
 ### §2.8 Platform Sağlayıcı ve Destek Politikası
@@ -400,6 +445,24 @@ Platform mimarisinde üç ayrı kavram birbirinden ayrılmıştır:
 | **macOS (Öncelikli)** | Keychain (Login/System) | `Security.framework` (`SecIdentityCopyCertificate`, `SecKeyCreateSignature`) | Secure Enclave, CryptoTokenKit (SmartCard) | İşletim sistemi native GUI istemi (`LAContext` / Security UI) |
 | **Windows (Planlanan)** | Windows Certificate Store | Microsoft Cryptography API: Next Generation (CNG / NCrypt) | Smart Card Minidriver, TPM Virtual Smart Card | Windows Security Dialog (NCrypt PIN UI) |
 | **Linux (Planlanan)** | PKCS#11 / NSS | `cryptoki` / `libcrypto3` / `p11-kit` | PKCS#11 Donanım Jetonları, Soft-tokens | Pinentry / GCR Native Dialog |
+| **Tüm platformlar (v1.3.0, G3 adayı)** | PKCS#12 dosyası | Saf Rust PKCS#12 + `rsa`/`ecdsa` (G3'te onaya tabi) | Yok | Uygulama-içi parola girişi, broker'da tutulur (§2.7 notu, §2.9 üçüncü öncelik) |
+
+> [!NOTE]
+> **v1.3.0 — Bugünkü platform köprüleri (2026-11-24):**
+> - **macOS:** `security-framework 3.7.0` lockfile'da var (`native-tls` getiriyor). `SecKeyCreateSignature` (`key.rs` `create_signature`) ile kimlik araması (`ItemSearchOptions`) sağlar. Doğrudan bağımlılık yapılırsa macOS build grafına yeni crate eklenmez.
+>
+>   Alternatif: Swift helper'a (`src-tauri/macos-helper/main.swift`) bir Keychain alt komutu eklemek. Bu durumda Keychain ACL'i helper binary'sinin kod imzasına bağlanır. Mevcut alt komutlar `ocr`, `share`, `scan`, `normalize-pasteboard`'dur. Kullanımdaki çıkış kodları: 0, 1, 2, 64, 65, 66, 68, 69, 70, 73, 75. Yeni bir alt komut bunlarla çakışmamalı; boş olanlar 67, 71, 72, 74, 76, 77, 78'dir.
+> - **Windows:** `windows-sys 0.61.2` var ama `Win32_Security_Cryptography` feature'ı açık değil. Feature açılırsa `NCryptSignHash`, `CertOpenStore`, `CertFindCertificateInStore`, `CryptAcquireCertificatePrivateKey` ve `PFXImportCertStore` sembolleri kullanılabilir. Feature açmak `Cargo.toml` değişikliğidir ve onaya tabidir.
+> - **Linux:** PKCS#11 (`cryptoki`) lockfile'da yok; P9'a ertelendi.
+
+> [!IMPORTANT]
+> **v1.5.0 — G3b: macOS Anahtar Zinciri (kullanıcı kararı 2026-12-01; uygulandı).**
+> - **A1:** `security-framework =3.7.0` macOS'a özel doğrudan bağımlılık (`OSX_10_14`; native-tls üzerinden zaten grafta, yeni paket yok). Swift helper alt komutu kullanılmadı.
+> - Kimlikler `SecItemCopyMatching` (`kSecClassIdentity`) ile aranır; arama cache'lenmez. Liste G3 politikasından geçer (geçerlilik, KeyUsage, RSA 2048–8192 / P-256 / P-384, kanonik DER sertifika); uymayanlar sayılır, listelenmez. Kimliğin kimliği sertifikanın SHA-256 parmak izidir; imzalama anında yeniden aranır.
+> - Özel anahtar bir `SecKey` referansıdır ve Anahtar Zinciri'nden **çıkmaz**: yalnız `SecKeyCreateSignature` (`RSASignatureMessagePKCS1v15SHA256`, `ECDSASignatureMessageX962SHA256/384`) ile, broker'ın kurduğu SignedAttributes DER'i imzalanır; imza sertifikanın açık anahtarıyla doğrulanır. RSA blinding sistem tarafından yapılır.
+> - **B1 zinciri:** imzalayan + Anahtar Zinciri'ndeki sertifikalar arasında düzenleyen adı yürüyüşüyle bulunanlar (en fazla 8); SecTrust ve güven değerlendirmesi yok (G4).
+> - Parola/PIN uygulamaya girmez; erişim izni sistemin penceresiyle istenir (§2.9 birinci öncelik). Hata eşlemesi: `errSecUserCanceled` → `SIGNATURE_USER_CANCELLED`, `errSecAuthFailed` → `SIGNATURE_PIN_INVALID`, `errSecInteractionNotAllowed` → `SIGNATURE_KEY_NOT_AVAILABLE`.
+> - Uygulama hiçbir keychain oluşturmaz, açmaz, içe/dışa aktarmaz, öğe eklemez ya da silmez (`signature_surface.rs`). Bilinen sınır: dev derlemeleri imzasız/ad-hoc imzalıdır; "Her zaman izin ver" her yeniden derlemede tekrar sorulabilir. Windows CNG ve PKCS#11 P9'da kalır.
 
 ---
 
@@ -413,6 +476,16 @@ Platform mimarisinde üç ayrı kavram birbirinden ayrılmıştır:
      - Bellek sayfaları kilitlenir (`mlock`), swap alanına yazılması engellenir.
      - Giriş alanı asla loglanmaz, kopyalanmaz (`Clone` yasak), serileştirilmez.
      - PIN girişi başarısız olduğunda token kilitleme (lockout) sayacı takip edilir.
+
+> [!NOTE]
+> **v1.3.0:** `secrecy` lockfile'da yok; yalnız yerel cargo cache'inde 0.10.3 sürümü var. Kodda `mlock` kullanımı yok. `zeroize 1.9.0` lockfile'da var ama dolaylı (`rustls-pki-types` → `reqwest` getiriyor). Üçü de G3'e ertelenmiştir ve doğrudan kullanımları onaya tabidir (§20). OPTION 1 gizli bilgi işlemez.
+
+> [!IMPORTANT]
+> **v1.4.0 — G3 gizli bilgi kararı (kullanıcı onayı 2026-11-29):**
+> - PKCS#12 parolası WebView'da (`SigningDialog.svelte`) girilir. Yalnız bileşen içi `$state`'te durur; store'a, kalıcı state'e ya da loga yazılmaz. Özet (`inspect_pkcs12_signing_identity`) ve imza (`create_session_pades_signature`) çağrılarında tek argüman olarak gider; istek gönderildikten sonra, hata, iptal ve kapanışta temizlenir. PKCS#12 dosyasının baytları WebView'a girmez; yalnız yolu gider.
+> - Broker parolayı hemen `signing_broker::Password` (`Zeroizing<String>`) içine alır. Çözülen torbalar ve PKCS#8 anahtar `SecretBytes`/`Zeroizing` tiplerindedir. Anahtar `SigningKeyHandle` içinde tek bir imzalama işlemi süresince yaşar ve imza değerinden hemen sonra düşürülür. Bu tiplerde `Clone`, `Debug` ve `Serialize` yoktur (`secret::tests`, `signature_surface.rs`). Hata metinleri `&'static str`'dir; çalışma zamanı değeri içeremez.
+> - **Sapma: `mlock` kullanılmaz.** Gizli bilgi bellekte milisaniyeler kalır; `rsa`/`crypto-bigint` iç limb'leri kendi tamponlarını kullandığı için yalnız bizim tamponlarımızı kilitlemek yanıltıcı bir güvence olurdu; macOS'ta swap şifrelidir. `secrecy` crate'i eklenmedi: aynı garantiyi kendi newtype'larımız `zeroize` üzerine verir.
+> - **Bilinen sınır:** parolanın Tauri IPC JSON tamponundaki ve WebView'daki kopyaları broker'ın denetimi dışındadır. Native parola istemi (macOS helper'da `NSSecureTextField`, boş çıkış kodu 67) G3b için önerilir.
 
 ---
 
@@ -461,6 +534,12 @@ Vendored PDFium header'ları (`src-tauri/include/fpdf_signature.h` ve ilgili pub
 > [!IMPORTANT]
 > **PARTIAL INPUT COVERAGE (PAdES sınıflandırması için)**: ByteRange, SubFilter, Time, DocMDP gibi ham yapısal girdiler PDFium vendored API'de mevcuttur; ancak bu girdiler **tek başına PAdES seviyesi belirlemez**. PAdES B-B/B-T/B-LT/B-LTA sınıflandırması, bu girdilerle birlikte DSS/VRI varlığı, RFC 3161 token içeriği ve CMS iç yapısının `lopdf` + `cms` katmanında ayrıştırılmasını gerektirir. DocMDP belge izni (P=1/2/3), PAdES seviyesi sınıflandırması değildir; ikisi birbirinin yerine kullanılamaz.
 
+> [!NOTE]
+> **v1.3.0 — Doğrulandı (2026-11-24):**
+> - Sekiz sembol `src-tauri/include/fpdf_signature.h:22–148` aralığında. Header bunları "Experimental API" olarak işaretliyor.
+> - Production kod yalnız imza sayısını kullanıyor: `FPDF_GetSignatureCount` ya da pdfium-render `PdfDocument::signatures()`. `FPDFSignatureObj_*` getter'ları henüz hiçbir yerde çağrılmıyor.
+> - Revizyon listesi veya `startxref` zinciri için PDFium API'si yok. CAP-03 bu yüzden lopdf ya da bayt düzeyinde tarama gerektirir. Bunun precedent'i `incremental_save.rs` `find_xref_inconsistency`'dir: lopdf, worker'da, salt yapısal denetim.
+
 ---
 
 ### §3.2 Mevcut Dependency Capability Matrisi
@@ -471,13 +550,13 @@ Her gereksinim için mevcut dependency / altyapı kapsamı, eksikler ve riskler 
 |---|---|---|---|
 | **Signature Discovery** (CAP-01) | PDFium: `FPDF_GetSignatureCount`, `FPDF_GetSignatureObject`; `lopdf`: xref + object-tree traversal | — | PDFium yalnızca `Sig` türü widget alanlarını sayar; `lopdf` yapısal tarama ile tüm imza türleri (DocTimeStamp dahil) tespit edilebilir |
 | **Signature Dictionary Inspection** (CAP-01/02) | PDFium: `FPDFSignatureObj_GetContents`, `FPDFSignatureObj_GetByteRange`, `FPDFSignatureObj_GetSubFilter`, `FPDFSignatureObj_GetTime`; `lopdf`: `/ByteRange`, `/Contents`, `/SubFilter` doğrudan nesne erişimi | — | PDFium API'si karakterizasyon tablosundaki sınırlar dahilindedir |
-| **Incremental PDF Update** (CAP-03/15) | `lopdf` `0.34`: artımlı güncelleme yazma desteği (`IncrementalDocument`); sha2 + document_io.rs atomic pipeline | Yeni imza alanı placeholder boyutu ve ByteRange hesabı implementasyonu | `lopdf` v0.34 artımlı update desteği mevcut; CMS placeholder boyutu ve ByteRange senkronizasyonu iş öğesidir |
+| **Incremental PDF Update** (CAP-03/15) | `lopdf` `0.46` (v1.3.0; 1.2.0'da `0.34` yazıyordu): `IncrementalDocument` desteği; PDFium `FPDF_SaveAsCopy(FPDF_INCREMENTAL)` + `incremental_save.rs` append-only denetimleri; `sha2` + `document_io.rs` atomik pipeline | Yeni imza alanı placeholder'ı ve ByteRange hesabı | PDFium'un artımlı kaydı `/Contents` placeholder'ı ve kesin offset üretemez. Placeholder yazımı lopdf ya da elle serialize edilen bir ek bölüm gerektirir (yeni lopdf kullanımı; §7 notu). lopdf 0.46'nın `IncrementalDocument` davranışı G3'te doğrudan test edilmelidir |
 | **ByteRange Parsing / Generation** (CAP-02/15) | PDFium: `FPDFSignatureObj_GetByteRange`; `lopdf`: array nesnesi parse; `sha2`: özet hesabı | ByteRange gap ve out-of-bounds doğrulama mantığı | CAP-02 doğrulama kuralları ayrı Rust mantığı gerektirir |
-| **CMS Parse** (CAP-05) | Aday: `x509-cert / cms` `0.2+` (RustCrypto); `lopdf`: raw DER bayt erişimi | `cms` crate'in Cargo.toml'a eklenmesi; `SignedData` tam ayrıştırma testi | Eklenmemiş aday; ekleme onayı gereklidir |
+| **CMS Parse** (CAP-05) | Aday: `der`, `spki`, `x509-cert`, `cms` (RustCrypto; G2'de eklendi: der =0.8.3, spki =0.8.1, x509-cert =0.3.1, cms =0.3.0-rc.2; §20); PDFium `FPDFSignatureObj_GetContents`: ham DER baytları | `cms` crate'in Cargo.toml'a eklenmesi; `SignedData` tam ayrıştırma testi | Eklenmemiş aday; ekleme onayı gereklidir |
 | **CMS Generation** (CAP-16) | Aday: `x509-cert / cms` `0.2+` | Crate eklenmesi; DER encoding testi | Aday crate |
 | **X.509 Parse** (CAP-08/09) | Aday: `x509-cert` `0.2+` (RustCrypto) | Crate eklenmesi | Aday crate |
 | **Certificate Path Validation** (CAP-09) | macOS: `Security.framework` (`SecTrustEvaluateWithError`); Win (planlanan): CNG; Linux: `cryptoki` / `p11-kit` (planlanan) | Windows/Linux implementasyonu gelecek fazda (P9) | macOS öncelikli platform; diğerleri P9'da |
-| **Algorithm Policy** (CAP-07) | `sha2 =0.10.9`; Aday: `rsa 0.9+`, `p256/ecdsa 0.13+` | SHA-1/MD5 engelleme mantığı; algorithm policy enforcement | Forbidden algorithm listesi Rust'ta ayrı kural olarak implemente edilmeli |
+| **Algorithm Policy** (CAP-07) | `sha2 =0.11.1` (v1.3.0; 1.2.0'da `=0.10.9`); G2'de eklendi: `rsa =0.10.0`, `p256`/`p384 =0.14.0`, `ecdsa =0.17.0` (§20) | SHA-1/MD5 engelleme mantığı; algorithm policy enforcement | Forbidden algorithm listesi Rust'ta ayrı kural olarak implemente edilmeli |
 | **OCSP / CRL** (CAP-10) | `reqwest` (ağ; mevcut); `RevocationAndTimestampWorker` (tasarımda) | OCSP/CRL response parser; network policy enforcement (SSRF koruması, redirect limiti, 100 KB body limit) | Mevcut `reqwest` yapılandırması; SSRF ve body limit Prompt 9 politikasına göre ayrıca implemente edilmeli |
 | **RFC 3161 Timestamp** (CAP-11) | Aday: `cms` crate `TimeStampToken` parsing | TSA HTTP request + response validation implementasyonu | Aday crate; ağ politikası gerekli |
 | **DSS / VRI Injection** (CAP-17) | `lopdf`: PDF nesne yazma; artımlı güncelleme | `/DSS`, `/Certs`, `/OCSPs`, `/CRLs`, `/VRI` sözlük oluşturma mantığı | `lopdf` structural write API kullanılabilir |
@@ -495,29 +574,50 @@ Her gereksinim için mevcut dependency / altyapı kapsamı, eksikler ve riskler 
 
 ---
 
-### §3.3 Onaylı Kütüphane Kataloğu
+### §3.3 Mevcut ve Aday Kütüphane Kataloğu
+
+> [!NOTE]
+> **v1.3.0:** Başlık 1.2.0'da "Onaylı" idi. Oysa tablodaki aday crate'lerin hiçbiri onaylanmış ya da eklenmiş değildi. Onay ve ret kayıtları artık §20'dedir. Sürümler `src-tauri/Cargo.toml` ve `Cargo.lock`'tan (2026-11-24) alınmıştır. Yerel cargo cache'inde olmayan adayların sürümü `VERSION_TO_CONFIRM`'dir; crates.io sorgulanmadı.
 
 | Kütüphane / Crate / Araç | Sürüm (Cargo.toml / Lockfile) | Lisans | Bakım Durumu | Platform Desteği | Kripto & Bellek Güvenliği | Native Bağımlılık & Unsafe | FIPS Uyumu (Algoritma vs Modül) | Rolü ve Mimari Sınırları | Karar / Gerekçe |
 |---|---|---|---|---|---|---|---|---|---|
 | **pdfium-render** | `0.8` / `0.8.37` | MIT / Apache-2.0 | Aktif | macOS, Win, Linux | Yüksek (Google PDFium C++ sarmalayıcı) | C++ Dinamik Kütüphane (`libpdfium`); FFI unsafe | Module FIPS: NOT CLAIMED | **Kanonik PDF render, text extraction ve geometri otoritesi.** CMS imza yazma desteği yoktur. | **Mevcut (Kanonik).** Render ve geometri için tek yetkili. |
-| **lopdf** | `0.34` / `0.34.0` | MIT | Aktif | Saf Rust (Tüm platformlar) | Orta (Bellek içi nesne ağacı) | Saf Rust; no native deps | Module FIPS: NOT CLAIMED | **Auxiliary PDF structure library; capability-specific use only.** Render motoru değildir. Sadece xref, imza sözlükleri, `/DSS` ve artımlı revizyon analizi için kullanılır. | **Mevcut (Auxiliary).** Sıkı izinli yapısal görevlerde sınırlı kullanım. |
-| **sha2** | `=0.10.9` / `0.10.9` | MIT / Apache-2.0 | Aktif | Saf Rust + ASM | Yüksek (RustCrypto) | Saf Rust; opsiyonel CPU feature intrinsics | Standart: FIPS PUB 180-4; Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | ByteRange ve SignedAttributes özet hesaplamalarında kullanılır. | **Mevcut.** Hash hesaplamalarında standart kütüphane. |
-| **rsa** | `0.9+` (Aday) | MIT / Apache-2.0 | Aktif | Saf Rust | Yüksek (RustCrypto) | Saf Rust; `#![forbid(unsafe_code)]` | Standart: PKCS#1 v2.2; Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | Çevrimdışı RSA-PKCS#1 v1.5 ve RSA-PSS imza doğrulaması. | **Aday (Doğrulama).** Ephemeral worker'da offline CMS doğrulaması için. |
-| **p256 / ecdsa** | `0.13+` (Aday) | MIT / Apache-2.0 | Aktif | Saf Rust | Yüksek (RustCrypto) | Saf Rust; constant-time aritmetik | Standart: FIPS 186-4; Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | Çevrimdışı ECDSA P-256 imza doğrulaması. | **Aday (Doğrulama).** Ephemeral worker'da ECDSA doğrulaması için. |
-| **x509-cert / cms** | `0.2+` (Aday) | MIT / Apache-2.0 | Aktif | Saf Rust | Yüksek (RustCrypto) | Saf Rust ASN.1 DER parser | Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | CMS `SignedData` ayrıştırma ve RFC 5035 / RFC 5816 SignedAttributes inşası. | **Aday (CMS Motoru).** PAdES CMS ayrıştırma ve serileştirme için. |
+| **lopdf** | `0.46` / `0.46.0` | MIT | Aktif | Saf Rust (Tüm platformlar) | Orta (Bellek içi nesne ağacı) | Saf Rust; no native deps | Module FIPS: NOT CLAIMED | **Auxiliary PDF structure library; capability-specific use only.** Render motoru değildir. Sadece xref, imza sözlükleri, `/DSS` ve artımlı revizyon analizi için kullanılır. | **Mevcut (Auxiliary).** Sıkı izinli yapısal görevlerde sınırlı kullanım. |
+| **sha2** | `=0.11.1` / `0.11.1` (`0.10.9` lockfile'da yalnız `tauri-codegen`/`wry` üzerinden) | MIT / Apache-2.0 | Aktif | Saf Rust + ASM | Yüksek (RustCrypto) | Saf Rust; opsiyonel CPU feature intrinsics | Standart: FIPS PUB 180-4; Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | ByteRange ve SignedAttributes özet hesaplamalarında kullanılır. | **Mevcut.** Hash hesaplamalarında standart kütüphane. |
+| **rsa** | `=0.10.0` / `0.10.0` (v1.3.2) | MIT OR Apache-2.0 | Aktif | Saf Rust | Yüksek (RustCrypto) | Saf Rust; kaynakta `unsafe` yok (lib düzeyinde `forbid` özniteliği yok; v1.3.2 taraması), dolaylı `crypto-bigint`/`cmov` sınırlı unsafe içerir | Standart: PKCS#1 v2.2; Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | Çevrimdışı RSA-PKCS#1 v1.5 ve RSA-PSS imza doğrulaması. | **Aday (Doğrulama).** Ephemeral worker'da offline CMS doğrulaması için. |
+| **p256 / p384 / ecdsa** | `=0.14.0` / `=0.17.0` (v1.3.2) | Apache-2.0 OR MIT | Aktif | Saf Rust | Yüksek (RustCrypto) | Saf Rust; constant-time aritmetik | Standart: FIPS 186-4; Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | Çevrimdışı ECDSA P-256 imza doğrulaması. | **Aday (Doğrulama).** Ephemeral worker'da ECDSA doğrulaması için. |
+| **der / spki / x509-cert / cms** | `=0.8.3` / `=0.8.1` / `=0.3.1` / `=0.3.0-rc.2` (v1.3.2) | Apache-2.0 OR MIT | Aktif | Saf Rust | Yüksek (RustCrypto) | Saf Rust ASN.1 DER parser | Module FIPS: NOT CLAIMED; Independent Audit: NOT VERIFIED | CMS `SignedData` ayrıştırma ve RFC 5035 / RFC 5816 SignedAttributes inşası. | **Aday (CMS Motoru).** PAdES CMS ayrıştırma ve serileştirme için. |
 | **Security.framework** | macOS Native (macOS 10.12+) | Apple Proprietary | Apple OS Core | macOS (x86_64, arm64) | Apple Donanım Güvencesi (Secure Enclave) | Objective-C / C Native Framework | Apple CoreCrypto FIPS 140-2/3 Validated | macOS Keychain kimlik listeleme ve donanım destekli özet imzalama (`SecKeyCreateSignature`). | **Kanonik macOS Sağlayıcı.** |
-| **cryptoki** | `0.6+` (Aday) | Apache-2.0 | Aktif | Linux, Win, macOS | Yüksek (PKCS#11 v2.40/v3.0 wrapper) | Harici PKCS#11 `.so`/`.dll` sürücüsü gerektirir | Module FIPS: Sürücüye bağlı | Linux ve donanım tokenları için anahtar sağlayıcı köprüsü. | **Gelecek Faz (P9).** |
+| **cryptoki** | `VERSION_TO_CONFIRM` (Aday; P9'a ertelendi) | Apache-2.0 | Aktif | Linux, Win, macOS | Yüksek (PKCS#11 v2.40/v3.0 wrapper) | Harici PKCS#11 `.so`/`.dll` sürücüsü gerektirir | Module FIPS: Sürücüye bağlı | Linux ve donanım tokenları için anahtar sağlayıcı köprüsü. | **Gelecek Faz (P9).** |
 
 
 > [!IMPORTANT]
 > **Kriptografik Denetim ve FIPS İlkesi**:
 > Algoritma standardizasyonu (FIPS PUB 180-4 / FIPS 186-4) ile modül validasyonu (FIPS 140-2/3 CMVP) kesinlikle karıştırılmamalıdır. Resmi bağımsız denetim belgesi veya CMVP sertifikası bulunmayan tüm saf Rust kütüphaneleri `Independent audit: NOT VERIFIED` ve `Module FIPS: NOT CLAIMED` olarak belgelenmiştir.
 
+> [!WARNING]
+> **v1.3.0:** Aday satırlarındaki lisans, bakım durumu ve unsafe iddiaları 2026-11-24'te çevrimdışı doğrulanamadı. İlgili crate'ler yerel cache'te yok. Bunlar aşağıdaki crate'ler için geçerlidir: `rsa`, `p256`/`p384`/`ecdsa`, `der`/`spki`/`x509-cert`/`cms`, `cryptoki`.
+>
+> G2 bu crate'leri `Cargo.toml`'a eklemeden önce şunları yerelde kaydeder:
+> - kesin sürüm,
+> - lisans,
+> - transitive ağaç (`cargo tree`).
+>
+> Security.framework satırındaki "FIPS 140-2/3 Validated" iddiası da bu sürümde yeniden doğrulanmadı.
+
 ---
 
 ## 4. Doğrulayıcı Araçlar, Sürüm Matrisi ve Yetenek/Kanıt Matrisi
 
 Uygulamanın ürettiği PAdES imzalarının ve doğrulama raporlarının doğruluğu bağımsız harici oracler ile çapraz teste tabi tutulur. **Hiçbir harici araç "kanonik doğrulayıcı" veya "kanonik üretim referansı" değildir**; her araç yalnızca belirli bir standardın bağımsız birlikte çalışabilirlik ve referans oracledır.
+
+> [!NOTE]
+> **v1.3.0 — Bugünkü durum (2026-11-24):**
+> - `src-tauri/src/external_validation/` (`verapdf.rs`, `types.rs`) yalnız `lib.rs`'teki `pub mod` ile bağlı. Hiçbir production komutu onu çağırmıyor. Yalnız test zamanında kullanılan bir birlikte çalışabilirlik aracıdır ve öyle kalmalıdır.
+> - veraPDF imza doğrulamaz (§4.2). G2'nin oracle'ları pyHanko, `pdfsig` ve EU DSS'tir.
+> - Geliştirme makinesinde `pdfsig`, `pyhanko` ve `verapdf` kurulu değil. Ağ ve onay gerektiren kurulum yapılmadıkça G2'nin oracle çapraz testleri `NOT RUN` olarak raporlanır.
+> - OpenSSL 4.1.0 (Homebrew) yerelde mevcut. Çevrimdışı test sertifikası, PKCS#12 ve detached CMS fixture'ları üretmek için kullanılabilir. Bu fixture'lar "self-generated" provenance ile kaydedilir (§15.7).
+> - Aşağıdaki sürüm matrisi 2026-08-16 araştırmasıdır ve ağ olmadan yeniden doğrulanmadı.
 
 ### §4.1 Düzeltilmiş Doğrulayıcı Sürüm Matrisi (No Canonical External Validator)
 
@@ -664,6 +764,45 @@ flowchart TB
    - `SignatureFinalizationWorker` CMS paketini placeholder içine yerleştirir.
    - Bağımsız `SignatureVerificationWorker` dosyayı sıfırdan açıp doğrular.
 
+### §5.1 v1.3.0 — Model C Revizyonu: Signing-Oracle Riski (G3 öncesi karar gerekli; OPTION 1'i etkilemez)
+
+> [!WARNING]
+> **CONFLICTS (1.2.0 metni).** Yukarıdaki 2. adım ve Model Karşılaştırma Matrisi iki şey söylüyor: "broker CMS `SignedData`'yı tamamlar" ve "worker ByteRange digest'ini hesaplar, broker doğrular". Bu iki iddia birbiriyle ve güvenlik hedefiyle çelişir:
+>
+> 1. Broker yalnız `digest + nonce + jobId` alırsa, PDF baytlarını görmeden ByteRange digest'ini doğrulayamaz.
+> 2. Broker worker'ın verdiği digest'i olduğu gibi imzalarsa bir **signing oracle** olur. Kötü niyetli bir PDF ile ele geçirilen hazırlama worker'ı, broker'a herhangi bir içerik için (başka bir belge, başka signedAttrs) geçerli bir imza aldırabilir. `jobId`, nonce ve TTL replay'i engeller ama içeriği bağlamaz.
+
+**Önerilen düzeltme (karar G3 başında kesinleşir):**
+
+1. Hazırlama worker'ı staged dosyayı üretir. Broker'a yalnız şunları döndürür:
+   - `jobId`,
+   - `requestNonce`,
+   - staged dosyanın job dizinindeki adı,
+   - dört tamsayılık `ByteRange`.
+2. Broker PDF ayrıştırmaz. Staged dosyanın bildirilen aralıklarını yalnız **hash'ler**: `messageDigest`. Aralıklar dosya sınırları içinde, sıralı ve tam iki parça olmalıdır; aksi halde istek reddedilir.
+3. Broker `SignedAttributes`'ı **kendisi DER olarak kodlar** (decode yok):
+   - `content-type`,
+   - kendi hesapladığı `message-digest`,
+   - kendi sertifikasından `signing-certificate-v2`,
+   - kendi saatinden `signing-time`.
+
+   Broker bu kodlamanın özetini imzalar.
+4. Broker, imza değerini, `SignedAttributes` DER'ini ve genel sertifika zincirini finalization worker'a verir. `SignedData`'yı finalization worker kurar ve placeholder'a yazar.
+5. Bağımsız doğrulama worker'ı şunları denetler:
+   - (a) Staged dosyanın öneki, snapshot'ın baytlarıyla aynıdır. Snapshot digest'ini ana süreç bilir; bu, `incremental_save.rs` `validate_appended_section` desenidir.
+   - (b) ByteRange, `/Contents` dışında dosyanın tamamını kapsar.
+   - (c) CMS imzası, broker'ın sertifikasıyla doğrulanır.
+
+Sonuç: broker'a giren güvenilmeyen veri yalnız bir job-içi dosya adı ve dört tamsayıdır. Broker'ın imzaladığı her şeyi broker kendisi kurar. Bu düzeltme 1.2.0'daki "broker'a yalnız digest + nonce + jobId gider" kuralını değiştirir. Broker artık staged dosyayı okur (yalnız hash için) ve DER encoder'a ihtiyaç duyar. Bu yüzden `der`/`cms` G3'te broker'da da çalışır (§20).
+
+> [!IMPORTANT]
+> **v1.4.0 — KESİN KARAR ve uygulama (G3, 2026-11-29).** Yukarıdaki düzeltme olduğu gibi uygulandı (`src-tauri/src/signing_broker/`, `src-tauri/src/signature_signing/`). Ek kararlar:
+> 1. **Nonce'u broker üretir.** `SigningBroker::acquire` oturumu işlem boyunca ayırır (oturum başına tek imzalama, `SIGNATURE_SIGNING_IN_PROGRESS`). Her hazırlama denemesi OS RNG'den 32 baytlık yeni bir nonce alır (`issue_nonce`, TTL 300 s). Worker nonce'u yalnız geri yansıtır. `redeem` nonce'u bu job için, süresi dolmadan ve **bir kez** kabul eder; karşılaştırma sabit zamanlıdır. Hatalar: `SIGNATURE_NONCE_REPLAY`, `SIGNATURE_JOB_EXPIRED`.
+> 2. **Broker'ın staged dosya kuralları** (`range_hash`): ad `signing-staged-<32 hex>.pdf`; kanonik job dizini; normal dosya, symlink değil, Unix'te tek hard-link, `O_NOFOLLOW` ile açılır ve açıldıktan sonra aynı inode olduğu denetlenir. ByteRange G2 aritmetiğiyle (`byte_range::check_arithmetic`) ve ek olarak şunlarla denetlenir: boşluk tam istenen placeholder boyutunda (`2N + 2`, `<hex>`), ilk aralık snapshot'tan sonra biter, ikinci aralık dosya sonunda biter, revizyon en fazla 4 MiB + boşluk ekler.
+> 3. **Önek bağı (yeni):** broker ilk aralığı akış halinde hash'lerken `[0, snapshot_len)` baytlarının SHA-256'sının oturum snapshot'ınınkiyle aynı olduğunu da denetler. Broker yalnız bu oturumun snapshot'ına eklenmiş bir revizyonu imzalayabilir; doğrulama worker'ındaki (a) denetimi imzadan **önce** de yapılmış olur.
+> 4. **SignedAttributes** yalnız `content-type`, `message-digest` ve `signing-certificate-v2`'dir (ESSCertIDv2: SHA-256, `issuerSerial` dahil). CMS `signing-time` **yoktur**: ETSI EN 319 142-1 PAdES baseline bunu yasaklar; iddia edilen zaman imza sözlüğünün `/M` alanındadır (§8 v1.4.0 notu; kullanıcı kararı 2026-11-29). `/M`'yi broker kendi saatinden üretir ve hazırlama worker'ına verir; ByteRange onu kapsar; doğrulama `/M`'nin beklenen değer olduğunu denetler.
+> 5. Broker imzayı vermeden önce açık anahtarla doğrular (hata/fault kontrolü). Worker'a imza değeri, SignedAttributes DER'i ve genel sertifikalar gider; `SignedData`'yı finalization worker kurar.
+
 ---
 
 ## 6. Oturum, Ephemeral Worker İzolasyonu ve Sorumluluk Sınırları
@@ -712,6 +851,26 @@ PDF işlemleri 5 ayrı özel worker rolüne dağıtılmıştır. Her worker bağ
 5. **`PdfConformanceWorker`**:
    - Girdi: Staged PDF dosyası.
    - Görev: veraPDF ve PDFium ile yapısal PDF/A uyumluluğunu ve sayfa render edilebilirliğini denetler.
+
+### §6.1 v1.3.0 — Roller ile Bugünkü Worker Altyapısının Eşlemesi
+
+**STALE (1.2.0):** Yukarıdaki beş rol ayrı binary'ler ya da ayrı süreç türleri değildir. Bugünkü altyapıda iki worker türü vardır:
+
+| Altyapı | Kaynak | Süreç modeli | Wire / sınırlar | Anahtar |
+|---|---|---|---|---|
+| **Viewer worker** (uzun ömürlü) | `pdf_engine/subprocess_manager.rs`, `worker/ipc.rs`, `worker/pdfium.rs` | Paylaşılan PDFium süreci; çökme ve timeout'ta karantina ve yeniden başlatma | bincode, istek ≤ 64 KiB, yanıt ≤ render + 64 KiB (`worker/ipc.rs:6–16`, `WORKER_PROTOCOL_VERSION = 7`) | `WorkerDocumentKey { session_id, content_generation }` |
+| **Job worker** (ephemeral) | `job_worker.rs` (`JobCommand`, `--run-job-worker`), `copy_jobs.rs` | Her çağrıda yeni süreç; `SessionJobChildProcessOwner` timeout, iptal ve kill yönetir | JSON dosyaları job dizininde: istek ≤ 1 MiB, yanıt ≤ 256 MiB (`job_worker.rs:23–24`, `JOB_WORKER_PROTOCOL_VERSION = 10`) | `SessionJobContext { job_id, owner_session_id, captured_content_generation, snapshot_path }` |
+
+**Normatif eşleme:**
+- Her imza rolü, job worker'da ayrı bir `JobCommand` varyantıdır. Her biri ayrı bir `run_job` çağrısıyla yeni bir süreçte çalışır:
+  - `InspectSignatures` → `SignatureInspectionWorker` (G2),
+  - `PrepareSignature` → `SignaturePrepWorker` (G3),
+  - `FinalizeSignature` → `SignatureFinalizationWorker` (G3),
+  - `VerifySignedOutput` → `SignatureVerificationWorker` (G3).
+- **CMS/ASN.1/DER ayrıştırması viewer worker'a konmaz.** Viewer worker uzun ömürlüdür ve aynı anda birden çok belge taşır. Saldırı yüzeyi küçük kalmalıdır.
+- Viewer worker'ın mevcut `GetFormInfo` yeteneği (`forms.rs` `read_form_info` → `signature_count`) yalnız UI'daki varlık göstergeleri için kalır.
+- `RevocationAndTimestampWorker` G5'e aittir. `PdfConformanceWorker` yalnız test zamanında çalışır (§4 notu).
+- Job worker yanıtı ana süreçte tipli JSON olarak okunur. Ana süreç ham CMS/DER baytı ayrıştırmaz. Rapor alanları sınırlıdır ve string uzunlukları worker'da kırpılır.
 
 ---
 
@@ -766,6 +925,18 @@ PDF işlemleri 5 ayrı özel worker rolüne dağıtılmıştır. Her worker bağ
     └─ output.pdf                  (atomic publish; session state'i etkilemez)
 ```
 
+#### v1.3.0 — Kodla Uzlaştırma (generation, stale guard, undo/redo)
+
+- **Snapshot ve generation:** `DocumentSessionStore::run_snapshot_job` (`document_session.rs`) `reserve_job_snapshot` ile çalışır. Bu fonksiyon `expected_generation` uyuşmazlığında job'u reddeder ve `jobs/job-<uuid>/snapshot.pdf`'i oluşturur. 1.2.0'daki kural 1 bugünkü kodla birebir uyumludur. Doğrulama job'ları (G2) bu yolu kullanır.
+- **İmzalama bir kopya job'ıdır, oturum mutasyonu değildir.** İmzalama bir `MutationRecipe` olarak tanımlanmaz. `MutationTransactionManager`'dan geçmez ve `content_generation` / `state_revision` artırmaz.
+- **Undo/redo:** `SessionHistory` (`document_session.rs`, `undo-redo-and-incremental-save-design.md` §5) yalnız commit edilen mutasyonları kaydeder. Kopya job'ları bu geçmişe girmez. İmzalama da girmez: imzalı çıktı harici bir dosyadır ve oturumun önceki durumuna "geri alınacak" bir şey yoktur.
+- **Kullanıcı imzalı çıktıyı açmak isterse:** çıktı yeni bir oturum olarak açılır. Mevcut oturumun `working.pdf`'i imzalı dosyayla değiştirilmez.
+- **Kural 5 (stale result):** Bugünkü copy job'ları değişmez snapshot üzerinde çalışır. Generation, iş başladıktan sonra değişirse yayının engellenip engellenmediği bu sürümde **doğrulanmadı**. G3, imzalama yayını için bunu doğrudan bir testle kanıtlamalıdır. Yayından hemen önce `captured_content_generation` yeniden karşılaştırılır; uyuşmazlıkta `SIGNATURE_SOURCE_CHANGED` döner.
+- **Doğrulama raporu bayatlığı (G2):** `PdfSignatureVerificationReport.content_generation`, raporun hangi generation için üretildiğini taşır. Frontend, generation değişince raporu bayat sayar. Bu, mevcut stale-result korumasının bir uygulamasıdır.
+
+> [!IMPORTANT]
+> **v1.4.0 — Kural 5 kanıtlandı (G3).** İmzalama `acquire_verified_artifact_export_guard` ile oturumun operation **read lease**'ini job boyunca tutar; mutasyonlar ve oturum kapatma **write lease** ister. Generation bu yüzden job sırasında yapısal olarak değişemez. Ek olarak yayından hemen önce `SessionGenerationProbe::check` generation'ı açıkça yeniden denetler; uyuşmazlıkta `SIGNATURE_SOURCE_CHANGED` döner ve hiçbir dosya yazılmaz. Kanıt: `signature_signing_native::a_generation_change_before_publication_publishes_nothing` (test seam'i generation'ı lease'in arkasından değiştirir) ve `a_mutation_waits_for_the_signing_job_and_does_not_change_its_result` (döndürme, imzalama sürerken çalışamaz). Kural 1–4 aynı testlerde ve `assert_session_untouched` ile (generation, `state_revision`, `dirty`, undo ve kaynak dosya baytları) kanıtlanır.
+
 > [!NOTE]
 > Bu invariant, `document-session.md` içindeki genel session non-mutation kurallarının imzalama ve LTV senaryolarına özel uzantısıdır. Genel session mutation kuralları için `document-session.md § Atomic mutation mapping` ve `§ Job snapshots` bölümlerine bakınız.
 
@@ -789,6 +960,24 @@ PDF dosyalarında mevcut imzaların bozulmaması ve yeni imzanın geçerli olabi
    - `/Contents` dışında belgenin herhangi bir yerinde atlanmış (uncovered gap) alan bulunması (`SIGNATURE_BYTE_RANGE_GAP_DETECTED`).
    - Birden fazla `/Contents` dışlama aralığı bulunması.
 
+> [!NOTE]
+> **v1.3.0 — Yazım yolu ve lopdf gerekçesi (G3):**
+> - PDFium `FPDF_SaveAsCopy(FPDF_INCREMENTAL)` (`incremental_save.rs`) imza sözlüğü ve sabit genişlikli `/Contents` placeholder'ı üretemez. Ayrıca `AppendedUnminimized` çıktı verir: değişmemiş nesneleri de yeniden yazar.
+> - Bu yüzden imza revizyonu G3'te ya lopdf 0.46 ile ya da elle serialize edilen dar bir ek bölümle yazılır.
+> - Yeni lopdf kullanımı için AGENTS.md şartları geçerlidir:
+>   - mimari gerekçe: PDFium'un yazma API'si yok,
+>   - güvenlik değerlendirmesi: lopdf yalnız worker'da çalışır, yalnız snapshot kopyası üzerinde çalışır, aktif kullanıcı yolunu açmaz,
+>   - doğrudan test.
+> - Çıktı, `incremental_save.rs`'in append-only denetim deseniyle doğrulanır: önek, girdi baytlarıyla aynı olmalı ve `/Prev` zinciri doğru bağlanmalı.
+> - **G2 için:** ByteRange kuralları doğrulama tarafında da aynen uygulanır. Mevcut iki fixture `/ByteRange [0 100 200 300]` taşır (`signature-marked-byterange.pdf` 921 B, `signature.pdf` 938 B). Bu aralıklar dosya sonunu kapsamaz ve `SIGNATURE_BYTE_RANGE_GAP_DETECTED` beklenen sonuçtur.
+
+> [!NOTE]
+> **v1.4.0 — Uygulanan yazım yolu (G3):**
+> - `PrepareSignature` lopdf 0.46 `IncrementalDocument` ile tek bir revizyon ekler: birleşik alan/widget (`/FT /Sig`, `/T SignatureN` boş ilk ad, `/Rect [0 0 0 0]`, `/F 132` = Print|Locked, `/P` ilk sayfa), ilk sayfanın `/Annots`'u, AcroForm (`/Fields` sonuna ekleme, `/SigFlags 3`; satır içi AcroForm kendi nesnesine taşınır, yoksa oluşturulur) ve `/Sig` sözlüğü (`/Filter /Adobe.PPKLite`, `/SubFilter /ETSI.CAdES.detached`, `/M`). Mevcut alan sözlüklerine dokunulmaz; boş imza alanları doldurulmaz.
+> - Ofsetler serileştiricinin sayı biçiminden türetilmez. ByteRange sabit genişlikli bir işaretle (`[0 1111111111 2222222222 3333333333]`) yazılır; `/Contents` nonce'tan türetilen 16 baytlık bir etiketle başlayan N baytlık bir hex string'dir. İkisi de **yalnız eklenen bölümde ve tam bir kez** aranır; ByteRange aynı uzunlukta, boşlukla doldurularak yerinde yamalanır. Çıktı `validate_appended_section` ve önek SHA-256 eşitliğiyle denetlenir.
+> - Placeholder N = sertifikalar + en büyük imza + 4 KiB, 1 KiB'a yuvarlanır, 8–256 KiB. CMS sığmazsa zincir **bir kez** N' = CMS + 4 KiB ile baştan (yeni nonce, yeni imza) çalışır; ikinci başarısızlık `SIGNATURE_PLACEHOLDER_TOO_SMALL`. Finalization yalnız `/Contents` boşluğunu değiştirir (CMS büyük harf hex, kalan `0`).
+> - Kanıt: `prepare::tests`, `job_worker_process::signature_preparation_worker_writes_only_the_staged_revision`, `signature_signing_native::a_small_placeholder_is_resized_once`.
+
 ---
 
 ## 8. CMS (Cryptographic Message Syntax) ve İmzalanacak Nitelikler Tasarımı
@@ -800,11 +989,18 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
   1. `id-contentType`: `1.2.840.113549.1.7.1` (id-data)
   2. `id-messageDigest`: ByteRange ile taranan PDF baytlarının kriptografik özeti (SHA-256/384/512).
   3. `id-aa-signingCertificateV2` (RFC 5035 / RFC 5816): İmzalayan sertifikanın SHA-256 özeti ve opsiyonel `IssuerSerial`.
-  4. `id-signingTime`: Beyan edilen imza zamanı (UTCRun/GeneralizedTime).
+  4. `id-signingTime`: Beyan edilen imza zamanı (UTCTime/GeneralizedTime; v1.3.0: 1.2.0'daki "UTCRun" yazım hatası düzeltildi).
 - **Desteklenen Algoritmalar**:
   - Özet: SHA-256, SHA-384, SHA-512 (SHA-1 ve MD5 kesinlikle engellenir; `SIGNATURE_ALGORITHM_FORBIDDEN`).
   - İmza: RSA-PKCS#1 v1.5, RSA-PSS, ECDSA (P-256, P-384, P-521).
 - **Kanonik DER Kodlama**: SignedAttributes kümesi ASN.1 tag sırasına göre canonical DER formatında kodlanır; imza bu DER bayt dizisi üzerinden hesaplanır.
+- **v1.3.0 — SubFilter:**
+  - Uygulamanın ürettiği imzalar `/ETSI.CAdES.detached` kullanır (§2.6).
+  - Doğrulama (G2) `/adbe.pkcs7.detached`'ı da ayrıştırır. Mevcut fixture'lar ve yaygın üçüncü taraf imzalar bu SubFilter'ı kullanır. PAdES seviyesi raporlanırken bu ayrım `pades_detected_level` içinde korunur.
+  - `/adbe.pkcs7.sha1` ve bilinmeyen SubFilter'lar `UnsupportedAlgorithm` ya da `Indeterminate` olarak raporlanır, hata olarak değil.
+
+> [!IMPORTANT]
+> **v1.4.0 — Üretilen imzalar (G3):** `ContentInfo(SignedData v1)`, `digestAlgorithms` {SHA-256 | SHA-384} (parametresiz), `eContentType` id-data ve `eContent` yok, `certificates` = imzalayan + PKCS#12'deki diğer sertifikalar (en fazla 8), tek `SignerInfo` v1, `sid` IssuerAndSerialNumber, `signatureAlgorithm` `sha256WithRSAEncryption` (NULL) / `ecdsa-with-SHA256` / `ecdsa-with-SHA384`, `unsignedAttrs` yok. RSA PKCS#1 v1.5 SHA-256 (2048–8192 bit), ECDSA P-256/SHA-256, P-384/SHA-384; RSA-PSS ilk teslimatta üretilmez. Yukarıdaki listedeki **`id-signingTime` üretilmez** (madde 4 iptal): ETSI EN 319 142-1 PAdES baseline'da `signing-time` niteliği bulunmamalıdır; zaman `/M`'dedir. `cms` `builder` feature'ı kullanılmaz; tipler doldurulup `der` ile kodlanır. Harici kontrol: OpenSSL 4.1.0 `cms -verify -binary -purpose any -CAfile TEST-ONLY-root-ca.crt` RSA/P-256/P-384 çıktılarının üçünde de başarılı (`signature_signing_native::openssl_cms_verify_accepts_every_signed_output`, `--ignored`, yerel 2026-11-29). pdfsig, pyHanko ve EU DSS: NOT RUN.
 
 ---
 
@@ -833,6 +1029,17 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
 3. **Fail-Closed Semantiği**:
    - Eğer artımlı güncelleme mevcut şifreleme motorunu (Standard Security Handler / AES-256) tam olarak koruyarak uygulanamıyorsa işlem sessizce şifresiz kaydetmez; `SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED` hatası vererek durdurulur.
 
+> [!NOTE]
+> **v1.3.0:**
+> - `document_io.rs` `ensure_unprotected` birçok yazım yolunda şifreli belgeyi zaten reddediyor.
+> - Yalnız owner parolalı belgeler, istem gösterilmeden salt okunur açılıyor (PR #4).
+> - **G2 (doğrulama):** şifreli belgedeki imzalar oturumun mevcut PDF credential'ıyla job worker'da okunur. Credential, mevcut `SessionJobContext.credential` kanalından geçer. Belge açılamazsa rapor `Indeterminate` olur.
+> - **G3 (imzalama):** ilk teslimatta şifreli girdi `SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED` ile reddedilir (fail-closed).
+> - PDF parolası job istek JSON'unda taşınabilir. Bu mevcut davranıştır. İmza anahtarı ya da PKCS#12 parolası bu kanalda **asla** taşınmaz (§2.7 notu).
+
+> [!NOTE]
+> **v1.4.0 — G3 şifreli girdi:** Hazırlama worker'ı şunlardan herhangi birinde `SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED` döner: oturumun PDF credential'ı var; PDFium security handler bildiriyor (`ensure_unprotected`); lopdf belgeyi şifreli buluyor ya da trailer'da `/Encrypt` var. Owner parolalı, salt okunur açılan belgeler de reddedilir: yeni revizyon belge anahtarıyla şifrelenmelidir ve lopdf'in artımlı şifrelemesi bu projede kanıtlanmadı (fail-closed). Kanıt: `signature_signing_native::encrypted_input_is_refused`. İzin kısıtı yalnız DocMDP üzerinden uygulanır: P=1 → `SIGNATURE_PERMISSION_DENIED`, P=2/P=3 onay imzasına izin verir (`docmdp_p1_is_refused_and_p2_accepts_an_approval_signature`).
+
 ---
 
 ## 11. Atomik Yayın ve Dosya Bütünlüğü Pipeline'ı
@@ -855,6 +1062,16 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
 5. **Post-Commit Doğrulama**:
    - Değiştirilen dosyanın diskteki varlığı ve SHA-256 özeti son kez teyit edilir.
 
+> [!NOTE]
+> **v1.3.0 — Bugünkü primitive'ler.** Adımlar artık genel ve paylaşılan fonksiyonlarla karşılanıyor:
+> - `document_io::capture_verified_artifact_target_expectation` — hedef kimliği, TOCTOU.
+> - `document_io::atomic_publish_verified_artifact` — digest bağlı atomik yayın. PDF ayrıştırmaz; semantik doğrulama çağıranındır.
+> - `VerifiedArtifactExportPaths` (`document_session.rs`) — `original_path`, `working_path`, `session_dir`, `jobs_root`.
+> - Korunan hedef deseni: `REDACTION_TARGET_PROTECTED_PATH` (`redaction.rs`) ve `SANITIZATION_TARGET_PROTECTED_PATH` (`sanitization_publication.rs`), `same_persistence_target` ile. `SIGNATURE_TARGET_PROTECTED_PATH` aynı deseni izler.
+> - Geçici dosya öneki `.antigravity-pdf-` (`document_io.rs` `TEMP_PREFIX`).
+>
+> G3 yeni bir yayın yolu yazmaz; bu primitive'leri kullanır. G2 dosya yayınlamaz.
+
 ---
 
 ## 12. İmzalama Sonrası Zorunlu Bağımsız Doğrulama Kapısı (Verification-After-Signing)
@@ -868,6 +1085,9 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
 5. İmza kriptografik olarak açık anahtar ve sertifika ile doğrulanır.
 6. Önceki tüm revizyonların ve varsa önceki imzaların korunduğu teyit edilir.
 7. Doğrulama başarısız olursa geçici dosya derhal silinir ve kullanıcıya `SIGNATURE_OUTPUT_VERIFICATION_FAILED` hatası döndürülür.
+
+> [!IMPORTANT]
+> **v1.4.0 — Kabul kuralları (G3, `publication::accept`):** `VerifySignedOutput` ayrı bir worker sürecinde çıktıyı diskten açar ve G2 doğrulayıcısını çalıştırır; ana süreç ayrıca önekin snapshot SHA-256'sını ve çıktı SHA-256'sını kendisi hash'ler. Yeni imza: `kind` signature, ByteRange ve kriptografik bütünlük VALID, imzalayan sertifikası bulundu ve parmak izi broker'ınkiyle aynı, beklenen digest/imza algoritması, SubFilter `ETSI.CAdES.detached`, algılanan seviye B-B, sonrasında revizyon yok, beklenen alan adı ve `/M`, CMS `signing-time` yok, sertifikasyon imzası değil, `trust_status` `not_checked`, `c + d` dosya sonu, Error/Fatal bulgu yok. Önceki her imza: aynı kimlik, ByteRange, `/Contents` özeti, bütünlük, algoritmalar, imzalayan ve DocMDP; tek değişiklik sonuna eklenen `Signed` revizyonu (`NoLaterRevision` → `LaterRevisionUnclassified`). Toplam imza sayısı bir artar; `certification_permission` değişmez. Herhangi bir sapma `SIGNATURE_OUTPUT_VERIFICATION_FAILED` ile çıktıyı siler.
 
 ---
 
@@ -925,14 +1145,54 @@ pub enum SignatureErrorCode {
     SignatureTargetPreflightFailed,
     SignatureTargetProtectedPath,
     SignaturePublicationFailed,
+    // v1.3.0 eklemeleri (Model C §5.1 ve §6.6 uzlaştırması; G3'te kullanılır)
+    SignatureJobExpired,       // broker isteğinin TTL'i doldu
+    SignatureNonceReplay,      // nonce daha önce kullanıldı ya da jobId ile eşleşmiyor
+    SignatureSourceChanged,    // yayından önce captured_content_generation değişti
+    // v1.3.2 (G2)
+    SignatureResourceLimitExceeded, // doğrulayıcı kaynak limiti; context aşılan limiti adlandırır
+    // v1.4.0 (G3)
+    SignaturePkcs12Invalid,            // okunamayan, MAC'siz, BER, çok anahtarlı PKCS#12
+    SignaturePkcs12LegacyUnsupported,  // 3DES/RC2/SHA-1/PBES1: "modern şifrelemeyle yeniden dışa aktarın"
+    SignaturePkcs12PasswordInvalid,    // MAC uyuşmadı (şifre çözmeden önce denetlenir)
+    SignatureKeyCertMismatch,          // dosyadaki hiçbir sertifika anahtarla eşleşmiyor
+    SignatureCertificateNotValidNow,   // broker saatine göre süresi dolmuş/henüz geçerli değil
+    SignatureCertificateKeyUsage,      // KeyUsage var ama digitalSignature ve nonRepudiation yok
+    SignatureSigningInProgress,        // oturumda başka bir imzalama sürüyor
+    SignatureBrokerRequestInvalid,     // staged dosya adı/kimliği broker kurallarına uymuyor
+    SignaturePlaceholderTooSmall,      // tek yeniden boyutlandırmadan sonra da sığmadı
+    SignatureSigningFailed,            // imza değeri üretilemedi ya da kendi doğrulamasını geçmedi
+    SignatureProtocolError,            // worker beklenmeyen sonuç ya da dosya bildirdi
+    SignatureTargetInvalid,            // boş/geçersiz hedef yolu
+    // v1.5.0 (G3b)
+    SignatureKeySourceUnavailable,     // Anahtar Zinciri bu platformda ya da şu an kullanılamıyor
+    // SignatureSignerNotFound, SignatureUserCancelled, SignaturePinInvalid, SignatureKeyNotAvailable
+    // (1.2.0 listesinde) Anahtar Zinciri kaynağında kullanılır.
 }
 ```
 
+> [!NOTE]
+> **v1.3.2 — G2 limitleri** (`signature_verification/limits.rs`): belge düzeyinde iş hatası `SIGNATURE_RESOURCE_LIMIT_EXCEEDED` — revizyon > 1 000, imza > 256. İmza düzeyinde bulgu: `/Contents` > 1 MiB (`Malformed`), CMS sertifikası > 32, DER derinliği > 64 ya da öğe > 100 000 (`Malformed`), toplam özetlenen bayt > 4 GiB (kalanlar `Indeterminate`), RSA modülü > 8192 bit (`UnsupportedAlgorithm`). lopdf yapısal girdi > 256 MiB yapısal boyutları `Unavailable` yapar. Metinler kırpılır (alan adı 256, Reason 512, DN bileşeni 256, bağlam 512; imza başına 64 bulgu; rapor JSON ≤ 4 MiB). Release `panic = "abort"` olduğundan worker içinde panik yakalanamaz: worker çökerse ana süreç bunu `SIGNATURE_INPUT_UNSUPPORTED` yapar.
+
 ---
 
-## 15. Test Külliyatı ve Fixture Matrisi (54+ Fixture Sınıfı, 6 Kategori)
+## 15. Test Külliyatı ve Fixture Matrisi (56 Fixture Sınıfı, 6 Kategori)
 
 İmza motorunun doğrulanması için 6 kategoride toplam 56 adet fixture sınıfı tanımlanmıştır:
+
+> [!NOTE]
+> **v1.3.0 — Durum (2026-11-24):** 56 sınıfın hiçbiri üretilmedi. Repo'da yalnız iki imza işaretli fixture var: `src-tauri/tests/fixtures/redaction/signature-marked-byterange.pdf` ve `src-tauri/tests/fixtures/sanitization/signature.pdf`. İkisi de `/adbe.pkcs7.detached` taşıyor, gerçek CMS yok, `/Contents` sıfırlarla dolu. Bunlar yalnız Kategori 6 tarzı yapısal negatif durumlar için kullanılabilir.
+>
+> OPTION 1 kapsamında G2 ve G6'nın üreteceği sınıflar:
+> - 01–05, 08,
+> - 09–12, 16–17 (yalnız kripto; trust = `NotChecked`),
+> - 19–28,
+> - 39–45 (46 bir imzalama denemesidir, G3'e aittir),
+> - 49–56.
+>
+> Kapsam dışı kalanlar: B-T/B-LT/B-LTA (13–15, 18) ve güven/iptal (29–38). Bunlar G4 ve G5'e aittir. 47–48 (görünür imza ve şablon) P9'dadır.
+>
+> **v1.3.2 — G2'de üretilenler** (`src-tauri/tests/fixtures/signature/`, 32 PDF): 01, 03, 09 (+09b adbe.pkcs7), 10, 11, 12, 16, 19, 21, 22, 24, 27, 39 (+39b sonraki revizyon), 49–55 ve sınıfsız G2 vakaları (imza sonrası imzasız revizyon, dosya sonunda fazla bayt, DocTimeStamp, signatureTimeStampToken işareti, `/Kids` altında imzalı alan, AcroForm dışı `/Sig`, eksik/belirsiz sertifika, yanlış anahtar, RSA 1024). Üretici: `src-tauri/tests/signature_support/mod.rs` (TEST ONLY sabit anahtarlar, deterministik imzalar; `signature_fixture_generator.rs` baytları doğrular). G6'ya kalanlar: 02, 04, 05, 08, 17, 20, 23, 25, 26, 28, 40–45, 56.
 
 ### Kategori 1: İmzasız ve Temel Yapısal Belgeler (Fixtures 01–08)
 1. Standart tek sayfalı imzasız PDF 1.7.
@@ -1010,7 +1270,8 @@ Her test fixture'ı, aşağıda tanımlanan `FixtureCase` şemasına uygun olara
 
 ```rust
 /// Test corpus fixture tanım şeması.
-/// Her fixture `test-corpus/manifest.json` içinde bir `FixtureCase` olarak kayıt altındadır.
+/// Her fixture kanonik corpus manifest'inde (v1.3.0: `src-tauri/tests/fixtures/corpus-manifest.json`;
+/// 1.2.0'daki `test-corpus/manifest.json` yolu mevcut değil) bir `FixtureCase` olarak kayıt altındadır.
 pub struct FixtureCase {
     /// Benzersiz fixture tanımlayıcısı (örn. "fixture-09-pades-bb-rsa-pkcs1-sha256").
     pub id: String,
@@ -1057,6 +1318,9 @@ pub struct FixtureCase {
 }
 ```
 
+> [!NOTE]
+> **v1.3.2:** Ana manifest şeması katıdır (`deny_unknown_fields`); bu yüzden `FixtureCase` alanları her fixture'ın mevcut `featureManifest` alanının gösterdiği `src-tauri/tests/fixtures/signature/manifest.json` dosyasında tutulur. Ana şemaya yalnız `signature` kategorisi eklendi.
+
 **Corpus Provenance ve Lisans Politikası:**
 
 > [!IMPORTANT]
@@ -1092,3 +1356,246 @@ pub struct FixtureCase {
 | **P7** | `pades_lt` | `/DSS` ve `/VRI` enjeksiyonu ile LTV etkinleştirme | İnternet bağlantısı kesildiğinde dahi doğrulanabilen B-LT PDF |
 | **P8** | `pades_lta` | `/DocTimeStamp` ile arşiv mühürleme ve periyodik yenileme | EU DSS 6.4 ile tam PAdES B-LTA uyum sertifikasyonu |
 | **P9** | `visible_signature` | Görsel imza katmanı ve Windows/Linux platform adaptörleri | Çapraz platform desteği ve görsel imza yerleşimi |
+
+### §17.1 v1.3.0 — Faz Düzeltmeleri ve G Hattı Eşlemesi (kesin)
+
+**CONFLICTS (1.2.0):**
+- **P6** hem çevrimdışı güven zinciri doğrulamasını hem OCSP/CRL sorgusunu içeriyor. İkincisi ağ ister. P6 bu yüzden ikiye ayrılır:
+  - **P6a** `signature_trust_validation_offline`: yerel güven deposu ve zincir/uzantı doğrulaması; ağ yok.
+  - **P6b** `signature_revocation`: gömülü DSS kanıtı ile çevrimiçi OCSP/CRL; ağ gerekir.
+- **P9** görünür imzayı platform adaptörleriyle birleştiriyor. PKCS#12 kaynağı (G3 adayı) platformdan bağımsız olduğu için Windows ve Linux'ta imzalama P9'u beklemeyebilir. Bu karar G3'e aittir.
+- **P1 ve P4 kabul kriterleri** Poppler `pdfsig`, P2 ise pyHanko ile uyumu şart koşuyor. Bu araçlar yerelde kurulu değil (§4 notu). Kurulum ağ ve onay gerektirir. Kurulmadan bu kriterler `NOT RUN` olarak raporlanır; başarılı sayılmaz.
+
+| G | Tasarım fazı | Kapsam | Hedef profilde mi? (OPTION 1 → v1.4.0'da OPTION 2) |
+|---|---|---|---|
+| **G2** | P1, P2 | Kanonik imza tespiti (CAP-01); yapı ve ByteRange incelemesi; revizyon yürüyüşü; çevrimdışı CMS ayrıştırma; digest ve imza değeri doğrulaması; DocMDP inceleme; algoritma politikası; algılanan PAdES seviyesi; trust = `NotChecked`. **v1.3.2: uygulandı** (P1/P2'nin pdfsig/pyHanko kabul kriterleri NOT RUN; OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı) | **EVET** |
+| **G3** | P3, P4 | Anahtar kaynağı (PKCS#12 ve/veya Keychain); B-B görünmez imzalama (§5.1 düzeltmesiyle); imza sonrası doğrulama; atomik yayın. **v1.4.0: uygulandı (OPTION 2)** — yalnız PKCS#12; P4'ün pdfsig/EU DSS kabul kriterleri NOT RUN, OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı | OPTION 2'de **EVET** |
+| **G3b** | P3 | macOS Keychain anahtar kaynağı (`security-framework` doğrudan bağımlılığı). **v1.5.0: uygulandı** (kullanıcı kararı 2026-12-01) | **EVET** |
+| **G3b-2** | P3 | Native PKCS#12 parola istemi (helper `NSSecureTextField`, çıkış kodu 67) | Hayır (ertelendi) |
+| **G4** | P6a | Çevrimdışı güven deposu ve zincir doğrulama | Hayır (`OUT_OF_SCOPE`) |
+| **G5** | P5, P6b, P7, P8 | TSA, iptal, DSS/VRI, LTA (ağ gerekir) | Hayır (`OUT_OF_SCOPE`) |
+| **G6** | — | Corpus ve adversarial testler | **Kısmen:** yalnız doğrulama sınıfları (§15 notu) |
+| **G7** | — | Kapanış ve devir | **EVET** |
+| — | P9 | Görünür imza, PKCS#11, platform adaptörleri | Ertelendi (`OUT_OF_SCOPE`) |
+
+---
+
+## 18. Mevcut İmza Sözleşmeleri (v1.3.0; G hattı bunları kırmamalı)
+
+Bu bölüm 2026-11-24'te `origin/main` 33b0771 üzerinde koddan doğrulanmıştır.
+
+### §18.1 İmzayı koruyan yollar
+
+| Sözleşme | Kaynak |
+|---|---|
+| İmzalı belgede artımlı yazım başarısız olursa tam yeniden yazıma düşülmez; işlem hata verir. Tespit PDFium `FPDF_GetSignatureCount` ile yapılır | `src-tauri/src/incremental_save.rs` `save_mutation` |
+| İmzalı ama xref zinciri tutarsız girdi reddedilir | `incremental_save.rs` (`find_xref_inconsistency`; test `inconsistent_signed_input_is_refused_instead_of_rewritten`) |
+| Yerinde sayfa sıralama artımlıdır; imzalı belgede başarısız olursa hata verir | `manipulation.rs` `reorder_pdf_to_target_report` |
+| Sayfa ayıklama (extract) imzalı belgeyi reddeder | `manipulation.rs` `reject_unsupported_reorder_features` |
+| Şu işlemler artımlı yazar: form doldurma ve tasarımı, annotation, sayfa işlemleri, metadata, sayfa etiketleri, outline, sayfa işaretleri, XFDF, sayfa ekleme, Continuity Camera ile tarayıp ekleme | job worker mutasyon yolları + `incremental_save.rs` |
+| Frontend imzalı belgede bu işlemlerden önce onay ister. Tespit viewer worker'daki `GetFormInfo` (PDFium) ile yapılır | `src/services/signatureLossGuard.js` (`ensureSignedIncrementalEditAccepted`, `formAuthoringSignatureMessage`). Kullanıcılar: `AnnotationLayer`, `MetadataModal`, `OutlineEditorModal`, `PageLabelsModal`, `PageMarksModal`, `PageOrganizer`, `XfdfModal`, `pdfState.js`, `stores/formDesignState.svelte.js`, `services/app/continuityScanController.js`, `services/app/featureRuntime.js` |
+| İmza alanları ve DocMDP kilidi raporlanır | `src-tauri/src/forms.rs` `read_form_info` (`signature_count`, `signatures_forbid_changes`) |
+
+> [!WARNING]
+> **Belge kayması:** `undo-redo-and-incremental-save-design.md` §4.4, imzalı belgede `INCREMENTAL_WRITE_UNAVAILABLE` hatası ve onaydan sonra `allowRewrite: true` ile yeniden gönderme sözleşmesi tarif ediyor. İkisi de kodda yok; kod koşulsuz reddediyor. Düzeltme ayrı bir iş olarak önerildi (§18.4).
+
+### §18.2 İmzayı geçersiz kılan ya da düşüren kopya ve yeniden yazım yolları
+
+| Yol | Dosya | Tespit | Kullanıcıya bildirim |
+|---|---|---|---|
+| Aranabilir PDF | `searchable_pdf.rs`, `ocr.rs` | CAP-01 `copy_loses_signatures` / `discover_at_path` (v1.3.2) | `signatures_invalidated` raporu (`services/searchablePdf.js`); `SearchablePdfModal` ön uyarısı (`signature_count`) |
+| PDF Optimizer | `pdf_optimizer/mod.rs` | CAP-01 `copy_loses_signatures` (v1.3.2; lopdf `has_signatures` kaldırıldı) | `signatures_invalidated` raporu (`services/pdfOptimizer.js`); `OptimizeModal` sabit metni |
+| Güvenlik kopyası | `document_security.rs`, `copy_jobs::produce_security_copy` | CAP-01 `copy_loses_signatures` (worker; v1.3.2) | `CopySignatureReport.signatures_invalidated` → `SecurityModal` ön notu + sonuç cümlesi (`src/services/copySignatures.js`) |
+| Sanitization | `sanitization_inspection.rs`, `sanitization_transform.rs`, `sanitization_verifier.rs` | CAP-01 `signature_material_at` ∪ lopdf envanteri (`/Type /Sig` veya `/FT /Sig` veya `/ByteRange`) (v1.3.3) | `SANITIZATION_SIGNATURES_INVALIDATED` uyarısı + açık onay |
+| Güvenli redaksiyon | `secure_redaction_inspection.rs`, `secure_redaction_verifier.rs` | CAP-01 `discover_at_path` ∪ lopdf envanteri (`apply_canonical_signature_discovery`, v1.3.3) | Açık onay + rapor |
+| Toplu işlem | `batch.rs`, `batch/`, `copy_jobs.rs`, `batchController.js`, `BatchProcessingModal.svelte` | Alt işlemin raporu (v1.3.1, PR #34): güvenlik kopyası PDFium; optimize hâlâ lopdf `has_signatures`. Dışa aktarmalar imza taşımaz | Dosya başına `signatures_invalidated`, özet sayaç ve ön not (`BatchProcessingModal`) |
+| Bölme / birleştirme (palet birleştirme dahil) | `job_worker.rs` `split_pdf`, `merge_pdf` (`create_new_pdf` + sayfa kopyası) | CAP-01 `copy_loses_signatures` (v1.3.2); birleştirmede kaynak ve eklenen her dosya için | `JobResult::SplitCopies` / `MergedCopy` raporu → `MergeSplitModal` ön notu + sonuç cümlesi; palet birleştirme `documentTransformController.js` |
+| Office/HTML/RTF/Markdown, metin ve görsel dışa aktarma | `document_export*`, `export.rs` | Uygulanamaz | Çıktı PDF değildir |
+
+> [!NOTE]
+> **v1.3.1:** 1.3.0'da güvenlik kopyası, toplu işlem ve bölme/birleştirme için kaydedilen "tespit yok" bulguları PR #34 (`e29a76c`) ile kapandı. Bu satırlar artık kendi raporlarını taşıyor. Bunlar uygulamada imzalı bir PDF ile henüz denenmedi; kanıtları birim ve worker-süreç testleridir (`job_worker_process.rs`, `batch/tests.rs`, ilgili Vitest dosyaları). Kalan tutarsızlık şudur: optimizer (ve toplu optimize), sanitization ve güvenli redaksiyon hâlâ lopdf tabanlı tespit kullanıyor. §18.3'teki kanonik birleştirme G2'de kalır.
+
+### §18.3 Kanonik tespit hedefi (G2)
+
+> [!NOTE]
+> **v1.3.2 durumu:** Güvenlik kopyası, bölme/birleştirme, aranabilir PDF ve optimizer (toplu optimize dahil) `copy_loses_signatures` kullanıyor; rapor sözleşmeleri (`CopySignatureReport`, `signatures_invalidated`, `SearchablePlan.signature_count`) değişmedi. Karar kuralı: imzalı alan, DocTimeStamp ya da referanssız `/Sig` varsa, PDFium açamazsa veya yapı okunamadan PDFium nesne bildirirse "imzalar kaybolur". Boş imza alanı tek başına kayıp değildir. Sanitization ve güvenli redaksiyon G2b'de (v1.3.3) taşındı; aşağıdaki nota bakın. `incremental_save::save_mutation` ve viewer `read_form_info` hâlâ PDFium sayısını kullanır: ilki artımlı yazım başarısız olursa `/Kids` altındaki imzayı görmeyebilir (ayrı iş), ikincisi yalnız UI göstergesidir.
+
+> [!NOTE]
+> **v1.3.3 — G2b (sanitization, güvenli redaksiyon):** İki özellik "imzalı mı?" kararını kanonik tespitten alır; kendi lopdf envanterleri ek kanıt olarak kalır. Karar bir birleşimdir ve yalnız daha temkinli olabilir:
+> - Ortak kural `discovery::SignatureMaterial`: imzalı alan, DocTimeStamp, referanssız `/Sig`, boş imza alanı ya da herhangi bir PDFium imza nesnesi `Present`; PDFium açamadıysa ya da yapı tam okunamadıysa `Unknown`; ancak ikisi de tam görüp hiçbir şey bulmadıysa `Absent`.
+> - Sanitization (`sanitization_inspection.rs` `apply_canonical_signature_discovery`): `Absent` dışındaki her sonuç `document_facts.signed = true` yapar; envanter imza bulmadıysa `digital_signatures` kontrolüne `canonical_signature_discovery` kanıtı eklenir, böylece `SANITIZATION_SIGNED_INPUT_REQUIRES_ACKNOWLEDGEMENT` engeli ve onay akışı değişmeden çalışır. PDF motoru açılamazsa sonuç `Unknown`, yani imzalı sayılır.
+> - Güvenli redaksiyon (`secure_redaction_inspection.rs` `apply_canonical_signature_discovery`): `signature_dictionary` ve `signature_field` olguları yalnız yükseltilir (Absent → Unknown → Present). Tespit hatası `signature_dictionary = Present`; eksik görüş `Unknown`. `REDACTION_SIGNED_INPUT_UNSUPPORTED` ve `signature_invalidation_required` mevcut kurallarıyla çalışır.
+> - Kanıt: `sanitization_inspection::tests::{canonical_signature_structures_require_the_signature_acknowledgement, canonical_discovery_adds_the_signature_control_the_inventory_missed}`, `secure_redaction_inspection::tests::{canonical_signature_discovery_raises_the_signature_facts, canonical_signature_discovery_only_raises_facts}`; acceptance paketleri değişmeden geçer (`secure_redaction_execution_acceptance` 13, `sanitization_inspection_acceptance` 10, `sanitization_publication_acceptance` 11).
+> - Kalan PDFium-sayısı kullanıcıları: `incremental_save::save_mutation` (artımlı yazım başarısızsa) ve viewer `read_form_info` (UI göstergesi).
+
+Bütün yollar G2'de tek bir worker-içi tespit fonksiyonunu (CAP-01, §2.3 notu) kullanmalıdır. Raporlarda ortak bir alan taşınmalıdır: `signature_count` ve `signatures_invalidated`. lopdf tabanlı üç ayrı tanım (optimizer, sanitization, secure redaction) bu fonksiyona bağlanır. Sanitization ve secure redaction'ın kendi lopdf yapısal envanterleri ek kanıt olarak kalabilir, ama "imzalı mı?" kararı kanonik fonksiyondan gelir.
+
+### §18.4 Ayrı iş olarak önerilen düzeltmeler (G hattı dışında)
+
+1. ~~Güvenlik kopyası, batch ve bölme/birleştirme için imza tespiti ve raporlama.~~ PR #34 (`e29a76c`) ile birleştirildi; uygulama içi test NOT RUN.
+2. `undo-redo-and-incremental-save-design.md` §4.4 `allowRewrite` kaymasının düzeltilmesi.
+3. Job ve viewer worker'ları için OS düzeyinde sandbox (macOS `sandbox_init` / App Sandbox profili, Linux seccomp/namespaces) — ya da bunun bilinçli olarak kabul edildiğinin kaydı.
+4. `feature-matrix.md` "İlk Yüksek Riskli Bulgular (Tarihsel)" madde 2 ve 9'un güncel durumla işaretlenmesi.
+
+---
+
+## 19. Hedef Profil ve Kapsam (v1.3.0; kullanıcı kararı 2026-11-24)
+
+**Seçilen profil: OPTION 1 — yalnız çevrimdışı doğrulama (P1 + P2 → G2).**
+
+| Konu | Karar |
+|---|---|
+| İlk teslimat kapsamı | G2 (P1+P2), G6'nın doğrulama kısmı, G7 |
+| Ağ | Yok. Doğrulama hiçbir ağ isteği yapmaz (§13 madde 1) |
+| Güven değerlendirmesi | `trust_status = NotChecked`, `revocation_status = NotChecked`. UI bunu "imza kriptografik olarak bütün; imzalayanın güvenilirliği değerlendirilmedi" diye gösterir. Tek bir yeşil "geçerli" işareti gösterilmez (§1 ilke 4) |
+| PAdES seviyesi | Yalnız `pades_detected_level` raporlanır. `pades_validated_level`, trust ve zaman damgası doğrulanmadan `None` kalır |
+| Registry hedefi (G2 sonunda) | `signature_verification` → `experimental`, yalnız gerçek doğrulama ve kanıt ile. `pades_signing`, `ltv`, `signature_settings` → `disabled` kalır |
+| Kapsam dışı (`OUT_OF_SCOPE`) | İmzalama (G3), güven deposu (G4), TSA/iptal/LTV (G5), görünür imza/PKCS#11 (P9). Her biri ayrı bir profil kararıyla açılır |
+
+Kapsam dışı kalanların gerekçesi:
+- İmzalama, §5.1'deki Model C düzeltmesi kesinleşmeden başlamamalıdır.
+- Güven deposu ve LTV yeni anahtar/ayar kalıcılığı ve (LTV için) ağ politikası gerektirir.
+- Doğrulama, imzalamanın imza sonrası bağımsız doğrulama kapısının (§12) ön koşuludur.
+
+### §19.1 v1.4.0 — OPTION 2 (kullanıcı kararı, 2026-11-29)
+
+**Seçilen profil: OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4 → G2, G3).** Kullanıcı Gate 0'da `PROFILE CHANGE REQUIRED: OPTION 1 → OPTION 2` sorusunu EVET ile yanıtladı.
+
+| Konu | Karar |
+|---|---|
+| İlk teslimat | G2, G3 (yalnız PKCS#12 anahtar kaynağı), G6'nın doğrulama kısmı, G7 |
+| İmza | Görünmez PAdES B-B **onay** imzası, harici bir hedef dosyaya; DocMDP sertifikasyon imzası oluşturulmaz |
+| Ağ | Yok. TSA, OCSP, CRL, AIA, uzak imzacı ya da KMS kullanılmaz |
+| Güven | `trust_status = NotChecked`. UI metni: "İmza oluşturuldu ve kriptografik olarak doğrulandı; güven zinciri değerlendirilmedi." "Zaman damgalı", "LTV" ya da "güvenilir" iddiası yoktur |
+| Registry | `pades_signing` → `experimental` (G3 kabul kanıtıyla); `signature_verification` `experimental`; `ltv`, `signature_settings` `disabled` |
+| Kapsam dışı | G4, G5, P9 (görünür imza, PKCS#11, CNG), sertifikasyon imzası, G3b-2 (native parola istemi). v1.5.0: G3b (Keychain) kullanıcı kararıyla kapsama alındı (2026-12-01); registry `pades_signing_keychain` → `experimental`, yalnız macOS |
+| Sertifika politikası | Broker saatine göre geçerlilik dışı → red; `KeyUsage` var ve `digitalSignature`/`nonRepudiation` yok → red; `KeyUsage` yok, belge dışı EKU, kendinden imzalı → yalnız uyarı |
+
+---
+
+## 20. Bağımlılık Karar Kaydı (v1.3.0; kullanıcı kararı 2026-11-24)
+
+G1 `Cargo.toml`'a hiçbir şey eklemez. **APPROVED**, G2'nin ilgili crate'i eklemesine izin verir. G2 eklemeden önce şunları yerelde kaydeder:
+- kesin sürüm (`VERSION_TO_CONFIRM` kapatılır),
+- lisans,
+- `cargo tree` çıktısı.
+
+| Crate / framework | Karar | Sürüm | Lockfile'da | Çalıştığı yer | Faz | Gerekçe |
+|---|---|---|---|---|---|---|
+| `der` | **APPROVED** | =0.8.3 (`alloc`, `oid`, `derive`) | evet | worker (G3'te broker'da yalnız encode) | G2 | ASN.1 DER ayrıştırma |
+| `spki` | **APPROVED** | =0.8.1 (`alloc`) | evet | worker | G2 | SubjectPublicKeyInfo |
+| `x509-cert` | **APPROVED** | =0.3.1 (default kapalı) | evet | worker | G2 | İmzalayan sertifikasının ayrıştırılması |
+| `cms` | **APPROVED** | =0.3.0-rc.2 (pre-release, kullanıcı onayı 2026-11-24; default ve `builder` kapalı) | evet | worker (G3'te broker'da yalnız encode) | G2 | `SignedData` / `SignerInfo` |
+| `const-oid` | **APPROVED** (doğrudan kullanım) | =0.10.2 | evet (`digest 0.11` → `sha2`, `md-5`) | worker | G2 | OID sabitleri; Apache-2.0 OR MIT |
+| `rsa` | **APPROVED** | =0.10.0 (`encoding`, `pkcs1v15`) | evet | worker | G2 | RSA PKCS#1 v1.5 / PSS doğrulama |
+| `p256`, `p384`, `ecdsa` | **APPROVED** | p256/p384 =0.14.0 (`arithmetic`, `ecdsa-core`), ecdsa =0.17.0 (`algorithm`, `der`) | evet | worker | G2 | ECDSA P-256/P-384 doğrulama (`signature` ve `elliptic-curve` dolaylı gelir) |
+| `openssl` | **REJECTED** | 0.10.81 (yalnız Linux, `native-tls`) | evet | — | — | Tek platform; native OpenSSL bağımlılığı. Saf Rust adaylar üç platformda aynı davranır |
+| `ring`, `rustls-webpki` | **REJECTED** | 0.17.14 / 0.103.16 | lockfile'da var, aktif build grafında yok (`cargo tree --offline --target all -e all -i ring` boş) | — | — | Doğrudan kullanmak fiilen yeni bağımlılık olur. webpki TLS içindir, PDF/CMS imza zinciri için tasarlanmamıştır |
+| `aws-lc-rs` | **REJECTED** | yalnız cache'te 1.16.3 | hayır | — | — | Native C/asm; gereksiz |
+| `aes`, `cbc`, `ecb`, `md-5`, `rand 0.10` (lopdf getiriyor); `rand 0.9` (`rav1e`/`image` getiriyor) | **REJECTED** (imza için doğrudan kullanım) | 0.9.3 / 0.2.1 / 0.2.1 / 0.11.0 / 0.10.3 / 0.9.5 | evet | — | — | İmza işinde rolleri yok; MD5 zaten yasaklı algoritma |
+| `zeroize` | **DEFERRED → G3** | 1.9.0 | evet (`rustls-pki-types` → `reqwest`) | broker | G3 | Anahtar ve parola temizliği; OPTION 1 gizli bilgi işlemez |
+| `secrecy` | **DEFERRED → G3** | yalnız cache'te 0.10.3 | hayır | broker | G3 | §2.9 |
+| `security-framework` (doğrudan) | **DEFERRED → G3** | 3.7.0 | evet (macOS, `native-tls`) | broker | G3 | Keychain kimliği ve `SecKeyCreateSignature`. `Pkcs12ImportOptions` ve `CMSEncoder` kullanılmaz (§2.7 notu) |
+| `windows-sys` `Win32_Security_Cryptography` feature'ı | **DEFERRED → G3/P9** | 0.61.2 | evet | broker | G3/P9 | CNG imzalama ve sertifika deposu |
+| PKCS#12 ayrıştırıcı (saf Rust) | **DEFERRED → G3** | VERSION_TO_CONFIRM | hayır | broker | G3 | Crate seçimi G3'te |
+| `cryptoki` | **DEFERRED → P9** | VERSION_TO_CONFIRM | hayır | broker | P9 | PKCS#11 |
+| Swift helper Keychain alt komutu | **DEFERRED → G3** | — | — | helper süreci | G3 | Crate'e alternatif (§2.8 notu) |
+
+---
+
+> [!NOTE]
+> **v1.3.2 — Gate 1.5 kaydı (2026-11-24):** 31 yeni lock girdisi, çıkarılan yok, yeni çift sürüm yok. Lisanslar Apache-2.0 OR MIT (flagset Apache-2.0; fiat-crypto MIT OR Apache-2.0 OR BSD-1-Clause). build.rs/native bağımlılık yok; unsafe yoğunluğu `cmov` ve `crypto-bigint`'te. İmzalama feature'ları feature düzeyinde ayrılamıyor: `ecdsa 0.17` `algorithm` feature'ı imzalamayı da açar, `rsa 0.10` `pkcs1v15` modülü imzalama ve şifre çözmeyi içerir. Sınır, production kodunda özel anahtar/imzalama API'si kullanılmadığını tarayan `signature_surface.rs` testidir. Dev-dependency olarak yalnız `p256`/`p384` `sha256`/`sha384` feature'ları (TEST ONLY fixture imzalama) açıldı. `cargo audit --no-fetch --stale` (yerel DB 2026-11-23): 0 açık; RUSTSEC-2023-0071 `rsa >= 0.10.0` için yamalı, `audit.toml` değişmedi. CI audit: NOT RUN (PR'da çalışır). G3'te imzalama başlarken yeniden değerlendirilmelidir.
+
+> [!IMPORTANT]
+> **v1.4.0 — G3 bağımlılık kararları (Gate 1 ve Gate 1.5, kullanıcı onayı 2026-11-29).** Crate için tek ağ işlemi `cargo info pbkdf2|pkcs12` ve `cargo fetch` (kullanıcı onaylı; ayrıca worktree tabanı için onaylı `git fetch origin`). Lockfile'a tek yeni girdi: `pbkdf2 0.13.0`. `cargo tree -d`: yeni çift sürüm yok. `cargo audit --no-fetch --stale` (yerel DB 2026-11-23, 1562 advisory, 648 crate): 0 açık, 12 izinli uyarı (bakımsız/sağlamlık; kripto crate'i yok); RUSTSEC-2023-0071 `rsa 0.10.0` için yamalı, imzalama blinding ile ve yalnız yerelde.
+>
+> | Crate | Karar | Sürüm / feature | Lockfile'da önceden | Çalıştığı yer | Amaç |
+> |---|---|---|---|---|---|
+> | `zeroize` | **APPROVED** (DEFERRED → G3) | =1.9.0 (`alloc`) | evet | broker | Gizli tipler |
+> | `getrandom` | **APPROVED** | =0.4.3 (`sys_rng`) | evet (uuid, tempfile) | broker | RSA blinding RNG (`try_sign_with_rng`), broker nonce'u |
+> | `aes`, `cbc` | **APPROVED (yalnız PBES2 çözme)**; G1 REJECTED kararı bu amaçla açıldı | =0.9.3, =0.2.1 (`block-padding`, `zeroize`) | evet (lopdf) | broker `pkcs12` | PKCS#12 torbalarının AES-CBC çözmesi |
+> | `hmac` | **APPROVED** | =0.13.0 (`zeroize`) | evet (rfc6979) | broker | PKCS#12 MAC (sabit zamanlı), PBKDF2 PRF |
+> | `pbkdf2` | **APPROVED** (yeni) | =0.13.0 (`hmac`); MIT OR Apache-2.0; build.rs yok | hayır | broker | PBES2/PBMAC1 anahtar türetme |
+> | `p256`, `p384` (feature) | **APPROVED** | + `sha256`/`sha384`, + `pkcs8` | sha2, sec1, pkcs8 evet | broker (imza), worker (doğrulama) | RFC 6979 imza, PKCS#8 EC anahtarı |
+> | `rsa` (feature) | değişmedi | `encoding`, `pkcs1v15`; **`getrandom` kapalı** | — | broker/worker | Örtük (blinding'siz) RNG yolu derlenmez |
+> | PKCS#12 ayrıştırıcı | **elle** (`der` derive) + RFC 7292 Ek B KDF | — | — | broker | KAT: OpenSSL'in ürettiği TEST ONLY dosyaların MAC'i (ASCII, unicode, boş parola) |
+> | RustCrypto `pkcs12` | **NOT ADDED** | 0.2.0-rc.0 (der 0.8 / cms 0.3 uyumlu) | hayır | — | İleride tipler/KDF için değerlendirilebilir |
+> | `p12`, `p12-keystore`, `des`, `rc2`, `sha1` | **REJECTED** | — | — | — | Eski algoritmalar reddedilir |
+> | `secrecy` | **REJECTED** | — | — | — | `zeroize` üzerine kendi newtype'larımız yeterli |
+> | `cms` `builder` | **REJECTED** | — | — | — | `aes-kw`, `ansi-x963-kdf`, `sha1`, `sha3` getirir |
+> | `security-framework` (doğrudan), Swift Keychain alt komutu | **DEFERRED → G3b** | — | — | — | Keychain |
+> | `windows-sys` `Win32_Security_Cryptography` | **DEFERRED → P9** | — | — | — | CNG |
+>
+> Test-only: `signing-test-support` Cargo feature'ı (yalnız self dev-dependency ile; `cargo build`/`tauri build`'de kapalı) faz hook'ları, çöken finalization worker'ı ve generation kaydırma seam'i sağlar.
+
+> [!IMPORTANT]
+> **v1.5.0 — G3b bağımlılık kaydı (Gate 1 ve Gate 1.5, kullanıcı onayı 2026-12-01).** `security-framework` → **APPROVED** (DEFERRED → G3b): `=3.7.0`, `default-features = false`, `OSX_10_14`, yalnız `cfg(target_os = "macos")`; MIT OR Apache-2.0; build.rs yok. Ağ kullanılmadı (`cargo fetch --offline`); `Cargo.lock`'ta yeni paket yok, yalnız uygulamanın bağımlılık kenarı. `cargo tree -d` değişmedi. `cargo audit --no-fetch --stale` (yerel DB 2026-11-23): 0 açık; tek `security-framework` kaydı RUSTSEC-2017-0003 (`< 0.1.12`, TLS) ilgisiz. Swift helper Keychain alt komutu **REJECTED** (A2: helper adı sistem isteminde görünür, ek süreç sınırı gerekmez).
+>
+> **Test istisnası (kullanıcı onayı 2026-12-01):** `tests/signature_keychain_native.rs` her testte `/usr/bin/security` ile geçici bir TEST ONLY keychain oluşturur, TEST ONLY PKCS#12'leri içe aktarır, kullanıcının arama listesini hemen ve sonda geri yükler, keychain'i siler; broker yalnız o keychain'de arar (`signing-test-support` kapsamı). Bu, "anahtar diske yazılmaz" üretim kuralının yalnız testlere özgü bir istisnasıdır.
+
+## 21. Değişiklik Günlüğü
+
+### 1.5.0 — 2026-12-01 (Prompt 11 G3b; taban `origin/main` 267027b)
+
+- **§2.8:** macOS Anahtar Zinciri anahtar kaynağı (A1 `security-framework`, B1 düzenleyen adı zinciri), hata eşlemesi, sınırlar.
+- **§14:** `SignatureKeySourceUnavailable`; Anahtar Zinciri hata kodlarının kullanımı.
+- **§17.1 / §19.1:** G3b uygulandı ve kapsama alındı; G3b-2 (native parola istemi) ertelendi. Registry `pades_signing_keychain` `experimental` (yalnız macOS).
+- **§20:** `security-framework` APPROVED; test-only geçici keychain istisnası.
+- **IPC:** `list_keychain_signing_identities`, `create_session_pades_signature_keychain`. **Yetenek:** CAP-14 kapsamı PKCS#12 + Keychain.
+
+### 1.4.0 — 2026-11-29 (Prompt 11 G3; taban `origin/main` 069649e)
+
+- **Profil:** OPTION 1 → OPTION 2 (kullanıcı, 2026-11-29; §19.1). `pades_signing` `experimental`.
+- **§5.1 kesin karar ve uygulama:** broker nonce'u, staged dosya kuralları, **önek bağı** (yeni), SignedAttributes'ı broker kodlar ve imzalar, imza öncesi kendi doğrulaması.
+- **§8:** üretilen CMS profili; **CMS `signing-time` üretilmez** (ETSI EN 319 142-1; kullanıcı kararı 2026-11-29), zaman `/M`'de.
+- **§2.9:** parola akışı, gizli tipler, `mlock` sapması, IPC tamponu sınırı.
+- **§6.6 kural 5:** kanıtlandı (read lease + açık yeniden denetim; iki native test).
+- **§7, §10, §12:** yazım yolu ve placeholder yöntemi, şifreli girdi, kabul kuralları.
+- **§14:** G3 hata kodları. **§17.1:** G3 uygulandı, G3b eklendi. **§20:** G3 bağımlılık kayıtları.
+- **Job worker protokolü 11 → 12:** `PrepareSignature`, `FinalizeSignature`, `VerifySignedOutput`.
+- **Yetenek modeli:** CAP-14 (yalnız PKCS#12), CAP-15, CAP-16, CAP-18 → `IMPLEMENTED`.
+
+### 1.3.3 — 2026-11-28 (Prompt 11 G2b; taban `origin/main` 337bf18)
+
+- **§18.2 / §18.3:** sanitization ve güvenli redaksiyon "imzalı mı?" kararını CAP-01'den alıyor (muhafazakâr birleşim, `SignatureMaterial`); lopdf envanterleri ek kanıt.
+- **Yetenek modeli:** CAP-01 ve `SIG-INVALIDATION-REPORTING` kanıtlarına G2b testleri eklendi.
+
+### 1.3.2 — 2026-11-24 (Prompt 11 G2, çevrimdışı doğrulama; taban `origin/main` 7c1956d)
+
+- **§2.3 notu:** PDFium imza keşfi spike sonuçları ve kanonik tespit kuralı.
+- **§2.4 notu:** uygulanan alt küme, OPTION 1 sabitleri ve bilinçli sapmalar.
+- **§14:** `SignatureResourceLimitExceeded`; G2 limitleri ve panik davranışı.
+- **§15 / §15.7:** G2 fixture'ları, G6'ya kalan sınıflar, `featureManifest` ile FixtureCase.
+- **§17.1:** G2 uygulandı; oracle kriterleri NOT RUN.
+- **§18.2 / §18.3:** kopya yolları ve optimizer CAP-01'e taşındı; sanitization ve güvenli redaksiyon G2b.
+- **§20:** kesin sürümler, lock/lisans/audit kaydı.
+- **Yetenek modeli:** CAP-01…08, 12, 13 → `IMPLEMENTED` (kanıtlarıyla); `gap-signature-verification-crypto` G6 ve harici oracle'lara kadar açık.
+- **Registry:** `signature_verification` → `experimental`; `pades_signing`, `ltv`, `signature_settings` `disabled` kalır.
+
+### 1.3.1 — 2026-11-24 (§18 güncellemesi; taban `origin/main` ef9208a)
+
+- **§18.2:** güvenlik kopyası, toplu işlem ve bölme/birleştirme satırları PR #34 (`e29a76c`) sonrasındaki tespit ve bildirim yollarıyla güncellendi. Kalan lopdf tabanlı tespitler not edildi.
+- **§18.4:** madde 1 kapandı.
+- **`signature-capabilities.json`:** `SIG-INVALIDATION-REPORTING` → `IMPLEMENTED`; kanıtlar eklendi.
+
+### 1.3.0 — 2026-11-24 (Prompt 11 G1, tasarım ↔ kod uzlaştırması; taban `origin/main` 33b0771)
+
+- **Başlık:** sürüm, tarih ve hedef profil eklendi.
+- **§1:** worker izolasyonunun gerçek kapsamı eklendi: ayrı süreç, aynı kullanıcı yetkisi, OS sandbox'ı yok.
+- **§2.3:** CAP-01 için kanonik imza tespiti hedefi eklendi.
+- **§2.7 / §2.8 / §2.9:** PKCS#12 sağlayıcısı, macOS `SecPKCS12Import` yan etkisi, `CMSEncoder` reddi, bugünkü platform köprüleri ve helper çıkış kodları eklendi; `zeroize`/`secrecy` durumu yazıldı.
+- **§3.1:** sembol doğrulaması ve kullanım durumu eklendi.
+- **§3.2 / §3.3:** `lopdf 0.34` → `0.46`, `sha2 =0.10.9` → `=0.11.1`. Aday sürümler `VERSION_TO_CONFIRM` yapıldı. Başlık "Onaylı" → "Mevcut ve Aday" oldu. Doğrulanamayan lisans iddiaları için uyarı eklendi.
+- **§4:** `external_validation`'ın yalnız test zamanında kullanıldığı ve yerel oracle'ların bulunmadığı not edildi.
+- **§5.1:** Model C'deki signing-oracle çelişkisi ve önerilen düzeltme eklendi (G3 öncesi karar).
+- **§6.1:** beş rolün `JobCommand` ve viewer worker ile eşlemesi eklendi; CMS ayrıştırmasının viewer worker'a konmaması kuralı yazıldı.
+- **§6.6:** generation, snapshot ve undo/redo uzlaştırması eklendi. İmzalama bir kopya job'ıdır ve undo geçmişine girmez. Kural 5 G3'te test edilecek.
+- **§7 / §8 / §10 / §11:** şu notlar eklendi: lopdf yazım gerekçesi, mevcut fixture'ların ByteRange beklentisi, SubFilter kabulü, "UTCRun" yazım hatası, şifreli girdi ve parola kanalı kuralları, bugünkü yayın primitive'leri.
+- **§14:** `SignatureJobExpired`, `SignatureNonceReplay`, `SignatureSourceChanged` eklendi.
+- **§15 / §15.7:** sınıf sayısı (56) ve manifest yolu düzeltildi; mevcut fixture durumu ve OPTION 1 kapsamı yazıldı.
+- **§17.1:** P6 → P6a/P6b ayrıldı. Oracle kabul kriterlerinin `NOT RUN` kuralı yazıldı. Kesin G eşlemesi eklendi.
+- **§18 (yeni):** mevcut imza sözleşmeleri, koruyan ve geçersiz kılan yollar, bulgular ve ayrı iş önerileri.
+- **§19 (yeni):** OPTION 1 hedef profili ve kapsam dışı kalanlar.
+- **§20 (yeni):** bağımlılık onay, ret ve erteleme kaydı.
+- Yetenek modeli: `docs/engineering/signature-capabilities.json` (24 yetenek ve `corpusGapBindings`).
+- Corpus: dört imza boşluğu G2–G5 sahiplerine bağlandı. `pdf-corpus-coverage.json` gap şeması katı: `src-tauri/tests/pdf_corpus_coverage.rs` `deny_unknown_fields` kullanıyor ve `plannedPrompt` allowlist'i sabit. Bu yüzden bağ, corpus'ta yalnız `description` önekiyle (`[G2 · OPTION 1 PLANNED]` vb.) tutulur. Faz, durum ve gerekçe `signature-capabilities.json` `corpusGapBindings` içindedir. `gap-signature-verification-crypto` kapsamından sertifika güveni çıkarıldı; bu kısım artık `gap-signature-settings-trust-store`'a (G4) aittir.

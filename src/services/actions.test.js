@@ -7,6 +7,7 @@ import {
   shareExternalFileMacosAction,
   shareFileMacosAction,
   speakTextAction,
+  startContinuityCameraScanAction,
   startSensitiveDataScanAction,
   stopSpeakingAction,
 } from "./actions.js";
@@ -14,6 +15,7 @@ import {
 const backend = vi.hoisted(() => ({
   scanSensitiveData: vi.fn(),
   startSensitiveDataScan: vi.fn(),
+  startContinuityCameraScan: vi.fn(),
   performOcrOnPage: vi.fn(),
   shareExternalFileMacos: vi.fn(),
   shareFileMacos: vi.fn(),
@@ -30,6 +32,7 @@ vi.mock("./backend/platform.js", () => ({
   shareExternalFileMacos: backend.shareExternalFileMacos,
   shareFileMacos: backend.shareFileMacos,
   speakText: backend.speakText,
+  startContinuityCameraScan: backend.startContinuityCameraScan,
   stopSpeaking: backend.stopSpeaking,
 }));
 
@@ -76,6 +79,22 @@ describe("feature-aware backend actions", () => {
     );
   });
 
+  it("starts a Continuity Camera scan only where the macOS feature is runnable", () => {
+    const handle = { jobId: "job-1", promise: Promise.resolve({}), cancel: vi.fn() };
+    backend.startContinuityCameraScan.mockReturnValueOnce(handle);
+    const fit = { width: 595, height: 842 };
+    expect(startContinuityCameraScanAction("sid", 4, 2, fit, productionMac)).toBe(handle);
+    expect(backend.startContinuityCameraScan).toHaveBeenCalledWith("sid", 4, 2, fit);
+
+    backend.startContinuityCameraScan.mockClear();
+    for (const platform of ["windows", "linux"]) {
+      expect(() =>
+        startContinuityCameraScanAction("sid", 4, 2, fit, { build: "production", platform }),
+      ).toThrow(FeatureUnavailableError);
+    }
+    expect(backend.startContinuityCameraScan).not.toHaveBeenCalled();
+  });
+
   it("throws synchronous FeatureUnavailableError when startSensitiveDataScanAction runs on unavailable feature", () => {
     const disabledContext = { build: "production", platform: "unsupported_os" };
     expect(() =>
@@ -112,5 +131,15 @@ describe("feature-aware backend actions", () => {
       }),
     ).rejects.toBeInstanceOf(FeatureUnavailableError);
     expect(backend.shareFileMacos).not.toHaveBeenCalled();
+  });
+});
+
+describe("startSignatureInspectionAction (Prompt 11 G2)", () => {
+  it("is guarded by the signature_verification feature", async () => {
+    const { startSignatureInspectionAction } = await import("./actions.js");
+    const { FeatureUnavailableError } = await import("../featureActionGuard.js");
+    expect(() =>
+      startSignatureInspectionAction("s1", 1, { build: "production", platform: "unknown" }),
+    ).toThrow(FeatureUnavailableError);
   });
 });

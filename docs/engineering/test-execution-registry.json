@@ -133,7 +133,9 @@
         "redaction-negative-origin",
         "redaction-rotations",
         "redaction-simple-text",
-        "sanitization-unsupported-active-content"
+        "sanitization-unsupported-active-content",
+        "signature-sig-01-unsigned",
+        "signature-sig-16-two-signatures"
       ],
       "syntheticInputs": [
         "synthetic_tempdir",
@@ -144,7 +146,7 @@
         "job_worker_executable"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 27,
+      "expectedTestCount": 30,
       "expectedTestPresence": "at_least_one"
     },
     {
@@ -527,6 +529,36 @@
       "notes": "#[cfg(all(target_os=\"macos\", target_arch=\"aarch64\"))] — default yields 0 tests"
     },
     {
+      "id": "rust:continuity_scan_session",
+      "target": "src-tauri/tests/continuity_scan_session.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": true,
+      "supportedPlatforms": [
+        "macos"
+      ],
+      "fixtureIds": [
+        "core-three-distinct-pages"
+      ],
+      "syntheticInputs": [
+        "synthetic_tempdir"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib",
+        "pdfium_worker_executable",
+        "aarch64"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 8,
+      "expectedTestPresence": "conditional",
+      "expectedTestCountByProfile": {
+        "default": 0,
+        "on_macos_aarch64": 8
+      },
+      "notes": "#[cfg(all(target_os=\"macos\", target_arch=\"aarch64\"))] — default yields 0 tests. Continuity Camera scan into a session with a fake helper script (no device) and the real PDFium job/mutation workers."
+    },
+    {
       "id": "rust:signature_surface",
       "target": "src-tauri/tests/signature_surface.rs",
       "language": "rust",
@@ -540,8 +572,9 @@
       "syntheticInputs": [],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 2,
-      "expectedTestPresence": "exact"
+      "expectedTestCount": 5,
+      "expectedTestPresence": "exact",
+      "notes": "G3 (2026-11-29): private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker; key export, import, item add/delete, keychain create/unlock and SecTrust forbidden inside it."
     },
     {
       "id": "rust:test_execution_registry_integrity",
@@ -797,17 +830,191 @@
         "with_artifact_windows": 2
       },
       "notes": "Exact artifact smoke for Windows .msi/.nsis (2 tests: execution and evidence structure) — requires ARTIFACT_SMOKE_WINDOWS_PATH env var. Uses production worker (--run-worker) via packaged binary."
+    },
+    {
+      "id": "rust:signature_fixture_generator",
+      "target": "src-tauri/tests/signature_fixture_generator.rs",
+      "language": "rust",
+      "executionClass": "FAST_LOCAL",
+      "usesPdfium": false,
+      "realWorker": false,
+      "supportedPlatforms": [
+        "any"
+      ],
+      "fixtureIds": [
+        "signature-sig-01-unsigned",
+        "signature-sig-03-empty-signature-field",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-09b-adbe-pkcs7-no-signed-attributes",
+        "signature-sig-10-rsa-pss-sha384",
+        "signature-sig-11-ecdsa-p256-sha256",
+        "signature-sig-12-ecdsa-p384-sha384",
+        "signature-sig-16-two-signatures",
+        "signature-sig-19-modified-after-signing",
+        "signature-sig-21-bad-signature-value",
+        "signature-sig-22-message-digest-mismatch",
+        "signature-sig-24-content-type-missing",
+        "signature-sig-27-sha1-digest",
+        "signature-sig-39-docmdp-p1",
+        "signature-sig-39b-docmdp-p1-later-revision",
+        "signature-sig-49-byterange-overlapping",
+        "signature-sig-50-byterange-out-of-bounds",
+        "signature-sig-51-byterange-negative",
+        "signature-sig-52-byterange-uncovered-gap",
+        "signature-sig-53-byterange-two-exclusions",
+        "signature-sig-54-empty-contents",
+        "signature-sig-55-malformed-der",
+        "signature-sig-doc-timestamp",
+        "signature-sig-rsa-1024-weak-key",
+        "signature-sig-signature-timestamp-attribute",
+        "signature-sig-signed-kid-field",
+        "signature-sig-signer-certificate-ambiguous",
+        "signature-sig-signer-certificate-missing",
+        "signature-sig-trailing-bytes",
+        "signature-sig-unreferenced-signature-dictionary",
+        "signature-sig-unsigned-revision-after-signing",
+        "signature-sig-wrong-key"
+      ],
+      "syntheticInputs": [],
+      "nativeRequirements": [],
+      "artifactRequirement": null,
+      "expectedTestCount": 2,
+      "expectedTestPresence": "exact",
+      "notes": "Prompt 11 G2: committed TEST ONLY signature fixtures equal the deterministic generator output (no PDFium, no network)."
+    },
+    {
+      "id": "rust:signature_verification_native",
+      "target": "src-tauri/tests/signature_verification_native.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": false,
+      "supportedPlatforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "fixtureIds": [
+        "core-encrypted",
+        "redaction-signature-marked-byterange",
+        "sanitization-signature",
+        "signature-sig-01-unsigned",
+        "signature-sig-03-empty-signature-field",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-09b-adbe-pkcs7-no-signed-attributes",
+        "signature-sig-10-rsa-pss-sha384",
+        "signature-sig-11-ecdsa-p256-sha256",
+        "signature-sig-12-ecdsa-p384-sha384",
+        "signature-sig-16-two-signatures",
+        "signature-sig-19-modified-after-signing",
+        "signature-sig-21-bad-signature-value",
+        "signature-sig-22-message-digest-mismatch",
+        "signature-sig-24-content-type-missing",
+        "signature-sig-27-sha1-digest",
+        "signature-sig-39-docmdp-p1",
+        "signature-sig-39b-docmdp-p1-later-revision",
+        "signature-sig-49-byterange-overlapping",
+        "signature-sig-50-byterange-out-of-bounds",
+        "signature-sig-51-byterange-negative",
+        "signature-sig-52-byterange-uncovered-gap",
+        "signature-sig-53-byterange-two-exclusions",
+        "signature-sig-54-empty-contents",
+        "signature-sig-55-malformed-der",
+        "signature-sig-doc-timestamp",
+        "signature-sig-rsa-1024-weak-key",
+        "signature-sig-signature-timestamp-attribute",
+        "signature-sig-signed-kid-field",
+        "signature-sig-signer-certificate-ambiguous",
+        "signature-sig-signer-certificate-missing",
+        "signature-sig-trailing-bytes",
+        "signature-sig-unreferenced-signature-dictionary",
+        "signature-sig-unsigned-revision-after-signing",
+        "signature-sig-wrong-key"
+      ],
+      "syntheticInputs": [],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 16,
+      "expectedTestPresence": "exact",
+      "notes": "Prompt 11 G2: offline signature verification with real PDFium and real cryptography; expected results known by construction."
+    },
+    {
+      "id": "rust:signature_signing_native",
+      "target": "src-tauri/tests/signature_signing_native.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": true,
+      "supportedPlatforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "fixtureIds": [
+        "core-encrypted",
+        "signature-sig-01-unsigned",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-39-docmdp-p1"
+      ],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "test_only_pkcs12_credentials",
+        "runtime_generated_docmdp_p2_document"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib",
+        "job_worker_executable",
+        "pdfium_worker_executable",
+        "pdfium_runtime_target_arch",
+        "signing_test_support_feature"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 13,
+      "expectedTestPresence": "at_least_one",
+      "notes": "Prompt 11 G3 PAdES B-B chain with real PDFium, real job worker processes and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 13 tests; macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
+    },
+    {
+      "id": "rust:signature_keychain_native",
+      "target": "src-tauri/tests/signature_keychain_native.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": true,
+      "supportedPlatforms": [
+        "macos"
+      ],
+      "fixtureIds": [
+        "signature-sig-01-unsigned"
+      ],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "temporary_test_only_keychain",
+        "test_only_pkcs12_credentials"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib",
+        "job_worker_executable",
+        "pdfium_worker_executable",
+        "macos_security_cli",
+        "signing_test_support_feature"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 3,
+      "expectedTestPresence": "at_least_one",
+      "notes": "Prompt 11 G3b Keychain key source. #![cfg(all(feature = \"signing-test-support\", target_os = \"macos\", target_arch = \"aarch64\"))]: runs in every `cargo test` on macOS arm64 (the feature comes through the self dev-dependency), 0 tests elsewhere by design. TEST ONLY exception (user approval 2026-12-01): each test creates its own temporary keychain with /usr/bin/security, imports TEST ONLY PKCS#12 files (-A, partition list apple-tool:,apple:,unsigned:), restores the user's keychain search list right after creation and at the end, and deletes the keychain; the broker searches only that keychain."
     }
   ],
   "summary": {
-    "totalTargets": 28,
+    "totalTargets": 33,
     "byExecutionClass": {
-      "FAST_LOCAL": 11,
-      "NATIVE_PLATFORM": 14,
+      "FAST_LOCAL": 12,
+      "NATIVE_PLATFORM": 18,
       "EXACT_ARTIFACT": 3
     },
-    "pdfiumRuntimeRequired": 17,
-    "realWorkerRequired": 10,
+    "pdfiumRuntimeRequired": 21,
+    "realWorkerRequired": 13,
     "exactArtifactRequired": 3
   }
 }
