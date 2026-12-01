@@ -12,24 +12,6 @@ pub mod patterns;
 pub use crate::secure_redaction;
 pub use crate::secure_redaction::*;
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct RedactionArea {
-    pub page_index: u32,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SanitizationOptions {
-    pub remove_metadata: bool,
-    pub remove_annotations: bool,
-    pub remove_javascript: bool,
-    pub remove_embedded_files: bool,
-    pub remove_hidden_layers: bool, // OCG
-}
-
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum GeometryStatus {
@@ -762,46 +744,6 @@ fn push_report_warning(warnings: &mut Vec<ScanWarning>, code: &str, message: &st
             message: message.to_string(),
         });
     }
-}
-
-fn apply_redactions_unavailable(
-) -> Result<SessionJobOutcome<()>, crate::document_session::DocumentSessionError> {
-    Err(crate::document_session::DocumentSessionError::new(
-        "FEATURE_UNAVAILABLE",
-        "Güvenli redaksiyon bu sürümde devre dışıdır",
-    ))
-}
-
-fn sanitize_pdf_document_unavailable(
-) -> Result<SessionJobOutcome<()>, crate::document_session::DocumentSessionError> {
-    Err(crate::document_session::DocumentSessionError::new(
-        "FEATURE_UNAVAILABLE",
-        "PDF sanitization bu sürümde devre dışıdır",
-    ))
-}
-
-#[tauri::command]
-pub async fn apply_redactions(
-    _job_id: String,
-    _session_id: String,
-    _expected_content_generation: u64,
-    _output_path: String,
-    _redactions: Vec<RedactionArea>,
-    _store: tauri::State<'_, crate::document_session::DocumentSessionStore>,
-) -> Result<SessionJobOutcome<()>, crate::document_session::DocumentSessionError> {
-    apply_redactions_unavailable()
-}
-
-#[tauri::command]
-pub async fn sanitize_pdf_document(
-    _job_id: String,
-    _session_id: String,
-    _expected_content_generation: u64,
-    _output_path: String,
-    _options: SanitizationOptions,
-    _store: tauri::State<'_, crate::document_session::DocumentSessionStore>,
-) -> Result<SessionJobOutcome<()>, crate::document_session::DocumentSessionError> {
-    sanitize_pdf_document_unavailable()
 }
 
 #[tauri::command]
@@ -1644,22 +1586,6 @@ mod tests {
             .join("fixtures")
             .join("pdf")
             .join(name)
-    }
-
-    #[test]
-    fn test_apply_redactions_unavailable() {
-        let res = apply_redactions_unavailable();
-        assert!(res.is_err());
-        let err = res.unwrap_err();
-        assert_eq!(err.code, "FEATURE_UNAVAILABLE");
-    }
-
-    #[test]
-    fn test_sanitize_pdf_document_unavailable() {
-        let res = sanitize_pdf_document_unavailable();
-        assert!(res.is_err());
-        let err = res.unwrap_err();
-        assert_eq!(err.code, "FEATURE_UNAVAILABLE");
     }
 
     #[test]

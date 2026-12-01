@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FeatureUnavailableError } from "../featureActionGuard.js";
 import * as actions from "./actions.js";
 import {
-  applyRedactionsAction,
   performOcrOnPageAction,
   scanSensitiveDataAction,
   shareExternalFileMacosAction,
@@ -13,7 +12,6 @@ import {
 } from "./actions.js";
 
 const backend = vi.hoisted(() => ({
-  applyRedactions: vi.fn(),
   scanSensitiveData: vi.fn(),
   startSensitiveDataScan: vi.fn(),
   performOcrOnPage: vi.fn(),
@@ -24,7 +22,6 @@ const backend = vi.hoisted(() => ({
 }));
 
 vi.mock("./backend/redaction.js", () => ({
-  applyRedactions: backend.applyRedactions,
   scanSensitiveData: backend.scanSensitiveData,
   startSensitiveDataScan: backend.startSensitiveDataScan,
 }));
@@ -43,11 +40,9 @@ beforeEach(() => {
 });
 
 describe("feature-aware backend actions", () => {
-  it.each([
-    ["redaction", () => applyRedactionsAction("sid", 1, "/b.pdf", [], productionMac), backend.applyRedactions],
-  ])("blocks %s before the raw service", async (_label, action, rawService) => {
-    await expect(action()).rejects.toBeInstanceOf(FeatureUnavailableError);
-    expect(rawService).not.toHaveBeenCalled();
+  it("no longer exposes the legacy apply_redactions action", () => {
+    // Secure redaction runs through secureRedactionController; the legacy stub was removed.
+    expect(actions).not.toHaveProperty("applyRedactionsAction");
   });
 
   it("no longer exposes the path-native direct merge action", () => {

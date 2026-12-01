@@ -3172,27 +3172,6 @@
       }
     },
     {
-      "id": "visual_redaction_mask",
-      "name": "Visual Redaction Mask",
-      "statusObservation": "mock",
-      "fixtureIds": [],
-      "testIds": [],
-      "dimensions": {
-        "positive": "planned",
-        "negative": "not_covered",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
-        "unicode": "not_applicable",
-        "persistence": "not_applicable",
-        "worker": "not_covered"
-      },
-      "platformEvidence": {
-        "macos": "not_run",
-        "linux": "not_run",
-        "windows": "not_run"
-      }
-    },
-    {
       "id": "redaction",
       "name": "Redaction",
       "statusObservation": "experimental",
@@ -5115,16 +5094,6 @@
     }
   ],
   "gaps": [
-    {
-      "id": "gap-visual-redaction-mask-ui",
-      "featureId": "visual_redaction_mask",
-      "dimension": "positive",
-      "severity": "low",
-      "requiredLayer": "integration",
-      "plannedPrompt": "11I-B",
-      "releaseBlocking": false,
-      "description": "Implement and verify visual redaction mask preview UI overlay"
-    },
     {
       "id": "gap-annotation-persistence-sync",
       "featureId": "annotation",

@@ -21,7 +21,6 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 const rect = { x: 1, y: 2, width: 3, height: 4 };
-const redactions = [{ page_index: 0, ...rect }];
 const history = [{ role: "user", content: "Earlier question" }];
 const batchRequest = {
   inputs: ["/a.pdf", "/b.pdf"],
@@ -143,7 +142,6 @@ const cases = [
   ["revealBatchOutputDir", () => batch.revealBatchOutputDir("batch-1"), "reveal_batch_output_dir", { batchId: "batch-1" }],
 
 
-  ["applyRedactions", () => redaction.applyRedactions("sid", 1, "/b.pdf", redactions), "apply_redactions", { sessionId: "sid", expectedContentGeneration: 1, outputPath: "/b.pdf", redactions }],
   ["scanSensitiveData", () => redaction.scanSensitiveData("sid", 1, [{ kind: "regex", value: "secret" }, { kind: "builtin", value: "credit-card" }]), "scan_sensitive_data", { sessionId: "sid", expectedContentGeneration: 1, patterns: [{ kind: "regex", value: "secret" }, { kind: "builtin", value: "credit-card" }] }],
 
   ["speakText", () => platform.speakText("hello", "Yelda"), "speak_text", { text: "hello", voice: "Yelda" }],

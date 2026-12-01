@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  getFeaturePresentation,
+  getFeatureRecordPresentation,
   isFeatureRunnable,
   isFeatureVisible,
 } from "./featureRegistry.js";
@@ -28,7 +28,15 @@ describe("platform-limited feature visibility", () => {
   });
 
   it("shows a platform-compatible mock disabled in development", () => {
-    const presentation = getFeaturePresentation("visual_redaction_mask", {
+    const presentation = getFeatureRecordPresentation({
+      id: "synthetic_mock",
+      label: "Synthetic mock",
+      status: "mock",
+      enabled: false,
+      warning: "Yalnız taslaktır; gerçek işlem yapılmaz.",
+      platform: ["macos", "windows", "linux"],
+      documentation: "docs/engineering/feature-matrix.md",
+    }, {
       build: "development",
       platform: "macos",
     });

@@ -6,6 +6,30 @@ import {
 
 const developmentMac = { build: "development", platform: "macos" };
 
+// No shipped feature is a mock. The guard reads presentations by id, so the
+// synthetic mock id is routed to the record-based presentation; every other id
+// still resolves against the real registry.
+const syntheticMock = vi.hoisted(() => Object.freeze({
+  id: "synthetic_mock",
+  label: "Synthetic mock",
+  status: "mock",
+  enabled: false,
+  warning: "Yalnız taslaktır; gerçek işlem yapılmaz.",
+  platform: ["macos", "windows", "linux"],
+  documentation: "docs/engineering/feature-matrix.md",
+}));
+
+vi.mock("./featureRegistry.js", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    getFeaturePresentation: (featureId, context) =>
+      featureId === syntheticMock.id
+        ? actual.getFeatureRecordPresentation(syntheticMock, context)
+        : actual.getFeaturePresentation(featureId, context),
+  };
+});
+
 describe("feature action guard", () => {
   it("rejects with a typed error before IPC or success state can run", async () => {
     const invoke = vi.fn();
@@ -35,6 +59,23 @@ describe("feature action guard", () => {
       guardFeatureAction("search", developmentMac, callback),
     ).resolves.toBe("done");
     expect(callback).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["development", developmentMac],
+    ["production", { build: "production", platform: "macos" }],
+    ["default build", { platform: "macos" }],
+  ])("rejects a mock feature in %s and never runs its callback", async (_label, context) => {
+    const callback = vi.fn();
+    await expect(
+      guardFeatureAction("synthetic_mock", context, callback),
+    ).rejects.toSatisfy((error) =>
+      error instanceof FeatureUnavailableError &&
+      error.code === "FEATURE_UNAVAILABLE" &&
+      error.featureId === "synthetic_mock" &&
+      error.message.includes("gerçek işlem yapılmaz"),
+    );
+    expect(callback).not.toHaveBeenCalled();
   });
 
   it("fails closed for an unknown feature id", async () => {

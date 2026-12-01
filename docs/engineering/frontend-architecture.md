@@ -190,8 +190,8 @@ ve typed commit state'i ayrı gösterir; recovery/indeterminate/target-conflict/
 verification-failure anlamları flatten edilmez.
 
 Legacy geniş boolean UI/wire service yolu ve implicit `_sanitized.pdf`/auto-open akışı
-8C.6'da kaldırılmıştır. Rust `sanitize_pdf_document` command'ı yalnız fail-closed legacy
-surface olarak kalır; canonical workflow bunu çağırmaz. `remove_hidden_layers`
+8C.6'da kaldırılmıştır. Rust `sanitize_pdf_document` command'ı bir süre fail-closed legacy
+surface olarak kaldı ve 2026-11-18'de (Prompt 09) silindi; canonical workflow bunu hiç çağırmadı. `remove_hidden_layers`
 production control değildir. Registry hâlâ `status: disabled`, `enabled: false`;
 aktivasyon 8C.7 kapsamındadır.
 
