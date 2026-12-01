@@ -47,6 +47,14 @@ function rustSourceFiles(directory) {
   });
 }
 
+function sourceRustFiles(directory) {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) return sourceRustFiles(path);
+    return extname(path) === ".rs" ? [path] : [];
+  });
+}
+
 function rustFunctionBody(source, functionName) {
   const signature = new RegExp(
     `\\b(?:pub(?:\\(crate\\))?\\s+)?(?:async\\s+)?fn\\s+${functionName}\\b`,
@@ -671,32 +679,34 @@ describe("backend service boundaries", () => {
     expect(saveCopy).toMatch(/#\[cfg\(not\(test\)\)\]/);
     expect(saveCopy).toMatch(/validate_pdf_file_isolated/);
   });
-  it("fails disabled snapshot features before snapshot creation or PDF parsing", () => {
+  it("keeps legacy redaction/sanitization commands absent and snapshot jobs off the main-process parser", () => {
     const redactionSource = readSource(resolve(rustSourceRoot, "redaction.rs"));
 
-    // 1. Helper signatures take 0 parameters
-    expect(redactionSource).toMatch(/\bfn\s+apply_redactions_unavailable\s*\(\s*\)/);
-    expect(redactionSource).toMatch(/\bfn\s+sanitize_pdf_document_unavailable\s*\(\s*\)/);
+    // Legacy apply_redactions / sanitize_pdf_document were removed (Prompt 09,
+    // 2026-11-18): secure redaction and document sanitization replaced them, so no
+    // command, helper or wire type of theirs exists to fail closed.
+    const rustSources = sourceRustFiles(rustSourceRoot);
+    for (const name of [
+      "apply_redactions",
+      "apply_redactions_unavailable",
+      "sanitize_pdf_document",
+      "sanitize_pdf_document_unavailable",
+    ]) {
+      for (const path of rustSources) {
+        expect(readSource(path), `${relativePosix(process.cwd(), path)} must not define fn ${name}`)
+          .not.toMatch(new RegExp(`\\bfn\\s+${name}\\s*[<(]`));
+      }
+    }
+    for (const typeName of ["RedactionArea", "SanitizationOptions"]) {
+      expect(redactionSource).not.toMatch(new RegExp(`\\bstruct\\s+${typeName}\\b`));
+    }
+    const handlerBlock = readSource(rustLibPath).match(/generate_handler!\[([\s\S]*?)\]/)?.[1] ?? "";
+    expect(handlerBlock).toContain("redaction::plan_secure_redaction");
+    expect(handlerBlock).toContain("sanitization_publication::execute_document_sanitization");
+    expect(handlerBlock).not.toMatch(/\bapply_redactions\b/);
+    expect(handlerBlock).not.toMatch(/\bsanitize_pdf_document\b/);
 
-    // 2. Command bodies match exactly { helper_name() } after whitespace normalization
-    const normalizeWs = (str) => str.replace(/\s+/g, " ").trim();
-
-    const applyRedactionsBody = rustFunctionBody(redactionSource, "apply_redactions");
-    expect(normalizeWs(applyRedactionsBody)).toBe("{ apply_redactions_unavailable() }");
-
-    const sanitizeBody = rustFunctionBody(redactionSource, "sanitize_pdf_document");
-    expect(normalizeWs(sanitizeBody)).toBe("{ sanitize_pdf_document_unavailable() }");
-
-    // 3. Helper bodies only construct typed FEATURE_UNAVAILABLE error and contain no external calls
-    const applyHelperBody = rustFunctionBody(redactionSource, "apply_redactions_unavailable");
-    expect(applyHelperBody).toContain("FEATURE_UNAVAILABLE");
-    expect(applyHelperBody).not.toMatch(/std::fs|File::|OpenOptions::|job_worker::|run_snapshot_job|get_pdfium|with_pdfium|load_pdf_from_file|Document::load/);
-
-    const sanitizeHelperBody = rustFunctionBody(redactionSource, "sanitize_pdf_document_unavailable");
-    expect(sanitizeHelperBody).toContain("FEATURE_UNAVAILABLE");
-    expect(sanitizeHelperBody).not.toMatch(/std::fs|File::|OpenOptions::|job_worker::|run_snapshot_job|get_pdfium|with_pdfium|load_pdf_from_file|Document::load/);
-
-    // 4. scan_sensitive_data negative & positive assertions
+    // scan_sensitive_data negative & positive assertions
     const scanBody = rustFunctionBody(redactionSource, "scan_sensitive_data");
     const scanForbidden = [
       "get_pdfium(",
@@ -711,28 +721,6 @@ describe("backend service boundaries", () => {
     expect(scanBody).toContain("run_snapshot_job");
     expect(scanBody).toContain("job_worker::run_job");
     expect(scanBody).toContain("JobCommand::ScanSensitiveData");
-
-    const cases = [
-      [redactionSource, "apply_redactions"],
-      [redactionSource, "sanitize_pdf_document"],
-      [redactionSource, "apply_redactions_unavailable"],
-      [redactionSource, "sanitize_pdf_document_unavailable"],
-    ];
-    for (const [source, functionName] of cases) {
-      const body = rustFunctionBody(source, functionName);
-      expect(body, `${functionName} must return an explicit feature error or delegate to helper`).toMatch(
-        /FEATURE_UNAVAILABLE|apply_redactions_unavailable|sanitize_pdf_document_unavailable/,
-      );
-      expect(body, `${functionName} must not reserve a snapshot`).not.toContain(
-        "run_snapshot_job",
-      );
-      expect(body, `${functionName} must not parse a PDF`).not.toMatch(
-        /with_pdfium\(|get_pdfium\(|load_pdf_from_file\(|Document::load\(/,
-      );
-      expect(body, `${functionName} must not perform filesystem or worker operations`).not.toMatch(
-        /std::fs|File::|OpenOptions::|job_worker::/,
-      );
-    }
 
     // Searchable PDF export runs as a session snapshot job: the command and its job body never
     // open the user's PDF in the main process; PDF work happens in job worker commands.

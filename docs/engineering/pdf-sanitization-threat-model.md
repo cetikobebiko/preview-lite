@@ -943,3 +943,19 @@ macOS x86_64, Windows ve Linux runtime certification 8C.7 blocker'ıdır.
 
 > **8C COMPLETE — ACTIVATED AS EXPERIMENTAL AFTER 3-PLATFORM CERTIFICATION (2026-11-05)**
 
+
+## 27. Legacy `sanitize_pdf_document` kaldırımı (2026-11-18, Prompt 09)
+
+§1, §3 ve §21–§26'daki `sanitize_pdf_document == FEATURE_UNAVAILABLE` ifadeleri
+o aşamaların kaydıdır ve tarih olarak korunur. Güncel durum:
+
+* Rust `sanitize_pdf_document` command'ı, `sanitize_pdf_document_unavailable()`
+  helper'ı ve geniş boolean `SanitizationOptions` wire tipi silinmiştir; command
+  `generate_handler!` listesinde yoktur ve Tauri'de çağrılamaz. Frontend
+  contract/wrapper/action 8C.6'da zaten kaldırılmıştı.
+* Tek public sanitization yolu `inspect_document_sanitization` +
+  `execute_document_sanitization`'dır; bu yollar ve testleri değişmemiştir.
+* Yokluk testleri: `sanitizationArchitecture.test.js` (redaction.rs ve lib.rs'te
+  command/helper/tip yok), `architecture.test.js` (hiçbir Rust kaynağında bu
+  adlarla fn yok, handler listesinde yok), `redactionPreconditions.test.js`
+  (üretim frontend kaynağında `sanitize_pdf_document`/`sanitizePdfDocument` yok).

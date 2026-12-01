@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   featureRegistry,
   getFeature,
+  FEATURE_STATUSES,
   getFeaturePresentation,
+  getFeatureRecordPresentation,
   isFeatureRecordRunnable,
+  isFeatureRecordVisible,
   isFeatureRunnable,
   isFeatureVisible,
   validateFeatureRegistryRecords,
@@ -11,6 +14,17 @@ import {
 
 const productionMac = { build: "production", platform: "macos" };
 const developmentMac = { build: "development", platform: "macos" };
+
+// No shipped feature is a mock; the status rules are exercised on a synthetic record.
+const syntheticMock = Object.freeze({
+  id: "synthetic_mock",
+  label: "Synthetic mock",
+  status: "mock",
+  enabled: false,
+  warning: "Yalnız taslaktır; gerçek işlem yapılmaz.",
+  platform: ["macos", "windows", "linux"],
+  documentation: "docs/engineering/feature-matrix.md",
+});
 
 describe("feature registry metadata", () => {
   it("contains complete, immutable records with unique ids", () => {
@@ -63,15 +77,23 @@ describe("feature registry metadata", () => {
 });
 
 describe("feature policy", () => {
+  it("keeps mock as a schema status and accepts a synthetic mock record", () => {
+    expect(FEATURE_STATUSES).toContain("mock");
+    expect(validateFeatureRegistryRecords([syntheticMock])).toBe(true);
+  });
+
   it("never presents mock features as stable or runnable", () => {
-    const feature = getFeature("visual_redaction_mask");
-    expect(feature.status).toBe("mock");
-    expect(isFeatureRunnable(feature.id, developmentMac)).toBe(false);
-    expect(getFeaturePresentation(feature.id, developmentMac).badge).toBe("MOCK");
+    const feature = syntheticMock;
+    expect(isFeatureRecordRunnable(feature, developmentMac)).toBe(false);
+    expect(getFeatureRecordPresentation(feature, developmentMac).badge).toBe("MOCK");
     expect(isFeatureRecordRunnable({
       ...feature,
       enabled: true,
     }, developmentMac)).toBe(false);
+    expect(getFeatureRecordPresentation({ ...feature, enabled: true }, developmentMac)).toMatchObject({
+      runnable: false,
+      badge: "MOCK",
+    });
     expect(isFeatureRecordRunnable({
       ...getFeature("pdf_x_export"),
       enabled: true,
@@ -79,10 +101,39 @@ describe("feature policy", () => {
   });
 
   it("hides mock features in production and shows them disabled in development", () => {
-    expect(isFeatureVisible("visual_redaction_mask", productionMac)).toBe(false);
-    const presentation = getFeaturePresentation("visual_redaction_mask", developmentMac);
+    expect(isFeatureRecordVisible(syntheticMock, productionMac)).toBe(false);
+    expect(getFeatureRecordPresentation(syntheticMock, productionMac)).toMatchObject({
+      visible: false,
+      runnable: false,
+    });
+    const presentation = getFeatureRecordPresentation(syntheticMock, developmentMac);
     expect(presentation.visible).toBe(true);
     expect(presentation.runnable).toBe(false);
+    expect(presentation.featureId).toBe("synthetic_mock");
+    expect(presentation.status).toBe("mock");
+    expect(presentation.warning).toBe(syntheticMock.warning);
+    expect(presentation.reason).toBe(syntheticMock.warning);
+  });
+
+  it("falls back to a generic mock reason when a mock has no warning", () => {
+    const presentation = getFeatureRecordPresentation({ ...syntheticMock, warning: "" }, developmentMac);
+    expect(presentation.runnable).toBe(false);
+    expect(presentation.reason).toBe("Bu özellik yalnız bir mock taslaktır.");
+    expect(presentation.warning).toBe("Bu özellik yalnız bir mock taslaktır.");
+  });
+
+  it("presents a registry record the same way by id and by record", () => {
+    for (const id of ["search", "pdf_x_export", "plugin_system", "macos_share"]) {
+      for (const context of [productionMac, developmentMac, { build: "production", platform: "linux" }]) {
+        expect(getFeatureRecordPresentation(getFeature(id), context)).toEqual(getFeaturePresentation(id, context));
+        expect(isFeatureRecordVisible(getFeature(id), context)).toBe(isFeatureVisible(id, context));
+      }
+    }
+    expect(getFeatureRecordPresentation(null, developmentMac)).toMatchObject({
+      featureId: "",
+      visible: false,
+      runnable: false,
+    });
   });
 
   it("does not make disabled features runnable", () => {
@@ -202,7 +253,7 @@ describe("feature policy", () => {
   });
 
   it("still shows a platform-compatible mock disabled in development", () => {
-    const presentation = getFeaturePresentation("visual_redaction_mask", developmentMac);
+    const presentation = getFeatureRecordPresentation(syntheticMock, developmentMac);
     expect(presentation.visible).toBe(true);
     expect(presentation.runnable).toBe(false);
     expect(presentation.badge).toBe("MOCK");
@@ -264,12 +315,6 @@ describe("feature policy", () => {
     for (const overclaim of [/güvenli/i, /tamamen temiz/i, /tehdit yok/i]) {
       expect(sanitization.warning).not.toMatch(overclaim);
     }
-
-    const visualMask = getFeature("visual_redaction_mask");
-    expect(visualMask.status).toBe("mock");
-    expect(visualMask.enabled).toBe(false);
-    expect(isFeatureVisible("visual_redaction_mask", productionMac)).toBe(false);
-    expect(isFeatureRunnable("visual_redaction_mask", developmentMac)).toBe(false);
   });
 });
 

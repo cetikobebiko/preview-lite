@@ -6,17 +6,19 @@ import { getFeature } from "./featureRegistry.js";
 const read = (path) => readFileSync(resolve(process.cwd(), path), "utf8");
 
 describe("8C.3 private sanitization transform architecture boundary", () => {
-  it("keeps sanitization experimental (never stable) and the legacy command fail-closed", () => {
+  it("keeps sanitization experimental (never stable) and the legacy command removed", () => {
     const feature = getFeature("sanitization");
     expect(feature.status).toBe("experimental");
     expect(feature.enabled).toBe(true);
 
+    // The broad-boolean `sanitize_pdf_document` stub (SanitizationOptions) was removed
+    // in Prompt 09; execute_document_sanitization is the only transform command.
     const backend = read("src-tauri/src/redaction.rs");
-    expect(backend).toMatch(/fn sanitize_pdf_document_unavailable\s*\(\s*\)/);
-    expect(backend).toMatch(/"FEATURE_UNAVAILABLE"/);
-    expect(backend).toMatch(
-      /pub async fn sanitize_pdf_document[\s\S]*?sanitize_pdf_document_unavailable\(\)/,
-    );
+    const lib = read("src-tauri/src/lib.rs");
+    expect(backend).not.toMatch(/\bfn\s+sanitize_pdf_document(?:_unavailable)?\s*\(/);
+    expect(backend).not.toMatch(/\bstruct\s+SanitizationOptions\b/);
+    expect(lib).not.toMatch(/\bsanitize_pdf_document\b/);
+    expect(lib).toMatch(/sanitization_publication::execute_document_sanitization/);
   });
 
   it("runs independent verification in a second private worker without publication", () => {

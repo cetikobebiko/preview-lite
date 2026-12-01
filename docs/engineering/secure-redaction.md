@@ -644,7 +644,7 @@ session → immutable snapshot → authoritative plan recomputation → transfor
 → digest-bound atomic publication → execution report
 ```
 
-`expectedPlanDigest` planlama sonucu ile execution'ı bağlar; actual snapshot üzerinde worker tarafından yeniden hesaplanan plan eşleşmezse `REDACTION_PLAN_DIGEST_MISMATCH` ile hiçbir external write yapılmaz. Eski `apply_redactions` command'i bu zinciri kullanmaz ve fail-closed kalır.
+`expectedPlanDigest` planlama sonucu ile execution'ı bağlar; actual snapshot üzerinde worker tarafından yeniden hesaplanan plan eşleşmezse `REDACTION_PLAN_DIGEST_MISMATCH` ile hiçbir external write yapılmaz. Eski `apply_redactions` command'i bu zinciri hiç kullanmadı; 2026-11-18'de (Prompt 09) kaldırılmıştır.
 
 ### Publication trust boundary
 
@@ -769,7 +769,7 @@ Secure export, target preflight'ından publication sonuna kadar session operatio
 
 ## 17. 8B-9 Frontend Workflow (Implemented, Feature Experimental)
 
-Production kaynak kodunda frontend workflow uygulanmıştır. Activation §18'deki platform sertifikasyonu sonrasında yapılmıştır: feature registry kaydı `status: experimental`, `enabled: true`. Legacy `apply_redactions` hâlâ parse öncesi `FEATURE_UNAVAILABLE` döndürür; frontend `applyRedactionsAction` wrapper'ı da feature durumundan bağımsız olarak backend'e ulaşmadan reddeder.
+Production kaynak kodunda frontend workflow uygulanmıştır. Activation §18'deki platform sertifikasyonu sonrasında yapılmıştır: feature registry kaydı `status: experimental`, `enabled: true`. Legacy `apply_redactions` command'ı, contract'ı, wrapper'ı ve `applyRedactionsAction` action'ı 2026-11-18'de (Prompt 09) kaldırılmıştır; kayıtsız command Tauri'de çağrılamaz.
 
 ### 17.1 Pending region ve manual selection sınırı
 
@@ -806,7 +806,7 @@ Backend live sub-phase/yüzde event'i vermediği için UI sahte yüzde üretmez;
 
 ### 17.6 Activation ve platform borcu
 
-Activation yalnız §18'deki platform sertifikasyonuna bağlıydı: macOS arm64, Linux x86_64 ve Windows x86_64 runtime execution acceptance. Üçü de CI'da geçtikten sonra `redaction` `experimental`/enabled yapılmıştır. `visual_redaction_mask.enabled == false` (mock) ve legacy `apply_redactions == FEATURE_UNAVAILABLE` invariant'ları korunur. macOS x86_64 PDFium runtime'ı olmadığı için desteklenmeyen hedeftir, sertifikasyon borcu değildir.
+Activation yalnız §18'deki platform sertifikasyonuna bağlıydı: macOS arm64, Linux x86_64 ve Windows x86_64 runtime execution acceptance. Üçü de CI'da geçtikten sonra `redaction` `experimental`/enabled yapılmıştır. 2026-11-18'den (Prompt 09) beri korunan invariant'lar: içerik silmeyen görsel maske mock kaydı ve legacy `apply_redactions` command'ı yoktur; registry'de redaksiyon/maske adlı tek kayıt yıkıcı `redaction`'dır ve hiçbir üretim kaynağı içerik silmeyen bir maskeyi redaksiyon olarak sunmaz (`redactionPreconditions.test.js`, `architecture.test.js`). macOS x86_64 PDFium runtime'ı olmadığı için desteklenmeyen hedeftir, sertifikasyon borcu değildir.
 
 ## 18. Prompt 8B Final Audit ve Activation Kararı
 
@@ -865,7 +865,7 @@ Public canonical operasyonlar `plan_secure_redaction`,
 transform/verifier command'ları, private snapshot/job path'leri ve ara artifact
 frontend'e açılmaz. Main Tauri process PDF planning/transform/verification
 parser'ı değildir; yalnız session authority, orchestration, target filesystem
-authority ve publication yürütür. Legacy `apply_redactions` fail-closed kalır.
+authority ve publication yürütür. Legacy `apply_redactions` 2026-11-18'de kaldırılmıştır.
 
 8B-8.3 phase hooks, controlled child failure/timeout, result injection ve
 staged-temp corruption seam'leri yalnız explicit

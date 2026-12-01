@@ -294,11 +294,6 @@ export const normalizeSensitiveScanReport = (data) => {
   };
 };
 
-export const applyRedactions = (sessionId, expectedContentGeneration, outputPath, redactions) =>
-  runSessionJob(sessionId, (jobId) =>
-    callBackend("applyRedactions", { jobId, sessionId, expectedContentGeneration, outputPath, redactions }),
-  ).promise;
-
 export const startSensitiveDataScan = (sessionId, expectedContentGeneration, patterns) => {
   const handle = runSessionJob(sessionId, (jobId) =>
     callBackend("scanSensitiveData", { jobId, sessionId, expectedContentGeneration, patterns }),

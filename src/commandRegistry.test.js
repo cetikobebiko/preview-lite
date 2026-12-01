@@ -52,7 +52,7 @@ describe("Command Palette policy", () => {
     // feature (development preview) hides the command, a runnable one lists it.
     const runnableProbe = [{ id: "probe-runnable", title: "probe", category: "x", featureId: "search", hideUnlessRunnable: true }];
     expect(filterCommands("", productionMac, runnableProbe).map((entry) => entry.id)).toEqual(["probe-runnable"]);
-    const previewProbe = [{ id: "probe-preview", title: "probe", category: "x", featureId: "visual_redaction_mask", hideUnlessRunnable: true }];
+    const previewProbe = [{ id: "probe-preview", title: "probe", category: "x", featureId: "pdf_x_export", hideUnlessRunnable: true }];
     expect(getCommandPresentation(previewProbe[0], developmentMac)).toMatchObject({ visible: true, runnable: false });
     expect(filterCommands("", developmentMac, previewProbe)).toEqual([]);
     expect(filterCommands("", developmentMac, [{ ...previewProbe[0], hideUnlessRunnable: false }])).toHaveLength(1);
