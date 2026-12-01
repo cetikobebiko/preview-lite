@@ -574,7 +574,7 @@
       "artifactRequirement": null,
       "expectedTestCount": 5,
       "expectedTestPresence": "exact",
-      "notes": "G3 (2026-11-29): private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing fixtures are never in a Tauri bundle nor referenced by production code."
+      "notes": "G3 (2026-11-29): private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker; key export, import, item add/delete, keychain create/unlock and SecTrust forbidden inside it."
     },
     {
       "id": "rust:test_execution_registry_integrity",
@@ -974,17 +974,47 @@
       "expectedTestCount": 13,
       "expectedTestPresence": "at_least_one",
       "notes": "Prompt 11 G3 PAdES B-B chain with real PDFium, real job worker processes and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 13 tests; macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
+    },
+    {
+      "id": "rust:signature_keychain_native",
+      "target": "src-tauri/tests/signature_keychain_native.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": true,
+      "supportedPlatforms": [
+        "macos"
+      ],
+      "fixtureIds": [
+        "signature-sig-01-unsigned"
+      ],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "temporary_test_only_keychain",
+        "test_only_pkcs12_credentials"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib",
+        "job_worker_executable",
+        "pdfium_worker_executable",
+        "macos_security_cli",
+        "signing_test_support_feature"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 3,
+      "expectedTestPresence": "at_least_one",
+      "notes": "Prompt 11 G3b Keychain key source. #![cfg(all(feature = \"signing-test-support\", target_os = \"macos\", target_arch = \"aarch64\"))]: runs in every `cargo test` on macOS arm64 (the feature comes through the self dev-dependency), 0 tests elsewhere by design. TEST ONLY exception (user approval 2026-12-01): each test creates its own temporary keychain with /usr/bin/security, imports TEST ONLY PKCS#12 files (-A, partition list apple-tool:,apple:,unsigned:), restores the user's keychain search list right after creation and at the end, and deletes the keychain; the broker searches only that keychain."
     }
   ],
   "summary": {
-    "totalTargets": 32,
+    "totalTargets": 33,
     "byExecutionClass": {
       "FAST_LOCAL": 12,
-      "NATIVE_PLATFORM": 17,
+      "NATIVE_PLATFORM": 18,
       "EXACT_ARTIFACT": 3
     },
-    "pdfiumRuntimeRequired": 20,
-    "realWorkerRequired": 12,
+    "pdfiumRuntimeRequired": 21,
+    "realWorkerRequired": 13,
     "exactArtifactRequired": 3
   }
 }
