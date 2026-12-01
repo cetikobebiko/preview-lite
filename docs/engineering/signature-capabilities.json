@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.3.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
   "designDoc": "docs/engineering/pades-architecture-design.md",
-  "designDocVersion": "1.4.0",
-  "reconciledAgainst": "origin/main 069649e + feat/pades-bb-signing (G3, 2026-11-29)",
+  "designDocVersion": "1.5.0",
+  "reconciledAgainst": "origin/main 267027b + feat/pades-keychain-signing (G3b, 2026-12-01)",
   "targetProfile": {
     "id": "OPTION_2",
     "label": "Çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4)",
@@ -16,15 +16,16 @@
     "firstDelivery": [
       "G2",
       "G3 (PKCS#12)",
+      "G3b (macOS Keychain)",
       "G6 (doğrulama)",
       "G7"
     ],
     "outOfScope": [
-      "G3b Keychain",
       "G4",
       "G5",
       "P9 (görünür imza, PKCS#11, CNG)",
-      "DocMDP sertifikasyon imzası oluşturma"
+      "DocMDP sertifikasyon imzası oluşturma",
+      "G3b-2 native PKCS#12 parola istemi"
     ]
   },
   "statusValues": [
@@ -246,13 +247,16 @@
       "ownerPhase": "G3",
       "corpusGap": "gap-pades-cryptographic-signing",
       "designSection": "§2.7, §2.8",
-      "scope": "PKCS#12 only (macOS, Windows, Linux); Keychain = G3b; CNG/PKCS#11 = P9",
+      "scope": "PKCS#12 (macOS, Windows, Linux) + macOS Keychain (G3b, security-framework, key never exported); CNG/PKCS#11 = P9",
       "evidence": [
         "src-tauri/src/signing_broker/pkcs12.rs decode (PBES2 + HMAC-SHA-256/PBMAC1; legacy refused)",
         "src-tauri/src/signing_broker/key.rs SigningKeyHandle::from_pkcs12",
         "src-tauri/src/signing_broker/policy.rs evaluate",
         "src-tauri/src/signing_broker unit tests (27)",
-        "src-tauri/tests/signature_signing_native.rs bad_credentials_are_refused_before_any_job_starts"
+        "src-tauri/tests/signature_signing_native.rs bad_credentials_are_refused_before_any_job_starts",
+        "src-tauri/src/signing_broker/keychain.rs list_identities, open_identity, issuer_chain",
+        "src-tauri/src/signing_broker/key.rs KeyMaterial::Keychain (SecKeyCreateSignature + verify_with_certificate)",
+        "src-tauri/tests/signature_keychain_native.rs (3, temporary TEST ONLY keychain)"
       ]
     },
     {
@@ -345,7 +349,7 @@
       "gapId": "gap-pades-cryptographic-signing",
       "signaturePhase": "G3",
       "targetProfileStatus": "IMPLEMENTED",
-      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1) ve PKCS#12 anahtar kaynağı uygulandı. Kapsam değişikliği: Keychain G3b'ye, CNG/PKCS#11 P9'a; sertifikasyon (DocMDP) imzası oluşturma kapsam dışı. Gap G6 imzalama corpus'u ve harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) çapraz testlerine kadar açık.",
+      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1) ve PKCS#12 anahtar kaynağı uygulandı. Kapsam değişikliği: Keychain G3b'de eklendi (2026-12-01, kullanıcı kararı), CNG/PKCS#11 P9'a; sertifikasyon (DocMDP) imzası oluşturma kapsam dışı. Gap G6 imzalama corpus'u ve harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) çapraz testlerine kadar açık.",
       "plannedPrompt": "11I-G"
     },
     {

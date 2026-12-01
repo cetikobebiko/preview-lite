@@ -108,6 +108,10 @@ describe("UI feature wiring source contracts", () => {
     expect(signingDialogSource).toContain("inspectSigningIdentityAction");
     expect(signingDialogSource).toContain("startPadesSigningAction");
     expect(signingDialogSource).not.toContain("callBackend");
+    // G3b: the Keychain source is offered only behind its own (macOS) gate.
+    expect(presentationHostSource).toContain('keychainAvailable={featureUi("pades_signing_keychain").runnable}');
+    expect(signingDialogSource).toContain("listKeychainIdentitiesAction");
+    expect(signingDialogSource).toContain("startPadesKeychainSigningAction");
     // Prompt 11 G2: the verification panel is reached only through its feature gate.
     expect(toolbarMenuSource).toContain('feature("signature_verification", "İmzaları incele"');
     expect(appToolbarSource).toContain('visible={featureUi("signature_verification").visible}');

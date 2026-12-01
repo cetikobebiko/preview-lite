@@ -6,7 +6,12 @@ import {
 import { getRuntimeFeatureContext } from "../featureRegistry.js";
 import { startSensitiveDataScan } from "./backend/redaction.js";
 import { startSignatureInspection } from "./backend/signatures.js";
-import { inspectSigningIdentity, startPadesSigning } from "./backend/signing.js";
+import {
+  inspectSigningIdentity,
+  listKeychainIdentities,
+  startPadesKeychainSigning,
+  startPadesSigning,
+} from "./backend/signing.js";
 import {
   performOcrOnPage,
   shareExternalFileMacos,
@@ -56,6 +61,31 @@ export const inspectSigningIdentityAction = (pkcs12Path, password, context) =>
   guardFeatureAction("pades_signing", runtimeContext(context), () =>
     inspectSigningIdentity(pkcs12Path, password),
   );
+
+// G3b: macOS Keychain key source; both gates must allow it.
+export const listKeychainIdentitiesAction = async (context) => {
+  assertFeatureRunnable("pades_signing", runtimeContext(context));
+  return guardFeatureAction("pades_signing_keychain", runtimeContext(context), () =>
+    listKeychainIdentities(),
+  );
+};
+
+export const startPadesKeychainSigningAction = (
+  sessionId,
+  expectedContentGeneration,
+  certificateSha256,
+  targetPath,
+  context,
+) => {
+  assertFeatureRunnable("pades_signing", runtimeContext(context));
+  assertFeatureRunnable("pades_signing_keychain", runtimeContext(context));
+  return startPadesKeychainSigning(
+    sessionId,
+    expectedContentGeneration,
+    certificateSha256,
+    targetPath,
+  );
+};
 
 export const startPadesSigningAction = (
   sessionId,

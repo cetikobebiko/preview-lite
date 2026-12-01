@@ -77,6 +77,16 @@ pub struct SigningTestSupport {
     pub finalize_crash: bool,
     pub drift_generation_before_publication: bool,
     pub now: Option<SystemTime>,
+    /// G3b: search only these keychains (a temporary TEST ONLY keychain).
+    pub keychain_scope: Option<signing_broker::keychain::KeychainScope>,
+}
+
+/// Where the private key of one signing operation comes from.
+pub enum KeySource {
+    /// A PKCS#12 file chosen by the user and its password (G3).
+    Pkcs12 { path: String, password: Password },
+    /// A macOS Keychain identity, by the SHA-256 fingerprint of its certificate (G3b).
+    Keychain { certificate_sha256: String },
 }
 
 fn operation_error(code: &str, message: &str) -> SessionJobOperationError {
@@ -320,8 +330,7 @@ async fn create_signature_internal(
     job_id: String,
     session_id: String,
     expected_content_generation: u64,
-    pkcs12_path: String,
-    password: Password,
+    source: KeySource,
     target_path: String,
     store: &DocumentSessionStore,
     test_support: Option<Arc<SigningTestSupport>>,
@@ -330,9 +339,24 @@ async fn create_signature_internal(
         .as_ref()
         .and_then(|support| support.now)
         .unwrap_or_else(SystemTime::now);
-    let (handle, summary) = tokio::task::spawn_blocking(move || {
-        let bytes = signing_broker::read_pkcs12_file(Path::new(&pkcs12_path))?;
-        signing_broker::open_identity(&bytes, password, now)
+    let scope = test_support
+        .as_ref()
+        .and_then(|support| support.keychain_scope.clone())
+        .unwrap_or_default();
+    let (handle, summary) = tokio::task::spawn_blocking(move || match source {
+        KeySource::Pkcs12 { path, password } => {
+            let bytes = signing_broker::read_pkcs12_file(Path::new(&path))?;
+            signing_broker::open_identity(&bytes, password, now)
+        }
+        KeySource::Keychain { certificate_sha256 } => {
+            if !signing_broker::keychain::is_fingerprint(&certificate_sha256) {
+                return Err(signing_broker::BrokerError::new(
+                    signing_broker::keychain::SIGNATURE_SIGNER_NOT_FOUND,
+                    "İmza kimliği geçersiz",
+                ));
+            }
+            signing_broker::keychain::open_identity(&scope, &certificate_sha256, now)
+        }
     })
     .await
     .map_err(|_| DocumentSessionError::new(SIGNATURE_PROTOCOL_ERROR, "İmza kimliği açılamadı"))??;
@@ -674,8 +698,10 @@ pub async fn create_session_pades_signature(
         job_id,
         session_id,
         expected_content_generation,
-        pkcs12_path,
-        Password::new(password),
+        KeySource::Pkcs12 {
+            path: pkcs12_path,
+            password: Password::new(password),
+        },
         target_path,
         &store,
         None,
@@ -696,8 +722,10 @@ pub async fn create_session_pades_signature_core(
         job_id,
         session_id,
         expected_content_generation,
-        pkcs12_path,
-        password,
+        KeySource::Pkcs12 {
+            path: pkcs12_path,
+            password,
+        },
         target_path,
         store,
         None,
@@ -722,8 +750,83 @@ pub async fn create_session_pades_signature_with_test_support(
         job_id,
         session_id,
         expected_content_generation,
-        pkcs12_path,
-        password,
+        KeySource::Pkcs12 {
+            path: pkcs12_path,
+            password,
+        },
+        target_path,
+        store,
+        Some(test_support),
+    )
+    .await
+}
+
+/// G3b: the usable signing identities of the user's Keychain (certificate summaries under the
+/// G3 policy). No key is opened; the system shows no prompt for listing.
+#[tauri::command]
+pub async fn list_keychain_signing_identities(
+) -> Result<signing_broker::keychain::KeychainIdentityListing, DocumentSessionError> {
+    list_keychain_identities_in(signing_broker::keychain::KeychainScope::default()).await
+}
+
+async fn list_keychain_identities_in(
+    scope: signing_broker::keychain::KeychainScope,
+) -> Result<signing_broker::keychain::KeychainIdentityListing, DocumentSessionError> {
+    tokio::task::spawn_blocking(move || {
+        signing_broker::keychain::list_identities(&scope, SystemTime::now())
+    })
+    .await
+    .map_err(|_| DocumentSessionError::new(SIGNATURE_PROTOCOL_ERROR, "Anahtar Zinciri okunamadı"))?
+    .map_err(Into::into)
+}
+
+/// G3b: signs with a Keychain identity (by certificate SHA-256). No password crosses IPC;
+/// the system asks for authorization itself when the key requires it.
+#[tauri::command]
+pub async fn create_session_pades_signature_keychain(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    certificate_sha256: String,
+    target_path: String,
+    store: tauri::State<'_, DocumentSessionStore>,
+) -> Result<SessionJobOutcome<PadesSigningReport>, DocumentSessionError> {
+    create_signature_internal(
+        job_id,
+        session_id,
+        expected_content_generation,
+        KeySource::Keychain { certificate_sha256 },
+        target_path,
+        &store,
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "signing-test-support")]
+#[doc(hidden)]
+pub async fn list_keychain_signing_identities_with_test_support(
+    scope: signing_broker::keychain::KeychainScope,
+) -> Result<signing_broker::keychain::KeychainIdentityListing, DocumentSessionError> {
+    list_keychain_identities_in(scope).await
+}
+
+#[cfg(feature = "signing-test-support")]
+#[doc(hidden)]
+pub async fn create_session_pades_signature_with_source_and_test_support(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    source: KeySource,
+    target_path: String,
+    store: &DocumentSessionStore,
+    test_support: Arc<SigningTestSupport>,
+) -> Result<SessionJobOutcome<PadesSigningReport>, DocumentSessionError> {
+    create_signature_internal(
+        job_id,
+        session_id,
+        expected_content_generation,
+        source,
         target_path,
         store,
         Some(test_support),

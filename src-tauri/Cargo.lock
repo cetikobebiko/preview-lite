@@ -3444,6 +3444,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rhai",
  "rsa",
+ "security-framework",
  "serde",
  "serde_bytes",
  "serde_json",

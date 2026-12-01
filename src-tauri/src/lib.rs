@@ -1596,6 +1596,8 @@ pub fn run() {
             signature_verification::inspect_session_signatures,
             signature_signing::publication::inspect_pkcs12_signing_identity,
             signature_signing::publication::create_session_pades_signature,
+            signature_signing::publication::list_keychain_signing_identities,
+            signature_signing::publication::create_session_pades_signature_keychain,
             sanitization_publication::execute_document_sanitization,
             redaction::scan_sensitive_data,
             ocr::export_as_searchable_pdf,

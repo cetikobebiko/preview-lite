@@ -6,6 +6,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 const actionMocks = vi.hoisted(() => ({
   inspectSigningIdentityAction: vi.fn(),
   startPadesSigningAction: vi.fn(),
+  listKeychainIdentitiesAction: vi.fn(),
+  startPadesKeychainSigningAction: vi.fn(),
 }));
 const dialogMocks = vi.hoisted(() => ({ open: vi.fn(), save: vi.fn() }));
 
@@ -41,6 +43,14 @@ const REPORT = {
   trust_status: "not_checked",
 };
 
+const KEYCHAIN_ID = "cd".repeat(32);
+const LISTING = {
+  identities: [
+    { id: KEYCHAIN_ID, certificate: { ...SUMMARY, subject: "CN=TEST ONLY Keychain Signer,O=TEST ONLY,C=TR", warnings: [] } },
+  ],
+  skipped_count: 1,
+};
+
 function deferredJob() {
   let resolve;
   let reject;
@@ -67,6 +77,8 @@ describe("SigningDialog", () => {
     Element.prototype.animate = vi.fn(() => ({ finished: Promise.resolve(), cancel: vi.fn(), onfinish: null }));
     actionMocks.inspectSigningIdentityAction.mockReset().mockResolvedValue(SUMMARY);
     actionMocks.startPadesSigningAction.mockReset();
+    actionMocks.listKeychainIdentitiesAction.mockReset().mockResolvedValue(LISTING);
+    actionMocks.startPadesKeychainSigningAction.mockReset();
     dialogMocks.open.mockReset().mockResolvedValue("/keys/TEST-ONLY.p12");
     dialogMocks.save.mockReset().mockResolvedValue("/tmp/rapor_imzali.pdf");
   });
@@ -157,5 +169,63 @@ describe("SigningDialog", () => {
     await waitFor(() => expect(dialogMocks.save).toHaveBeenCalled());
     expect(actionMocks.startPadesSigningAction).not.toHaveBeenCalled();
     expect(passwordInput().value).toBe(SECRET);
+  });
+
+  it("offers the Keychain when available, signs without any password and opens the result", async () => {
+    const job = deferredJob();
+    actionMocks.startPadesKeychainSigningAction.mockReturnValue(job.handle);
+    const onopen = vi.fn();
+    render(SigningDialog, { props: { sessionId: "s", contentGeneration: 2, fileName: "rapor.pdf", keychainAvailable: true, onopen, onclose: vi.fn() } });
+
+    // Keychain is the default source; there is no password field.
+    expect(screen.getByLabelText("Anahtar Zinciri").checked).toBe(true);
+    expect(document.getElementById("pkcs12-password")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Kimlikleri yükle" }));
+    // Listed once as a choice and once in the summary of the preselected identity.
+    expect((await screen.findAllByText("CN=TEST ONLY Keychain Signer,O=TEST ONLY,C=TR")).length).toBe(2);
+    expect(screen.getByText(/1 kimlik imza politikasına uymadığı için listelenmedi/)).toBeTruthy();
+    // A single usable identity is preselected and summarised.
+    expect(await screen.findByRole("group", { name: "Sertifika özeti" })).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "İmzala ve kaydet…" }));
+    await waitFor(() =>
+      expect(actionMocks.startPadesKeychainSigningAction).toHaveBeenCalledWith("s", 2, KEYCHAIN_ID, "/tmp/rapor_imzali.pdf"),
+    );
+    expect(actionMocks.startPadesSigningAction).not.toHaveBeenCalled();
+    expect(actionMocks.inspectSigningIdentityAction).not.toHaveBeenCalled();
+    job.resolve(REPORT);
+    expect(await screen.findByText(SIGNING_RESULT_TEXT)).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "İmzalı dosyayı aç" }));
+    expect(onopen).toHaveBeenCalledWith("/tmp/rapor_imzali.pdf");
+  });
+
+  it("explains a cancelled Keychain prompt and an empty Keychain", async () => {
+    const job = deferredJob();
+    actionMocks.startPadesKeychainSigningAction.mockReturnValue(job.handle);
+    render(SigningDialog, { props: { sessionId: "s", contentGeneration: 1, keychainAvailable: true } });
+    await fireEvent.click(screen.getByRole("button", { name: "Kimlikleri yükle" }));
+    await screen.findByRole("group", { name: "Sertifika özeti" });
+    await fireEvent.click(screen.getByRole("button", { name: "İmzala ve kaydet…" }));
+    await waitFor(() => expect(actionMocks.startPadesKeychainSigningAction).toHaveBeenCalled());
+    job.reject(Object.assign(new Error("x"), { code: "SIGNATURE_USER_CANCELLED" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("iptal edildi");
+
+    cleanup();
+    actionMocks.listKeychainIdentitiesAction.mockResolvedValue({ identities: [], skipped_count: 0 });
+    render(SigningDialog, { props: { sessionId: "s", contentGeneration: 1, keychainAvailable: true } });
+    await fireEvent.click(screen.getByRole("button", { name: "Kimlikleri yükle" }));
+    expect(await screen.findByText(/imzalamaya uygun bir kimlik bulunamadı/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "İmzala ve kaydet…" }).disabled).toBe(true);
+  });
+
+  it("switches to a PKCS#12 file on request and hides the Keychain where it is not available", async () => {
+    render(SigningDialog, { props: { sessionId: "s", contentGeneration: 1, keychainAvailable: true } });
+    await fireEvent.click(screen.getByLabelText("PKCS#12 dosyası (.p12/.pfx)"));
+    expect(screen.getByRole("button", { name: "Dosya seç…" })).toBeTruthy();
+    expect(actionMocks.listKeychainIdentitiesAction).not.toHaveBeenCalled();
+    cleanup();
+    render(SigningDialog, { props: { sessionId: "s", contentGeneration: 1, keychainAvailable: false } });
+    expect(screen.queryByLabelText("Anahtar Zinciri")).toBeNull();
+    expect(screen.getByRole("button", { name: "Dosya seç…" })).toBeTruthy();
   });
 });

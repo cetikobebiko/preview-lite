@@ -1116,6 +1116,16 @@ export const CONTRACTS = Object.freeze({
     password: Object.freeze({ type: "string", maxLength: 1024 }),
     targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
   }),
+  // G3b: macOS Keychain identities. No password crosses this boundary: the system asks for
+  // authorization itself. The identity is the SHA-256 of its certificate (64 lowercase hex).
+  listKeychainSigningIdentities: commandWithoutPayload("list_keychain_signing_identities"),
+  createSessionPadesSignatureKeychain: command("create_session_pades_signature_keychain", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    certificateSha256: Object.freeze({ type: "string", minLength: 64, maxLength: 64 }),
+    targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+  }),
   inspectDocumentSanitization: command("inspect_document_sanitization", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,
@@ -1212,6 +1222,8 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "inspectSessionSignatures",
   "inspectPkcs12SigningIdentity",
   "createSessionPadesSignature",
+  "listKeychainSigningIdentities",
+  "createSessionPadesSignatureKeychain",
   "scanSensitiveData",
   "inspectPluginPackage",
   "installPluginPackage",

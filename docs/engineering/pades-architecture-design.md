@@ -1,13 +1,13 @@
 # PAdES ve Dijital İmza Mimari Tasarım Belgesi
 
-**Belge Sürümü:** 1.4.0 (Prompt 11 G3 — PAdES B-B görünmez onay imzası, PKCS#12; 1.3.3: G2b; 1.3.2: G2 çevrimdışı doğrulama)  
-**Tarih:** 2026-11-29 (1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
+**Belge Sürümü:** 1.5.0 (Prompt 11 G3b — macOS Anahtar Zinciri anahtar kaynağı; 1.4.0: G3 PAdES B-B, PKCS#12; 1.3.3: G2b; 1.3.2: G2)  
+**Tarih:** 2026-12-01 (1.4.0: 2026-11-29; 1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
 **Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; G2 ve G3 uygulandı  
-**Uzlaştırma tabanı:** `origin/main` 069649e  
+**Uzlaştırma tabanı:** `origin/main` 267027b  
 **Hedef profil (kullanıcı kararı, 2026-11-29):** OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4). Önceki: OPTION 1 (2026-11-24). Ayrıntı: §19.
 
 > [!NOTE]
-> 1.3.0 değişiklikleri §21 değişiklik günlüğündedir. Bölüm içinde **"v1.3.0"** etiketiyle işaretlenen notlar 1.2.0 metnini düzeltir ve çelişki halinde önceliklidir. **"v1.3.2"** notları G2 uygulamasını kaydeder ve öncekilere göre önceliklidir. **"v1.4.0"** notları G3 uygulamasını kaydeder ve hepsinden önceliklidir.
+> 1.3.0 değişiklikleri §21 değişiklik günlüğündedir. Bölüm içinde **"v1.3.0"** etiketiyle işaretlenen notlar 1.2.0 metnini düzeltir ve çelişki halinde önceliklidir. **"v1.3.2"** notları G2 uygulamasını kaydeder ve öncekilere göre önceliklidir. **"v1.4.0"** notları G3, **"v1.5.0"** notları G3b uygulamasını kaydeder; en yeni not önceliklidir.
 
 ---
 
@@ -454,6 +454,15 @@ Platform mimarisinde üç ayrı kavram birbirinden ayrılmıştır:
 >   Alternatif: Swift helper'a (`src-tauri/macos-helper/main.swift`) bir Keychain alt komutu eklemek. Bu durumda Keychain ACL'i helper binary'sinin kod imzasına bağlanır. Mevcut alt komutlar `ocr`, `share`, `scan`, `normalize-pasteboard`'dur. Kullanımdaki çıkış kodları: 0, 1, 2, 64, 65, 66, 68, 69, 70, 73, 75. Yeni bir alt komut bunlarla çakışmamalı; boş olanlar 67, 71, 72, 74, 76, 77, 78'dir.
 > - **Windows:** `windows-sys 0.61.2` var ama `Win32_Security_Cryptography` feature'ı açık değil. Feature açılırsa `NCryptSignHash`, `CertOpenStore`, `CertFindCertificateInStore`, `CryptAcquireCertificatePrivateKey` ve `PFXImportCertStore` sembolleri kullanılabilir. Feature açmak `Cargo.toml` değişikliğidir ve onaya tabidir.
 > - **Linux:** PKCS#11 (`cryptoki`) lockfile'da yok; P9'a ertelendi.
+
+> [!IMPORTANT]
+> **v1.5.0 — G3b: macOS Anahtar Zinciri (kullanıcı kararı 2026-12-01; uygulandı).**
+> - **A1:** `security-framework =3.7.0` macOS'a özel doğrudan bağımlılık (`OSX_10_14`; native-tls üzerinden zaten grafta, yeni paket yok). Swift helper alt komutu kullanılmadı.
+> - Kimlikler `SecItemCopyMatching` (`kSecClassIdentity`) ile aranır; arama cache'lenmez. Liste G3 politikasından geçer (geçerlilik, KeyUsage, RSA 2048–8192 / P-256 / P-384, kanonik DER sertifika); uymayanlar sayılır, listelenmez. Kimliğin kimliği sertifikanın SHA-256 parmak izidir; imzalama anında yeniden aranır.
+> - Özel anahtar bir `SecKey` referansıdır ve Anahtar Zinciri'nden **çıkmaz**: yalnız `SecKeyCreateSignature` (`RSASignatureMessagePKCS1v15SHA256`, `ECDSASignatureMessageX962SHA256/384`) ile, broker'ın kurduğu SignedAttributes DER'i imzalanır; imza sertifikanın açık anahtarıyla doğrulanır. RSA blinding sistem tarafından yapılır.
+> - **B1 zinciri:** imzalayan + Anahtar Zinciri'ndeki sertifikalar arasında düzenleyen adı yürüyüşüyle bulunanlar (en fazla 8); SecTrust ve güven değerlendirmesi yok (G4).
+> - Parola/PIN uygulamaya girmez; erişim izni sistemin penceresiyle istenir (§2.9 birinci öncelik). Hata eşlemesi: `errSecUserCanceled` → `SIGNATURE_USER_CANCELLED`, `errSecAuthFailed` → `SIGNATURE_PIN_INVALID`, `errSecInteractionNotAllowed` → `SIGNATURE_KEY_NOT_AVAILABLE`.
+> - Uygulama hiçbir keychain oluşturmaz, açmaz, içe/dışa aktarmaz, öğe eklemez ya da silmez (`signature_surface.rs`). Bilinen sınır: dev derlemeleri imzasız/ad-hoc imzalıdır; "Her zaman izin ver" her yeniden derlemede tekrar sorulabilir. Windows CNG ve PKCS#11 P9'da kalır.
 
 ---
 
@@ -1155,6 +1164,10 @@ pub enum SignatureErrorCode {
     SignatureSigningFailed,            // imza değeri üretilemedi ya da kendi doğrulamasını geçmedi
     SignatureProtocolError,            // worker beklenmeyen sonuç ya da dosya bildirdi
     SignatureTargetInvalid,            // boş/geçersiz hedef yolu
+    // v1.5.0 (G3b)
+    SignatureKeySourceUnavailable,     // Anahtar Zinciri bu platformda ya da şu an kullanılamıyor
+    // SignatureSignerNotFound, SignatureUserCancelled, SignaturePinInvalid, SignatureKeyNotAvailable
+    // (1.2.0 listesinde) Anahtar Zinciri kaynağında kullanılır.
 }
 ```
 
@@ -1357,7 +1370,8 @@ pub struct FixtureCase {
 |---|---|---|---|
 | **G2** | P1, P2 | Kanonik imza tespiti (CAP-01); yapı ve ByteRange incelemesi; revizyon yürüyüşü; çevrimdışı CMS ayrıştırma; digest ve imza değeri doğrulaması; DocMDP inceleme; algoritma politikası; algılanan PAdES seviyesi; trust = `NotChecked`. **v1.3.2: uygulandı** (P1/P2'nin pdfsig/pyHanko kabul kriterleri NOT RUN; OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı) | **EVET** |
 | **G3** | P3, P4 | Anahtar kaynağı (PKCS#12 ve/veya Keychain); B-B görünmez imzalama (§5.1 düzeltmesiyle); imza sonrası doğrulama; atomik yayın. **v1.4.0: uygulandı (OPTION 2)** — yalnız PKCS#12; P4'ün pdfsig/EU DSS kabul kriterleri NOT RUN, OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı | OPTION 2'de **EVET** |
-| **G3b** | P3 | macOS Keychain anahtar kaynağı (`security-framework` doğrudan bağımlılığı önerilir) ve native parola istemi | Hayır (ayrı karar) |
+| **G3b** | P3 | macOS Keychain anahtar kaynağı (`security-framework` doğrudan bağımlılığı). **v1.5.0: uygulandı** (kullanıcı kararı 2026-12-01) | **EVET** |
+| **G3b-2** | P3 | Native PKCS#12 parola istemi (helper `NSSecureTextField`, çıkış kodu 67) | Hayır (ertelendi) |
 | **G4** | P6a | Çevrimdışı güven deposu ve zincir doğrulama | Hayır (`OUT_OF_SCOPE`) |
 | **G5** | P5, P6b, P7, P8 | TSA, iptal, DSS/VRI, LTA (ağ gerekir) | Hayır (`OUT_OF_SCOPE`) |
 | **G6** | — | Corpus ve adversarial testler | **Kısmen:** yalnız doğrulama sınıfları (§15 notu) |
@@ -1454,7 +1468,7 @@ Kapsam dışı kalanların gerekçesi:
 | Ağ | Yok. TSA, OCSP, CRL, AIA, uzak imzacı ya da KMS kullanılmaz |
 | Güven | `trust_status = NotChecked`. UI metni: "İmza oluşturuldu ve kriptografik olarak doğrulandı; güven zinciri değerlendirilmedi." "Zaman damgalı", "LTV" ya da "güvenilir" iddiası yoktur |
 | Registry | `pades_signing` → `experimental` (G3 kabul kanıtıyla); `signature_verification` `experimental`; `ltv`, `signature_settings` `disabled` |
-| Kapsam dışı | G3b (Keychain), G4, G5, P9 (görünür imza, PKCS#11, CNG), sertifikasyon imzası |
+| Kapsam dışı | G4, G5, P9 (görünür imza, PKCS#11, CNG), sertifikasyon imzası, G3b-2 (native parola istemi). v1.5.0: G3b (Keychain) kullanıcı kararıyla kapsama alındı (2026-12-01); registry `pades_signing_keychain` → `experimental`, yalnız macOS |
 | Sertifika politikası | Broker saatine göre geçerlilik dışı → red; `KeyUsage` var ve `digitalSignature`/`nonRepudiation` yok → red; `KeyUsage` yok, belge dışı EKU, kendinden imzalı → yalnız uyarı |
 
 ---
@@ -1514,7 +1528,20 @@ G1 `Cargo.toml`'a hiçbir şey eklemez. **APPROVED**, G2'nin ilgili crate'i ekle
 >
 > Test-only: `signing-test-support` Cargo feature'ı (yalnız self dev-dependency ile; `cargo build`/`tauri build`'de kapalı) faz hook'ları, çöken finalization worker'ı ve generation kaydırma seam'i sağlar.
 
+> [!IMPORTANT]
+> **v1.5.0 — G3b bağımlılık kaydı (Gate 1 ve Gate 1.5, kullanıcı onayı 2026-12-01).** `security-framework` → **APPROVED** (DEFERRED → G3b): `=3.7.0`, `default-features = false`, `OSX_10_14`, yalnız `cfg(target_os = "macos")`; MIT OR Apache-2.0; build.rs yok. Ağ kullanılmadı (`cargo fetch --offline`); `Cargo.lock`'ta yeni paket yok, yalnız uygulamanın bağımlılık kenarı. `cargo tree -d` değişmedi. `cargo audit --no-fetch --stale` (yerel DB 2026-11-23): 0 açık; tek `security-framework` kaydı RUSTSEC-2017-0003 (`< 0.1.12`, TLS) ilgisiz. Swift helper Keychain alt komutu **REJECTED** (A2: helper adı sistem isteminde görünür, ek süreç sınırı gerekmez).
+>
+> **Test istisnası (kullanıcı onayı 2026-12-01):** `tests/signature_keychain_native.rs` her testte `/usr/bin/security` ile geçici bir TEST ONLY keychain oluşturur, TEST ONLY PKCS#12'leri içe aktarır, kullanıcının arama listesini hemen ve sonda geri yükler, keychain'i siler; broker yalnız o keychain'de arar (`signing-test-support` kapsamı). Bu, "anahtar diske yazılmaz" üretim kuralının yalnız testlere özgü bir istisnasıdır.
+
 ## 21. Değişiklik Günlüğü
+
+### 1.5.0 — 2026-12-01 (Prompt 11 G3b; taban `origin/main` 267027b)
+
+- **§2.8:** macOS Anahtar Zinciri anahtar kaynağı (A1 `security-framework`, B1 düzenleyen adı zinciri), hata eşlemesi, sınırlar.
+- **§14:** `SignatureKeySourceUnavailable`; Anahtar Zinciri hata kodlarının kullanımı.
+- **§17.1 / §19.1:** G3b uygulandı ve kapsama alındı; G3b-2 (native parola istemi) ertelendi. Registry `pades_signing_keychain` `experimental` (yalnız macOS).
+- **§20:** `security-framework` APPROVED; test-only geçici keychain istisnası.
+- **IPC:** `list_keychain_signing_identities`, `create_session_pades_signature_keychain`. **Yetenek:** CAP-14 kapsamı PKCS#12 + Keychain.
 
 ### 1.4.0 — 2026-11-29 (Prompt 11 G3; taban `origin/main` 069649e)
 

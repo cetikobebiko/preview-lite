@@ -147,6 +147,17 @@ describe("feature policy", () => {
     expect(isFeatureRunnable("pades_signing", developmentMac)).toBe(true);
   });
 
+  it("ships Keychain signing as experimental on macOS only, without trust claims (Prompt 11 G3b)", () => {
+    const feature = getFeature("pades_signing_keychain");
+    expect(feature).toMatchObject({ status: "experimental", enabled: true, platform: ["macos"] });
+    for (const phrase of ["Anahtar Zinciri", "çıkmaz", "sistemin", "LTV", "güvenilirliği"]) {
+      expect(feature.warning).toContain(phrase);
+    }
+    expect(isFeatureRunnable("pades_signing_keychain", productionMac)).toBe(true);
+    expect(isFeatureRunnable("pades_signing_keychain", { build: "production", platform: "windows" })).toBe(false);
+    expect(isFeatureRunnable("pades_signing_keychain", { build: "production", platform: "linux" })).toBe(false);
+  });
+
   it("runs offline signature verification as experimental without a trust claim (Prompt 11 G2)", () => {
     const feature = getFeature("signature_verification");
     expect(feature.status).toBe("experimental");

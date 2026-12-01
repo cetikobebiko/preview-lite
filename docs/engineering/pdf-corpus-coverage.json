@@ -3819,6 +3819,37 @@
         "verificationType": "real_job_worker_process",
         "notes": "JobCommand::PrepareSignature in a fresh --run-job-worker process, protocol 12: append-only staged revision, nothing else written"
       }
+    },
+    {
+      "featureId": "pades_signing_keychain",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_keychain_native::unsigned_documents_are_signed_with_keychain_keys",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_keychain_native.rs",
+        "verificationType": "pades_signing_keychain_chain",
+        "notes": "RSA and P-256 Keychain identities (temporary TEST ONLY keychain) signed through the real chain; G2 reopens the output: VALID, B-B, signer fingerprint matches; session and source unchanged (real Keychain, real PDFium, real job worker processes)"
+      }
+    },
+    {
+      "featureId": "pades_signing_keychain",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_keychain_native::an_unknown_or_malformed_identity_is_refused_before_any_job",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "malformed"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_keychain_native.rs",
+        "verificationType": "pades_signing_keychain_chain",
+        "notes": "Unknown, malformed and upper-case fingerprints: SIGNATURE_SIGNER_NOT_FOUND before a snapshot exists (real Keychain, real PDFium, real job worker processes)"
+      }
     }
   ],
   "features": [
@@ -4355,6 +4386,32 @@
         "macos": "source_only",
         "linux": "source_only",
         "windows": "source_only"
+      }
+    },
+    {
+      "id": "pades_signing_keychain",
+      "name": "Pades Signing Keychain",
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "signature-sig-01-unsigned"
+      ],
+      "testIds": [
+        "rust:signature_keychain_native::an_unknown_or_malformed_identity_is_refused_before_any_job",
+        "rust:signature_keychain_native::unsigned_documents_are_signed_with_keychain_keys"
+      ],
+      "dimensions": {
+        "positive": "partial",
+        "negative": "covered",
+        "malformed": "partial",
+        "encrypted": "not_applicable",
+        "unicode": "not_applicable",
+        "persistence": "covered",
+        "worker": "covered"
+      },
+      "platformEvidence": {
+        "macos": "source_only",
+        "linux": "not_run",
+        "windows": "not_run"
       }
     },
     {
@@ -6419,6 +6476,24 @@
       "kind": "integration_test",
       "state": "current",
       "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:signature_keychain_native::unsigned_documents_are_signed_with_keychain_keys",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
+    },
+    {
+      "id": "rust:signature_keychain_native::an_unknown_or_malformed_identity_is_refused_before_any_job",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
+    },
+    {
+      "id": "rust:signature_keychain_native::keychain_identities_are_listed_under_the_signing_policy",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
     }
   ],
   "gaps": [
