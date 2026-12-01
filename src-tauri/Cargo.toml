@@ -119,6 +119,13 @@ tracy-client = { version = "0.17", optional = true }
 tracing-tracy = { version = "0.11", optional = true }
 unicode-normalization = "0.1.25"
 
+# macOS Keychain key source of the PAdES signing broker (Prompt 11 G3b; design §20, user
+# approval 2026-12-01). Already in the macOS build graph through native-tls; a direct
+# dependency adds no crate. Used only in src/signing_broker (tests/signature_surface.rs): the
+# private key never leaves the Keychain (no export, no PKCS#12 import, no CMSEncoder).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "=3.7.0", default-features = false, features = ["OSX_10_14"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
