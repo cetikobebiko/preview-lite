@@ -3512,7 +3512,7 @@
       "evidence": {
         "sourcePath": "src-tauri/tests/job_worker_process.rs",
         "verificationType": "real_job_worker_process",
-        "notes": "JobCommand::InspectSignatures in a fresh --run-job-worker process, protocol 11"
+        "notes": "JobCommand::InspectSignatures in a fresh --run-job-worker process, protocol 12 (G3)"
       }
     },
     {
@@ -3611,6 +3611,213 @@
         "sourcePath": "src-tauri/src/signature_verification/discovery.rs",
         "verificationType": "canonical_signature_discovery",
         "notes": "CAP-01 PDFium-first discovery with lopdf supplement (G2 spike regression)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::unsigned_documents_are_signed_and_verify_with_every_algorithm",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "RSA, P-256, P-384 signed through the real chain (prepare/finalize/verify workers), reopened by the G2 verifier; session and source unchanged (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-09-rsa-pkcs1-sha256",
+      "testId": "rust:signature_signing_native::a_second_signature_preserves_the_first",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Second and third approval signatures; earlier signatures keep their G2 result (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-39-docmdp-p1",
+      "testId": "rust:signature_signing_native::docmdp_p1_is_refused_and_p2_accepts_an_approval_signature",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "DocMDP P=1 refused (SIGNATURE_PERMISSION_DENIED); P=2 certified input accepts an approval signature (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "core-encrypted",
+      "testId": "rust:signature_signing_native::encrypted_input_is_refused",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "User-password input refused fail-closed (SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED) (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::bad_credentials_are_refused_before_any_job_starts",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Legacy PKCS#12, wrong password, key/cert mismatch, expired, KeyUsage, RSA-1024 refused before a snapshot exists (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::protected_targets_are_refused",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Source, working.pdf, session and jobs directories refused (SIGNATURE_TARGET_PROTECTED_PATH) (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::a_small_placeholder_is_resized_once",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "CMS larger than the placeholder: one resize, then success (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::the_broker_refuses_replays_foreign_nonces_late_nonces_and_bad_ranges",
+      "relation": "direct",
+      "dimensions": [
+        "malformed",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Foreign/expired nonce, ByteRange inside the snapshot or not to EOF, swapped staged file: broker refuses (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::one_signing_operation_per_session",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "SIGNATURE_SIGNING_IN_PROGRESS while the session slot is held (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::a_generation_change_before_publication_publishes_nothing",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Design §6.6 rule 5: generation drift before publication -> SIGNATURE_SOURCE_CHANGED, target not created (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::a_mutation_waits_for_the_signing_job_and_does_not_change_its_result",
+      "relation": "direct",
+      "dimensions": [
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "A rotation needs the write lease and cannot run while the signing job holds the read lease (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::cancellation_and_worker_crash_clean_up_and_publish_nothing",
+      "relation": "direct",
+      "dimensions": [
+        "worker",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Finalization worker abort and user cancellation: typed outcome, job directory cleaned, no staged/final file left (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::no_secret_reaches_job_files_requests_logs_or_errors",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "unicode"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "pades_signing_chain",
+        "notes": "Unicode PKCS#12 password and PKCS#8 key bytes searched in job files, worker requests, the output, captured tracing logs and errors (real PDFium, real job worker processes, TEST ONLY credentials)"
+      }
+    },
+    {
+      "featureId": "pades_signing",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:job_worker_process::signature_preparation_worker_writes_only_the_staged_revision",
+      "relation": "direct",
+      "dimensions": [
+        "worker",
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "JobCommand::PrepareSignature in a fresh --run-job-worker process, protocol 12: append-only staged revision, nothing else written"
       }
     }
   ],
@@ -4112,22 +4319,42 @@
     {
       "id": "pades_signing",
       "name": "Pades Signing",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "core-encrypted",
+        "signature-sig-01-unsigned",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-39-docmdp-p1"
+      ],
+      "testIds": [
+        "rust:job_worker_process::signature_preparation_worker_writes_only_the_staged_revision",
+        "rust:signature_signing_native::a_generation_change_before_publication_publishes_nothing",
+        "rust:signature_signing_native::a_mutation_waits_for_the_signing_job_and_does_not_change_its_result",
+        "rust:signature_signing_native::a_second_signature_preserves_the_first",
+        "rust:signature_signing_native::a_small_placeholder_is_resized_once",
+        "rust:signature_signing_native::bad_credentials_are_refused_before_any_job_starts",
+        "rust:signature_signing_native::cancellation_and_worker_crash_clean_up_and_publish_nothing",
+        "rust:signature_signing_native::docmdp_p1_is_refused_and_p2_accepts_an_approval_signature",
+        "rust:signature_signing_native::encrypted_input_is_refused",
+        "rust:signature_signing_native::no_secret_reaches_job_files_requests_logs_or_errors",
+        "rust:signature_signing_native::one_signing_operation_per_session",
+        "rust:signature_signing_native::protected_targets_are_refused",
+        "rust:signature_signing_native::the_broker_refuses_replays_foreign_nonces_late_nonces_and_bad_ranges",
+        "rust:signature_signing_native::unsigned_documents_are_signed_and_verify_with_every_algorithm"
+      ],
       "dimensions": {
-        "positive": "planned",
-        "negative": "planned",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
-        "unicode": "not_applicable",
-        "persistence": "planned",
-        "worker": "planned"
+        "positive": "partial",
+        "negative": "covered",
+        "malformed": "partial",
+        "encrypted": "partial",
+        "unicode": "partial",
+        "persistence": "covered",
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
-        "linux": "not_run",
-        "windows": "not_run"
+        "macos": "source_only",
+        "linux": "source_only",
+        "windows": "source_only"
       }
     },
     {
@@ -6108,6 +6335,90 @@
       "kind": "unit_test",
       "state": "current",
       "sourcePath": "src-tauri/src/signature_verification/discovery.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::unsigned_documents_are_signed_and_verify_with_every_algorithm",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_second_signature_preserves_the_first",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::docmdp_p1_is_refused_and_p2_accepts_an_approval_signature",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::encrypted_input_is_refused",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::bad_credentials_are_refused_before_any_job_starts",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::protected_targets_are_refused",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_small_placeholder_is_resized_once",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::the_broker_refuses_replays_foreign_nonces_late_nonces_and_bad_ranges",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::one_signing_operation_per_session",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_generation_change_before_publication_publishes_nothing",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::a_mutation_waits_for_the_signing_job_and_does_not_change_its_result",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::cancellation_and_worker_crash_clean_up_and_publish_nothing",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::no_secret_reaches_job_files_requests_logs_or_errors",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:job_worker_process::signature_preparation_worker_writes_only_the_staged_revision",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
     }
   ],
   "gaps": [
@@ -6309,7 +6620,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "[G3 · OUT_OF_SCOPE for OPTION 1] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
+      "description": "[G3 · OPTION 2 IMPLEMENTED 2026-11-29: PAdES B-B invisible approval signature, PKCS#12 key source; open until the G6 signing corpus and external oracles (pdfsig/pyHanko/EU DSS NOT RUN; openssl cms -verify PASS locally); Keychain = G3b, CNG/PKCS#11 = P9] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-verification-crypto",

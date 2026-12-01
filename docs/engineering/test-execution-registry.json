@@ -134,6 +134,7 @@
         "redaction-rotations",
         "redaction-simple-text",
         "sanitization-unsupported-active-content",
+        "signature-sig-01-unsigned",
         "signature-sig-16-two-signatures"
       ],
       "syntheticInputs": [
@@ -145,7 +146,7 @@
         "job_worker_executable"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 28,
+      "expectedTestCount": 30,
       "expectedTestPresence": "at_least_one"
     },
     {
@@ -571,8 +572,9 @@
       "syntheticInputs": [],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 3,
-      "expectedTestPresence": "exact"
+      "expectedTestCount": 5,
+      "expectedTestPresence": "exact",
+      "notes": "G3 (2026-11-29): private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing fixtures are never in a Tauri bundle nor referenced by production code."
     },
     {
       "id": "rust:test_execution_registry_integrity",
@@ -937,17 +939,52 @@
       "expectedTestCount": 16,
       "expectedTestPresence": "exact",
       "notes": "Prompt 11 G2: offline signature verification with real PDFium and real cryptography; expected results known by construction."
+    },
+    {
+      "id": "rust:signature_signing_native",
+      "target": "src-tauri/tests/signature_signing_native.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": true,
+      "supportedPlatforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "fixtureIds": [
+        "core-encrypted",
+        "signature-sig-01-unsigned",
+        "signature-sig-09-rsa-pkcs1-sha256",
+        "signature-sig-39-docmdp-p1"
+      ],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "test_only_pkcs12_credentials",
+        "runtime_generated_docmdp_p2_document"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib",
+        "job_worker_executable",
+        "pdfium_worker_executable",
+        "pdfium_runtime_target_arch",
+        "signing_test_support_feature"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 13,
+      "expectedTestPresence": "at_least_one",
+      "notes": "Prompt 11 G3 PAdES B-B chain with real PDFium, real job worker processes and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 13 tests; macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
     }
   ],
   "summary": {
-    "totalTargets": 31,
+    "totalTargets": 32,
     "byExecutionClass": {
       "FAST_LOCAL": 12,
-      "NATIVE_PLATFORM": 16,
+      "NATIVE_PLATFORM": 17,
       "EXACT_ARTIFACT": 3
     },
-    "pdfiumRuntimeRequired": 19,
-    "realWorkerRequired": 11,
+    "pdfiumRuntimeRequired": 20,
+    "realWorkerRequired": 12,
     "exactArtifactRequired": 3
   }
 }

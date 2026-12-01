@@ -25,8 +25,8 @@ describe("Command Palette policy", () => {
   });
 
   it("filters by query and hides production mock or disabled commands", () => {
-    // A disabled feature's command is hidden in production (probe: pades_signing is disabled).
-    const disabledProbe = [{ id: "probe-disabled", title: "Süreklilik probe", category: "x", featureId: "pades_signing" }];
+    // A disabled feature's command is hidden in production (probe: ltv is disabled).
+    const disabledProbe = [{ id: "probe-disabled", title: "Süreklilik probe", category: "x", featureId: "ltv" }];
     expect(filterCommands("Süreklilik", productionMac, disabledProbe)).toEqual([]);
     // Continuity Camera ships as experimental on macOS: listed in production.
     expect(filterCommands("Continuity", productionMac).map((command) => command.id)).toEqual(["camera-scan"]);
@@ -66,7 +66,7 @@ describe("Command Palette policy", () => {
 
   it("does not emit select for a disabled developer command", async () => {
     const onSelect = vi.fn();
-    const command = { id: "probe-disabled", title: "probe", category: "x", featureId: "pades_signing" };
+    const command = { id: "probe-disabled", title: "probe", category: "x", featureId: "ltv" };
     // Precondition: the probe's feature is still disabled; pick another one if it ships.
     expect(getFeature(command.featureId)).toMatchObject({ status: "disabled", enabled: false });
     expect(getCommandPresentation(command, developmentMac).visible).toBe(true);

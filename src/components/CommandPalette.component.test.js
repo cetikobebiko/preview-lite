@@ -85,8 +85,8 @@ describeComponent("CommandPalette component behavior", () => {
   });
 
   it("does not emit a disabled command on Enter and explains why inline", async () => {
-    // No built-in command maps to a disabled feature today; probe one (pades_signing is disabled).
-    const probe = { id: "probe-disabled", title: "Süreklilik probe", category: "x", featureId: "pades_signing" };
+    // No built-in command maps to a disabled feature today; probe one (ltv is disabled).
+    const probe = { id: "probe-disabled", title: "Süreklilik probe", category: "x", featureId: "ltv" };
     const { onselect } = renderPalette(developmentMac, [probe]);
     filterBy("Süreklilik");
 
@@ -98,8 +98,8 @@ describeComponent("CommandPalette component behavior", () => {
 
     expect(onselect).not.toHaveBeenCalled();
     const warning = document.getElementById(item.getAttribute("aria-describedby"));
-    expect(getFeature("pades_signing").enabled).toBe(false);
-    expect(warning?.textContent).toContain(getFeature("pades_signing").warning);
+    expect(getFeature("ltv").enabled).toBe(false);
+    expect(warning?.textContent).toContain(getFeature("ltv").warning);
   });
 
   it("closes on Escape", async () => {

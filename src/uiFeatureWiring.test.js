@@ -97,9 +97,17 @@ describe("UI feature wiring source contracts", () => {
   it("gates nested mock and disabled modal mounts and their action handlers", () => {
     for (const source of [appToolbarSource, toolbarMenuSource]) {
       expect(source).not.toContain("pdf_x_export");
-      expect(source).not.toContain("pades_signing");
       expect(source).not.toContain("signature_settings");
     }
+    // Prompt 11 G3: signing is reached only through its feature gate and its guarded actions.
+    expect(appToolbarSource).not.toContain("pades_signing");
+    expect(toolbarMenuSource).toContain('feature("pades_signing", "Belgeyi imzala…"');
+    const presentationHostSource = readSource("src/components/AppPresentationHost.svelte");
+    expect(presentationHostSource).toContain('ui.isModalOpen("pades_signing") && documentSession.activeSessionId && featureUi("pades_signing").runnable');
+    const signingDialogSource = readSource("src/components/SigningDialog.svelte");
+    expect(signingDialogSource).toContain("inspectSigningIdentityAction");
+    expect(signingDialogSource).toContain("startPadesSigningAction");
+    expect(signingDialogSource).not.toContain("callBackend");
     // Prompt 11 G2: the verification panel is reached only through its feature gate.
     expect(toolbarMenuSource).toContain('feature("signature_verification", "İmzaları incele"');
     expect(appToolbarSource).toContain('visible={featureUi("signature_verification").visible}');

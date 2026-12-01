@@ -2413,7 +2413,7 @@ fn searchable_copy_worker_writes_an_invisible_turkish_text_layer() {
     .unwrap();
 }
 
-/// Prompt 11 G2: `InspectSignatures` runs in a fresh worker process (protocol 11), returns
+/// Prompt 11 G2: `InspectSignatures` runs in a fresh worker process (protocol 12 since G3), returns
 /// the typed JSON report and writes nothing but its response.
 #[test]
 fn signature_inspection_worker_returns_a_typed_read_only_report() {
@@ -2440,8 +2440,8 @@ fn signature_inspection_worker_returns_a_typed_read_only_report() {
             "command": { "InspectSignatures": { "schema_version": 1, "content_generation": 5 } }
         }),
     );
-    assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 11);
-    assert_eq!(response["protocol_version"], 11);
+    assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 12);
+    assert_eq!(response["protocol_version"], 12);
     let report = &response["result"]["Ok"]["SignatureInspection"];
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["session_id"], "signature-session");
@@ -2485,5 +2485,97 @@ fn signature_inspection_worker_returns_a_typed_read_only_report() {
     assert_eq!(
         response["result"]["Err"]["code"],
         "SESSION_JOB_WORKER_PROTOCOL_ERROR"
+    );
+}
+
+/// Prompt 11 G3: `PrepareSignature` runs in a fresh worker process, appends one incremental
+/// revision to a copy of the snapshot and writes only the named staged file. The request
+/// carries no secret (nonce, sizes, a date and a file name).
+#[test]
+fn signature_preparation_worker_writes_only_the_staged_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = directory.path().join("snapshot.pdf");
+    fs::copy(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("signature")
+            .join("sig-01-unsigned.pdf"),
+        &snapshot,
+    )
+    .unwrap();
+    let before = fs::read(&snapshot).unwrap();
+    let nonce = "ab".repeat(32);
+    let staged = "signing-staged-0123456789abcdef0123456789abcdef.pdf";
+    let response = run_worker(
+        directory.path(),
+        51,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "authoritative_session_id": "signing-session",
+            "command": { "PrepareSignature": {
+                "content_generation": 3,
+                "nonce": nonce,
+                "placeholder_bytes": 8192,
+                "signing_time_pdf": "D:20261129010203Z",
+                "staged_name": staged
+            } }
+        }),
+    );
+    let prepared = &response["result"]["Ok"]["SignaturePrepared"];
+    assert_eq!(prepared["nonce"], nonce.as_str(), "{response}");
+    assert_eq!(prepared["staged_name"], staged);
+    assert_eq!(prepared["field_name"], "Signature1");
+    assert_eq!(prepared["baseline"]["total_signatures"], 0);
+    let range: Vec<u64> = prepared["byte_range"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_u64().unwrap())
+        .collect();
+    let output = fs::read(directory.path().join(staged)).unwrap();
+    assert!(output.starts_with(&before), "append-only");
+    assert_eq!(range[0], 0);
+    assert_eq!(range[2] - range[1], 8192 * 2 + 2);
+    assert_eq!(range[2] + range[3], output.len() as u64);
+    assert_eq!(output[range[1] as usize], b'<');
+    assert_eq!(fs::read(&snapshot).unwrap(), before);
+    let mut names: Vec<String> = fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            staged,
+            "snapshot.pdf",
+            "worker-request-51.json",
+            "worker-response-51.json"
+        ]
+    );
+
+    // A staged name outside the pattern is refused before anything is written.
+    let response = run_worker(
+        directory.path(),
+        52,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "PrepareSignature": {
+                "content_generation": 3,
+                "nonce": "ab".repeat(32),
+                "placeholder_bytes": 8192,
+                "signing_time_pdf": "D:20261129010203Z",
+                "staged_name": "../escape.pdf"
+            } }
+        }),
+    );
+    assert_eq!(
+        response["result"]["Err"]["code"],
+        "SIGNATURE_PROTOCOL_ERROR"
     );
 }

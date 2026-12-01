@@ -2,17 +2,29 @@
   "schemaVersion": 1,
   "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.3.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
   "designDoc": "docs/engineering/pades-architecture-design.md",
-  "designDocVersion": "1.3.3",
-  "reconciledAgainst": "origin/main 337bf18 + feat/signature-detection-g2b (G2b, 2026-11-28)",
+  "designDocVersion": "1.4.0",
+  "reconciledAgainst": "origin/main 069649e + feat/pades-bb-signing (G3, 2026-11-29)",
   "targetProfile": {
-    "id": "OPTION_1",
-    "label": "Yalnız çevrimdışı doğrulama (P1+P2)",
+    "id": "OPTION_2",
+    "label": "Çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4)",
     "decidedBy": "user",
-    "decidedOn": "2026-11-24",
+    "decidedOn": "2026-11-29",
+    "previous": {
+      "id": "OPTION_1",
+      "decidedOn": "2026-11-24"
+    },
     "firstDelivery": [
       "G2",
+      "G3 (PKCS#12)",
       "G6 (doğrulama)",
       "G7"
+    ],
+    "outOfScope": [
+      "G3b Keychain",
+      "G4",
+      "G5",
+      "P9 (görünür imza, PKCS#11, CNG)",
+      "DocMDP sertifikasyon imzası oluşturma"
     ]
   },
   "statusValues": [
@@ -230,29 +242,46 @@
     {
       "id": "CAP-14",
       "title": "Platform identity & key discovery (PKCS#12 / Keychain / CNG)",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G3",
       "corpusGap": "gap-pades-cryptographic-signing",
       "designSection": "§2.7, §2.8",
-      "rationale": "OPTION 1 (2026-11-24) imzalamayı kapsamıyor; ayrıca §5.1 Model C düzeltmesi kesinleşmeden başlamaz."
+      "scope": "PKCS#12 only (macOS, Windows, Linux); Keychain = G3b; CNG/PKCS#11 = P9",
+      "evidence": [
+        "src-tauri/src/signing_broker/pkcs12.rs decode (PBES2 + HMAC-SHA-256/PBMAC1; legacy refused)",
+        "src-tauri/src/signing_broker/key.rs SigningKeyHandle::from_pkcs12",
+        "src-tauri/src/signing_broker/policy.rs evaluate",
+        "src-tauri/src/signing_broker unit tests (27)",
+        "src-tauri/tests/signature_signing_native.rs bad_credentials_are_refused_before_any_job_starts"
+      ]
     },
     {
       "id": "CAP-15",
       "title": "Incremental update generator (signature placeholder)",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G3",
       "corpusGap": "gap-pades-cryptographic-signing",
       "designSection": "§7 notu",
-      "rationale": "OPTION 1 (2026-11-24) imzalamayı kapsamıyor; ayrıca §5.1 Model C düzeltmesi kesinleşmeden başlamaz."
+      "evidence": [
+        "src-tauri/src/signature_signing/prepare.rs (lopdf IncrementalDocument, fixed-width ByteRange marker, nonce-tagged /Contents placeholder)",
+        "src-tauri/src/signature_signing/publication.rs estimate_placeholder + single resize",
+        "src-tauri/tests/job_worker_process.rs signature_preparation_worker_writes_only_the_staged_revision",
+        "src-tauri/tests/signature_signing_native.rs a_small_placeholder_is_resized_once, docmdp_p1_is_refused_and_p2_accepts_an_approval_signature"
+      ]
     },
     {
       "id": "CAP-16",
       "title": "Detached CMS construction",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G3",
       "corpusGap": "gap-pades-cryptographic-signing",
       "designSection": "§5.1, §8",
-      "rationale": "OPTION 1 (2026-11-24) imzalamayı kapsamıyor; ayrıca §5.1 Model C düzeltmesi kesinleşmeden başlamaz."
+      "evidence": [
+        "src-tauri/src/signing_broker/attrs.rs encode_signed_attributes (content-type, message-digest, signing-certificate-v2; no signing-time: ETSI EN 319 142-1, user decision 2026-11-29)",
+        "src-tauri/src/signing_broker/range_hash.rs hash_staged (prefix bound to the snapshot)",
+        "src-tauri/src/signature_signing/finalize.rs build_cms (cms types + der Encode, no builder)",
+        "openssl cms -verify (OpenSSL 4.1.0) PASS on RSA/P-256/P-384 outputs: signature_signing_native::openssl_cms_verify_accepts_every_signed_output (--ignored, run locally 2026-11-29)"
+      ]
     },
     {
       "id": "CAP-17",
@@ -266,11 +295,15 @@
     {
       "id": "CAP-18",
       "title": "Independent output verifier (verification-after-signing)",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G3",
       "corpusGap": "gap-pades-cryptographic-signing",
       "designSection": "§12",
-      "rationale": "OPTION 1 (2026-11-24) imzalamayı kapsamıyor; ayrıca §5.1 Model C düzeltmesi kesinleşmeden başlamaz. Doğrulama çekirdeği G2'de üretilir; imza sonrası kapı G3'tedir."
+      "evidence": [
+        "src-tauri/src/signature_signing/verify_output.rs (separate job worker process, G2 verifier on the file reopened from disk)",
+        "src-tauri/src/signature_signing/publication.rs accept (new signature VALID/B-B, earlier signatures unchanged, prefix equality, trust NotChecked)",
+        "src-tauri/tests/signature_signing_native.rs unsigned_documents_are_signed_and_verify_with_every_algorithm, a_second_signature_preserves_the_first"
+      ]
     },
     {
       "id": "SIG-VISIBLE-SIGNATURE",
@@ -311,8 +344,8 @@
     {
       "gapId": "gap-pades-cryptographic-signing",
       "signaturePhase": "G3",
-      "targetProfileStatus": "OUT_OF_SCOPE",
-      "scopeRationale": "OPTION 1 imzalamayı kapsamıyor; Model C signing-oracle düzeltmesi (pades-architecture-design.md §5.1) G3 öncesi karar ister.",
+      "targetProfileStatus": "IMPLEMENTED",
+      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1) ve PKCS#12 anahtar kaynağı uygulandı. Kapsam değişikliği: Keychain G3b'ye, CNG/PKCS#11 P9'a; sertifikasyon (DocMDP) imzası oluşturma kapsam dışı. Gap G6 imzalama corpus'u ve harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) çapraz testlerine kadar açık.",
       "plannedPrompt": "11I-G"
     },
     {

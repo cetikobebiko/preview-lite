@@ -26,6 +26,10 @@ plugin-test-support = []
 # while `cargo build` and `tauri build` (which bundles every package binary
 # whose required features are met) leave it out of the app bundle.
 worker-test-support = []
+# Compile-only seams for the PAdES signing chain tests (tests/signature_signing_native.rs):
+# phase hooks, a crashing finalization worker, a generation drift before publication.
+# Enabled only through the self dev-dependency below; never in `cargo build`/`tauri build`.
+signing-test-support = []
 
 [[bin]]
 name = "preview-alternative"
@@ -81,12 +85,26 @@ spki = { version = "=0.8.1", default-features = false, features = ["alloc"] }
 x509-cert = { version = "=0.3.1", default-features = false }
 cms = { version = "=0.3.0-rc.2", default-features = false }
 const-oid = "=0.10.2"
-# `pkcs1v15` gates the whole PKCS#1 v1.5 module (verification needs it); only its
-# VerifyingKey is used.
+# `pkcs1v15` gates the whole PKCS#1 v1.5 module. Workers use only its VerifyingKey; the
+# signing broker (G3) uses SigningKey through `try_sign_with_rng` only: `getrandom` stays off
+# here so the implicit RNG path is unavailable and blinding always uses the explicit SysRng.
 rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
 ecdsa = { version = "=0.17.0", default-features = false, features = ["algorithm", "der"] }
-p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core"] }
-p384 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core"] }
+# G3: `sha256`/`sha384` for RFC 6979 prehash signing and `pkcs8` for the PKCS#12 key bag,
+# both used only in the signing broker (tests/signature_surface.rs draws the boundary).
+p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core", "sha256", "pkcs8"] }
+p384 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core", "sha384", "pkcs8"] }
+# PAdES B-B signing broker (Prompt 11 G3; pades-architecture-design.md §20, user approval
+# 2026-11-29). Main process only, never a worker. PKCS#12 is decoded in pure Rust: PBES2
+# (PBKDF2-HMAC-SHA256 + AES-256-CBC) and an HMAC-SHA256 MAC; legacy 3DES/RC2/SHA-1 files are
+# refused, so des/rc2/sha1 stay out. aes/cbc were REJECTED in G1 for signature use; reopened
+# only for PBES2 decryption in the broker's pkcs12 module.
+zeroize = { version = "=1.9.0", default-features = false, features = ["alloc"] }
+getrandom = { version = "=0.4.3", default-features = false, features = ["sys_rng"] }
+aes = { version = "=0.9.3", default-features = false }
+cbc = { version = "=0.2.1", default-features = false, features = ["block-padding", "zeroize"] }
+hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
+pbkdf2 = { version = "=0.13.0", default-features = false, features = ["hmac"] }
 
 regex = "1.10"
 
@@ -113,7 +131,7 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 tauri = { version = "2.0.0", features = ["test"] }
 # Self-reference: turns on test-only features for test/bench/example builds.
-preview-alternative = { path = ".", features = ["worker-test-support"] }
+preview-alternative = { path = ".", features = ["worker-test-support", "signing-test-support"] }
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.11"
 serde = { version = "1.0", features = ["derive"] }

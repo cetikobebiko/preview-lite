@@ -1,0 +1,236 @@
+<script>
+  // PAdES B-B görünmez onay imzası (Prompt 11 G3).
+  //
+  // Parola kuralları: parola yalnız bu bileşenin yerel `$state`'inde durur; store'a, kalıcı
+  // state'e ya da loga yazılmaz. Her backend çağrısına tek argüman olarak gider (özet ve
+  // imza) ve imza tamamlanınca, iptal edilince, dosya değişince ya da diyalog kapanınca
+  // temizlenir. PKCS#12 dosyasının baytları WebView'a girmez; yalnız yolu gönderilir.
+  import AppDialog from "./AppDialog.svelte";
+  import { Input } from "$lib/components/ui/input";
+  import { Label } from "$lib/components/ui/label";
+  import { Button } from "$lib/components/ui/button";
+  import { open, save } from "@tauri-apps/plugin-dialog";
+  import {
+    inspectSigningIdentityAction,
+    startPadesSigningAction,
+  } from "../services/actions.js";
+  import {
+    SIGNING_RESULT_TEXT,
+    SIGNING_SCOPE_TEXT,
+    certificateSummaryRows,
+    certificateWarnings,
+    signedFileName,
+    signingErrorMessage,
+    signingResultDetails,
+  } from "../services/padesSigning.js";
+
+  let {
+    sessionId = "",
+    contentGeneration = 0,
+    fileName = "",
+    onsigned = null,
+    onopen = null,
+    onclose,
+  } = $props();
+
+  let pkcs12Path = $state("");
+  let password = $state("");
+  let summary = $state(null);
+  let inspecting = $state(false);
+  let running = $state(false);
+  let error = $state("");
+  let notice = $state("");
+  let report = $state(null);
+  /** Çalışan imza işi ve başlatıldığı (oturum, generation). */
+  let activeJob = null;
+
+  const pkcs12Name = $derived(pkcs12Path ? pkcs12Path.split(/[\\/]/).pop() : "");
+  const canInspect = $derived(Boolean(pkcs12Path) && !inspecting && !running && !report);
+  const canSign = $derived(Boolean(sessionId) && Boolean(summary) && !running && !inspecting && !report);
+
+  function clearSecret() {
+    password = "";
+  }
+
+  // Diyalog kapanınca (unmount) parola bellekteki state'ten silinir.
+  $effect(() => () => clearSecret());
+
+  // Belge iş sürerken değişirse iş iptal edilir; eski belgenin sonucu gösterilmez.
+  $effect(() => {
+    const currentSession = sessionId;
+    const currentGeneration = contentGeneration;
+    if (activeJob && (activeJob.sessionId !== currentSession || activeJob.generation !== currentGeneration)) {
+      activeJob.stale = true;
+      void Promise.resolve(activeJob.handle?.cancel()).catch(() => {});
+    }
+  });
+
+  async function choosePkcs12() {
+    const chosen = await open({
+      title: "İmza kimliği (PKCS#12) seç",
+      multiple: false,
+      directory: false,
+      filters: [{ name: "PKCS#12", extensions: ["p12", "pfx"] }],
+    });
+    if (typeof chosen !== "string" || !chosen) return;
+    pkcs12Path = chosen;
+    summary = null;
+    error = "";
+    clearSecret();
+  }
+
+  async function inspect() {
+    error = "";
+    notice = "";
+    summary = null;
+    inspecting = true;
+    try {
+      summary = await inspectSigningIdentityAction(pkcs12Path, password);
+    } catch (cause) {
+      error = signingErrorMessage(cause);
+      if (cause?.code === "SIGNATURE_PKCS12_PASSWORD_INVALID") clearSecret();
+    } finally {
+      inspecting = false;
+    }
+  }
+
+  async function sign() {
+    error = "";
+    notice = "";
+    const target = await save({
+      title: "İmzalı dosyayı kaydet",
+      defaultPath: signedFileName(fileName),
+      filters: [{ name: "PDF", extensions: ["pdf"] }],
+    });
+    if (!target) return;
+    running = true;
+    const job = { sessionId, generation: contentGeneration, stale: false, handle: null };
+    try {
+      job.handle = startPadesSigningAction(sessionId, contentGeneration, pkcs12Path, password, target);
+      // The request has left the WebView: nothing here needs the password any more.
+      clearSecret();
+      activeJob = job;
+      const result = await job.handle.promise;
+      if (job.stale) {
+        notice = "Belge imzalama sırasında değişti; sonuç gösterilmiyor.";
+        return;
+      }
+      report = result;
+      onsigned?.(SIGNING_RESULT_TEXT);
+    } catch (cause) {
+      error = job.stale
+        ? "Belge imzalama sırasında değiştiği için işlem iptal edildi; hiçbir dosya yazılmadı."
+        : signingErrorMessage(cause);
+    } finally {
+      clearSecret();
+      if (activeJob === job) activeJob = null;
+      running = false;
+    }
+  }
+
+  function cancel() {
+    if (activeJob) void Promise.resolve(activeJob.handle?.cancel()).catch(() => {});
+  }
+
+  function close() {
+    if (running) return;
+    clearSecret();
+    onclose?.();
+  }
+
+  function openSigned() {
+    const target = report?.target_path;
+    clearSecret();
+    onclose?.();
+    if (target) onopen?.(target);
+  }
+</script>
+
+<AppDialog title="Belgeyi İmzala" description={SIGNING_SCOPE_TEXT} size="md" dismissible={!running} onclose={close}>
+  <div class="grid gap-3">
+    <div class="grid gap-1.5">
+      <Label class="text-[11px] text-muted-foreground">İmza kimliği (PKCS#12)</Label>
+      <div class="flex items-center gap-2">
+        <Button variant="outline" size="sm" onclick={choosePkcs12} disabled={running || inspecting || Boolean(report)}>Dosya seç…</Button>
+        <span class="truncate text-xs" title={pkcs12Name}>{pkcs12Name || "Seçilmedi"}</span>
+      </div>
+    </div>
+
+    {#if pkcs12Path && !report}
+      <div class="grid gap-1.5">
+        <Label for="pkcs12-password" class="text-[11px] text-muted-foreground">PKCS#12 parolası</Label>
+        <Input
+          id="pkcs12-password"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          bind:value={password}
+          disabled={running || inspecting}
+          onkeydown={(event) => { if (event.key === "Enter" && canInspect && !summary) inspect(); }}
+        />
+        {#if !summary}
+          <div><Button variant="outline" size="sm" onclick={inspect} disabled={!canInspect}>{inspecting ? "Açılıyor…" : "Sertifikayı göster"}</Button></div>
+        {/if}
+      </div>
+    {/if}
+
+    {#if summary && !report}
+      <div class="grid gap-1 rounded-md bg-black/5 px-3 py-2 text-xs dark:bg-white/10" role="group" aria-label="Sertifika özeti">
+        {#each certificateSummaryRows(summary) as [label, value] (label)}
+          <p><span class="text-muted-foreground">{label}:</span> <span class="break-all">{value}</span></p>
+        {/each}
+        {#each certificateWarnings(summary) as warning (warning)}
+          <p class="text-amber-700 dark:text-amber-400">{warning}</p>
+        {/each}
+        <p class="text-muted-foreground">Sertifikanın güven zinciri ve iptal durumu değerlendirilmez.</p>
+      </div>
+    {/if}
+
+    {#if running}
+      <div class="grid gap-1.5" role="status">
+        <p class="text-xs">İmzalanıyor ve bağımsız olarak doğrulanıyor…</p>
+        <div class="h-1.5 w-full overflow-hidden rounded bg-black/10 dark:bg-white/10"><div class="signing-progress h-full w-1/3 rounded bg-primary"></div></div>
+      </div>
+    {/if}
+    {#if report}
+      <div class="grid gap-1 rounded-md bg-black/5 px-3 py-2 text-xs dark:bg-white/10" role="status">
+        <p class="font-medium">{SIGNING_RESULT_TEXT}</p>
+        {#each signingResultDetails(report) as line, index (index)}
+          <p class="text-muted-foreground">{line}</p>
+        {/each}
+      </div>
+    {/if}
+    {#if notice}
+      <p class="rounded-md bg-black/5 px-3 py-2 text-xs dark:bg-white/10" role="status">{notice}</p>
+    {/if}
+    {#if error}
+      <p class="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive" role="alert">{error}</p>
+    {/if}
+  </div>
+  {#snippet footer()}
+    {#if running}
+      <Button variant="outline" size="sm" onclick={cancel}>İptal</Button>
+    {:else}
+      <Button variant="outline" size="sm" onclick={close}>Kapat</Button>
+      {#if report && onopen}
+        <Button variant="outline" size="sm" onclick={openSigned}>İmzalı dosyayı aç</Button>
+      {/if}
+    {/if}
+    {#if !report}
+      <Button size="sm" onclick={sign} disabled={!canSign}>{running ? "İmzalanıyor…" : "İmzala ve kaydet…"}</Button>
+    {/if}
+  {/snippet}
+</AppDialog>
+
+<style>
+  .signing-progress {
+    animation: signing-indeterminate 1.2s ease-in-out infinite;
+  }
+  @keyframes signing-indeterminate {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(300%); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .signing-progress { animation: none; width: 100%; opacity: 0.5; }
+  }
+</style>

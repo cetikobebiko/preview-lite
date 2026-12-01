@@ -6,6 +6,7 @@ import {
 import { getRuntimeFeatureContext } from "../featureRegistry.js";
 import { startSensitiveDataScan } from "./backend/redaction.js";
 import { startSignatureInspection } from "./backend/signatures.js";
+import { inspectSigningIdentity, startPadesSigning } from "./backend/signing.js";
 import {
   performOcrOnPage,
   shareExternalFileMacos,
@@ -48,6 +49,30 @@ export const startSignatureInspectionAction = (
 ) => {
   assertFeatureRunnable("signature_verification", runtimeContext(context));
   return startSignatureInspection(sessionId, expectedContentGeneration);
+};
+
+// PAdES B-B invisible approval signing (Prompt 11 G3). No trust, timestamp or LTV claim.
+export const inspectSigningIdentityAction = (pkcs12Path, password, context) =>
+  guardFeatureAction("pades_signing", runtimeContext(context), () =>
+    inspectSigningIdentity(pkcs12Path, password),
+  );
+
+export const startPadesSigningAction = (
+  sessionId,
+  expectedContentGeneration,
+  pkcs12Path,
+  password,
+  targetPath,
+  context,
+) => {
+  assertFeatureRunnable("pades_signing", runtimeContext(context));
+  return startPadesSigning(
+    sessionId,
+    expectedContentGeneration,
+    pkcs12Path,
+    password,
+    targetPath,
+  );
 };
 
 export const scanSensitiveDataAction = (

@@ -1,13 +1,13 @@
 # PAdES ve Dijital İmza Mimari Tasarım Belgesi
 
-**Belge Sürümü:** 1.3.3 (Prompt 11 G2b — sanitization ve güvenli redaksiyon kanonik tespitte; 1.3.2: G2 çevrimdışı doğrulama)  
-**Tarih:** 2026-11-24 (1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
-**Durum:** Onaylanmış Tasarım Belgesi — Üretim İmplementasyonu Öncesi Kanonik Mimari Otorite  
-**Uzlaştırma tabanı:** `origin/main` 33b0771  
-**Hedef profil (kullanıcı kararı, 2026-11-24):** OPTION 1 — yalnız çevrimdışı doğrulama (P1+P2). Ayrıntı: §19.
+**Belge Sürümü:** 1.4.0 (Prompt 11 G3 — PAdES B-B görünmez onay imzası, PKCS#12; 1.3.3: G2b; 1.3.2: G2 çevrimdışı doğrulama)  
+**Tarih:** 2026-11-29 (1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
+**Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; G2 ve G3 uygulandı  
+**Uzlaştırma tabanı:** `origin/main` 069649e  
+**Hedef profil (kullanıcı kararı, 2026-11-29):** OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4). Önceki: OPTION 1 (2026-11-24). Ayrıntı: §19.
 
 > [!NOTE]
-> 1.3.0 değişiklikleri §21 değişiklik günlüğündedir. Bölüm içinde **"v1.3.0"** etiketiyle işaretlenen notlar 1.2.0 metnini düzeltir ve çelişki halinde önceliklidir. **"v1.3.2"** notları G2 uygulamasını kaydeder ve öncekilere göre önceliklidir.
+> 1.3.0 değişiklikleri §21 değişiklik günlüğündedir. Bölüm içinde **"v1.3.0"** etiketiyle işaretlenen notlar 1.2.0 metnini düzeltir ve çelişki halinde önceliklidir. **"v1.3.2"** notları G2 uygulamasını kaydeder ve öncekilere göre önceliklidir. **"v1.4.0"** notları G3 uygulamasını kaydeder ve hepsinden önceliklidir.
 
 ---
 
@@ -471,6 +471,13 @@ Platform mimarisinde üç ayrı kavram birbirinden ayrılmıştır:
 > [!NOTE]
 > **v1.3.0:** `secrecy` lockfile'da yok; yalnız yerel cargo cache'inde 0.10.3 sürümü var. Kodda `mlock` kullanımı yok. `zeroize 1.9.0` lockfile'da var ama dolaylı (`rustls-pki-types` → `reqwest` getiriyor). Üçü de G3'e ertelenmiştir ve doğrudan kullanımları onaya tabidir (§20). OPTION 1 gizli bilgi işlemez.
 
+> [!IMPORTANT]
+> **v1.4.0 — G3 gizli bilgi kararı (kullanıcı onayı 2026-11-29):**
+> - PKCS#12 parolası WebView'da (`SigningDialog.svelte`) girilir. Yalnız bileşen içi `$state`'te durur; store'a, kalıcı state'e ya da loga yazılmaz. Özet (`inspect_pkcs12_signing_identity`) ve imza (`create_session_pades_signature`) çağrılarında tek argüman olarak gider; istek gönderildikten sonra, hata, iptal ve kapanışta temizlenir. PKCS#12 dosyasının baytları WebView'a girmez; yalnız yolu gider.
+> - Broker parolayı hemen `signing_broker::Password` (`Zeroizing<String>`) içine alır. Çözülen torbalar ve PKCS#8 anahtar `SecretBytes`/`Zeroizing` tiplerindedir. Anahtar `SigningKeyHandle` içinde tek bir imzalama işlemi süresince yaşar ve imza değerinden hemen sonra düşürülür. Bu tiplerde `Clone`, `Debug` ve `Serialize` yoktur (`secret::tests`, `signature_surface.rs`). Hata metinleri `&'static str`'dir; çalışma zamanı değeri içeremez.
+> - **Sapma: `mlock` kullanılmaz.** Gizli bilgi bellekte milisaniyeler kalır; `rsa`/`crypto-bigint` iç limb'leri kendi tamponlarını kullandığı için yalnız bizim tamponlarımızı kilitlemek yanıltıcı bir güvence olurdu; macOS'ta swap şifrelidir. `secrecy` crate'i eklenmedi: aynı garantiyi kendi newtype'larımız `zeroize` üzerine verir.
+> - **Bilinen sınır:** parolanın Tauri IPC JSON tamponundaki ve WebView'daki kopyaları broker'ın denetimi dışındadır. Native parola istemi (macOS helper'da `NSSecureTextField`, boş çıkış kodu 67) G3b için önerilir.
+
 ---
 
 ## 3. Bağımlılık ve Aday Kütüphane Değerlendirmesi
@@ -779,6 +786,14 @@ flowchart TB
 
 Sonuç: broker'a giren güvenilmeyen veri yalnız bir job-içi dosya adı ve dört tamsayıdır. Broker'ın imzaladığı her şeyi broker kendisi kurar. Bu düzeltme 1.2.0'daki "broker'a yalnız digest + nonce + jobId gider" kuralını değiştirir. Broker artık staged dosyayı okur (yalnız hash için) ve DER encoder'a ihtiyaç duyar. Bu yüzden `der`/`cms` G3'te broker'da da çalışır (§20).
 
+> [!IMPORTANT]
+> **v1.4.0 — KESİN KARAR ve uygulama (G3, 2026-11-29).** Yukarıdaki düzeltme olduğu gibi uygulandı (`src-tauri/src/signing_broker/`, `src-tauri/src/signature_signing/`). Ek kararlar:
+> 1. **Nonce'u broker üretir.** `SigningBroker::acquire` oturumu işlem boyunca ayırır (oturum başına tek imzalama, `SIGNATURE_SIGNING_IN_PROGRESS`). Her hazırlama denemesi OS RNG'den 32 baytlık yeni bir nonce alır (`issue_nonce`, TTL 300 s). Worker nonce'u yalnız geri yansıtır. `redeem` nonce'u bu job için, süresi dolmadan ve **bir kez** kabul eder; karşılaştırma sabit zamanlıdır. Hatalar: `SIGNATURE_NONCE_REPLAY`, `SIGNATURE_JOB_EXPIRED`.
+> 2. **Broker'ın staged dosya kuralları** (`range_hash`): ad `signing-staged-<32 hex>.pdf`; kanonik job dizini; normal dosya, symlink değil, Unix'te tek hard-link, `O_NOFOLLOW` ile açılır ve açıldıktan sonra aynı inode olduğu denetlenir. ByteRange G2 aritmetiğiyle (`byte_range::check_arithmetic`) ve ek olarak şunlarla denetlenir: boşluk tam istenen placeholder boyutunda (`2N + 2`, `<hex>`), ilk aralık snapshot'tan sonra biter, ikinci aralık dosya sonunda biter, revizyon en fazla 4 MiB + boşluk ekler.
+> 3. **Önek bağı (yeni):** broker ilk aralığı akış halinde hash'lerken `[0, snapshot_len)` baytlarının SHA-256'sının oturum snapshot'ınınkiyle aynı olduğunu da denetler. Broker yalnız bu oturumun snapshot'ına eklenmiş bir revizyonu imzalayabilir; doğrulama worker'ındaki (a) denetimi imzadan **önce** de yapılmış olur.
+> 4. **SignedAttributes** yalnız `content-type`, `message-digest` ve `signing-certificate-v2`'dir (ESSCertIDv2: SHA-256, `issuerSerial` dahil). CMS `signing-time` **yoktur**: ETSI EN 319 142-1 PAdES baseline bunu yasaklar; iddia edilen zaman imza sözlüğünün `/M` alanındadır (§8 v1.4.0 notu; kullanıcı kararı 2026-11-29). `/M`'yi broker kendi saatinden üretir ve hazırlama worker'ına verir; ByteRange onu kapsar; doğrulama `/M`'nin beklenen değer olduğunu denetler.
+> 5. Broker imzayı vermeden önce açık anahtarla doğrular (hata/fault kontrolü). Worker'a imza değeri, SignedAttributes DER'i ve genel sertifikalar gider; `SignedData`'yı finalization worker kurar.
+
 ---
 
 ## 6. Oturum, Ephemeral Worker İzolasyonu ve Sorumluluk Sınırları
@@ -910,6 +925,9 @@ PDF işlemleri 5 ayrı özel worker rolüne dağıtılmıştır. Her worker bağ
 - **Kural 5 (stale result):** Bugünkü copy job'ları değişmez snapshot üzerinde çalışır. Generation, iş başladıktan sonra değişirse yayının engellenip engellenmediği bu sürümde **doğrulanmadı**. G3, imzalama yayını için bunu doğrudan bir testle kanıtlamalıdır. Yayından hemen önce `captured_content_generation` yeniden karşılaştırılır; uyuşmazlıkta `SIGNATURE_SOURCE_CHANGED` döner.
 - **Doğrulama raporu bayatlığı (G2):** `PdfSignatureVerificationReport.content_generation`, raporun hangi generation için üretildiğini taşır. Frontend, generation değişince raporu bayat sayar. Bu, mevcut stale-result korumasının bir uygulamasıdır.
 
+> [!IMPORTANT]
+> **v1.4.0 — Kural 5 kanıtlandı (G3).** İmzalama `acquire_verified_artifact_export_guard` ile oturumun operation **read lease**'ini job boyunca tutar; mutasyonlar ve oturum kapatma **write lease** ister. Generation bu yüzden job sırasında yapısal olarak değişemez. Ek olarak yayından hemen önce `SessionGenerationProbe::check` generation'ı açıkça yeniden denetler; uyuşmazlıkta `SIGNATURE_SOURCE_CHANGED` döner ve hiçbir dosya yazılmaz. Kanıt: `signature_signing_native::a_generation_change_before_publication_publishes_nothing` (test seam'i generation'ı lease'in arkasından değiştirir) ve `a_mutation_waits_for_the_signing_job_and_does_not_change_its_result` (döndürme, imzalama sürerken çalışamaz). Kural 1–4 aynı testlerde ve `assert_session_untouched` ile (generation, `state_revision`, `dirty`, undo ve kaynak dosya baytları) kanıtlanır.
+
 > [!NOTE]
 > Bu invariant, `document-session.md` içindeki genel session non-mutation kurallarının imzalama ve LTV senaryolarına özel uzantısıdır. Genel session mutation kuralları için `document-session.md § Atomic mutation mapping` ve `§ Job snapshots` bölümlerine bakınız.
 
@@ -944,6 +962,13 @@ PDF dosyalarında mevcut imzaların bozulmaması ve yeni imzanın geçerli olabi
 > - Çıktı, `incremental_save.rs`'in append-only denetim deseniyle doğrulanır: önek, girdi baytlarıyla aynı olmalı ve `/Prev` zinciri doğru bağlanmalı.
 > - **G2 için:** ByteRange kuralları doğrulama tarafında da aynen uygulanır. Mevcut iki fixture `/ByteRange [0 100 200 300]` taşır (`signature-marked-byterange.pdf` 921 B, `signature.pdf` 938 B). Bu aralıklar dosya sonunu kapsamaz ve `SIGNATURE_BYTE_RANGE_GAP_DETECTED` beklenen sonuçtur.
 
+> [!NOTE]
+> **v1.4.0 — Uygulanan yazım yolu (G3):**
+> - `PrepareSignature` lopdf 0.46 `IncrementalDocument` ile tek bir revizyon ekler: birleşik alan/widget (`/FT /Sig`, `/T SignatureN` boş ilk ad, `/Rect [0 0 0 0]`, `/F 132` = Print|Locked, `/P` ilk sayfa), ilk sayfanın `/Annots`'u, AcroForm (`/Fields` sonuna ekleme, `/SigFlags 3`; satır içi AcroForm kendi nesnesine taşınır, yoksa oluşturulur) ve `/Sig` sözlüğü (`/Filter /Adobe.PPKLite`, `/SubFilter /ETSI.CAdES.detached`, `/M`). Mevcut alan sözlüklerine dokunulmaz; boş imza alanları doldurulmaz.
+> - Ofsetler serileştiricinin sayı biçiminden türetilmez. ByteRange sabit genişlikli bir işaretle (`[0 1111111111 2222222222 3333333333]`) yazılır; `/Contents` nonce'tan türetilen 16 baytlık bir etiketle başlayan N baytlık bir hex string'dir. İkisi de **yalnız eklenen bölümde ve tam bir kez** aranır; ByteRange aynı uzunlukta, boşlukla doldurularak yerinde yamalanır. Çıktı `validate_appended_section` ve önek SHA-256 eşitliğiyle denetlenir.
+> - Placeholder N = sertifikalar + en büyük imza + 4 KiB, 1 KiB'a yuvarlanır, 8–256 KiB. CMS sığmazsa zincir **bir kez** N' = CMS + 4 KiB ile baştan (yeni nonce, yeni imza) çalışır; ikinci başarısızlık `SIGNATURE_PLACEHOLDER_TOO_SMALL`. Finalization yalnız `/Contents` boşluğunu değiştirir (CMS büyük harf hex, kalan `0`).
+> - Kanıt: `prepare::tests`, `job_worker_process::signature_preparation_worker_writes_only_the_staged_revision`, `signature_signing_native::a_small_placeholder_is_resized_once`.
+
 ---
 
 ## 8. CMS (Cryptographic Message Syntax) ve İmzalanacak Nitelikler Tasarımı
@@ -964,6 +989,9 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
   - Uygulamanın ürettiği imzalar `/ETSI.CAdES.detached` kullanır (§2.6).
   - Doğrulama (G2) `/adbe.pkcs7.detached`'ı da ayrıştırır. Mevcut fixture'lar ve yaygın üçüncü taraf imzalar bu SubFilter'ı kullanır. PAdES seviyesi raporlanırken bu ayrım `pades_detected_level` içinde korunur.
   - `/adbe.pkcs7.sha1` ve bilinmeyen SubFilter'lar `UnsupportedAlgorithm` ya da `Indeterminate` olarak raporlanır, hata olarak değil.
+
+> [!IMPORTANT]
+> **v1.4.0 — Üretilen imzalar (G3):** `ContentInfo(SignedData v1)`, `digestAlgorithms` {SHA-256 | SHA-384} (parametresiz), `eContentType` id-data ve `eContent` yok, `certificates` = imzalayan + PKCS#12'deki diğer sertifikalar (en fazla 8), tek `SignerInfo` v1, `sid` IssuerAndSerialNumber, `signatureAlgorithm` `sha256WithRSAEncryption` (NULL) / `ecdsa-with-SHA256` / `ecdsa-with-SHA384`, `unsignedAttrs` yok. RSA PKCS#1 v1.5 SHA-256 (2048–8192 bit), ECDSA P-256/SHA-256, P-384/SHA-384; RSA-PSS ilk teslimatta üretilmez. Yukarıdaki listedeki **`id-signingTime` üretilmez** (madde 4 iptal): ETSI EN 319 142-1 PAdES baseline'da `signing-time` niteliği bulunmamalıdır; zaman `/M`'dedir. `cms` `builder` feature'ı kullanılmaz; tipler doldurulup `der` ile kodlanır. Harici kontrol: OpenSSL 4.1.0 `cms -verify -binary -purpose any -CAfile TEST-ONLY-root-ca.crt` RSA/P-256/P-384 çıktılarının üçünde de başarılı (`signature_signing_native::openssl_cms_verify_accepts_every_signed_output`, `--ignored`, yerel 2026-11-29). pdfsig, pyHanko ve EU DSS: NOT RUN.
 
 ---
 
@@ -999,6 +1027,9 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
 > - **G2 (doğrulama):** şifreli belgedeki imzalar oturumun mevcut PDF credential'ıyla job worker'da okunur. Credential, mevcut `SessionJobContext.credential` kanalından geçer. Belge açılamazsa rapor `Indeterminate` olur.
 > - **G3 (imzalama):** ilk teslimatta şifreli girdi `SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED` ile reddedilir (fail-closed).
 > - PDF parolası job istek JSON'unda taşınabilir. Bu mevcut davranıştır. İmza anahtarı ya da PKCS#12 parolası bu kanalda **asla** taşınmaz (§2.7 notu).
+
+> [!NOTE]
+> **v1.4.0 — G3 şifreli girdi:** Hazırlama worker'ı şunlardan herhangi birinde `SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED` döner: oturumun PDF credential'ı var; PDFium security handler bildiriyor (`ensure_unprotected`); lopdf belgeyi şifreli buluyor ya da trailer'da `/Encrypt` var. Owner parolalı, salt okunur açılan belgeler de reddedilir: yeni revizyon belge anahtarıyla şifrelenmelidir ve lopdf'in artımlı şifrelemesi bu projede kanıtlanmadı (fail-closed). Kanıt: `signature_signing_native::encrypted_input_is_refused`. İzin kısıtı yalnız DocMDP üzerinden uygulanır: P=1 → `SIGNATURE_PERMISSION_DENIED`, P=2/P=3 onay imzasına izin verir (`docmdp_p1_is_refused_and_p2_accepts_an_approval_signature`).
 
 ---
 
@@ -1045,6 +1076,9 @@ PAdES imzaları detached (ayrık) CMS `SignedData` yapısı (RFC 5652) kullanır
 5. İmza kriptografik olarak açık anahtar ve sertifika ile doğrulanır.
 6. Önceki tüm revizyonların ve varsa önceki imzaların korunduğu teyit edilir.
 7. Doğrulama başarısız olursa geçici dosya derhal silinir ve kullanıcıya `SIGNATURE_OUTPUT_VERIFICATION_FAILED` hatası döndürülür.
+
+> [!IMPORTANT]
+> **v1.4.0 — Kabul kuralları (G3, `publication::accept`):** `VerifySignedOutput` ayrı bir worker sürecinde çıktıyı diskten açar ve G2 doğrulayıcısını çalıştırır; ana süreç ayrıca önekin snapshot SHA-256'sını ve çıktı SHA-256'sını kendisi hash'ler. Yeni imza: `kind` signature, ByteRange ve kriptografik bütünlük VALID, imzalayan sertifikası bulundu ve parmak izi broker'ınkiyle aynı, beklenen digest/imza algoritması, SubFilter `ETSI.CAdES.detached`, algılanan seviye B-B, sonrasında revizyon yok, beklenen alan adı ve `/M`, CMS `signing-time` yok, sertifikasyon imzası değil, `trust_status` `not_checked`, `c + d` dosya sonu, Error/Fatal bulgu yok. Önceki her imza: aynı kimlik, ByteRange, `/Contents` özeti, bütünlük, algoritmalar, imzalayan ve DocMDP; tek değişiklik sonuna eklenen `Signed` revizyonu (`NoLaterRevision` → `LaterRevisionUnclassified`). Toplam imza sayısı bir artar; `certification_permission` değişmez. Herhangi bir sapma `SIGNATURE_OUTPUT_VERIFICATION_FAILED` ile çıktıyı siler.
 
 ---
 
@@ -1108,6 +1142,19 @@ pub enum SignatureErrorCode {
     SignatureSourceChanged,    // yayından önce captured_content_generation değişti
     // v1.3.2 (G2)
     SignatureResourceLimitExceeded, // doğrulayıcı kaynak limiti; context aşılan limiti adlandırır
+    // v1.4.0 (G3)
+    SignaturePkcs12Invalid,            // okunamayan, MAC'siz, BER, çok anahtarlı PKCS#12
+    SignaturePkcs12LegacyUnsupported,  // 3DES/RC2/SHA-1/PBES1: "modern şifrelemeyle yeniden dışa aktarın"
+    SignaturePkcs12PasswordInvalid,    // MAC uyuşmadı (şifre çözmeden önce denetlenir)
+    SignatureKeyCertMismatch,          // dosyadaki hiçbir sertifika anahtarla eşleşmiyor
+    SignatureCertificateNotValidNow,   // broker saatine göre süresi dolmuş/henüz geçerli değil
+    SignatureCertificateKeyUsage,      // KeyUsage var ama digitalSignature ve nonRepudiation yok
+    SignatureSigningInProgress,        // oturumda başka bir imzalama sürüyor
+    SignatureBrokerRequestInvalid,     // staged dosya adı/kimliği broker kurallarına uymuyor
+    SignaturePlaceholderTooSmall,      // tek yeniden boyutlandırmadan sonra da sığmadı
+    SignatureSigningFailed,            // imza değeri üretilemedi ya da kendi doğrulamasını geçmedi
+    SignatureProtocolError,            // worker beklenmeyen sonuç ya da dosya bildirdi
+    SignatureTargetInvalid,            // boş/geçersiz hedef yolu
 }
 ```
 
@@ -1306,10 +1353,11 @@ pub struct FixtureCase {
 - **P9** görünür imzayı platform adaptörleriyle birleştiriyor. PKCS#12 kaynağı (G3 adayı) platformdan bağımsız olduğu için Windows ve Linux'ta imzalama P9'u beklemeyebilir. Bu karar G3'e aittir.
 - **P1 ve P4 kabul kriterleri** Poppler `pdfsig`, P2 ise pyHanko ile uyumu şart koşuyor. Bu araçlar yerelde kurulu değil (§4 notu). Kurulum ağ ve onay gerektirir. Kurulmadan bu kriterler `NOT RUN` olarak raporlanır; başarılı sayılmaz.
 
-| G | Tasarım fazı | Kapsam | OPTION 1 hedef profilinde mi? |
+| G | Tasarım fazı | Kapsam | Hedef profilde mi? (OPTION 1 → v1.4.0'da OPTION 2) |
 |---|---|---|---|
 | **G2** | P1, P2 | Kanonik imza tespiti (CAP-01); yapı ve ByteRange incelemesi; revizyon yürüyüşü; çevrimdışı CMS ayrıştırma; digest ve imza değeri doğrulaması; DocMDP inceleme; algoritma politikası; algılanan PAdES seviyesi; trust = `NotChecked`. **v1.3.2: uygulandı** (P1/P2'nin pdfsig/pyHanko kabul kriterleri NOT RUN; OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı) | **EVET** |
-| **G3** | P3, P4 | Anahtar kaynağı (PKCS#12 ve/veya Keychain); B-B görünmez imzalama (§5.1 düzeltmesiyle); imza sonrası doğrulama; atomik yayın | Hayır (`OUT_OF_SCOPE`) |
+| **G3** | P3, P4 | Anahtar kaynağı (PKCS#12 ve/veya Keychain); B-B görünmez imzalama (§5.1 düzeltmesiyle); imza sonrası doğrulama; atomik yayın. **v1.4.0: uygulandı (OPTION 2)** — yalnız PKCS#12; P4'ün pdfsig/EU DSS kabul kriterleri NOT RUN, OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı | OPTION 2'de **EVET** |
+| **G3b** | P3 | macOS Keychain anahtar kaynağı (`security-framework` doğrudan bağımlılığı önerilir) ve native parola istemi | Hayır (ayrı karar) |
 | **G4** | P6a | Çevrimdışı güven deposu ve zincir doğrulama | Hayır (`OUT_OF_SCOPE`) |
 | **G5** | P5, P6b, P7, P8 | TSA, iptal, DSS/VRI, LTA (ağ gerekir) | Hayır (`OUT_OF_SCOPE`) |
 | **G6** | — | Corpus ve adversarial testler | **Kısmen:** yalnız doğrulama sınıfları (§15 notu) |
@@ -1395,6 +1443,20 @@ Kapsam dışı kalanların gerekçesi:
 - Güven deposu ve LTV yeni anahtar/ayar kalıcılığı ve (LTV için) ağ politikası gerektirir.
 - Doğrulama, imzalamanın imza sonrası bağımsız doğrulama kapısının (§12) ön koşuludur.
 
+### §19.1 v1.4.0 — OPTION 2 (kullanıcı kararı, 2026-11-29)
+
+**Seçilen profil: OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4 → G2, G3).** Kullanıcı Gate 0'da `PROFILE CHANGE REQUIRED: OPTION 1 → OPTION 2` sorusunu EVET ile yanıtladı.
+
+| Konu | Karar |
+|---|---|
+| İlk teslimat | G2, G3 (yalnız PKCS#12 anahtar kaynağı), G6'nın doğrulama kısmı, G7 |
+| İmza | Görünmez PAdES B-B **onay** imzası, harici bir hedef dosyaya; DocMDP sertifikasyon imzası oluşturulmaz |
+| Ağ | Yok. TSA, OCSP, CRL, AIA, uzak imzacı ya da KMS kullanılmaz |
+| Güven | `trust_status = NotChecked`. UI metni: "İmza oluşturuldu ve kriptografik olarak doğrulandı; güven zinciri değerlendirilmedi." "Zaman damgalı", "LTV" ya da "güvenilir" iddiası yoktur |
+| Registry | `pades_signing` → `experimental` (G3 kabul kanıtıyla); `signature_verification` `experimental`; `ltv`, `signature_settings` `disabled` |
+| Kapsam dışı | G3b (Keychain), G4, G5, P9 (görünür imza, PKCS#11, CNG), sertifikasyon imzası |
+| Sertifika politikası | Broker saatine göre geçerlilik dışı → red; `KeyUsage` var ve `digitalSignature`/`nonRepudiation` yok → red; `KeyUsage` yok, belge dışı EKU, kendinden imzalı → yalnız uyarı |
+
 ---
 
 ## 20. Bağımlılık Karar Kaydı (v1.3.0; kullanıcı kararı 2026-11-24)
@@ -1430,7 +1492,41 @@ G1 `Cargo.toml`'a hiçbir şey eklemez. **APPROVED**, G2'nin ilgili crate'i ekle
 > [!NOTE]
 > **v1.3.2 — Gate 1.5 kaydı (2026-11-24):** 31 yeni lock girdisi, çıkarılan yok, yeni çift sürüm yok. Lisanslar Apache-2.0 OR MIT (flagset Apache-2.0; fiat-crypto MIT OR Apache-2.0 OR BSD-1-Clause). build.rs/native bağımlılık yok; unsafe yoğunluğu `cmov` ve `crypto-bigint`'te. İmzalama feature'ları feature düzeyinde ayrılamıyor: `ecdsa 0.17` `algorithm` feature'ı imzalamayı da açar, `rsa 0.10` `pkcs1v15` modülü imzalama ve şifre çözmeyi içerir. Sınır, production kodunda özel anahtar/imzalama API'si kullanılmadığını tarayan `signature_surface.rs` testidir. Dev-dependency olarak yalnız `p256`/`p384` `sha256`/`sha384` feature'ları (TEST ONLY fixture imzalama) açıldı. `cargo audit --no-fetch --stale` (yerel DB 2026-11-23): 0 açık; RUSTSEC-2023-0071 `rsa >= 0.10.0` için yamalı, `audit.toml` değişmedi. CI audit: NOT RUN (PR'da çalışır). G3'te imzalama başlarken yeniden değerlendirilmelidir.
 
+> [!IMPORTANT]
+> **v1.4.0 — G3 bağımlılık kararları (Gate 1 ve Gate 1.5, kullanıcı onayı 2026-11-29).** Crate için tek ağ işlemi `cargo info pbkdf2|pkcs12` ve `cargo fetch` (kullanıcı onaylı; ayrıca worktree tabanı için onaylı `git fetch origin`). Lockfile'a tek yeni girdi: `pbkdf2 0.13.0`. `cargo tree -d`: yeni çift sürüm yok. `cargo audit --no-fetch --stale` (yerel DB 2026-11-23, 1562 advisory, 648 crate): 0 açık, 12 izinli uyarı (bakımsız/sağlamlık; kripto crate'i yok); RUSTSEC-2023-0071 `rsa 0.10.0` için yamalı, imzalama blinding ile ve yalnız yerelde.
+>
+> | Crate | Karar | Sürüm / feature | Lockfile'da önceden | Çalıştığı yer | Amaç |
+> |---|---|---|---|---|---|
+> | `zeroize` | **APPROVED** (DEFERRED → G3) | =1.9.0 (`alloc`) | evet | broker | Gizli tipler |
+> | `getrandom` | **APPROVED** | =0.4.3 (`sys_rng`) | evet (uuid, tempfile) | broker | RSA blinding RNG (`try_sign_with_rng`), broker nonce'u |
+> | `aes`, `cbc` | **APPROVED (yalnız PBES2 çözme)**; G1 REJECTED kararı bu amaçla açıldı | =0.9.3, =0.2.1 (`block-padding`, `zeroize`) | evet (lopdf) | broker `pkcs12` | PKCS#12 torbalarının AES-CBC çözmesi |
+> | `hmac` | **APPROVED** | =0.13.0 (`zeroize`) | evet (rfc6979) | broker | PKCS#12 MAC (sabit zamanlı), PBKDF2 PRF |
+> | `pbkdf2` | **APPROVED** (yeni) | =0.13.0 (`hmac`); MIT OR Apache-2.0; build.rs yok | hayır | broker | PBES2/PBMAC1 anahtar türetme |
+> | `p256`, `p384` (feature) | **APPROVED** | + `sha256`/`sha384`, + `pkcs8` | sha2, sec1, pkcs8 evet | broker (imza), worker (doğrulama) | RFC 6979 imza, PKCS#8 EC anahtarı |
+> | `rsa` (feature) | değişmedi | `encoding`, `pkcs1v15`; **`getrandom` kapalı** | — | broker/worker | Örtük (blinding'siz) RNG yolu derlenmez |
+> | PKCS#12 ayrıştırıcı | **elle** (`der` derive) + RFC 7292 Ek B KDF | — | — | broker | KAT: OpenSSL'in ürettiği TEST ONLY dosyaların MAC'i (ASCII, unicode, boş parola) |
+> | RustCrypto `pkcs12` | **NOT ADDED** | 0.2.0-rc.0 (der 0.8 / cms 0.3 uyumlu) | hayır | — | İleride tipler/KDF için değerlendirilebilir |
+> | `p12`, `p12-keystore`, `des`, `rc2`, `sha1` | **REJECTED** | — | — | — | Eski algoritmalar reddedilir |
+> | `secrecy` | **REJECTED** | — | — | — | `zeroize` üzerine kendi newtype'larımız yeterli |
+> | `cms` `builder` | **REJECTED** | — | — | — | `aes-kw`, `ansi-x963-kdf`, `sha1`, `sha3` getirir |
+> | `security-framework` (doğrudan), Swift Keychain alt komutu | **DEFERRED → G3b** | — | — | — | Keychain |
+> | `windows-sys` `Win32_Security_Cryptography` | **DEFERRED → P9** | — | — | — | CNG |
+>
+> Test-only: `signing-test-support` Cargo feature'ı (yalnız self dev-dependency ile; `cargo build`/`tauri build`'de kapalı) faz hook'ları, çöken finalization worker'ı ve generation kaydırma seam'i sağlar.
+
 ## 21. Değişiklik Günlüğü
+
+### 1.4.0 — 2026-11-29 (Prompt 11 G3; taban `origin/main` 069649e)
+
+- **Profil:** OPTION 1 → OPTION 2 (kullanıcı, 2026-11-29; §19.1). `pades_signing` `experimental`.
+- **§5.1 kesin karar ve uygulama:** broker nonce'u, staged dosya kuralları, **önek bağı** (yeni), SignedAttributes'ı broker kodlar ve imzalar, imza öncesi kendi doğrulaması.
+- **§8:** üretilen CMS profili; **CMS `signing-time` üretilmez** (ETSI EN 319 142-1; kullanıcı kararı 2026-11-29), zaman `/M`'de.
+- **§2.9:** parola akışı, gizli tipler, `mlock` sapması, IPC tamponu sınırı.
+- **§6.6 kural 5:** kanıtlandı (read lease + açık yeniden denetim; iki native test).
+- **§7, §10, §12:** yazım yolu ve placeholder yöntemi, şifreli girdi, kabul kuralları.
+- **§14:** G3 hata kodları. **§17.1:** G3 uygulandı, G3b eklendi. **§20:** G3 bağımlılık kayıtları.
+- **Job worker protokolü 11 → 12:** `PrepareSignature`, `FinalizeSignature`, `VerifySignedOutput`.
+- **Yetenek modeli:** CAP-14 (yalnız PKCS#12), CAP-15, CAP-16, CAP-18 → `IMPLEMENTED`.
 
 ### 1.3.3 — 2026-11-28 (Prompt 11 G2b; taban `origin/main` 337bf18)
 
