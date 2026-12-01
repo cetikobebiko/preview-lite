@@ -84,6 +84,8 @@ enum KeyMaterial {
     Keychain(security_framework::key::SecKey),
 }
 
+// Called by the macOS Keychain source only; compiled everywhere for the shared unit tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// The signature algorithm of a certificate's public key, under the G2/G3 key policy.
 pub(crate) fn algorithm_of_certificate(
     certificate_der: &[u8],
@@ -129,6 +131,8 @@ pub(crate) fn algorithm_of_certificate(
     ))
 }
 
+// Called by the macOS Keychain source only; compiled everywhere for the shared unit tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// Verifies `signature` over `message` with the certificate's public key (fault check of a
 /// signature produced outside this process, e.g. by the Keychain).
 pub(crate) fn verify_with_certificate(

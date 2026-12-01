@@ -55,6 +55,8 @@ fn unavailable() -> BrokerError {
     )
 }
 
+// Called by the macOS Keychain source only; compiled everywhere for the shared unit tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn not_found() -> BrokerError {
     BrokerError::new(
         SIGNATURE_SIGNER_NOT_FOUND,
@@ -62,6 +64,8 @@ fn not_found() -> BrokerError {
     )
 }
 
+// Called by the macOS Keychain source only; compiled everywhere for the shared unit tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// Maps a `SecKeyCreateSignature` error code to a typed broker error.
 pub(crate) fn signing_error(code: isize) -> BrokerError {
     match code {
@@ -87,6 +91,8 @@ pub(crate) fn signing_error(code: isize) -> BrokerError {
     }
 }
 
+// Called by the macOS Keychain source only; compiled everywhere for the shared unit tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// The issuer-name chain of `signer_der` among `candidates` (DER), signer excluded.
 pub(crate) fn issuer_chain(signer_der: &[u8], candidates: &[Vec<u8>]) -> Vec<Vec<u8>> {
     use der::Decode;
