@@ -1,6 +1,5 @@
 import {
   assertFeatureRunnable,
-  FeatureUnavailableError,
   guardFeatureAction,
 } from "../featureActionGuard.js";
 import { getRuntimeFeatureContext } from "../featureRegistry.js";
@@ -22,15 +21,6 @@ import {
 } from "./backend/platform.js";
 
 const runtimeContext = (context) => context ?? getRuntimeFeatureContext();
-
-// Legacy `apply_redactions` stays fail-closed whatever the `redaction` feature
-// says: secure redaction (plan/execute_secure_redaction) replaced it and the
-// backend answers FEATURE_UNAVAILABLE before parsing. It never reaches the backend.
-export const applyRedactionsAction = async () => {
-  throw new FeatureUnavailableError("apply_redactions", {
-    reason: "Eski apply_redactions komutu kapalıdır; güvenli redaksiyon akışını kullanın.",
-  });
-};
 
 export const startSensitiveDataScanAction = (
   sessionId,

@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { getFeaturePresentation } from "../featureRegistry.js";
+import { getFeaturePresentation, getFeatureRecordPresentation } from "../featureRegistry.js";
+
+const syntheticMock = Object.freeze({
+  id: "synthetic_mock",
+  label: "Synthetic mock",
+  status: "mock",
+  enabled: false,
+  warning: "Yalnız taslaktır; gerçek işlem yapılmaz.",
+  platform: ["macos", "windows", "linux"],
+  documentation: "docs/engineering/feature-matrix.md",
+});
 
 describe("FeatureNotice presentation wiring", () => {
   const source = readFileSync(
@@ -18,7 +28,7 @@ describe("FeatureNotice presentation wiring", () => {
   });
 
   it("does not render a production mock notice because the feature is hidden", () => {
-    const presentation = getFeaturePresentation("visual_redaction_mask", {
+    const presentation = getFeatureRecordPresentation(syntheticMock, {
       build: "production",
       platform: "macos",
     });
@@ -28,7 +38,7 @@ describe("FeatureNotice presentation wiring", () => {
   });
 
   it("presents a disabled developer mock with an explicit no-operation warning", () => {
-    const presentation = getFeaturePresentation("visual_redaction_mask", {
+    const presentation = getFeatureRecordPresentation(syntheticMock, {
       build: "development",
       platform: "macos",
     });

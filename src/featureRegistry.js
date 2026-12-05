@@ -144,15 +144,6 @@ const RAW_FEATURES = [
     documentation: "docs/engineering/feature-matrix.md#redaction",
   },
   {
-    id: "visual_redaction_mask",
-    label: "Visual redaction mask",
-    status: "mock",
-    enabled: false,
-    warning: "Yalnız görsel maske taslağıdır; alttaki PDF içeriğini güvenli biçimde kaldırmaz ve gerçek işlem yapılmaz.",
-    platform: ALL_DESKTOP_PLATFORMS,
-    documentation: "docs/engineering/feature-matrix.md#redaction",
-  },
-  {
     id: "redaction",
     label: "Secure redaction",
     status: "experimental",
@@ -542,8 +533,14 @@ export function isFeatureRecordRunnable(feature, context = {}) {
 }
 
 export function isFeatureVisible(featureId, context = {}) {
-  const feature = getFeature(featureId);
-  if (!feature) return false;
+  return isFeatureRecordVisible(getFeature(featureId), context);
+}
+
+// Record-based variants evaluate a record without looking it up in the built-in
+// registry, so status rules (e.g. `mock`) stay testable without a real record of
+// that status. The id-based functions above and below delegate to them.
+export function isFeatureRecordVisible(feature, context = {}) {
+  if (!feature || !Array.isArray(feature.platform)) return false;
 
   const runtimeContext = getRuntimeFeatureContext(context);
   if (
@@ -552,16 +549,23 @@ export function isFeatureVisible(featureId, context = {}) {
   ) {
     return false;
   }
-  if (isFeatureRunnable(featureId, runtimeContext)) return true;
+  if (isFeatureRecordRunnable(feature, runtimeContext)) return true;
 
   return runtimeContext.build === "development";
 }
 
 export function getFeaturePresentation(featureId, context = {}) {
-  const feature = getFeature(featureId);
+  return presentFeatureRecord(getFeature(featureId), featureId, context);
+}
+
+export function getFeatureRecordPresentation(feature, context = {}) {
+  return presentFeatureRecord(feature || null, feature?.id, context);
+}
+
+function presentFeatureRecord(feature, featureId, context) {
   const runtimeContext = getRuntimeFeatureContext(context);
-  const runnable = isFeatureRunnable(featureId, runtimeContext);
-  const visible = isFeatureVisible(featureId, runtimeContext);
+  const runnable = isFeatureRecordRunnable(feature, runtimeContext);
+  const visible = isFeatureRecordVisible(feature, runtimeContext);
   const reason = runnable ? "" : unavailableReason(feature, runtimeContext);
 
   return Object.freeze({

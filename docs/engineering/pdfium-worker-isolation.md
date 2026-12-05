@@ -74,7 +74,7 @@ actual digest equality before accepting an internal verified candidate. Neither 
 is registered as a public Tauri command or receives a target. 8C.5's internal main-process core
 may publish only that verified artifact through the shared adjacent-temp/atomic-replace
 `document_io` boundary before terminal cleanup; it performs no lopdf/PDFium reopen. The legacy
-`sanitize_pdf_document`, searchable-PDF export, and PDF/X export return `FEATURE_UNAVAILABLE`
+`sanitize_pdf_document` stub was removed on 2026-11-18 (Prompt 09). Searchable-PDF export and PDF/X export return `FEATURE_UNAVAILABLE`
 before their transformation paths run, while legacy mock signature/PAdES handlers have been completely
 removed from Tauri command registration. The obsolete raw
 annotation-burn and raw merge handlers are not registered.

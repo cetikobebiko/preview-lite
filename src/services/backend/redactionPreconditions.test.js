@@ -1,28 +1,37 @@
-import { describe, it, expect, vi } from "vitest";
-import { readFileSync, existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { describe, it, expect } from "vitest";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { extname, join, relative, resolve, sep } from "node:path";
 import { featureRegistry } from "../../featureRegistry.js";
-import { guardFeatureAction, FeatureUnavailableError } from "../../featureActionGuard.js";
+import { CONTRACTS, PROTECTED_CONTRACT_IDS } from "./contracts.js";
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn().mockRejectedValue({
-    code: "FEATURE_UNAVAILABLE",
-    message: "Güvenli redaksiyon bu sürümde devre dışıdır",
-  }),
-}));
+// Every non-test frontend source file under src/ (backend wrappers, contracts and
+// actions included).
+function productionSourceFiles(directory) {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) return productionSourceFiles(path);
+    if (![".js", ".ts", ".svelte"].includes(extname(path))) return [];
+    if (/\.(test|spec)\.[jt]s$/.test(entry.name) || /TestUtils?\.[jt]s$/.test(entry.name)) return [];
+    return [path];
+  });
+}
 
 describe("Prompt 8B-1 — Redaction Preconditions & Capability Invariants", () => {
   const root = process.cwd();
 
-  it("keeps secure redaction experimental (never stable) and the visual mask a disabled mock", () => {
+  it("keeps secure redaction experimental (never stable) and the only redaction-named feature", () => {
     const feature = featureRegistry.redaction;
     expect(feature).toBeDefined();
     expect(feature.enabled).toBe(true);
     expect(feature.status).toBe("experimental");
+    expect(feature.warning).toContain("kalıcı olarak kaldırılır");
 
-    const visualMask = featureRegistry.visual_redaction_mask;
-    expect(visualMask.status).toBe("mock");
-    expect(visualMask.enabled).toBe(false);
+    // A visual mask that removes nothing must never be offered as "redaction":
+    // the only registry record about redaction or masking is the destructive one.
+    const redactionLike = Object.values(featureRegistry)
+      .filter((record) => /redact|redaksiyon|mask|maske/i.test(`${record.id} ${record.label}`))
+      .map((record) => record.id);
+    expect(redactionLike).toEqual(["redaction"]);
   });
 
   it("verifies 8A precondition: sensitive_data_scan is separate from redaction and is enabled", () => {
@@ -32,26 +41,45 @@ describe("Prompt 8B-1 — Redaction Preconditions & Capability Invariants", () =
     expect(scanFeature.status).not.toBe("disabled");
   });
 
-  it("legacy apply_redactions action stays FEATURE_UNAVAILABLE now that secure redaction is enabled", async () => {
-    const { applyRedactionsAction } = await import("../actions.js");
-    await expect(
-      applyRedactionsAction("sid", 1, "/out.pdf", [], { build: "production", platform: "macos" })
-    ).rejects.toSatisfy((err) => err instanceof FeatureUnavailableError && err.code === "FEATURE_UNAVAILABLE");
-    const { invoke } = await import("@tauri-apps/api/core");
-    expect(invoke).not.toHaveBeenCalled();
+  it("removed the legacy apply_redactions action, wrapper and contract", async () => {
+    const actions = await import("../actions.js");
+    const redactionService = await import("./redaction.js");
+    expect(actions).not.toHaveProperty("applyRedactionsAction");
+    expect(redactionService).not.toHaveProperty("applyRedactions");
+    expect(CONTRACTS).not.toHaveProperty("applyRedactions");
+    expect(PROTECTED_CONTRACT_IDS).not.toContain("applyRedactions");
+    const commands = Object.values(CONTRACTS).map((contract) => contract.command);
+    expect(commands).not.toContain("apply_redactions");
+    expect(commands).not.toContain("sanitize_pdf_document");
+    expect(commands).toEqual(expect.arrayContaining([
+      "plan_secure_redaction",
+      "execute_secure_redaction",
+      "inspect_document_sanitization",
+      "execute_document_sanitization",
+    ]));
   });
 
-  it("visual_redaction_mask guard rejects with FEATURE_UNAVAILABLE", async () => {
-    const callback = vi.fn();
-    await expect(
-      guardFeatureAction("visual_redaction_mask", { platform: "macos" }, callback)
-    ).rejects.toSatisfy((err) => {
-      return (
-        err instanceof FeatureUnavailableError &&
-        err.code === "FEATURE_UNAVAILABLE"
-      );
-    });
-    expect(callback).not.toHaveBeenCalled();
+  it("no production source presents a non-destructive visual mask or legacy redaction command", () => {
+    // "redaction_mask" / "redactionMask" also cover the removed mock feature id and
+    // the old PdfPage `redactionMaskPresentation` overlay.
+    const forbidden = [
+      "redaction_mask",
+      "redactionMask",
+      "redaction-mask",
+      "apply_redactions",
+      "applyRedactions",
+      "sanitize_pdf_document",
+      "sanitizePdfDocument",
+    ];
+    const files = productionSourceFiles(resolve(root, "src"));
+    expect(files.length).toBeGreaterThan(50);
+    expect(files.some((path) => path.endsWith(`services${sep}backend${sep}contracts.js`))).toBe(true);
+    for (const path of files) {
+      const source = readFileSync(path, "utf-8");
+      for (const symbol of forbidden) {
+        expect(source, `${relative(root, path)} must not contain '${symbol}'`).not.toContain(symbol);
+      }
+    }
   });
 
   it("verifies 8A precondition: production UI files contain no apply_redactions callsite or visual mask overlay", () => {

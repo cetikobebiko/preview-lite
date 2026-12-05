@@ -115,14 +115,6 @@ const normalizedPageRect = objectOf(
       : null,
 );
 
-const redactionArea = objectOf({
-  page_index: u32Type,
-  x: numberType,
-  y: numberType,
-  width: numberType,
-  height: numberType,
-});
-
 // print_imposition::PrintLayoutRequest: paper by print_layout::PAPERS name, mode tagged by kind.
 const enumOf = (...values) => Object.freeze({ type: "string", enum: Object.freeze(values) });
 const printLayoutWire = objectOf({
@@ -1089,13 +1081,6 @@ export const CONTRACTS = Object.freeze({
   getBatchStatus: command("get_batch_status", { batchId: nullable(renderIdentifierType) }),
   revealBatchOutputDir: command("reveal_batch_output_dir", { batchId: renderIdentifierType }),
 
-  applyRedactions: command("apply_redactions", {
-    jobId: renderIdentifierType,
-    sessionId: renderIdentifierType,
-    expectedContentGeneration: safeIntegerType,
-    outputPath: stringType,
-    redactions: arrayOf(redactionArea),
-  }),
   inspectSessionSignatures: command("inspect_session_signatures", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,
@@ -1214,7 +1199,6 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "addAnnotation",
   "deleteAnnotation",
   "savePdfWithAnnotations",
-  "applyRedactions",
   "planSecureRedaction",
   "executeSecureRedaction",
   "inspectDocumentSanitization",
