@@ -215,7 +215,7 @@ fn open_pdfium_doc<'a>(
 
 fn hex_to_rgb(hex: &str) -> (u8, u8, u8) {
     let hex = hex.trim_start_matches('#');
-    if hex.len() == 6 {
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
         let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
         let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
@@ -2380,5 +2380,18 @@ mod tests {
             "D:20000229235959Z00'00'"
         );
         assert_eq!(pdf_date_utc(at(0)), "D:19700101000000Z00'00'");
+    }
+
+    #[test]
+    fn hex_to_rgb_rejects_non_ascii_six_byte_strings_without_panicking() {
+        assert_eq!(hex_to_rgb("#FF8040"), (255, 128, 64));
+        assert_eq!(hex_to_rgb("00ffaa"), (0, 255, 170));
+        // 6 UTF-8 bytes with multi-byte '€' (3 bytes each) would slice mid-codepoint if unchecked.
+        assert_eq!("#a€bc".trim_start_matches('#').len(), 6);
+        assert_eq!("#€€".trim_start_matches('#').len(), 6);
+        assert_eq!(hex_to_rgb("#a€bc"), (0, 0, 0));
+        assert_eq!(hex_to_rgb("#€€"), (0, 0, 0));
+        assert_eq!(hex_to_rgb("#zzzzzz"), (0, 0, 0));
+        assert_eq!(hex_to_rgb("#12345"), (0, 0, 0));
     }
 }

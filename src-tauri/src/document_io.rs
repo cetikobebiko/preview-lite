@@ -2184,9 +2184,12 @@ pub(crate) fn atomic_copy_pdf(
     target: &Path,
     expectation: Option<TargetExpectation>,
     password: Option<String>,
+    validation_temp_root: Option<&Path>,
 ) -> Result<AtomicWriteReport, DocumentIoError> {
     let source_path = source.to_path_buf();
     let source_for_copy = source_path.clone();
+    #[cfg(test)]
+    let _ = validation_temp_root;
     atomic_write_with(
         operation,
         std::slice::from_ref(&source_path),
@@ -2207,6 +2210,7 @@ pub(crate) fn atomic_copy_pdf(
                     temp,
                     password,
                     Duration::from_secs(60),
+                    validation_temp_root,
                 )
                 .map_err(|error| {
                     DocumentIoFailure::new(

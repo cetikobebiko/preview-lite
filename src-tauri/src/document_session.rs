@@ -3053,6 +3053,30 @@ impl SessionJobChildRegistrationGuard {
         let mut child = self.child.lock();
         (child.stdout.take(), child.stderr.take())
     }
+
+    #[cfg(not(test))]
+    fn take_stdin(&self) -> Option<std::process::ChildStdin> {
+        self.child.lock().stdin.take()
+    }
+}
+
+#[cfg(not(test))]
+fn spawn_stdin_feeder(
+    stdin: Option<std::process::ChildStdin>,
+    mut payload: zeroize::Zeroizing<Vec<u8>>,
+) -> std::thread::JoinHandle<Result<(), std::io::Error>> {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let result = match stdin {
+            Some(mut pipe) => pipe.write_all(&payload).and_then(|()| pipe.flush()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "job worker stdin pipe missing",
+            )),
+        };
+        payload.clear();
+        result
+    })
 }
 
 impl Drop for SessionJobChildRegistrationGuard {
@@ -3092,22 +3116,68 @@ impl SessionJobChildProcessOwner {
         self.run_with_timeout_watched(command, timeout, cancellation, after_spawn, None)
     }
 
-    /// Runs a PDFium job worker. On macOS its footprint is held to the same
-    /// budget as the viewer worker (see `pdf_engine::memory_watchdog`).
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn run_job_worker_with_timeout(
+    /// Runs a PDFium job worker, streaming `stdin_payload` over an anonymous pipe so
+    /// credentials never touch disk. On macOS its footprint is held to the same budget
+    /// as the viewer worker (see `pdf_engine::memory_watchdog`).
+    #[cfg(not(test))]
+    pub(crate) fn run_job_worker_with_timeout_stdin(
         &self,
         command: &mut Command,
+        stdin_payload: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
         cancellation: &SessionJobCancellationCheckpoint,
     ) -> Result<ExitStatus, SessionJobOperationError> {
-        self.run_with_timeout_watched(
-            command,
-            timeout,
-            cancellation,
-            || {},
-            Some(crate::pdf_engine::memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES),
-        )
+        cancellation.check_cancelled()?;
+        let child = command.spawn().map_err(child_spawn_error)?;
+        let child_guard = SessionJobChildRegistrationGuard::register(self, child);
+        let stdin_feeder = spawn_stdin_feeder(child_guard.take_stdin(), stdin_payload);
+        let deadline = std::time::Instant::now() + timeout;
+        let memory_limit = Some(crate::pdf_engine::memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES);
+        let status_result = loop {
+            if cancellation.is_cancel_requested() {
+                break Err(SessionJobOperationError::Cancelled(
+                    cancellation
+                        .reason
+                        .lock()
+                        .unwrap_or(SessionJobCancellationReason::UserRequested),
+                ));
+            }
+            match child_guard.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(error) => {
+                    break Err(SessionJobOperationError::failed(format!(
+                        "Platform süreci izlenemedi: {error}"
+                    )));
+                }
+            }
+            if let Some(error) = child_guard.memory_limit_failure(memory_limit) {
+                break Err(error);
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err(SessionJobOperationError::failed(
+                    "Platform süreci zaman aşımına uğradı",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(child_guard);
+        let write_result = stdin_feeder.join().map_err(|_| {
+            SessionJobOperationError::failed_with_code(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Job worker request aktarımı panikledi",
+            )
+        })?;
+        let status = status_result?;
+        if !status.success() {
+            if let Err(error) = write_result {
+                return Err(SessionJobOperationError::failed_with_code(
+                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                    format!("Job worker request stdin'e yazılamadı: {error}"),
+                ));
+            }
+        }
+        Ok(status)
     }
 
     fn run_with_timeout_watched(
@@ -3150,9 +3220,10 @@ impl SessionJobChildProcessOwner {
     }
 
     #[cfg(not(test))]
-    pub(crate) fn run_with_timeout_cooperative(
+    pub(crate) fn run_with_timeout_cooperative_stdin(
         &self,
         command: &mut Command,
+        stdin_payload: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
         cancellation: &SessionJobCancellationCheckpoint,
         cancellation_grace: Duration,
@@ -3161,37 +3232,46 @@ impl SessionJobChildProcessOwner {
         cancellation.check_cancelled()?;
         let child = command.spawn().map_err(child_spawn_error)?;
         let child_guard = SessionJobChildRegistrationGuard::register(self, child);
+        let stdin_feeder = spawn_stdin_feeder(child_guard.take_stdin(), stdin_payload);
         let deadline = std::time::Instant::now() + timeout;
         let mut cancellation_deadline = None;
         let mut signal_cancellation = Some(signal_cancellation);
-        loop {
+        let status_result = loop {
             if cancellation.is_cancel_requested() && cancellation_deadline.is_none() {
                 if let Some(signal) = signal_cancellation.take() {
-                    signal()?;
+                    if let Err(error) = signal() {
+                        break Err(error);
+                    }
                 }
                 cancellation_deadline = Some(std::time::Instant::now() + cancellation_grace);
             }
-            if let Some(status) = child_guard.try_wait().map_err(|error| {
-                SessionJobOperationError::failed(format!("Platform süreci izlenemedi: {error}"))
-            })? {
-                if cancellation_deadline.is_some() {
-                    return Err(SessionJobOperationError::Cancelled(
-                        cancellation
-                            .reason
-                            .lock()
-                            .unwrap_or(SessionJobCancellationReason::UserRequested),
-                    ));
+            match child_guard.try_wait() {
+                Ok(Some(status)) => {
+                    if cancellation_deadline.is_some() {
+                        break Err(SessionJobOperationError::Cancelled(
+                            cancellation
+                                .reason
+                                .lock()
+                                .unwrap_or(SessionJobCancellationReason::UserRequested),
+                        ));
+                    }
+                    break Ok(status);
                 }
-                return Ok(status);
+                Ok(None) => {}
+                Err(error) => {
+                    break Err(SessionJobOperationError::failed(format!(
+                        "Platform süreci izlenemedi: {error}"
+                    )));
+                }
             }
             // Only job workers use the cooperative path, so the budget always applies.
             if let Some(error) = child_guard.memory_limit_failure(Some(
                 crate::pdf_engine::memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES,
             )) {
-                return Err(error);
+                break Err(error);
             }
             if cancellation_deadline.is_some_and(|value| std::time::Instant::now() >= value) {
-                return Err(SessionJobOperationError::Cancelled(
+                break Err(SessionJobOperationError::Cancelled(
                     cancellation
                         .reason
                         .lock()
@@ -3199,12 +3279,29 @@ impl SessionJobChildProcessOwner {
                 ));
             }
             if std::time::Instant::now() >= deadline {
-                return Err(SessionJobOperationError::failed(
+                break Err(SessionJobOperationError::failed(
                     "Platform süreci zaman aşımına uğradı",
                 ));
             }
             std::thread::sleep(Duration::from_millis(25));
+        };
+        drop(child_guard);
+        let write_result = stdin_feeder.join().map_err(|_| {
+            SessionJobOperationError::failed_with_code(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Job worker request aktarımı panikledi",
+            )
+        })?;
+        let status = status_result?;
+        if !status.success() {
+            if let Err(error) = write_result {
+                return Err(SessionJobOperationError::failed_with_code(
+                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                    format!("Job worker request stdin'e yazılamadı: {error}"),
+                ));
+            }
         }
+        Ok(status)
     }
 
     pub fn run_with_output_timeout(
@@ -5087,6 +5184,7 @@ impl DocumentSessionStore {
         }
         let source = working_path.clone();
         let target_for_worker = target.clone();
+        let validation_temp_root = self.jobs_root();
         let worker = tauri::async_runtime::spawn_blocking(move || {
             atomic_copy_pdf(
                 if is_save_as {
@@ -5098,6 +5196,7 @@ impl DocumentSessionStore {
                 &target_for_worker,
                 expectation,
                 credential,
+                Some(validation_temp_root.as_path()),
             )
         });
         let worker_result = worker.await;
@@ -6565,22 +6664,34 @@ impl MutationEngine for ProductionMutationEngine {
             },
             Duration::from_secs(180),
         )
-        .map_err(|err| {
-            DocumentSessionError::new(
+        .map_err(|err| match err {
+            SessionJobOperationError::Failed(failure) if failure.code == "SESSION_XFDF_INVALID" => {
+                DocumentSessionError::new("SESSION_XFDF_INVALID", failure.message)
+            }
+            other => DocumentSessionError::new(
                 "MUTATION_WORKER_FAILED",
-                format!("Mutation worker hatası: {err}"),
-            )
+                format!("Mutation worker hatası: {other}"),
+            ),
         })?;
 
-        match &output {
+        match output {
             JobResult::File(path) => {
-                crate::job_worker::validate_output_file(job_ctx, path).map_err(|err| {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
                     DocumentSessionError::new(
                         "MUTATION_WORKER_FAILED",
                         format!("Mutation worker çıktı doğrulama hatası: {err}"),
                     )
                 })?;
-                Ok(output)
+                Ok(JobResult::File(path))
+            }
+            JobResult::MutatedXfdf { path, .. } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                Ok(JobResult::File(path))
             }
             _ => Err(DocumentSessionError::new(
                 "MUTATION_WORKER_FAILED",
@@ -6631,37 +6742,155 @@ impl MutationEngine for ProductionMutationEngine {
     }
 }
 
-/// Kullanıcının seçtiği kaynak dosyayı (yalnız `ImportPages`) iş dizinine kopyalar ve tarifi
-/// worker'ın açabileceği iş dizini adıyla döndürür; worker kullanıcı yollarını hiç görmez.
+struct XfdfImportMutationEngine {
+    summary: Arc<Mutex<Option<crate::xfdf::XfdfSummary>>>,
+}
+
+impl MutationEngine for XfdfImportMutationEngine {
+    fn run_mutation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+        recipe: &MutationRecipe,
+    ) -> Result<JobResult, DocumentSessionError> {
+        let recipe = stage_mutation_inputs(job_ctx, recipe)?;
+        let output = crate::job_worker::run_job(
+            job_ctx,
+            JobCommand::MutatePdf {
+                recipe,
+                output_name: "mutation-output.pdf".to_string(),
+            },
+            Duration::from_secs(180),
+        )
+        .map_err(|err| match err {
+            SessionJobOperationError::Failed(failure) if failure.code == "SESSION_XFDF_INVALID" => {
+                DocumentSessionError::new("SESSION_XFDF_INVALID", failure.message)
+            }
+            other => DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                format!("Mutation worker hatası: {other}"),
+            ),
+        })?;
+
+        match output {
+            JobResult::MutatedXfdf { path, summary } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                *self.summary.lock() = Some(summary);
+                Ok(JobResult::File(path))
+            }
+            _ => Err(DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                "XFDF mutation worker beklenmeyen sonuç döndürdü",
+            )),
+        }
+    }
+
+    fn run_validation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+    ) -> Result<(), DocumentSessionError> {
+        ProductionMutationEngine.run_validation_worker(job_ctx)
+    }
+
+    fn commit_prevalidated_pdf(
+        &self,
+        operation: &'static str,
+        working_path: &Path,
+        output_path: &Path,
+        validated_digest: &str,
+    ) -> Result<AtomicWriteReport, DocumentIoError> {
+        ProductionMutationEngine.commit_prevalidated_pdf(
+            operation,
+            working_path,
+            output_path,
+            validated_digest,
+        )
+    }
+}
+
+/// Kullanıcının seçtiği kaynak dosyayı (`ImportPages` veya `ImportXfdf`) iş dizinine kopyalar ve
+/// tarifi worker'ın açabileceği iş dizini adıyla döndürür; worker kullanıcı yollarını hiç görmez
+/// ve ana süreç untrusted XFDF XML ayrıştırması yapmaz.
 fn stage_mutation_inputs(
     job_ctx: &SessionJobContext,
     recipe: &MutationRecipe,
 ) -> Result<MutationRecipe, DocumentSessionError> {
-    let MutationRecipe::ImportPages {
-        source_path: Some(source),
-        source_pages,
-        at_index,
-        replace_count,
-        ..
-    } = recipe
-    else {
-        return Ok(recipe.clone());
+    let job_dir = || {
+        job_ctx.snapshot_path.parent().ok_or_else(|| {
+            DocumentSessionError::new(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Mutation job dizini çözümlenemedi",
+            )
+        })
     };
-    let job_dir = job_ctx.snapshot_path.parent().ok_or_else(|| {
-        DocumentSessionError::new(
-            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-            "Sayfa ekleme job dizini çözümlenemedi",
-        )
-    })?;
-    let name = "import-input.pdf".to_string();
-    copy_source_consistent(source, &job_dir.join(&name))?;
-    Ok(MutationRecipe::ImportPages {
-        source_path: None,
-        input_name: Some(name),
-        source_pages: source_pages.clone(),
-        at_index: *at_index,
-        replace_count: *replace_count,
-    })
+    match recipe {
+        MutationRecipe::ImportPages {
+            source_path: Some(source),
+            source_pages,
+            at_index,
+            replace_count,
+            ..
+        } => {
+            let dir = job_dir()?;
+            let name = "import-input.pdf".to_string();
+            copy_source_consistent(source, &dir.join(&name))?;
+            Ok(MutationRecipe::ImportPages {
+                source_path: None,
+                input_name: Some(name),
+                source_pages: source_pages.clone(),
+                at_index: *at_index,
+                replace_count: *replace_count,
+            })
+        }
+        MutationRecipe::ImportXfdf {
+            source_path: Some(source),
+            ..
+        } => {
+            let dir = job_dir()?;
+            let name = "import-input.xfdf".to_string();
+            stage_xfdf_input_bounded(source, &dir.join(&name))?;
+            Ok(MutationRecipe::ImportXfdf {
+                source_path: None,
+                input_name: Some(name),
+                xfdf: None,
+            })
+        }
+        _ => Ok(recipe.clone()),
+    }
+}
+
+fn stage_xfdf_input_bounded(source: &Path, destination: &Path) -> Result<(), DocumentSessionError> {
+    use std::io::{Read, Write};
+    let invalid = |message: String| DocumentSessionError::new("SESSION_XFDF_INVALID", message);
+    let metadata =
+        fs::metadata(source).map_err(|error| invalid(format!("XFDF okunamadı: {error}")))?;
+    if !metadata.is_file() {
+        return Err(invalid("XFDF kaynağı normal bir dosya değil".to_string()));
+    }
+    if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
+        return Err(invalid("XFDF dosyası 16 MiB sınırını aşıyor".to_string()));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    fs::File::open(source)
+        .and_then(|file| {
+            file.take((crate::xfdf::MAX_XFDF_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| invalid(format!("XFDF okunamadı: {error}")))?;
+    if bytes.len() > crate::xfdf::MAX_XFDF_BYTES {
+        return Err(invalid("XFDF dosyası 16 MiB sınırını aşıyor".to_string()));
+    }
+    let mut file = create_secure_file(destination)?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            let _ = fs::remove_file(destination);
+            invalid(format!("XFDF geçici alana kopyalanamadı: {error}"))
+        })
 }
 
 pub(crate) struct MutationTransactionInput {
@@ -8667,6 +8896,7 @@ pub async fn export_session_page_to_image(
             &session_id,
             expected_content_generation,
             move |context| {
+                crate::export::validate_export_image_format(&format)?;
                 let result = crate::job_worker::run_job(
                     &context,
                     crate::job_worker::JobCommand::ExportPagesAsImages {
@@ -8720,7 +8950,8 @@ pub async fn export_session_pages_as_images(
                 // sınırı worker içinde PDFium sayfa boyutuyla kontrol edilir.
                 crate::export::validate_export_dpi(dpi)?;
                 let output_dir = PathBuf::from(output_dir);
-                let planned = crate::export::planned_export_image_outputs(&pages, &format, &stem);
+                let planned =
+                    crate::export::try_planned_export_image_outputs(&pages, &format, &stem)?;
                 // Çakışma render'dan önce raporlanır; yayın sırasında yeniden denetlenir.
                 preflight_job_output_set(&output_dir, &planned, overwrite)?;
                 let sources = crate::copy_jobs::produce_page_images(&context, pages, format, dpi)?;
@@ -10520,7 +10751,8 @@ pub struct XfdfImportResult {
 }
 
 /// `source_path`'teki XFDF'in alan değerlerini doldurur ve açıklamalarını ekler (artımlı).
-/// XFDF XML olarak burada okunup ayrıştırılır; belgeye job worker'da uygulanır.
+/// Ana süreç yalnız dosya boyutunu sınırlar ve ham baytları iş dizinine kopyalar; untrusted
+/// XFDF ayrıştırması ve PDF'e uygulanması izole job worker içinde yürütülür.
 #[tauri::command]
 pub async fn import_session_xfdf(
     session_id: String,
@@ -10530,32 +10762,45 @@ pub async fn import_session_xfdf(
     vector_store: State<'_, crate::ai::VectorStore>,
 ) -> Result<XfdfImportResult, DocumentSessionError> {
     let invalid = |message: String| DocumentSessionError::new("SESSION_XFDF_INVALID", message);
-    let (xfdf, summary) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+    let source = PathBuf::from(source_path);
+    let source_for_check = source.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         let metadata =
-            fs::metadata(&source_path).map_err(|error| format!("XFDF okunamadı: {error}"))?;
+            fs::metadata(&source_for_check).map_err(|error| format!("XFDF okunamadı: {error}"))?;
+        if !metadata.is_file() {
+            return Err("XFDF kaynağı normal bir dosya değil".into());
+        }
         if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
             return Err("XFDF dosyası 16 MiB sınırını aşıyor".into());
         }
-        let text =
-            fs::read_to_string(&source_path).map_err(|error| format!("XFDF okunamadı: {error}"))?;
-        let summary = crate::xfdf::parse(&text)?.summary();
-        Ok((text, summary))
+        Ok(())
     })
     .await
     .map_err(|error| invalid(format!("XFDF okunamadı: {error}")))?
     .map_err(invalid)?;
-    if summary.fields == 0 && summary.annotations == 0 {
-        return Err(invalid(
-            "XFDF'te içe aktarılabilecek açıklama ya da form alanı yok".to_string(),
-        ));
-    }
+
+    let captured_summary = Arc::new(Mutex::new(None));
+    let engine = Arc::new(XfdfImportMutationEngine {
+        summary: Arc::clone(&captured_summary),
+    });
     let snapshot = store
-        .mutate_isolated(
+        .mutate_isolated_with_engine(
             session_id,
             expected_content_generation,
-            MutationRecipe::ImportXfdf { xfdf },
+            MutationRecipe::ImportXfdf {
+                source_path: Some(source),
+                input_name: None,
+                xfdf: None,
+            },
+            engine,
         )
         .await?;
+    let summary = captured_summary.lock().take().ok_or_else(|| {
+        DocumentSessionError::new(
+            "MUTATION_WORKER_FAILED",
+            "XFDF içe aktarma özeti worker tarafından döndürülmedi",
+        )
+    })?;
     vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
     Ok(XfdfImportResult { snapshot, summary })
 }
@@ -21629,5 +21874,96 @@ mod tests {
             let error = reject_private_target(&target, private.path()).unwrap_err();
             assert_eq!(error.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
         }
+    }
+
+    #[tokio::test]
+    async fn export_session_page_to_image_rejects_svg_and_webp_without_writing_png() {
+        let documents = tempfile::tempdir().unwrap();
+        let source_path = documents.path().join("export-source.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &source_path).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &source_path);
+        *store.active_session_id.lock() = Some(session_id.clone());
+
+        for (ext, format) in [("svg", "svg"), ("webp", "webp"), ("svg", "SVG")] {
+            let target = documents.path().join(format!("out-{format}.{ext}"));
+            let outcome = export_session_page_to_image(
+                Uuid::new_v4().to_string(),
+                session_id.clone(),
+                1,
+                0,
+                target.to_string_lossy().into_owned(),
+                format.to_string(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            match outcome {
+                SessionJobOutcome::Failed { error, .. } => {
+                    assert_eq!(
+                        error.code,
+                        crate::export::EXPORT_FORMAT_INVALID_CODE,
+                        "format {format}"
+                    );
+                }
+                other => panic!("expected failure for {format}, got {other:?}"),
+            }
+            assert!(!target.exists(), "must not write PNG bytes for {format}");
+        }
+    }
+
+    #[tokio::test]
+    async fn import_session_xfdf_stages_and_parses_via_worker_without_main_process_panic() {
+        let documents = tempfile::tempdir().unwrap();
+        let source_path = documents.path().join("xfdf-source.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &source_path).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &source_path);
+        *store.active_session_id.lock() = Some(session_id.clone());
+
+        // Deeply nested <field> DoS payload is rejected cleanly via worker.
+        let mut deep = String::from("<xfdf><fields>");
+        for index in 0..70 {
+            deep.push_str(&format!("<field name=\"f{index}\">"));
+        }
+        deep.push_str("<value>x</value>");
+        for _ in 0..70 {
+            deep.push_str("</field>");
+        }
+        deep.push_str("</fields></xfdf>");
+        let bad_xfdf = documents.path().join("deep.xfdf");
+        fs::write(&bad_xfdf, deep).unwrap();
+        let error = import_session_xfdf(
+            session_id.clone(),
+            1,
+            bad_xfdf.to_string_lossy().into_owned(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "SESSION_XFDF_INVALID");
+
+        // 6-byte non-ASCII color `#a€bc` must not panic and imports cleanly via staged file.
+        let good_xfdf = documents.path().join("non-ascii-color.xfdf");
+        fs::write(
+            &good_xfdf,
+            r##"<xfdf><annots><square page="0" rect="10,10,50,50" color="#a€bc"/></annots></xfdf>"##,
+        )
+        .unwrap();
+        let imported = import_session_xfdf(
+            session_id.clone(),
+            1,
+            good_xfdf.to_string_lossy().into_owned(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.summary.annotations, 1);
+        assert_eq!(imported.summary.fields, 0);
+        assert_eq!(imported.snapshot.content_generation, 2);
     }
 }

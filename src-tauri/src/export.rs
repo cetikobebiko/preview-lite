@@ -1,8 +1,10 @@
+use base64::Engine as _;
 use image::{RgbImage, RgbaImage};
 use pdfium_render::prelude::*;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::document_session::{
     SessionJobCancellationCheckpoint, SessionJobChildProcessOwner, SessionJobOperationError,
@@ -24,6 +26,50 @@ fn cups_job_options(spool: Option<crate::print_imposition::SpoolOptions>) -> Vec
         options.extend(["-o".to_string(), "sides=two-sided-short-edge".to_string()]);
     }
     options
+}
+
+/// Environment variable carrying the PDF path to the constant Windows print script.
+pub(crate) const WINDOWS_PRINT_PATH_ENV: &str = "ANTIGRAVITY_PRINT_FILE_PATH";
+
+/// Constant PowerShell script used on Windows for printing. Contains no interpolated
+/// paths or user data; reads the target path strictly from `$env:ANTIGRAVITY_PRINT_FILE_PATH`.
+pub(crate) const WINDOWS_PRINT_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+Start-Process -FilePath $env:ANTIGRAVITY_PRINT_FILE_PATH -Verb Print";
+
+/// `-EncodedCommand` expects UTF-16LE base64; deterministic for the constant script.
+pub(crate) fn windows_print_encoded_script() -> String {
+    let utf16: Vec<u8> = WINDOWS_PRINT_SCRIPT
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16)
+}
+
+pub(crate) fn windows_print_powershell_args() -> Vec<OsString> {
+    [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .chain(std::iter::once(OsString::from(
+        windows_print_encoded_script(),
+    )))
+    .collect()
+}
+
+/// Builds the Windows print `Command` without interpolating `print_path` into any
+/// PowerShell command string.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn windows_print_command(print_path: &Path) -> Command {
+    let mut command = Command::new("powershell.exe");
+    command
+        .args(windows_print_powershell_args())
+        .env(WINDOWS_PRINT_PATH_ENV, print_path)
+        .stdin(Stdio::null());
+    command
 }
 
 /// `spool` (paper, duplex) goes to CUPS on macOS and Linux; Windows prints with the
@@ -50,17 +96,7 @@ pub(crate) fn submit_print_file(
     #[cfg(target_os = "windows")]
     let _ = spool;
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = Command::new("powershell");
-        command.args([
-            "-Command",
-            &format!(
-                "Start-Process -FilePath \"{}\" -Verb Print",
-                print_path.display()
-            ),
-        ]);
-        command
-    };
+    let mut command = windows_print_command(print_path);
     let status = child_processes.run_with_timeout(
         &mut command,
         std::time::Duration::from_secs(120),
@@ -85,6 +121,7 @@ pub(crate) const MIN_EXPORT_DPI: f32 = 36.0;
 pub(crate) const MAX_EXPORT_DPI: f32 = 1200.0;
 
 pub(crate) const EXPORT_DPI_INVALID_CODE: &str = "SESSION_JOB_INVALID_EXPORT_DPI";
+pub(crate) const EXPORT_FORMAT_INVALID_CODE: &str = "SESSION_JOB_INVALID_EXPORT_FORMAT";
 pub(crate) const EXPORT_RENDER_LIMIT_CODE: &str = "SESSION_JOB_RENDER_LIMIT_EXCEEDED";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,11 +311,18 @@ enum ExportImageFormat {
 }
 
 impl ExportImageFormat {
-    fn from_request(format: &str) -> Self {
-        if format.eq_ignore_ascii_case("jpeg") {
-            Self::Jpeg
+    fn from_request(format: &str) -> Result<Self, SessionJobOperationError> {
+        if format.eq_ignore_ascii_case("png") {
+            Ok(Self::Png)
+        } else if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+            Ok(Self::Jpeg)
         } else {
-            Self::Png
+            Err(SessionJobOperationError::failed_with_code(
+                EXPORT_FORMAT_INVALID_CODE,
+                format!(
+                    "Desteklenmeyen görsel dışa aktarım biçimi: '{format}' (desteklenenler: png, jpeg)"
+                ),
+            ))
         }
     }
 
@@ -290,6 +334,10 @@ impl ExportImageFormat {
     }
 }
 
+pub(crate) fn validate_export_image_format(format: &str) -> Result<(), SessionJobOperationError> {
+    ExportImageFormat::from_request(format).map(|_| ())
+}
+
 fn export_image_file_name(page_idx: u32, format: ExportImageFormat) -> String {
     format!("sayfa_{}.{}", u64::from(page_idx) + 1, format.extension())
 }
@@ -297,14 +345,14 @@ fn export_image_file_name(page_idx: u32, format: ExportImageFormat) -> String {
 /// Outputs the image export worker produces for `pages`, in output order, and
 /// the names they are published under (`{stem}_sayfa_{n}.{ext}`). A repeated
 /// page yields one file, at its first position, as in the worker.
-pub(crate) fn planned_export_image_outputs(
+pub(crate) fn try_planned_export_image_outputs(
     pages: &[u32],
     format: &str,
     stem: &str,
-) -> Vec<crate::output_names::PlannedOutput> {
-    let format = ExportImageFormat::from_request(format);
+) -> Result<Vec<crate::output_names::PlannedOutput>, SessionJobOperationError> {
+    let format = ExportImageFormat::from_request(format)?;
     let mut seen_pages = HashSet::with_capacity(pages.len());
-    pages
+    Ok(pages
         .iter()
         .filter(|page_idx| seen_pages.insert(**page_idx))
         .map(|&page_idx| crate::output_names::PlannedOutput {
@@ -315,7 +363,16 @@ pub(crate) fn planned_export_image_outputs(
                 format.extension(),
             ),
         })
-        .collect()
+        .collect())
+}
+
+/// Convenience wrapper for callers that already hold a validated format enum (e.g. `batch`).
+pub(crate) fn planned_export_image_outputs(
+    pages: &[u32],
+    format: &str,
+    stem: &str,
+) -> Vec<crate::output_names::PlannedOutput> {
+    try_planned_export_image_outputs(pages, format, stem).unwrap_or_default()
 }
 
 pub(crate) fn export_pages_as_images_with_password(
@@ -328,7 +385,7 @@ pub(crate) fn export_pages_as_images_with_password(
     cancellation: Option<&SessionJobCancellationCheckpoint>,
 ) -> Result<Vec<String>, SessionJobOperationError> {
     validate_export_dpi(dpi)?;
-    let format = ExportImageFormat::from_request(&format);
+    let format = ExportImageFormat::from_request(&format)?;
     let pdfium = get_pdfium().map_err(SessionJobOperationError::from)?;
     let document = open_pdfium_doc(&pdfium, &file_path, password.as_deref())
         .map_err(SessionJobOperationError::from)?;
@@ -560,11 +617,79 @@ mod tests {
     }
 
     #[test]
-    fn export_format_maps_requests_to_extensions() {
-        assert_eq!(ExportImageFormat::from_request("jpeg").extension(), "jpg");
-        assert_eq!(ExportImageFormat::from_request("JPEG").extension(), "jpg");
-        assert_eq!(ExportImageFormat::from_request("png").extension(), "png");
-        // Mevcut davranış: bilinmeyen biçim PNG'ye düşer.
-        assert_eq!(ExportImageFormat::from_request("webp").extension(), "png");
+    fn export_format_accepts_png_and_jpeg_and_rejects_unsupported_formats() {
+        assert_eq!(
+            ExportImageFormat::from_request("jpeg").unwrap().extension(),
+            "jpg"
+        );
+        assert_eq!(
+            ExportImageFormat::from_request("JPEG").unwrap().extension(),
+            "jpg"
+        );
+        assert_eq!(
+            ExportImageFormat::from_request("jpg").unwrap().extension(),
+            "jpg"
+        );
+        assert_eq!(
+            ExportImageFormat::from_request("png").unwrap().extension(),
+            "png"
+        );
+        assert_eq!(
+            ExportImageFormat::from_request("PNG").unwrap().extension(),
+            "png"
+        );
+        for unsupported in ["svg", "SVG", "webp", "tiff", "gif", "", " png "] {
+            let error = ExportImageFormat::from_request(unsupported).unwrap_err();
+            assert_eq!(
+                failure_code(error),
+                EXPORT_FORMAT_INVALID_CODE,
+                "format {unsupported:?}"
+            );
+            let error = try_planned_export_image_outputs(&[0], unsupported, "doc").unwrap_err();
+            assert_eq!(
+                failure_code(error),
+                EXPORT_FORMAT_INVALID_CODE,
+                "planned format {unsupported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_print_command_never_interpolates_path_into_powershell_script() {
+        let hostile = Path::new(r#"C:\Users\a$(calc.exe)`"b\AppData\Local\Temp\doc.pdf"#);
+        let command = windows_print_command(hostile);
+        assert_eq!(command.get_program(), "powershell.exe");
+
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        let expected_encoded = windows_print_encoded_script();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("-NoLogo"),
+                std::ffi::OsStr::new("-NoProfile"),
+                std::ffi::OsStr::new("-NonInteractive"),
+                std::ffi::OsStr::new("-EncodedCommand"),
+                std::ffi::OsStr::new(expected_encoded.as_str()),
+            ]
+        );
+        // Decoded UTF-16LE script must equal the constant script and never contain any path bytes.
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&expected_encoded)
+            .unwrap();
+        let units: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        let decoded = String::from_utf16(&units).unwrap();
+        assert_eq!(decoded, WINDOWS_PRINT_SCRIPT);
+        assert!(!decoded.contains("calc.exe"));
+        assert!(!decoded.contains("doc.pdf"));
+        assert!(decoded.contains(WINDOWS_PRINT_PATH_ENV));
+
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_PATH_ENV),
+            Some(hostile.as_os_str()),
+        )));
     }
 }

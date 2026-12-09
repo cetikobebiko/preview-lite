@@ -193,6 +193,15 @@ pub fn validate_request(op: &SecurityOp) -> Result<(), String> {
     Ok(())
 }
 
+/// Geçici `.plain` dosyasını normal çıkış, hata veya panik yollarının tümünde siler.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// `snapshot`'ın `op`'a göre korunmuş ya da şifresiz kopyasını `output`'a yazar.
 /// `credential` oturumun belgeyi açtığı paroladır. Rapor, kaynaktaki imzaların kopyada
 /// geçersiz olup olmadığını söyler.
@@ -235,11 +244,12 @@ pub(crate) fn write_security_copy(
             .and_then(|name| name.to_str())
             .ok_or("Çıktı adı geçersiz")?
     ));
+    let plain_guard = RemoveOnDrop(plain.clone());
     let written = save_copy(bindings, source.handle, &plain, FPDF_REMOVE_SECURITY)
         .map_err(|failure| failure.detail);
     drop(source);
     let result = written.and_then(|()| write_output(&plain, op, output));
-    let _ = std::fs::remove_file(&plain);
+    drop(plain_guard);
     result?;
     verify_copy(bindings, output, op, page_count)?;
     Ok(report)
@@ -758,5 +768,34 @@ mod tests {
             std::fs::remove_file(&protected).unwrap();
             std::fs::remove_file(&plain).unwrap();
         }
+    }
+
+    #[test]
+    fn remove_on_drop_cleans_up_plain_intermediate_on_error_and_panic() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain_error = directory.path().join("out.pdf.plain");
+        std::fs::write(&plain_error, b"plaintext").unwrap();
+        let outcome: Result<(), &str> = {
+            let _guard = RemoveOnDrop(plain_error.clone());
+            Err("simulated failure")
+        };
+        assert!(outcome.is_err());
+        assert!(!plain_error.exists());
+
+        let plain_panic = directory.path().join("panic.pdf.plain");
+        std::fs::write(&plain_panic, b"plaintext").unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = RemoveOnDrop(plain_panic.clone());
+            panic!("simulated unwind");
+        });
+        assert!(panicked.is_err());
+        assert!(!plain_panic.exists());
+
+        // Also confirm write_security_copy leaves no `.plain` artifact when output directory is missing.
+        let missing_dir = directory.path().join("nonexistent-dir");
+        let output = missing_dir.join("protected.pdf");
+        let op = protect("parola", "", EncryptionMethod::Aes256, all_permissions());
+        assert!(run(&fixture("minimal.pdf"), None, &op, &output).is_err());
+        assert!(!missing_dir.join("protected.pdf.plain").exists());
     }
 }
