@@ -97,4 +97,12 @@ describe("Command Palette policy", () => {
     await expect(selectCommand(null, developmentMac, onSelect)).rejects.toBeInstanceOf(FeatureUnavailableError);
     expect(onSelect).not.toHaveBeenCalled();
   });
+
+  it("advertises supported raster formats (PNG / JPEG) rather than SVG for export-page-image", () => {
+    const command = getCommandById("export-page-image");
+    expect(command).not.toBeNull();
+    expect(command.title).toContain("PNG");
+    expect(command.title).toContain("JPEG");
+    expect(command.title.toUpperCase()).not.toContain("SVG");
+  });
 });

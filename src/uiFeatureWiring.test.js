@@ -66,6 +66,8 @@ describe("UI feature wiring source contracts", () => {
     expect(appSource).not.toContain("createDocumentExportController");
     // The annotation burn-in export was removed with its unregistered backend command.
     expect(documentExportControllerSource).not.toContain("annotation_burn_export");
+    expect(documentExportControllerSource).not.toContain(".svg");
+    expect(documentExportControllerSource).not.toContain("Vektörel SVG");
     expect(appSource).toContain("<AppToolbar");
     expect(appSource).toContain("<MarkupToolbar");
     expect(appToolbarSource).toContain("{#if annotationVisible && isDirty}");

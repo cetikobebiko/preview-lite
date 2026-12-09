@@ -213,4 +213,114 @@ describe("window lifecycle controller", () => {
     await starting;
     expect(unlisten).toHaveBeenCalledOnce();
   });
+
+  it("does not reuse a stale pendingTransition when the active session changes after a failed close", async () => {
+    let activeSessionId = "session-A";
+    const fixture = createFixture({
+      getActiveSessionId: vi.fn(() => activeSessionId),
+      beginSessionTransition: vi.fn(async (sessionId) => ({
+        token: `token-${sessionId}`,
+        snapshot: { id: sessionId, dirty: true },
+      })),
+      chooseTransition: vi
+        .fn()
+        .mockResolvedValueOnce({ action: "save" })
+        .mockResolvedValueOnce({ action: "discard" }),
+      saveTransition: vi.fn(async () => { throw new Error("disk full"); }),
+    });
+
+    await fixture.controller.start();
+
+    // First close attempt fails while saving session-A, leaving window open.
+    const event1 = { preventDefault: vi.fn(() => fixture.calls.push("prevent")) };
+    fixture.getCloseRequested()(event1);
+    await fixture.controller.closeInFlight();
+
+    expect(fixture.dependencies.beginSessionTransition).toHaveBeenCalledTimes(1);
+    expect(fixture.dependencies.beginSessionTransition).toHaveBeenNthCalledWith(1, "session-A", "window_close");
+    expect(fixture.dependencies.windowApi.destroy).not.toHaveBeenCalled();
+
+    // Active document switches to session-B before the next close attempt.
+    activeSessionId = "session-B";
+
+    const event2 = { preventDefault: vi.fn(() => fixture.calls.push("prevent")) };
+    fixture.getCloseRequested()(event2);
+    await fixture.controller.closeInFlight();
+
+    expect(fixture.dependencies.beginSessionTransition).toHaveBeenCalledTimes(2);
+    expect(fixture.dependencies.beginSessionTransition).toHaveBeenNthCalledWith(2, "session-B", "window_close");
+    expect(fixture.dependencies.chooseTransition).toHaveBeenNthCalledWith(2, {
+      token: "token-session-B",
+      snapshot: { id: "session-B", dirty: true },
+    });
+    expect(fixture.dependencies.discardTransition).toHaveBeenCalledWith("token-session-B");
+    expect(fixture.dependencies.closeSession).toHaveBeenCalledWith("session-B");
+    expect(fixture.dependencies.windowApi.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("reuses pendingTransition when retrying close on the same active session after failure", async () => {
+    const fixture = createFixture({
+      getActiveSessionId: vi.fn(() => "session-A"),
+      beginSessionTransition: vi.fn(async (sessionId) => ({
+        token: `token-${sessionId}`,
+        snapshot: { id: sessionId, dirty: true },
+      })),
+      chooseTransition: vi
+        .fn()
+        .mockResolvedValueOnce({ action: "save" })
+        .mockResolvedValueOnce({ action: "discard" }),
+      saveTransition: vi.fn(async () => { throw new Error("save failed"); }),
+    });
+
+    await fixture.controller.start();
+
+    const event1 = { preventDefault: vi.fn(() => fixture.calls.push("prevent")) };
+    fixture.getCloseRequested()(event1);
+    await fixture.controller.closeInFlight();
+
+    const event2 = { preventDefault: vi.fn(() => fixture.calls.push("prevent")) };
+    fixture.getCloseRequested()(event2);
+    await fixture.controller.closeInFlight();
+
+    expect(fixture.dependencies.beginSessionTransition).toHaveBeenCalledTimes(1);
+    expect(fixture.dependencies.discardTransition).toHaveBeenCalledWith("token-session-A");
+    expect(fixture.dependencies.windowApi.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("clears stale pendingTransition when no session is active on a subsequent close", async () => {
+    let activeSessionId = "session-A";
+    const fixture = createFixture({
+      getActiveSessionId: vi.fn(() => activeSessionId),
+      beginSessionTransition: vi.fn(async (sessionId) => ({
+        token: `token-${sessionId}`,
+        snapshot: { id: sessionId, dirty: true },
+      })),
+      chooseTransition: vi.fn(async () => ({ action: "save" })),
+      saveTransition: vi.fn(async () => { throw new Error("save failed"); }),
+      closeAllDocumentSessions: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("transient close-all failure"))
+        .mockResolvedValueOnce(undefined),
+    });
+
+    await fixture.controller.start();
+
+    // Fail close on session-A (caches pendingTransition for session-A)
+    fixture.getCloseRequested()({ preventDefault: vi.fn() });
+    await fixture.controller.closeInFlight();
+
+    // Document closes (no active session), close attempt fails on closeAllDocumentSessions
+    activeSessionId = null;
+    fixture.getCloseRequested()({ preventDefault: vi.fn() });
+    await fixture.controller.closeInFlight();
+
+    // Same sessionId re-opened (or new session) must begin a fresh transition
+    activeSessionId = "session-A";
+    fixture.dependencies.chooseTransition.mockResolvedValueOnce({ action: "discard" });
+    fixture.getCloseRequested()({ preventDefault: vi.fn() });
+    await fixture.controller.closeInFlight();
+
+    expect(fixture.dependencies.beginSessionTransition).toHaveBeenCalledTimes(2);
+    expect(fixture.dependencies.windowApi.destroy).toHaveBeenCalledOnce();
+  });
 });

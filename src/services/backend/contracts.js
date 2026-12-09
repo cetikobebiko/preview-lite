@@ -532,7 +532,7 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     pageIndex: u32Type,
     targetPath: stringType,
-    format: stringType,
+    format: Object.freeze({ type: "string", enum: Object.freeze(["png", "jpeg"]) }),
   }),
   exportSessionPagesAsImages: command("export_session_pages_as_images", {
     jobId: renderIdentifierType,

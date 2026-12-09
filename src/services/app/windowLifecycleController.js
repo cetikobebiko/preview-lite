@@ -19,6 +19,14 @@ export function createWindowLifecycleController({
   let unlistenClose = null;
   let destroyed = false;
 
+  function matchesPendingTransition(candidate, sessionId) {
+    if (!candidate || !sessionId) return false;
+    if (candidate.sessionId !== sessionId) return false;
+    const snapshotId = candidate.transition?.snapshot?.id;
+    if (snapshotId && snapshotId !== sessionId) return false;
+    return true;
+  }
+
   async function close() {
     // Asked before the document coordinator stops, so declining changes nothing.
     try {
@@ -40,8 +48,11 @@ export function createWindowLifecycleController({
       }
       const sessionId = getActiveSessionId();
       if (sessionId) {
-        const transition = pendingTransition ?? await beginSessionTransition(sessionId, "window_close");
-        pendingTransition = transition;
+        if (!matchesPendingTransition(pendingTransition, sessionId)) {
+          pendingTransition = null;
+        }
+        const transition = pendingTransition?.transition ?? await beginSessionTransition(sessionId, "window_close");
+        pendingTransition = { sessionId, transition };
         const decision = await chooseTransition(transition);
         if (decision.action === "cancel") {
           await cancelTransition(transition.token);
@@ -52,6 +63,8 @@ export function createWindowLifecycleController({
         else await discardTransition(transition.token);
         pendingTransition = null;
         closeSession(sessionId);
+      } else {
+        pendingTransition = null;
       }
       await closeAllDocumentSessions();
       await windowApi.destroy();
@@ -75,6 +88,7 @@ export function createWindowLifecycleController({
 
   function destroy() {
     destroyed = true;
+    pendingTransition = null;
     unlistenClose?.();
     unlistenClose = null;
   }

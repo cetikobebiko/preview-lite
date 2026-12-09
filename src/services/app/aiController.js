@@ -2,9 +2,11 @@ import { listen } from "@tauri-apps/api/event";
 import { aiState } from "../../stores/aiState.svelte.js";
 import * as backendAi from "../backend/ai.js";
 
-class AiController {
+export class AiController {
   constructor() {
     this._unsubStream = null;
+    this._streamListenPromise = null;
+    this._listenerEpoch = 0;
     this._disposed = false;
     this._hydrationPromise = null;
     this._pendingBootstraps = new Map();
@@ -13,7 +15,6 @@ class AiController {
     this._getGuard = null;
     this._isGuardCurrent = null;
     this._initStorageMigration();
-    this._setupStreamListener();
   }
 
   init({ getGuard, isGuardCurrent } = {}) {
@@ -29,6 +30,8 @@ class AiController {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._listenerEpoch += 1;
+    this._streamListenPromise = null;
 
     if (this._unsubStream) {
       const unsub = this._unsubStream;
@@ -181,21 +184,42 @@ class AiController {
     }
   }
 
-  async _setupStreamListener() {
-    if (this._unsubStream || this._disposed) return;
-    try {
-      const unsub = await listen("ai_stream_event", (event) => {
-        if (this._disposed) return;
-        this.handleStreamEvent(event.payload);
-      });
-      if (this._disposed) {
-        if (typeof unsub === "function") unsub();
-      } else {
+  _setupStreamListener() {
+    if (this._disposed) return Promise.resolve(null);
+    if (this._unsubStream) return Promise.resolve(this._unsubStream);
+    if (this._streamListenPromise) return this._streamListenPromise;
+
+    const epoch = this._listenerEpoch;
+    const listenPromise = (async () => {
+      try {
+        const unsub = await listen("ai_stream_event", (event) => {
+          if (this._disposed || this._listenerEpoch !== epoch) return;
+          this.handleStreamEvent(event.payload);
+        });
+        if (this._disposed || this._listenerEpoch !== epoch) {
+          if (typeof unsub === "function") {
+            try {
+              unsub();
+            } catch {
+              // Ignore unlisten error
+            }
+          }
+          return null;
+        }
         this._unsubStream = unsub;
+        return unsub;
+      } catch {
+        // Event listener fallback for vitest environment
+        return null;
+      } finally {
+        if (this._streamListenPromise === listenPromise) {
+          this._streamListenPromise = null;
+        }
       }
-    } catch {
-      // Event listener fallback for vitest environment
-    }
+    })();
+
+    this._streamListenPromise = listenPromise;
+    return listenPromise;
   }
 
   handleStreamEvent(evt) {
