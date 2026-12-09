@@ -540,7 +540,7 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     pages: arrayOf(u32Type),
     outputDir: stringType,
-    format: stringType,
+    format: Object.freeze({ type: "string", enum: Object.freeze(["png", "jpeg"]) }),
     dpi: numberType,
     // false: an existing file with a planned name fails the job with
     // SESSION_JOB_OUTPUT_CONFLICT and `conflictingNames`; nothing is written.

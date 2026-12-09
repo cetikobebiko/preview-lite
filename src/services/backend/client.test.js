@@ -691,3 +691,35 @@ describe("exportSessionPageToImage format contract", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 });
+
+describe("exportSessionPagesAsImages format contract", () => {
+  const basePayload = {
+    jobId: JOB_ID,
+    sessionId: "sid",
+    expectedContentGeneration: 1,
+    pages: [0, 1],
+    outputDir: "/tmp/out",
+    dpi: 150,
+    overwrite: false,
+  };
+
+  it.each(["png", "jpeg"])("accepts supported raster format %j", async (format) => {
+    invokeMock.mockResolvedValueOnce({ status: "completed" });
+    await callBackend("exportSessionPagesAsImages", { ...basePayload, format });
+    expect(invokeMock).toHaveBeenLastCalledWith("export_session_pages_as_images", {
+      ...basePayload,
+      format,
+    });
+  });
+
+  it.each(["svg", "webp", "jpg", "PNG"])("rejects unsupported or unnormalized format %j before invoke", async (format) => {
+    await expect(
+      callBackend("exportSessionPagesAsImages", { ...basePayload, format }),
+    ).rejects.toMatchObject({
+      command: "export_session_pages_as_images",
+      message: expect.stringContaining("format"),
+      cause: expect.any(TypeError),
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
