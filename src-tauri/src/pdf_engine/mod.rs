@@ -325,7 +325,7 @@ fn is_symlink_outside_root(path: &std::path::Path) -> bool {
 }
 
 fn verify_runtime(path: &std::path::Path) -> Result<(), AppError> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     use crate::pdf_engine::runtime_metadata::IS_DEV_BUILD;
     use crate::pdf_engine::runtime_metadata::{EXPECTED_BYTE_LENGTH, EXPECTED_SHA256};
 
@@ -364,6 +364,17 @@ fn verify_runtime(path: &std::path::Path) -> Result<(), AppError> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // In release builds (!IS_DEV_BUILD), packaged macOS runtime requires complete SHA-256 verification
+        if !IS_DEV_BUILD && EXPECTED_SHA256.is_none() {
+            return Err(AppError::RuntimeIntegrityMismatch(
+                "Packaged macOS PDFium runtime metadata incomplete: missing expected SHA-256 hash"
+                    .to_string(),
+            ));
+        }
+    }
+
     if let Some(expected_sha256) = EXPECTED_SHA256 {
         let actual_sha256 = compute_sha256(path)
             .map_err(|e| AppError::RuntimeLoadFailed(format!("Failed to compute SHA-256: {e}")))?;
@@ -390,7 +401,145 @@ fn verify_runtime(path: &std::path::Path) -> Result<(), AppError> {
         verify_windows_architecture(path)?;
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        verify_macos_architecture(path)?;
+    }
+
     Ok(())
+}
+
+// Production only parses Mach-O on macOS; the byte parser is unit-tested on every host.
+#[cfg(any(target_os = "macos", test))]
+fn verify_macho_header_bytes(bytes: &[u8], expected_arch: &str) -> Result<(), AppError> {
+    if bytes.len() < 8 {
+        return Err(AppError::RuntimeLoadFailed(
+            "Mach-O header too short".to_string(),
+        ));
+    }
+
+    const MH_MAGIC: u32 = 0xfeed_face;
+    const MH_CIGAM: u32 = 0xcefa_edfe;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_CIGAM_64: u32 = 0xcffa_edfe;
+    const FAT_MAGIC: u32 = 0xca_fe_ba_be;
+    const FAT_MAGIC_64: u32 = 0xca_fe_ba_bf;
+
+    const CPU_TYPE_I386: u32 = 0x0000_0007;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM: u32 = 0x0000_000c;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+    let expected_cpu_type = match expected_arch {
+        "arm64" | "aarch64" => CPU_TYPE_ARM64,
+        "x86_64" | "amd64" => CPU_TYPE_X86_64,
+        _ => {
+            return Err(AppError::RuntimeArchitectureMismatch {
+                expected: expected_arch.to_string(),
+                found: "unsupported expected architecture".to_string(),
+            });
+        }
+    };
+
+    let arch_name = |cpu_type: u32| -> &'static str {
+        match cpu_type {
+            CPU_TYPE_ARM64 => "arm64",
+            CPU_TYPE_X86_64 => "x86_64",
+            CPU_TYPE_I386 => "i386",
+            CPU_TYPE_ARM => "arm",
+            _ => "unknown",
+        }
+    };
+
+    let magic_le = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let magic_be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+
+    if magic_le == MH_MAGIC_64 {
+        if bytes.len() < 32 {
+            return Err(AppError::RuntimeLoadFailed(
+                "Mach-O 64-bit header too short".to_string(),
+            ));
+        }
+        let cpu_type = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if cpu_type != expected_cpu_type {
+            return Err(AppError::RuntimeArchitectureMismatch {
+                expected: expected_arch.to_string(),
+                found: arch_name(cpu_type).to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    if magic_le == MH_MAGIC {
+        return Err(AppError::RuntimeArchitectureMismatch {
+            expected: expected_arch.to_string(),
+            found: "Mach-O 32-bit".to_string(),
+        });
+    }
+
+    if magic_le == MH_CIGAM || magic_le == MH_CIGAM_64 {
+        return Err(AppError::RuntimeArchitectureMismatch {
+            expected: expected_arch.to_string(),
+            found: "big-endian Mach-O".to_string(),
+        });
+    }
+
+    if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let entry_size: usize = if magic_be == FAT_MAGIC_64 { 32 } else { 20 };
+        let nfat_arch = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        const MAX_FAT_ARCHS: usize = 16;
+        if nfat_arch == 0 || nfat_arch > MAX_FAT_ARCHS {
+            return Err(AppError::RuntimeLoadFailed(format!(
+                "Invalid Mach-O universal binary slice count: {nfat_arch}"
+            )));
+        }
+        let required_len = 8usize.saturating_add(nfat_arch.saturating_mul(entry_size));
+        if bytes.len() < required_len {
+            return Err(AppError::RuntimeLoadFailed(
+                "Mach-O universal header too short".to_string(),
+            ));
+        }
+        let mut found_archs = Vec::with_capacity(nfat_arch);
+        for index in 0..nfat_arch {
+            let offset = 8 + index * entry_size;
+            let cpu_type = u32::from_be_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]);
+            if cpu_type == expected_cpu_type {
+                return Ok(());
+            }
+            found_archs.push(arch_name(cpu_type));
+        }
+        return Err(AppError::RuntimeArchitectureMismatch {
+            expected: expected_arch.to_string(),
+            found: format!("universal({})", found_archs.join(",")),
+        });
+    }
+
+    Err(AppError::RuntimeLoadFailed(
+        "Not a valid Mach-O file (unrecognized magic)".to_string(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_architecture(path: &std::path::Path) -> Result<(), AppError> {
+    use crate::pdf_engine::runtime_metadata::EXPECTED_ARCH;
+    use std::fs::File;
+    use std::io::Read;
+
+    let file = File::open(path).map_err(|e| {
+        AppError::RuntimeLoadFailed(format!("Failed to open runtime for arch check: {e}"))
+    })?;
+
+    let mut header = Vec::with_capacity(520);
+    file.take(520)
+        .read_to_end(&mut header)
+        .map_err(|e| AppError::RuntimeLoadFailed(format!("Failed to read Mach-O header: {e}")))?;
+
+    verify_macho_header_bytes(&header, EXPECTED_ARCH)
 }
 
 // Production only parses ELF on Linux; the byte parser is unit-tested on every host.
@@ -1730,8 +1879,8 @@ mod cross_platform_fast_local_tests {
         let dummy = temp.path().join(RUNTIME_FILENAME);
         fs::write(&dummy, b"dummy").unwrap();
 
-        // On Linux/Windows the dummy fails the pinned byte-length check, on macOS it
-        // fails to bind; either way the provided path was used rather than resolved again.
+        // On all platforms the dummy fails the pinned byte-length check rather than being
+        // resolved again; either way the provided path was used directly.
         let Err(err) = get_pdfium_with_resolved_path(Some(dummy.clone())) else {
             panic!("dummy runtime must not bind");
         };
@@ -2080,6 +2229,121 @@ mod cross_platform_fast_local_tests {
         assert!(
             !relative.is_absolute(),
             "Relative PDFIUM_PATH must be rejected before canonicalization"
+        );
+    }
+
+    #[test]
+    fn macho_header_parser_accepts_valid_arm64() {
+        let mut header = [0u8; 32];
+        header[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        header[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+
+        let result = verify_macho_header_bytes(&header, "arm64");
+        assert!(
+            result.is_ok(),
+            "Valid arm64 Mach-O header should be accepted: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn macho_header_parser_accepts_universal_binary_containing_arm64() {
+        let mut header = vec![0u8; 8 + 2 * 20];
+        header[0..4].copy_from_slice(&0xca_fe_ba_beu32.to_be_bytes()); // FAT_MAGIC
+        header[4..8].copy_from_slice(&2u32.to_be_bytes()); // nfat_arch = 2
+        header[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes()); // slice 0: x86_64
+        header[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes()); // slice 1: arm64
+
+        assert!(verify_macho_header_bytes(&header, "arm64").is_ok());
+    }
+
+    #[test]
+    fn macho_header_parser_rejects_x86_64_thin_and_universal() {
+        let mut thin = [0u8; 32];
+        thin[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        thin[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+
+        match verify_macho_header_bytes(&thin, "arm64").unwrap_err() {
+            AppError::RuntimeArchitectureMismatch { expected, found } => {
+                assert_eq!(expected, "arm64");
+                assert_eq!(found, "x86_64");
+            }
+            other => panic!("Expected RuntimeArchitectureMismatch, got {:?}", other),
+        }
+
+        let mut fat = vec![0u8; 8 + 20];
+        fat[0..4].copy_from_slice(&0xca_fe_ba_beu32.to_be_bytes()); // FAT_MAGIC
+        fat[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes()); // x86_64 only
+
+        match verify_macho_header_bytes(&fat, "arm64").unwrap_err() {
+            AppError::RuntimeArchitectureMismatch { expected, found } => {
+                assert_eq!(expected, "arm64");
+                assert_eq!(found, "universal(x86_64)");
+            }
+            other => panic!("Expected RuntimeArchitectureMismatch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn macho_header_parser_rejects_32bit_truncated_and_non_macho() {
+        let mut macho32 = [0u8; 32];
+        macho32[0..4].copy_from_slice(&0xfeed_faceu32.to_le_bytes()); // MH_MAGIC (32-bit)
+        match verify_macho_header_bytes(&macho32, "arm64").unwrap_err() {
+            AppError::RuntimeArchitectureMismatch { expected, found } => {
+                assert_eq!(expected, "arm64");
+                assert!(found.contains("32-bit"));
+            }
+            other => panic!("Expected RuntimeArchitectureMismatch, got {:?}", other),
+        }
+
+        let short = [0u8; 4];
+        match verify_macho_header_bytes(&short, "arm64").unwrap_err() {
+            AppError::RuntimeLoadFailed(msg) => assert!(msg.contains("too short")),
+            other => panic!("Expected RuntimeLoadFailed, got {:?}", other),
+        }
+
+        let mut truncated64 = [0u8; 16];
+        truncated64[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        truncated64[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        match verify_macho_header_bytes(&truncated64, "arm64").unwrap_err() {
+            AppError::RuntimeLoadFailed(msg) => assert!(msg.contains("too short")),
+            other => panic!("Expected RuntimeLoadFailed, got {:?}", other),
+        }
+
+        let non_macho = [0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0];
+        match verify_macho_header_bytes(&non_macho, "arm64").unwrap_err() {
+            AppError::RuntimeLoadFailed(msg) => assert!(msg.contains("Not a valid Mach-O file")),
+            other => panic!("Expected RuntimeLoadFailed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn macos_runtime_metadata_constants() {
+        use crate::pdf_engine::runtime_metadata::{
+            MACOS_EXPECTED_ARCH, MACOS_EXPECTED_BYTE_LENGTH, MACOS_EXPECTED_PACKAGED_LOCATION,
+            MACOS_EXPECTED_SHA256, MACOS_EXPECTED_STAGED_PATH, MACOS_RUNTIME_FILENAME,
+            MACOS_SUPPLY_CHAIN_STATUS,
+        };
+
+        assert_eq!(MACOS_EXPECTED_ARCH, "arm64");
+        assert_eq!(MACOS_RUNTIME_FILENAME, "libpdfium.dylib");
+        assert!(MACOS_EXPECTED_SHA256.is_some());
+        assert!(MACOS_EXPECTED_BYTE_LENGTH.is_some());
+        assert_eq!(MACOS_EXPECTED_STAGED_PATH, "src-tauri/lib/libpdfium.dylib");
+        assert_eq!(
+            MACOS_EXPECTED_PACKAGED_LOCATION,
+            "resourceDir/lib/libpdfium.dylib"
+        );
+        assert!(matches!(MACOS_SUPPLY_CHAIN_STATUS, "COMPLETE" | "PARTIAL"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_macos_runtime_passes_verify_runtime() {
+        let staged = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
+        verify_runtime(&staged).expect(
+            "staged libpdfium.dylib must pass SHA-256, byte-length, and Mach-O verification",
         );
     }
 }

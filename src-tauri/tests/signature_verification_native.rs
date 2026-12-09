@@ -510,6 +510,47 @@ fn encrypted_documents_need_the_session_credential() {
 }
 
 #[test]
+fn missing_contents_with_byte_range_framing_hex_blob_is_rejected() {
+    let mut bytes = std::fs::read(fixture("sig-09-rsa-pkcs1-sha256.pdf")).unwrap();
+    let needle = b"/Contents <";
+    let position = bytes
+        .windows(needle.len())
+        .rposition(|window| window == needle)
+        .expect("fixture must contain /Contents <");
+    // Same-length rename removes /Contents from the /Sig dictionary while keeping the
+    // <hex> CMS blob at the exact ByteRange offsets.
+    bytes[position..position + needle.len()].copy_from_slice(b"/Xontents <");
+
+    let dir = tempfile::tempdir().unwrap();
+    let crafted = dir.path().join("crafted-missing-contents.pdf");
+    std::fs::write(&crafted, &bytes).unwrap();
+
+    let _guard = PDFIUM_TEST_MUTEX.lock();
+    let report = inspect_signatures(&crafted, None, "session-h4-native", 3).unwrap();
+    validate_report(&report, "session-h4-native", 3).unwrap();
+    let signature = only(&report);
+    assert_eq!(signature.byte_range_status, ByteRangeStatus::Invalid);
+    assert_eq!(
+        signature.document_modification,
+        ModificationScope::ByteRangeInvalid
+    );
+    assert_ne!(
+        signature.cryptographic_integrity,
+        CryptographicIntegrityStatus::Valid
+    );
+    assert_eq!(
+        signature.cryptographic_integrity,
+        CryptographicIntegrityStatus::Malformed
+    );
+    assert!(codes(&signature.findings).contains(&"SIGNATURE_BYTE_RANGE_INVALID"));
+    assert!(codes(&report.global_findings).contains(&"SIGNATURE_CONTENTS_MISSING"));
+    assert_eq!(
+        report.document_modification_status,
+        DocumentModificationStatus::Indeterminate
+    );
+}
+
+#[test]
 fn reports_are_deterministic() {
     let first = inspect("sig-16-two-signatures.pdf");
     let second = inspect("sig-16-two-signatures.pdf");

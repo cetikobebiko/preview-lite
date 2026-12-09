@@ -37,21 +37,21 @@ pub const EXPECTED_STAGED_PATH: &str = WINDOWS_EXPECTED_STAGED_PATH;
 pub const EXPECTED_PACKAGED_LOCATION: &str = WINDOWS_EXPECTED_PACKAGED_LOCATION;
 
 #[cfg(target_os = "macos")]
-pub const EXPECTED_SHA256: Option<[u8; 32]> = None;
+pub const EXPECTED_SHA256: Option<[u8; 32]> = MACOS_EXPECTED_SHA256;
 #[cfg(target_os = "macos")]
-pub const EXPECTED_BYTE_LENGTH: Option<u64> = None;
+pub const EXPECTED_BYTE_LENGTH: Option<u64> = MACOS_EXPECTED_BYTE_LENGTH;
 #[cfg(target_os = "macos")]
-pub const EXPECTED_VERSION: Option<&str> = None;
+pub const EXPECTED_VERSION: Option<&str> = MACOS_EXPECTED_VERSION;
 #[cfg(target_os = "macos")]
-pub const EXPECTED_ARCH: &str = "arm64";
+pub const EXPECTED_ARCH: &str = MACOS_EXPECTED_ARCH;
 #[cfg(target_os = "macos")]
-pub const RUNTIME_FILENAME: &str = "libpdfium.dylib";
+pub const RUNTIME_FILENAME: &str = MACOS_RUNTIME_FILENAME;
 #[cfg(target_os = "macos")]
-pub const SUPPLY_CHAIN_STATUS: &str = "INCOMPLETE";
+pub const SUPPLY_CHAIN_STATUS: &str = MACOS_SUPPLY_CHAIN_STATUS;
 #[cfg(target_os = "macos")]
-pub const EXPECTED_STAGED_PATH: &str = "src-tauri/lib/libpdfium.dylib";
+pub const EXPECTED_STAGED_PATH: &str = MACOS_EXPECTED_STAGED_PATH;
 #[cfg(target_os = "macos")]
-pub const EXPECTED_PACKAGED_LOCATION: &str = "resourceDir/lib/libpdfium.dylib";
+pub const EXPECTED_PACKAGED_LOCATION: &str = MACOS_EXPECTED_PACKAGED_LOCATION;
 
 pub fn get_expected_staged_path() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -109,5 +109,20 @@ mod tests {
     #[test]
     fn packaged_location_ends_with_runtime_filename() {
         assert!(EXPECTED_PACKAGED_LOCATION.ends_with(RUNTIME_FILENAME));
+    }
+
+    #[test]
+    fn macos_metadata_is_wired_from_manifest() {
+        assert_eq!(MACOS_EXPECTED_ARCH, "arm64");
+        assert_eq!(MACOS_RUNTIME_FILENAME, "libpdfium.dylib");
+        assert!(MACOS_EXPECTED_SHA256.is_some());
+        assert!(MACOS_EXPECTED_BYTE_LENGTH.is_some_and(|len| len > 0));
+        assert!(MACOS_EXPECTED_VERSION.is_some());
+        assert!(matches!(MACOS_SUPPLY_CHAIN_STATUS, "COMPLETE" | "PARTIAL"));
+        assert_eq!(MACOS_EXPECTED_STAGED_PATH, "src-tauri/lib/libpdfium.dylib");
+        assert_eq!(
+            MACOS_EXPECTED_PACKAGED_LOCATION,
+            "resourceDir/lib/libpdfium.dylib"
+        );
     }
 }

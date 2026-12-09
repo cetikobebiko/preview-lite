@@ -42,6 +42,13 @@ fn main() {
         })
         .and_then(|p| p.get("runtime"));
 
+    let macos_runtime = platforms
+        .iter()
+        .find(|platform| {
+            platform.get("targetTriple").and_then(|t| t.as_str()) == Some("aarch64-apple-darwin")
+        })
+        .and_then(|p| p.get("runtime"));
+
     let linux_sha256_str = linux_runtime.get("sha256").and_then(|s| s.as_str());
     let linux_byte_length = linux_runtime.get("byteLength").and_then(|b| b.as_u64());
     let linux_version = linux_runtime
@@ -139,6 +146,70 @@ fn main() {
         )
     };
 
+    let (
+        macos_sha256_bytes,
+        macos_byte_length,
+        macos_version,
+        macos_architecture,
+        macos_runtime_filename,
+        macos_supply_chain_status,
+        macos_expected_staged_path,
+        macos_expected_packaged_location,
+    ) = if let Some(mr) = macos_runtime {
+        let sha256_str = mr.get("sha256").and_then(|s| s.as_str());
+        let byte_length = mr.get("byteLength").and_then(|b| b.as_u64());
+        let version = mr.get("versionOrRevision").and_then(|v| v.as_str());
+        let architecture = mr
+            .get("architecture")
+            .and_then(|a| a.as_str())
+            .unwrap_or("arm64");
+        let runtime_filename = mr
+            .get("runtimeFileName")
+            .and_then(|f| f.as_str())
+            .unwrap_or("libpdfium.dylib");
+        let supply_chain_status = mr
+            .get("supplyChainStatus")
+            .and_then(|s| s.as_str())
+            .unwrap_or("INCOMPLETE");
+        let expected_staged_path = mr
+            .get("expectedStagedPath")
+            .and_then(|p| p.as_str())
+            .unwrap_or("src-tauri/lib/libpdfium.dylib");
+        let expected_packaged_location = mr
+            .get("expectedPackagedLocation")
+            .and_then(|p| p.as_str())
+            .unwrap_or("resourceDir/lib/libpdfium.dylib");
+
+        let sha256_bytes = sha256_str.map(|s| {
+            let mut bytes = [0u8; 32];
+            let decoded = hex::decode(s).expect("Invalid SHA-256 hex");
+            bytes.copy_from_slice(&decoded);
+            bytes
+        });
+
+        (
+            sha256_bytes,
+            byte_length,
+            version,
+            architecture,
+            runtime_filename,
+            supply_chain_status,
+            expected_staged_path,
+            expected_packaged_location,
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            "arm64",
+            "libpdfium.dylib",
+            "INCOMPLETE",
+            "src-tauri/lib/libpdfium.dylib",
+            "resourceDir/lib/libpdfium.dylib",
+        )
+    };
+
     // Pre-package verification for Windows runtime (release builds only, when targeting Windows)
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| {
         std::env::var("TARGET")
@@ -164,6 +235,16 @@ fn main() {
             linux_byte_length,
             linux_architecture,
             linux_supply_chain_status,
+        );
+    }
+
+    if !cfg!(debug_assertions) && target_os == "macos" {
+        verify_macos_runtime_pre_package(
+            macos_expected_staged_path,
+            macos_sha256_bytes,
+            macos_byte_length,
+            macos_architecture,
+            macos_supply_chain_status,
         );
     }
 
@@ -312,6 +393,76 @@ fn main() {
         windows_expected_packaged_location
     ));
 
+    // macOS constants
+    content
+        .push_str("/// Expected SHA-256 of the packaged macOS PDFium runtime (libpdfium.dylib).\n");
+    content.push_str("/// None if supply chain metadata is incomplete.\n");
+    content.push_str("pub const MACOS_EXPECTED_SHA256: Option<[u8; 32]> = ");
+    match macos_sha256_bytes {
+        Some(bytes) => {
+            content.push_str("Some([");
+            for (i, b) in bytes.iter().enumerate() {
+                if i > 0 {
+                    content.push_str(", ");
+                }
+                content.push_str(&format!("0x{:02x}", b));
+            }
+            content.push_str("])\n");
+        }
+        None => {
+            content.push_str("None\n");
+        }
+    }
+    content.push_str(";\n\n");
+
+    content.push_str("/// Expected byte length of the packaged macOS PDFium runtime.\n");
+    content.push_str("/// None if supply chain metadata is incomplete.\n");
+    content.push_str(&format!(
+        "pub const MACOS_EXPECTED_BYTE_LENGTH: Option<u64> = {};\n\n",
+        macos_byte_length
+            .map(|v| format!("Some({v})"))
+            .unwrap_or("None".to_string())
+    ));
+
+    content.push_str("/// Expected version/revision of the packaged macOS PDFium runtime.\n");
+    content.push_str("/// None if supply chain metadata is incomplete.\n");
+    content.push_str(&format!(
+        "pub const MACOS_EXPECTED_VERSION: Option<&str> = {};\n\n",
+        macos_version
+            .map(|v| format!("Some({v:?})"))
+            .unwrap_or("None".to_string())
+    ));
+
+    content.push_str("/// Expected architecture of the packaged macOS PDFium runtime.\n");
+    content.push_str(&format!(
+        "pub const MACOS_EXPECTED_ARCH: &str = \"{}\";\n\n",
+        macos_architecture
+    ));
+
+    content.push_str("/// Expected runtime filename for macOS.\n");
+    content.push_str(&format!(
+        "pub const MACOS_RUNTIME_FILENAME: &str = \"{}\";\n\n",
+        macos_runtime_filename
+    ));
+
+    content.push_str("/// Supply chain status for macOS runtime.\n");
+    content.push_str(&format!(
+        "pub const MACOS_SUPPLY_CHAIN_STATUS: &str = \"{}\";\n\n",
+        macos_supply_chain_status
+    ));
+
+    content.push_str("/// Expected staged path in repository (source of truth for bundling).\n");
+    content.push_str(&format!(
+        "pub const MACOS_EXPECTED_STAGED_PATH: &str = \"{}\";\n\n",
+        macos_expected_staged_path
+    ));
+
+    content.push_str("/// Expected packaged location at runtime (Tauri resourceDir).\n");
+    content.push_str(&format!(
+        "pub const MACOS_EXPECTED_PACKAGED_LOCATION: &str = \"{}\";\n\n",
+        macos_expected_packaged_location
+    ));
+
     content.push_str("/// Whether the current build is a development build (debug_assertions).\n");
     content.push_str(&format!(
         "pub const IS_DEV_BUILD: bool = {};\n",
@@ -323,6 +474,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../docs/engineering/platform-support.json");
     println!("cargo:rerun-if-changed=../src-tauri/lib/pdfium.dll");
     println!("cargo:rerun-if-changed=../src-tauri/lib/libpdfium.so");
+    println!("cargo:rerun-if-changed=../src-tauri/lib/libpdfium.dylib");
 }
 
 /// `antigravity-macos-helper` adı `src/macos_helper.rs` ve
@@ -784,4 +936,216 @@ fn verify_linux_so_architecture(path: &std::path::Path, expected_arch: &str) {
             found_arch
         );
     }
+}
+
+fn verify_macos_runtime_pre_package(
+    staged_path: &str,
+    expected_sha256: Option<[u8; 32]>,
+    expected_byte_length: Option<u64>,
+    expected_architecture: &str,
+    supply_chain_status: &str,
+) {
+    use std::fs;
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let staged_dylib_path = manifest_dir.join("..").join(staged_path);
+
+    // 1. Release eligibility gate: supply chain status must carry a pinned hash (COMPLETE or PARTIAL)
+    if !matches!(supply_chain_status, "COMPLETE" | "PARTIAL") {
+        panic!(
+            "RELEASE_ELIGIBILITY_GATE_FAILED: macOS runtime supply chain status is '{}', expected 'COMPLETE' or 'PARTIAL' with pinned SHA-256 for release build. \
+            Provision a verified macOS PDFium dylib and update platform-support.json with sha256 and byteLength.",
+            supply_chain_status
+        );
+    }
+
+    let expected_sha = expected_sha256.unwrap_or_else(|| {
+        panic!(
+            "RELEASE_ELIGIBILITY_GATE_FAILED: macOS runtime missing expected SHA-256 in platform-support.json for release build."
+        )
+    });
+    let expected_len = expected_byte_length.unwrap_or_else(|| {
+        panic!(
+            "RELEASE_ELIGIBILITY_GATE_FAILED: macOS runtime missing expected byteLength in platform-support.json for release build."
+        )
+    });
+
+    // 2. Verify staged dylib exists
+    if !staged_dylib_path.exists() {
+        panic!(
+            "MISSING_RUNTIME_ARTIFACT: macOS PDFium dylib not found at staged path: {}. \
+            Provision the verified arm64 libpdfium.dylib to this location before building.",
+            staged_dylib_path.display()
+        );
+    }
+
+    // 3. Verify filename matches expected
+    let filename = staged_dylib_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if filename != "libpdfium.dylib" {
+        panic!(
+            "INVALID_RUNTIME_FILENAME: Staged dylib has unexpected filename '{}', expected 'libpdfium.dylib'",
+            filename
+        );
+    }
+
+    // 4. Verify byte length
+    let metadata = fs::metadata(&staged_dylib_path).expect("Failed to read staged dylib metadata");
+    if metadata.len() != expected_len {
+        panic!(
+            "INTEGRITY_MISMATCH: Byte length mismatch for staged macOS PDFium dylib. \
+            Expected {} bytes, found {} bytes.",
+            expected_len,
+            metadata.len()
+        );
+    }
+
+    // 5. Verify SHA-256
+    let actual_sha =
+        compute_sha256(&staged_dylib_path).expect("Failed to compute SHA-256 of staged dylib");
+    if actual_sha != expected_sha {
+        panic!(
+            "INTEGRITY_MISMATCH: SHA-256 mismatch for staged macOS PDFium dylib. \
+            Expected {:02x?}, found {:02x?}.",
+            expected_sha, actual_sha
+        );
+    }
+
+    // 6. Verify Mach-O 64-bit arm64 architecture
+    verify_macos_dylib_architecture(&staged_dylib_path, expected_architecture);
+
+    println!(
+        "cargo:warning=macOS PDFium dylib pre-package verification PASSED: {}",
+        staged_dylib_path.display()
+    );
+}
+
+fn verify_macos_dylib_architecture(path: &std::path::Path, expected_arch: &str) {
+    use std::fs::File;
+    use std::io::Read;
+
+    let file =
+        File::open(path).expect("Failed to open staged macOS dylib for architecture verification");
+
+    let mut header = Vec::with_capacity(520);
+    file.take(520)
+        .read_to_end(&mut header)
+        .expect("Failed to read Mach-O header from staged macOS dylib");
+
+    if header.len() < 8 {
+        panic!(
+            "INTEGRITY_MISMATCH: Staged macOS dylib is too short ({} bytes) to be a valid Mach-O binary.",
+            header.len()
+        );
+    }
+
+    const MH_MAGIC: u32 = 0xfeed_face;
+    const MH_CIGAM: u32 = 0xcefa_edfe;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_CIGAM_64: u32 = 0xcffa_edfe;
+    const FAT_MAGIC: u32 = 0xca_fe_ba_be;
+    const FAT_MAGIC_64: u32 = 0xca_fe_ba_bf;
+
+    const CPU_TYPE_I386: u32 = 0x0000_0007;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM: u32 = 0x0000_000c;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+    let expected_cpu_type = match expected_arch {
+        "arm64" | "aarch64" => CPU_TYPE_ARM64,
+        "x86_64" | "amd64" => CPU_TYPE_X86_64,
+        other => panic!(
+            "ARCHITECTURE_MISMATCH: Unsupported expected macOS architecture '{}'",
+            other
+        ),
+    };
+
+    let arch_name = |cpu_type: u32| -> &'static str {
+        match cpu_type {
+            CPU_TYPE_ARM64 => "arm64",
+            CPU_TYPE_X86_64 => "x86_64",
+            CPU_TYPE_I386 => "i386",
+            CPU_TYPE_ARM => "arm",
+            _ => "unknown",
+        }
+    };
+
+    let magic_le = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let magic_be = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+
+    if magic_le == MH_MAGIC_64 {
+        if header.len() < 32 {
+            panic!(
+                "INTEGRITY_MISMATCH: Staged macOS dylib Mach-O 64-bit header is truncated ({} bytes).",
+                header.len()
+            );
+        }
+        let cpu_type = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        if cpu_type != expected_cpu_type {
+            panic!(
+                "ARCHITECTURE_MISMATCH: Staged macOS PDFium dylib architecture is '{}' (0x{:08x}), expected '{}' (0x{:08x}).",
+                arch_name(cpu_type),
+                cpu_type,
+                expected_arch,
+                expected_cpu_type
+            );
+        }
+        return;
+    }
+
+    if magic_le == MH_MAGIC {
+        panic!(
+            "ARCHITECTURE_MISMATCH: Staged macOS PDFium dylib is 32-bit Mach-O (MH_MAGIC), expected 64-bit '{}'.",
+            expected_arch
+        );
+    }
+
+    if magic_le == MH_CIGAM || magic_le == MH_CIGAM_64 {
+        panic!(
+            "ARCHITECTURE_MISMATCH: Staged macOS PDFium dylib is big-endian Mach-O, expected little-endian 64-bit '{}'.",
+            expected_arch
+        );
+    }
+
+    if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let entry_size: usize = if magic_be == FAT_MAGIC_64 { 32 } else { 20 };
+        let nfat_arch = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        const MAX_FAT_ARCHS: usize = 16;
+        if nfat_arch == 0 || nfat_arch > MAX_FAT_ARCHS {
+            panic!(
+                "INTEGRITY_MISMATCH: Staged macOS dylib has invalid universal Mach-O slice count: {}.",
+                nfat_arch
+            );
+        }
+        let required_len = 8usize.saturating_add(nfat_arch.saturating_mul(entry_size));
+        if header.len() < required_len {
+            panic!("INTEGRITY_MISMATCH: Staged macOS dylib universal Mach-O header is truncated.");
+        }
+        let mut found_archs = Vec::with_capacity(nfat_arch);
+        for index in 0..nfat_arch {
+            let offset = 8 + index * entry_size;
+            let cpu_type = u32::from_be_bytes([
+                header[offset],
+                header[offset + 1],
+                header[offset + 2],
+                header[offset + 3],
+            ]);
+            if cpu_type == expected_cpu_type {
+                return;
+            }
+            found_archs.push(arch_name(cpu_type));
+        }
+        panic!(
+            "ARCHITECTURE_MISMATCH: Staged universal macOS PDFium dylib slices [{}] do not include expected '{}'.",
+            found_archs.join(", "),
+            expected_arch
+        );
+    }
+
+    panic!(
+        "INTEGRITY_MISMATCH: Staged macOS dylib is not a valid Mach-O file (unrecognized magic 0x{:08x}).",
+        magic_le
+    );
 }

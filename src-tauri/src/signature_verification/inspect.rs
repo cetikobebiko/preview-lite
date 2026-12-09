@@ -290,15 +290,17 @@ fn check_byte_range(
         Ok(decoded) => {
             let consistent = match &signature.contents {
                 Some(reported) => {
-                    decoded.starts_with(reported)
+                    !reported.is_empty()
+                        && decoded.starts_with(reported)
                         && decoded[reported.len()..].iter().all(|byte| *byte == 0)
                 }
-                None => true,
+                None => false,
             };
-            if !consistent {
+            if consistent {
+                check.gap_contents = Some(decoded);
+            } else {
                 check.violations.push(ByteRangeViolation::ContentsMismatch);
             }
-            check.gap_contents = Some(decoded);
         }
         Err(violation) => check.violations.push(violation),
     }
@@ -598,4 +600,142 @@ fn signature_identity(
     input.extend_from_slice(contents_digest.as_bytes());
     let digest = DigestAlgorithm::Sha256.hash(&input);
     crate::hex_lower(&digest[..16])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signature_verification::discovery::{
+        combine, DiscoveredSignature, PdfiumSignature, SignatureDiscovery, SignatureSource,
+    };
+    use crate::signature_verification::structure::Structure;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    fn write_gap_fixture(hex_contents: &str) -> (NamedTempFile, u64, Vec<i64>, Revisions) {
+        let mut temp = NamedTempFile::new().unwrap();
+        let prefix = b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /SubFilter /adbe.pkcs7.detached /Contents <> >>\nendobj\n% decoy ";
+        let gap = format!("<{hex_contents}>");
+        let suffix = b"\nstartxref\n0\n%%EOF\n";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(prefix);
+        let b = prefix.len() as i64;
+        bytes.extend_from_slice(gap.as_bytes());
+        let c = bytes.len() as i64;
+        bytes.extend_from_slice(suffix);
+        let d = suffix.len() as i64;
+        temp.write_all(&bytes).unwrap();
+        temp.flush().unwrap();
+        let file_length = bytes.len() as u64;
+        let revisions = Revisions {
+            ends: vec![file_length],
+            marker_ends: vec![file_length],
+            ignored_markers: 0,
+            file_length,
+        };
+        (temp, file_length, vec![0, b, c, d], revisions)
+    }
+
+    #[test]
+    fn missing_reported_contents_with_non_empty_byte_range_gap_fails_closed() {
+        let (temp, file_length, byte_range, revisions) = write_gap_fixture("30820102deadbeef");
+        let discovery = combine(
+            Some(vec![PdfiumSignature {
+                byte_range: byte_range.clone(),
+                contents: None,
+                contents_length: 0,
+                sub_filter: Some("adbe.pkcs7.detached".to_string()),
+                ..PdfiumSignature::default()
+            }]),
+            Ok(Structure::default()),
+        )
+        .unwrap();
+        assert!(discovery
+            .findings
+            .iter()
+            .any(|finding| finding.code == "SIGNATURE_CONTENTS_MISSING"));
+
+        let mut file = File::open(temp.path()).unwrap();
+        let report = build_report(
+            &mut file,
+            file_length,
+            "0".repeat(64),
+            "session-h4",
+            1,
+            &revisions,
+            discovery,
+        );
+        assert_eq!(report.signatures.len(), 1);
+        let sig = &report.signatures[0];
+        assert_eq!(sig.byte_range_status, ByteRangeStatus::Invalid);
+        assert_eq!(
+            sig.document_modification,
+            ModificationScope::ByteRangeInvalid
+        );
+        assert_eq!(
+            sig.cryptographic_integrity,
+            CryptographicIntegrityStatus::Malformed
+        );
+        assert!(sig
+            .findings
+            .iter()
+            .any(|finding| finding.code == "SIGNATURE_BYTE_RANGE_INVALID"));
+        assert_eq!(
+            report.document_modification_status,
+            DocumentModificationStatus::Indeterminate
+        );
+    }
+
+    #[test]
+    fn empty_structural_contents_with_non_empty_byte_range_gap_fails_closed() {
+        let (temp, file_length, byte_range, revisions) = write_gap_fixture("30820102deadbeef");
+        let discovery = SignatureDiscovery {
+            signatures: vec![DiscoveredSignature {
+                source: SignatureSource::Structure,
+                field_name: Some("Sig1".to_string()),
+                byte_range,
+                contents: Some(Vec::new()),
+                sub_filter: Some("adbe.pkcs7.detached".to_string()),
+                is_document_timestamp: false,
+                pdf_m: None,
+                reason: None,
+                pdfium_docmdp: None,
+                structural_docmdp_p: None,
+                field_mdp: None,
+                certification: false,
+            }],
+            pdfium_object_count: Some(0),
+            empty_signature_fields: 0,
+            unreferenced_signature_dictionaries: 0,
+            structural_status: StructuralStatus::Complete,
+            dss_present: false,
+            findings: Vec::new(),
+        };
+
+        let mut file = File::open(temp.path()).unwrap();
+        let report = build_report(
+            &mut file,
+            file_length,
+            "0".repeat(64),
+            "session-h4-empty",
+            1,
+            &revisions,
+            discovery,
+        );
+        assert_eq!(report.signatures.len(), 1);
+        let sig = &report.signatures[0];
+        assert_eq!(sig.byte_range_status, ByteRangeStatus::Invalid);
+        assert_eq!(
+            sig.document_modification,
+            ModificationScope::ByteRangeInvalid
+        );
+        assert_eq!(
+            sig.cryptographic_integrity,
+            CryptographicIntegrityStatus::Malformed
+        );
+        assert!(sig
+            .findings
+            .iter()
+            .any(|finding| finding.code == "SIGNATURE_BYTE_RANGE_INVALID"));
+    }
 }
