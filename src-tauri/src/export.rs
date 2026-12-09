@@ -656,7 +656,7 @@ mod tests {
 
     #[test]
     fn windows_print_command_never_interpolates_path_into_powershell_script() {
-        let hostile = Path::new(r#"C:\Users\a$(calc.exe)`"b\AppData\Local\Temp\doc.pdf"#);
+        let hostile = Path::new(r#"C:\Temp\a$(calc.exe)`"b\doc.pdf"#);
         let command = windows_print_command(hostile);
         assert_eq!(command.get_program(), "powershell.exe");
 

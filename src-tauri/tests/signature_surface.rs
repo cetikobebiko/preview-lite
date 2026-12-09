@@ -146,7 +146,16 @@ fn private_key_and_signing_apis_live_only_in_the_signing_broker() {
             broker_files += 1;
             continue;
         }
+        // `document_session.rs` and `job_worker.rs` use `Zeroizing` solely for
+        // memory hygiene on password-carrying stdin IPC buffers (not signing keys).
+        let zeroizing_allowed = matches!(
+            path.strip_prefix(&src).ok().and_then(Path::to_str),
+            Some("document_session.rs" | "job_worker.rs")
+        );
         for identifier in KEY_APIS {
+            if *identifier == "Zeroizing" && zeroizing_allowed {
+                continue;
+            }
             assert!(
                 !uses(&content, identifier),
                 "{path:?} uses the private-key/signing identifier {identifier} outside src/signing_broker"
