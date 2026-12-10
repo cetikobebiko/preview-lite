@@ -31,7 +31,12 @@ pub(crate) fn configured_resource_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn effective_resource_dir() -> Option<PathBuf> {
-    configured_resource_dir().or_else(|| std::env::var_os("TAURI_RESOURCE_DIR").map(PathBuf::from))
+    configured_resource_dir().or_else(|| {
+        std::env::var("TAURI_RESOURCE_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 pub(crate) fn worker_runtime_env_vars(
