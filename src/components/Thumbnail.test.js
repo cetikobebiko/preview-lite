@@ -315,4 +315,17 @@ describe("sidebar thumbnail intersection & loading races (M25)", () => {
     ]);
     await waitFor(() => expect(renderThumbnail).toHaveBeenCalledOnce());
   });
+
+  it("prevents default scrolling on Space key and invokes onSelect", () => {
+    const onSelect = vi.fn();
+    const { getByRole } = render(Thumbnail, {
+      props: { sessionId: "document-1", contentGeneration: 4, pageIndex: 0, onSelect },
+    });
+
+    const button = getByRole("button");
+    const event = new KeyboardEvent("keydown", { key: " ", cancelable: true, bubbles: true });
+    button.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(onSelect).toHaveBeenCalledOnce();
+  });
 });

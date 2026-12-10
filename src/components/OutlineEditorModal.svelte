@@ -130,7 +130,7 @@
   }
 </script>
 
-<AppDialog title="Yer İmlerini Düzenle" description="Yer imlerini ekleyin, yeniden adlandırın ve taşıyın; yeni yer imleri geçerli sayfaya gider." size="lg" onclose={close}>
+<AppDialog title="Yer İmlerini Düzenle" description="Yer imlerini ekleyin, yeniden adlandırın ve taşıyın; yeni yer imleri geçerli sayfaya gider." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-3">
     {#if !editable}
       <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; yer imleri değiştirilemez.</p>

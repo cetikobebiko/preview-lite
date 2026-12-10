@@ -1,5 +1,5 @@
 <script>
-  import { getContext, onMount } from "svelte";
+  import { getContext, onMount, untrack } from "svelte";
   import {
     cancelRenderRequest,
     renderThumbnail,
@@ -69,8 +69,12 @@
   let wasBlocked = false;
   $effect(() => {
     const blocked = Boolean(failureCode);
-    if (wasBlocked && !blocked && mounted && isVisible && !loading) {
-      visibilityDwell.enter();
+    if (wasBlocked && !blocked) {
+      untrack(() => {
+        if (mounted && isVisible && !loading) {
+          visibilityDwell.enter();
+        }
+      });
     }
     wasBlocked = blocked;
   });
@@ -232,7 +236,10 @@
   class="thumbnail-container {isActive ? 'active' : ''}"
   onclick={onSelect}
   onkeydown={(event) => {
-    if (event.key === "Enter" || event.key === " ") onSelect();
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onSelect();
+    }
   }}
   role="button"
   tabindex="0"

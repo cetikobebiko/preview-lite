@@ -143,7 +143,8 @@
       ? (documentRuntime.isLoadedPdfDocument ? documentRuntime.activeDisplayPath : "")
       : viewer.activeImageSourcePath;
     document.title = titlePath ? `${titlePath} - Antigravity` : "Antigravity PDF Reader";
-    prepress.updateContext(getPrepressContext());
+    const prepressContext = getPrepressContext();
+    untrack(() => prepress.updateContext(prepressContext));
   });
 
   $effect(() => {

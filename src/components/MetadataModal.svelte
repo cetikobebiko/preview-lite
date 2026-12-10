@@ -70,7 +70,7 @@
 </script>
 
 {#if isOpen}
-  <AppDialog title="PDF Meta Verileri" description="Başlık, yazar, konu ve anahtar kelimeler belgeye artımlı olarak yazılır." onclose={close}>
+  <AppDialog title="PDF Meta Verileri" description="Başlık, yazar, konu ve anahtar kelimeler belgeye artımlı olarak yazılır." dismissible={!saving} onclose={close}>
     <div class="grid gap-3">
       {#if !editable}
         <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; meta veri değiştirilemez.</p>

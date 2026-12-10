@@ -42,4 +42,34 @@ describe("Inspector", () => {
     flushSync();
     expect(view.getByText("a11y içeriği").closest("section").hidden).toBe(false);
   });
+
+  it("wires tabpanel ARIA relationships and supports arrow/Home/End keyboard tab switching", async () => {
+    const panels = [
+      { id: "a11y", title: "Erişilebilirlik" },
+      { id: "prepress", title: "Baskı" },
+      { id: "scan", title: "Tarama" },
+    ];
+    const view = render(Inspector, { props: { panels, onclose: vi.fn(), content } });
+
+    const scanTab = view.getByRole("tab", { name: "Tarama" });
+    expect(scanTab.getAttribute("type")).toBe("button");
+    expect(scanTab.getAttribute("aria-selected")).toBe("true");
+    expect(scanTab.getAttribute("aria-controls")).toBe("inspector-tabpanel-scan");
+
+    const activePanel = view.getByRole("tabpanel", { name: "Tarama" });
+    expect(activePanel.id).toBe("inspector-tabpanel-scan");
+    expect(activePanel.getAttribute("aria-labelledby")).toBe("inspector-tab-scan");
+
+    await fireEvent.keyDown(scanTab, { key: "ArrowRight" });
+    expect(view.getByRole("tab", { name: "Erişilebilirlik" }).getAttribute("aria-selected")).toBe("true");
+
+    await fireEvent.keyDown(view.getByRole("tab", { name: "Erişilebilirlik" }), { key: "End" });
+    expect(view.getByRole("tab", { name: "Tarama" }).getAttribute("aria-selected")).toBe("true");
+
+    await fireEvent.keyDown(view.getByRole("tab", { name: "Tarama" }), { key: "ArrowLeft" });
+    expect(view.getByRole("tab", { name: "Baskı" }).getAttribute("aria-selected")).toBe("true");
+
+    await fireEvent.keyDown(view.getByRole("tab", { name: "Baskı" }), { key: "Home" });
+    expect(view.getByRole("tab", { name: "Erişilebilirlik" }).getAttribute("aria-selected")).toBe("true");
+  });
 });

@@ -19,6 +19,9 @@
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
   import CopyPlusIcon from "@lucide/svelte/icons/copy-plus";
   import FilePlusIcon from "@lucide/svelte/icons/file-plus";
+  import ChevronLeftIcon from "@lucide/svelte/icons/chevron-left";
+  import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
+  import XIcon from "@lucide/svelte/icons/x";
   import AppDialog from "./AppDialog.svelte";
   import { Button } from "$lib/components/ui/button";
   import { SvelteMap } from "svelte/reactivity";
@@ -533,6 +536,17 @@
     draggedIndex = null;
   }
 
+  function movePage(index, delta) {
+    if (isSaving) return;
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= pages.length) return;
+    importError = "";
+    const newPages = [...pages];
+    const [movedItem] = newPages.splice(index, 1);
+    newPages.splice(targetIndex, 0, movedItem);
+    pages = newPages;
+  }
+
   async function handleRotate(index, degrees) {
     if (isSaving) return;
     const page = pages[index];
@@ -856,7 +870,7 @@
 
 <AppDialog
   title="Sayfa Düzenleyici (Organizer)"
-  description="Sıralamak için sayfaları sürükleyin."
+  description="Sıralamak için sayfaları sürükleyin veya taşıma düğmelerini kullanın."
   size="xl"
   class="h-[85vh] sm:max-w-[min(1100px,92vw)]"
   bodyClass="pt-1"
@@ -901,7 +915,15 @@
       </div>
     {/if}
     {#if importError}
-      <p class="rounded-md bg-destructive/10 px-3 py-2 text-destructive" role="alert">{importError}</p>
+      <div class="flex items-start justify-between gap-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive" role="alert">
+        <p class="min-w-0 flex-1">{importError}</p>
+        <button
+          type="button"
+          class="inline-flex size-5 shrink-0 items-center justify-center rounded text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+          aria-label="Hata bildirimini kapat"
+          onclick={() => (importError = "")}
+        ><XIcon class="size-3.5" /></button>
+      </div>
     {/if}
   </div>
 
@@ -935,6 +957,8 @@
         <div class="card-footer">
           <span class="card-number">{i + 1}</span>
           <div class="card-actions">
+            <button type="button" class="icon-btn" onclick={() => movePage(i, -1)} disabled={isSaving || i === 0} title="Önceye Taşı" aria-label="Sayfa {i + 1} önceye taşı"><ChevronLeftIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => movePage(i, 1)} disabled={isSaving || i === pages.length - 1} title="Sonraya Taşı" aria-label="Sayfa {i + 1} sonraya taşı"><ChevronRightIcon class="size-3.5" /></button>
             <button type="button" class="icon-btn" onclick={() => handleRotate(i, -90)} disabled={isSaving} title="Sola Döndür" aria-label="Sola Döndür"><RotateCcwIcon class="size-3.5" /></button>
             <button type="button" class="icon-btn" onclick={() => handleRotate(i, 90)} disabled={isSaving} title="Sağa Döndür" aria-label="Sağa Döndür"><RotateCwIcon class="size-3.5" /></button>
             <button type="button" class="icon-btn" onclick={() => handleDuplicate(i)} disabled={isSaving || orderDirty} title="Sayfayı Çoğalt" aria-label="Sayfayı Çoğalt"><CopyPlusIcon class="size-3.5" /></button>
@@ -1048,6 +1072,8 @@
 
   .card-actions {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 2px;
     opacity: 0;
     transition: opacity 0.1s;
@@ -1069,12 +1095,17 @@
     cursor: pointer;
   }
 
-  .icon-btn:hover {
+  .icon-btn:hover:not(:disabled) {
     background: var(--accent);
     color: var(--foreground);
   }
 
-  .delete-btn:hover {
+  .icon-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .delete-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--destructive) 12%, transparent);
     color: var(--destructive);
   }

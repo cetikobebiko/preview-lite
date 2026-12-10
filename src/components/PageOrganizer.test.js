@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { insertBlankPage, rotatePage, deletePages } from "../pdfState.js";
+import { insertBlankPage, rotatePage, deletePages, reorderPages } from "../pdfState.js";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { getPageSizes, renderThumbnail } from "../services/backend/viewer.js";
 import { getSessionPageCount } from "../services/backend/session.js";
@@ -589,5 +589,35 @@ describe("PageOrganizer lazy rendering & concurrent mutation guards (M23)", () =
     await fireEvent.click(getByTitle("Sayfayı Sil"));
     await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(3));
     expect(globalThis.alert).not.toHaveBeenCalled();
+  });
+
+  it("supports accessible keyboard reorder controls, disables them while saving, and allows dismissing error banners", async () => {
+    const pendingSave = createDeferred();
+    reorderPages.mockReturnValueOnce(pendingSave.promise);
+    const onorderSaved = vi.fn();
+
+    const { getByLabelText, getByRole, queryByRole } = renderOrganizer({
+      props: { sessionId: "reorder-doc", contentGeneration: 1, pageCount: 3, onorderSaved },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(3));
+
+    const firstEarlier = getByLabelText("Sayfa 1 önceye taşı");
+    const lastLater = getByLabelText("Sayfa 3 sonraya taşı");
+    expect(firstEarlier.disabled).toBe(true);
+    expect(lastLater.disabled).toBe(true);
+
+    await fireEvent.click(getByLabelText("Sayfa 2 önceye taşı"));
+    await fireEvent.click(getByRole("button", { name: "Sıralamayı Kaydet" }));
+
+    expect(reorderPages).toHaveBeenCalledWith("reorder-doc", 1, [1, 0, 2]);
+    await waitFor(() => expect(getByLabelText("Sayfa 2 önceye taşı").disabled).toBe(true));
+    expect(getByLabelText("Sayfa 1 sonraya taşı").disabled).toBe(true);
+
+    pendingSave.reject(new Error("Sıralama hatası"));
+    await waitFor(() => expect(getByRole("alert").textContent).toContain("Sıralama hatası"));
+    expect(globalThis.alert).not.toHaveBeenCalled();
+
+    await fireEvent.click(getByLabelText("Hata bildirimini kapat"));
+    expect(queryByRole("alert")).toBeNull();
   });
 });

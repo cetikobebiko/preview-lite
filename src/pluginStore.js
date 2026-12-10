@@ -23,6 +23,42 @@ export const inspectionCandidate = writable(null);
 
 // Aktif yürütmelerin durum haritası: { [executionId]: PluginExecutionStatus }
 export const activeExecutions = writable({});
+export const MAX_TERMINAL_ACTIVE_EXECUTIONS = 100;
+
+const TERMINAL_EXECUTION_STATES = new Set([
+  'COMPLETED',
+  'CANCELLED',
+  'FAILED',
+  'TIMED_OUT',
+]);
+
+function isTerminalExecutionState(state) {
+  return typeof state === 'string' && TERMINAL_EXECUTION_STATES.has(state);
+}
+
+function upsertActiveExecution(prev, executionId, record) {
+  const next = { ...prev };
+  // Move updated entries to the newest position so recently finished executions
+  // are never evicted before older terminal records.
+  delete next[executionId];
+  next[executionId] = record;
+
+  const terminalKeys = [];
+  for (const [id, entry] of Object.entries(next)) {
+    if (isTerminalExecutionState(entry?.state)) {
+      terminalKeys.push(id);
+    }
+  }
+
+  const excess = terminalKeys.length - MAX_TERMINAL_ACTIVE_EXECUTIONS;
+  if (excess > 0) {
+    for (let index = 0; index < excess; index += 1) {
+      delete next[terminalKeys[index]];
+    }
+  }
+
+  return next;
+}
 
 // Son kanca yürütmeleri (en yeni başta), pluginHookDispatcher yazar, PluginManagerModal
 // gösterir: { execution_id, plugin_id, plugin_name, hook_name, origin: "auto"|"manual",
@@ -150,17 +186,16 @@ export async function startPluginHook(pluginId, hookName, payloadJson = "{}") {
         executionId,
       );
 
-      activeExecutions.update((prev) => ({
-        ...prev,
-        [executionId]: {
+      activeExecutions.update((prev) =>
+        upsertActiveExecution(prev, executionId, {
           execution_id: executionId,
           plugin_id: pluginId,
           hook_name: hookName,
           state: "RUNNING",
           result: null,
           error: null,
-        },
-      }));
+        }),
+      );
 
       return startResult;
     },
@@ -183,10 +218,9 @@ export async function pollExecutionStatus(executionId) {
     getRuntimeFeatureContext(),
     async () => {
       const status = await getPluginExecutionStatusBackend(executionId);
-      activeExecutions.update((prev) => ({
-        ...prev,
-        [executionId]: status,
-      }));
+      activeExecutions.update((prev) =>
+        upsertActiveExecution(prev, executionId, status),
+      );
       return status;
     },
   );

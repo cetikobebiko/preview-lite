@@ -323,4 +323,11 @@ describe("featureRuntime lifecycle & façade assertions", () => {
     await expect(runtime.commandRouter.dispatch("open-ai-assistant")).resolves.toEqual({ status: "handled" });
     expect(ui.setPanel).toHaveBeenCalledWith("aiAssistant", true);
   });
+
+  it("does not invoke blocking globalThis.alert anywhere in featureRuntime", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const source = readFileSync(resolve(process.cwd(), "src/services/app/featureRuntime.js"), "utf8");
+    expect(source).not.toMatch(/\balert\s*\(|\balert\?\.\(/);
+  });
 });

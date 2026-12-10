@@ -92,7 +92,7 @@
   }
 </script>
 
-<AppDialog title="Sayfa Etiketleri" description="Sayfa numaralandırmasını aralıklarla tanımlayın (ör. ön sözler i, ii; gövde 1, 2)." size="lg" onclose={close}>
+<AppDialog title="Sayfa Etiketleri" description="Sayfa numaralandırmasını aralıklarla tanımlayın (ör. ön sözler i, ii; gövde 1, 2)." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-3">
     {#if !editable}
       <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; sayfa etiketleri değiştirilemez.</p>

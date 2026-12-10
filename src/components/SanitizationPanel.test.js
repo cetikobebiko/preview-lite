@@ -152,4 +152,17 @@ describe("SanitizationPanel", () => {
     expect(view.getByText(/durability onayı tamamlanamadı/)).toBeTruthy();
     expect(view.queryByText(/Tamamen temiz PDF|Bütün tehditler kaldırıldı|Güvenli PDF|Zararsız PDF|Hiçbir gizli veri kalmadı/i)).toBeNull();
   });
+
+  it("hides the AppDialog dismiss button while sanitization execution is running", () => {
+    const state = reviewState();
+    state.beginExecution("execute", { request: true });
+
+    const onClose = vi.fn();
+    const view = renderPanel(state, { onClose });
+    try {
+      expect(view.queryByRole("button", { name: "Kapat" })).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
 });

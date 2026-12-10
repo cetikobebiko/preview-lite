@@ -221,7 +221,14 @@ export function createFeatureRuntime({
     featureContext,
     reportUnavailable,
     onToast,
-    present: (displayPageIndex, text) => globalThis.alert?.(`Sayfa ${displayPageIndex + 1} OCR Sonucu:\n\n${text}`),
+    present: (displayPageIndex, text) => {
+      const normalized = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+      const message = normalized
+        ? `Sayfa ${displayPageIndex + 1} OCR sonucu: ${normalized.length > 140 ? `${normalized.slice(0, 140)}…` : normalized}`
+        : `Sayfa ${displayPageIndex + 1} OCR tamamlandı: metin bulunamadı.`;
+      if (typeof onToast === "function") onToast(message);
+      else ui?.showToast?.(message);
+    },
   });
   const share = createShareActionController({
     getContext: featureRequestContext,

@@ -191,4 +191,34 @@ describe("SensitiveDataScanPanel", () => {
     const alert = await findByRole("alert");
     expect(alert.textContent).toContain("Panel açılamadı");
   });
+
+  it("avoids nested interactive buttons and prevents default scrolling on Space key navigation", async () => {
+    const onNavigate = vi.fn();
+    const onPromote = vi.fn();
+    const { container, getByText } = render(SensitiveDataScanPanel, {
+      props: { scanState: state, onScan: onScanMock, onNavigate, canPromote: true, onPromote },
+    });
+    const resolved = {
+      pageIndex: 2, patternIndex: 0, textPreview: "12345678901", geometryStatus: "resolved",
+      pageGeometry: validGeom, sourceRectsPdfPoints: [{ x: 10, y: 20, width: 50, height: 10 }], warnings: [],
+    };
+    state.beginScan(["TC"]);
+    state.completeScan({ schemaVersion: 2, truncated: false, warnings: [], items: [resolved] }, {});
+    await tick();
+
+    expect(container.querySelector('[role="button"] button')).toBeNull();
+    expect(container.querySelector("button button")).toBeNull();
+
+    const trigger = getByText("12345678901").closest("button");
+    expect(trigger).toBeTruthy();
+    const spaceEvent = new KeyboardEvent("keydown", { key: " ", cancelable: true, bubbles: true });
+    trigger.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(true);
+    expect(onNavigate).toHaveBeenCalledWith(2);
+
+    onNavigate.mockClear();
+    await fireEvent.click(getByText("Redaksiyon adayı olarak ekle"));
+    expect(onPromote).toHaveBeenCalledWith(resolved);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
 });

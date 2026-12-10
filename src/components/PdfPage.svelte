@@ -112,9 +112,7 @@
   let pageRef;
   // $state: bound inside {#if}; read only in untracked or async code.
   let canvasRef = $state();
-  let isVisible = false;
   let isRendering = false;
-  let observer = null;
   let lastRenderedScale = $state(0);
   let renderErrorMsg = $state("");
   let isDestroyed = false;
@@ -687,9 +685,6 @@
       (entries) => {
         // Several threshold crossings can be batched; the last entry is the newest.
         const entry = entries[entries.length - 1];
-        const isVisibleRatio = entry.isIntersecting && entry.intersectionRatio >= 0.1;
-        isVisible = isVisibleRatio;
-
         if (typeof onIntersect === "function") {
           onIntersect(pageIndex, entry.isIntersecting ? entry.intersectionRatio : 0);
         }

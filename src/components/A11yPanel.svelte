@@ -60,6 +60,28 @@
     isLoading = false;
   }
 
+  const tabs = [
+    ["summary", "Summary"],
+    ["checks", "Checks"],
+    ["structure", "Structure"],
+    ["review", "Review"],
+    ["coverage", "Coverage"],
+  ];
+  let tabListRef = $state(null);
+
+  function handleTabKeydown(event, index) {
+    let nextIndex = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    activeTab = tabs[nextIndex][0];
+    const buttons = tabListRef?.querySelectorAll?.('[role="tab"]');
+    buttons?.[nextIndex]?.focus?.();
+  }
+
   function statusClass(status) {
     if (status === "findings_detected" || status === "audit_failed") return "text-red-700 dark:text-red-300 border-red-500/30 bg-red-500/10";
     if (status === "audit_incomplete") return "text-warning-foreground border-yellow-500/30 bg-yellow-500/10";
@@ -68,13 +90,33 @@
 </script>
 
 <div class="flex h-full flex-col text-[13px]">
-  <div class="flex shrink-0 gap-0.5 overflow-x-auto border-b px-2 py-1.5 text-xs">
-    {#each [["summary", "Summary"], ["checks", "Checks"], ["structure", "Structure"], ["review", "Review"], ["coverage", "Coverage"]] as tab}
-      <button class="rounded-md px-2 py-1 font-medium whitespace-nowrap {activeTab === tab[0] ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}" onclick={() => activeTab = tab[0]}>{tab[1]}</button>
+  <div
+    bind:this={tabListRef}
+    class="flex shrink-0 gap-0.5 overflow-x-auto border-b px-2 py-1.5 text-xs"
+    role="tablist"
+    aria-label="Accessibility audit sections"
+  >
+    {#each tabs as tab, index (tab[0])}
+      <button
+        type="button"
+        role="tab"
+        id="a11y-tab-{tab[0]}"
+        aria-controls="a11y-tabpanel-{tab[0]}"
+        aria-selected={activeTab === tab[0]}
+        tabindex={activeTab === tab[0] ? 0 : -1}
+        class="rounded-md px-2 py-1 font-medium whitespace-nowrap {activeTab === tab[0] ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}"
+        onclick={() => (activeTab = tab[0])}
+        onkeydown={(event) => handleTabKeydown(event, index)}
+      >{tab[1]}</button>
     {/each}
   </div>
 
-  <div class="min-h-0 flex-1 overflow-y-auto p-4">
+  <div
+    class="min-h-0 flex-1 overflow-y-auto p-4"
+    role="tabpanel"
+    id="a11y-tabpanel-{activeTab}"
+    aria-labelledby="a11y-tab-{activeTab}"
+  >
     <FeatureNotice featureId="basic_accessibility_audit" />
     {#if isLoading}<div class="text-center text-muted-foreground py-4">Running bounded audit…</div>{/if}
     {#if errorMsg}<div class="bg-red-500/20 text-red-700 dark:text-red-300 p-3 rounded-md mb-4 text-sm border border-red-500/30">Audit could not be completed: {errorMsg}</div>{/if}
