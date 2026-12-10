@@ -103,4 +103,63 @@ describe("Sidebar outline identity", () => {
     await waitFor(() => expect(getSessionPdfOutline).toHaveBeenCalledTimes(2));
     expect(view.queryByText("Old outline")).toBeNull();
   });
+
+  it("does not loop IPC calls when getSessionPdfOutline rejects, and retries on new generation", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      getSessionPdfOutline.mockRejectedValueOnce(new Error("corrupt outline"));
+
+      const view = render(Sidebar, {
+        props: {
+          sessionId: "broken-session",
+          contentGeneration: 1,
+        },
+      });
+
+      await fireEvent.click(view.getByRole("button", { name: "İçindekiler" }));
+      await waitFor(() => expect(getSessionPdfOutline).toHaveBeenCalledTimes(1));
+
+      // Wait several microtask ticks and toggle tabs to confirm no retry loop occurs for the same key.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(getSessionPdfOutline).toHaveBeenCalledTimes(1);
+      await fireEvent.click(view.getByRole("button", { name: "Sayfalar" }));
+      await fireEvent.click(view.getByRole("button", { name: "İçindekiler" }));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      expect(getSessionPdfOutline).toHaveBeenCalledTimes(1);
+
+      // Generation bump resets failedOutlineKey and fetches again.
+      getSessionPdfOutline.mockResolvedValueOnce([{ title: "Yeni Bölüm", page_index: 0, children: [] }]);
+      await view.rerender({
+        sessionId: "broken-session",
+        contentGeneration: 2,
+      });
+      await waitFor(() => expect(getSessionPdfOutline).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(OutlineItem).toHaveBeenCalled());
+      expect(OutlineItem.mock.calls.at(-1)[1].node.title).toBe("Yeni Bölüm");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("clears previous outlineNodes immediately when switching documents", async () => {
+    getSessionPdfOutline
+      .mockResolvedValueOnce([{ title: "İlk Belge", page_index: 0, children: [] }])
+      .mockImplementationOnce(() => new Promise(() => {}));
+
+    const view = render(Sidebar, {
+      props: {
+        sessionId: "doc-a",
+        contentGeneration: 1,
+      },
+    });
+
+    await fireEvent.click(view.getByRole("button", { name: "İçindekiler" }));
+    await waitFor(() => expect(OutlineItem).toHaveBeenCalledTimes(1));
+
+    await view.rerender({
+      sessionId: "doc-b",
+      contentGeneration: 1,
+    });
+    expect(view.getByText("Yükleniyor…")).toBeTruthy();
+  });
 });

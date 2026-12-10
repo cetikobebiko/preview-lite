@@ -1,5 +1,25 @@
 import { toPhysicalPageIndex } from "./viewerNavigationModel.js";
 
+const CANVAS_TOOL_ALIASES = Object.freeze({
+  pen: "pen",
+  ink: "pen",
+  highlighter: "highlighter",
+  highlight: "highlighter",
+  rectangle: "rectangle",
+  square: "rectangle",
+  arrow: "arrow",
+  text: "text",
+});
+
+/**
+ * Maps toolbar tool IDs (including PDF markup IDs like `ink`, `highlight`, `square`)
+ * to the standalone image canvas tool types supported by `annotationCanvasRenderer`.
+ * Returns `null` for `pointer` and PDF-only tools so mousemove never fires no-op renders.
+ */
+export function resolveCanvasTool(tool) {
+  return Object.hasOwn(CANVAS_TOOL_ALIASES, tool) ? CANVAS_TOOL_ALIASES[tool] : null;
+}
+
 /**
  * Owns annotation-pointer state transitions while the annotation store remains authoritative.
  * Drawings are keyed by physical page index.
@@ -34,7 +54,8 @@ export function createAnnotationCanvasController({ annotation, viewer, getCanvas
   }
 
   async function handleMouseDown(event) {
-    if (annotation.activeTool === "pointer") return;
+    const toolType = resolveCanvasTool(annotation.activeTool);
+    if (!toolType) return;
     const coords = getCanvasCoords(event);
     const pageIndex = currentPhysicalPage();
     if (!coords || pageIndex < 0) return;
@@ -42,44 +63,51 @@ export function createAnnotationCanvasController({ annotation, viewer, getCanvas
     annotation.startPos = coords;
     const canvas = getCanvasSize();
 
-    if (annotation.activeTool === "pen" || annotation.activeTool === "highlighter") {
+    if (toolType === "pen" || toolType === "highlighter") {
       annotation.currentPoints = [coords];
       annotation.currentAnnoItem = {
-        page_index: pageIndex, tool_type: annotation.activeTool, points: annotation.currentPoints,
+        page_index: pageIndex, tool_type: toolType, points: annotation.currentPoints,
         color: annotation.strokeColor, size: annotation.strokeSize, canvas_width: canvas.width, canvas_height: canvas.height,
       };
-    } else if (annotation.activeTool === "text") {
-      const userText = await promptText({ title: "Metin Açıklaması", label: "Metin" });
-      if (userText) addToCurrentPage({
-        page_index: pageIndex, tool_type: "text", x: coords.x, y: coords.y, text: userText,
-        color: annotation.strokeColor, size: annotation.strokeSize, canvas_width: canvas.width, canvas_height: canvas.height,
-      });
-      annotation.isDrawing = false;
+    } else if (toolType === "text") {
+      try {
+        const userText = await promptText({ title: "Metin Açıklaması", label: "Metin" });
+        if (userText) addToCurrentPage({
+          page_index: pageIndex, tool_type: "text", x: coords.x, y: coords.y, text: userText,
+          color: annotation.strokeColor, size: annotation.strokeSize, canvas_width: canvas.width, canvas_height: canvas.height,
+        });
+      } finally {
+        annotation.isDrawing = false;
+      }
     }
   }
 
   function handleMouseMove(event) {
-    if (!annotation.isDrawing || annotation.activeTool === "pointer") return;
+    const toolType = resolveCanvasTool(annotation.activeTool);
+    if (!annotation.isDrawing || !toolType || toolType === "text") return;
     const coords = getCanvasCoords(event);
     const pageIndex = currentPhysicalPage();
     if (!coords || pageIndex < 0) return;
     const canvas = getCanvasSize();
-    if (annotation.activeTool === "pen" || annotation.activeTool === "highlighter") {
+    if (toolType === "pen" || toolType === "highlighter") {
+      if (!annotation.currentAnnoItem) return;
       annotation.currentPoints.push(coords);
       annotation.currentAnnoItem.points = annotation.currentPoints;
-    } else if (annotation.activeTool === "rectangle") {
+    } else if (toolType === "rectangle") {
       annotation.currentAnnoItem = {
         page_index: pageIndex, tool_type: "rectangle",
         x: Math.min(annotation.startPos.x, coords.x), y: Math.min(annotation.startPos.y, coords.y),
         w: Math.abs(coords.x - annotation.startPos.x), h: Math.abs(coords.y - annotation.startPos.y),
         color: annotation.strokeColor, size: annotation.strokeSize, canvas_width: canvas.width, canvas_height: canvas.height,
       };
-    } else if (annotation.activeTool === "arrow") {
+    } else if (toolType === "arrow") {
       annotation.currentAnnoItem = {
         page_index: pageIndex, tool_type: "arrow", x: annotation.startPos.x, y: annotation.startPos.y,
         end_x: coords.x, end_y: coords.y, color: annotation.strokeColor, size: annotation.strokeSize,
         canvas_width: canvas.width, canvas_height: canvas.height,
       };
+    } else {
+      return;
     }
     render({ silent: true });
   }

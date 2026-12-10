@@ -59,7 +59,7 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
           ? featureUi("text_to_speech").visible
             && item("text_to_speech", "Okumayı durdur", actions.onStopSpeaking, { disabled: !featureUi("text_to_speech").runnable })
           : feature("text_to_speech", "Sesli oku", actions.onSpeak),
-        feature("local_ai", "Yapay zekâ asistanı", () => ui.openModal("ai_assistant")),
+        feature("local_ai", "Yapay zekâ asistanı", () => ui.togglePanel("aiAssistant"), panel("aiAssistant")),
       ],
     });
   }
@@ -84,7 +84,7 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
     label: "Belge",
     items: [
       item("open", "Aç…", actions.onSelectFile, { shortcut: "⌘O" }),
-      feature("page_manipulation", "Sayfaları düzenle…", () => ui.openModal("page_organizer"), { id: "page_organizer" }),
+      isPdf ? feature("page_manipulation", "Sayfaları düzenle…", () => ui.openModal("page_organizer"), { id: "page_organizer" }) : null,
       feature("page_manipulation", "Birleştir / Böl…", () => ui.openModal("merge_split"), { id: "merge_split" }),
       isPdf ? item("security", "Güvenlik (parola)…", () => ui.openModal("security")) : null,
       isPdf ? item("optimize", "Dosya boyutunu küçült…", () => ui.openModal("optimize")) : null,

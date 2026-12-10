@@ -50,6 +50,8 @@
   let scanning = $state(false);
   let scan = $state({ files: [], rejected: [], truncated: false });
   let excluded = $state([]);
+  let scanSequence = 0;
+  let mounted = true;
 
   // Step 2
   let operation = $state("optimize");
@@ -115,27 +117,38 @@
     }
   });
 
-  onDestroy(() => tracker.dispose());
+  onDestroy(() => {
+    mounted = false;
+    scanSequence += 1;
+    tracker.dispose();
+  });
 
   async function rescan() {
+    const seq = ++scanSequence;
     if (sources.length === 0) {
       scan = { files: [], rejected: [], truncated: false };
+      scanning = false;
       return;
     }
     scanning = true;
     error = "";
     try {
-      scan = await batchActions.scan($state.snapshot(sources), recursive);
+      const result = await batchActions.scan($state.snapshot(sources), recursive);
+      if (!mounted || seq !== scanSequence) return;
+      scan = result;
     } catch (e) {
+      if (!mounted || seq !== scanSequence) return;
       error = e?.message ?? String(e);
     } finally {
-      scanning = false;
+      if (mounted && seq === scanSequence) {
+        scanning = false;
+      }
     }
   }
 
   async function addFiles() {
     const selected = await open({ multiple: true, filters: [{ name: "PDF", extensions: ["pdf"] }] });
-    if (!selected) return;
+    if (!selected || !mounted) return;
     const picked = Array.isArray(selected) ? selected : [selected];
     sources = [...new Set([...sources, ...picked])];
     await rescan();
@@ -143,7 +156,7 @@
 
   async function addFolder() {
     const selected = await open({ directory: true, multiple: false });
-    if (!selected) return;
+    if (!selected || !mounted) return;
     sources = [...new Set([...sources, selected])];
     await rescan();
   }
@@ -158,6 +171,8 @@
   }
 
   function clearFiles() {
+    scanSequence += 1;
+    scanning = false;
     sources = [];
     excluded = [];
     scan = { files: [], rejected: [], truncated: false };
@@ -165,7 +180,7 @@
 
   async function chooseOutputDir() {
     const selected = await open({ directory: true, multiple: false });
-    if (selected) outputDir = selected;
+    if (selected && mounted) outputDir = selected;
   }
 
   async function start() {

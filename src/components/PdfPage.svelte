@@ -636,14 +636,22 @@
       contentGeneration: documentGenerationId,
       pageIndex,
     };
+    const isSameIdentity = () =>
+      !isDestroyed &&
+      sessionId === identity.sessionId &&
+      documentGenerationId === identity.contentGeneration &&
+      pageIndex === identity.pageIndex;
+
     try {
       await retryPage(identity.sessionId, identity.contentGeneration, identity.pageIndex);
     } catch (err) {
       pageFailureRegistry.record({ ...identity, surface: "render" }, err);
+      if (!isSameIdentity()) return;
       renderErrorMsg = pageFailureMessage(err?.code, identity.pageIndex) ||
         `Sayfa ${identity.pageIndex + 1} yeniden denenemedi: ${err?.message || err}`;
       return;
     }
+    if (!isSameIdentity()) return;
     retryPending = true;
     failedRenderKey = "";
     renderErrorMsg = "";
@@ -693,7 +701,9 @@
     // page up to 4000 px/s with ~170 ms renders, two fewer live page canvases.
     bufferObserver = new IntersectionObserver(
       (entries) => {
-        isBufferIntersecting = entries[0].isIntersecting;
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        isBufferIntersecting = entry.isIntersecting;
       },
       { root: rootEl || null, rootMargin: '150% 0px 150% 0px' }
     );

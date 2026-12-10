@@ -64,4 +64,45 @@ describe("SecurityModal signatures", () => {
     await waitFor(() => expect(onsaved).toHaveBeenCalledWith(message));
     expect(sessionMocks.saveSessionSecurityCopy).toHaveBeenCalledWith("session-1", 2, { op: "remove" }, "/çıktı/belge_korumasiz.pdf");
   });
+
+  it("clears user and owner password inputs immediately after IPC invocation (even on failure)", async () => {
+    sessionMocks.getSessionFormInfo.mockResolvedValue(UNSIGNED.info);
+    sessionMocks.saveSessionSecurityCopy.mockRejectedValue(new Error("Yazma hatası"));
+    render(SecurityModal, { props: { sessionId: "session-1", contentGeneration: 2, fileName: "belge.pdf", onsaved: vi.fn(), onclose: vi.fn() } });
+
+    const userInput = screen.getByLabelText("Açma parolası (isteğe bağlı)");
+    const userConfirm = screen.getByLabelText("Açma parolası (tekrar)");
+    const ownerInput = screen.getByLabelText("İzin parolası");
+    const ownerConfirm = screen.getByLabelText("İzin parolası (tekrar)");
+
+    await fireEvent.input(userInput, { target: { value: "UserSecret!123" } });
+    await fireEvent.input(userConfirm, { target: { value: "UserSecret!123" } });
+    await fireEvent.input(ownerInput, { target: { value: "OwnerSecret!456" } });
+    await fireEvent.input(ownerConfirm, { target: { value: "OwnerSecret!456" } });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Kopyayı kaydet…" }));
+
+    await waitFor(() => expect(sessionMocks.saveSessionSecurityCopy).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Yazma hatası"));
+    expect(userInput.value).toBe("");
+    expect(userConfirm.value).toBe("");
+    expect(ownerInput.value).toBe("");
+    expect(ownerConfirm.value).toBe("");
+  });
+
+  it("clears password inputs when closing the modal", async () => {
+    sessionMocks.getSessionFormInfo.mockResolvedValue(UNSIGNED.info);
+    const onclose = vi.fn();
+    render(SecurityModal, { props: { sessionId: "session-1", contentGeneration: 2, fileName: "belge.pdf", onsaved: vi.fn(), onclose } });
+
+    const userInput = screen.getByLabelText("Açma parolası (isteğe bağlı)");
+    const ownerInput = screen.getByLabelText("İzin parolası");
+    await fireEvent.input(userInput, { target: { value: "TempUser1!" } });
+    await fireEvent.input(ownerInput, { target: { value: "TempOwner1!" } });
+
+    await fireEvent.click(screen.getAllByRole("button", { name: "Kapat" }).at(-1));
+    expect(onclose).toHaveBeenCalledTimes(1);
+    expect(userInput.value).toBe("");
+    expect(ownerInput.value).toBe("");
+  });
 });

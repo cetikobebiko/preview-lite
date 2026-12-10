@@ -50,4 +50,36 @@ describe("annotationCanvasController", () => {
     expect(annotation.isDrawing).toBe(false);
     expect(annotation.annotationsMap).toEqual({});
   });
+
+  it("maps MarkupToolbar tool IDs (ink, highlight, square) to canvas renderer tool types", async () => {
+    const ink = setup("ink");
+    await ink.controller.handleMouseDown(ink.event(20, 30));
+    ink.controller.handleMouseMove(ink.event(30, 40));
+    ink.controller.handleMouseUp();
+    expect(ink.annotation.annotationsMap[2][0].tool_type).toBe("pen");
+
+    const hl = setup("highlight");
+    await hl.controller.handleMouseDown(hl.event(20, 30));
+    hl.controller.handleMouseMove(hl.event(30, 40));
+    hl.controller.handleMouseUp();
+    expect(hl.annotation.annotationsMap[2][0].tool_type).toBe("highlighter");
+
+    const sq = setup("square");
+    await sq.controller.handleMouseDown(sq.event(20, 30));
+    sq.controller.handleMouseMove(sq.event(40, 50));
+    sq.controller.handleMouseUp();
+    expect(sq.annotation.annotationsMap[2][0]).toMatchObject({ tool_type: "rectangle", w: 40, h: 40 });
+  });
+
+  it("ignores unsupported PDF-only tools without starting drawing or firing render on mousemove", async () => {
+    for (const tool of ["underline", "strikeout", "squiggly", "circle", "form-text"]) {
+      const { annotation, controller, render, event } = setup(tool);
+      await controller.handleMouseDown(event(20, 30));
+      controller.handleMouseMove(event(40, 50));
+      controller.handleMouseUp();
+      expect(annotation.isDrawing).toBe(false);
+      expect(render).not.toHaveBeenCalled();
+      expect(annotation.annotationsMap).toEqual({});
+    }
+  });
 });

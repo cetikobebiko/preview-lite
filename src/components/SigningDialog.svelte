@@ -133,23 +133,34 @@
   }
 
   async function sign() {
+    if (!canSign) return;
     error = "";
     notice = "";
-    const target = await save({
-      title: "İmzalı dosyayı kaydet",
-      defaultPath: signedFileName(fileName),
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-    });
-    if (!target) return;
+    const requestSessionId = sessionId;
+    const requestGeneration = contentGeneration;
+    const requestSource = source;
+    const requestIdentityId = selectedIdentityId;
+    const requestPkcs12Path = pkcs12Path;
+    const requestPassword = password;
     running = true;
-    const job = { sessionId, generation: contentGeneration, stale: false, handle: null };
+    const job = { sessionId: requestSessionId, generation: requestGeneration, stale: false, handle: null };
+    activeJob = job;
     try {
-      job.handle = source === "keychain"
-        ? startPadesKeychainSigningAction(sessionId, contentGeneration, selectedIdentityId, target)
-        : startPadesSigningAction(sessionId, contentGeneration, pkcs12Path, password, target);
+      const target = await save({
+        title: "İmzalı dosyayı kaydet",
+        defaultPath: signedFileName(fileName),
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (!target) return;
+      if (job.stale || requestSessionId !== sessionId || requestGeneration !== contentGeneration) {
+        notice = "Belge imzalama sırasında değişti; işlem başlatılmadı.";
+        return;
+      }
+      job.handle = requestSource === "keychain"
+        ? startPadesKeychainSigningAction(requestSessionId, requestGeneration, requestIdentityId, target)
+        : startPadesSigningAction(requestSessionId, requestGeneration, requestPkcs12Path, requestPassword, target);
       // The request has left the WebView: nothing here needs the password any more.
       clearSecret();
-      activeJob = job;
       const result = await job.handle.promise;
       if (job.stale) {
         notice = "Belge imzalama sırasında değişti; sonuç gösterilmiyor.";
@@ -162,7 +173,7 @@
         ? "Belge imzalama sırasında değiştiği için işlem iptal edildi; hiçbir dosya yazılmadı."
         : signingErrorMessage(cause);
     } finally {
-      clearSecret();
+      if (job.handle || job.stale) clearSecret();
       if (activeJob === job) activeJob = null;
       running = false;
     }

@@ -803,18 +803,22 @@ describe("PdfPage render cancellation", () => {
 });
 
 describe("PdfPage render buffer", () => {
-  it("prefetches 1.5 viewport heights above and below", () => {
-    const options = [];
+  it("prefetches 1.5 viewport heights above and below and reads the newest batched buffer entry", async () => {
+    const observers = [];
     globalThis.IntersectionObserver = class IntersectionObserverMock {
-      constructor(_callback, observerOptions) {
-        options.push(observerOptions);
+      constructor(callback, observerOptions) {
+        observers.push({ callback, options: observerOptions });
       }
       observe() {}
       disconnect() {}
     };
     renderPdfPage({ props: { sessionId: "test-document", pageIndex: 0, documentGenerationId: 1 } });
 
-    expect(options.map((option) => option.rootMargin)).toContain("150% 0px 150% 0px");
+    expect(observers.map((o) => o.options.rootMargin)).toContain("150% 0px 150% 0px");
+    const bufferObs = observers.find((o) => o.options.rootMargin === "150% 0px 150% 0px");
+    // Batched leave -> enter should render because the last entry is intersecting.
+    bufferObs.callback([{ isIntersecting: false }, { isIntersecting: true }]);
+    await waitFor(() => expect(renderPage).toHaveBeenCalled());
   });
 });
 
@@ -1095,6 +1099,29 @@ describe("PdfPage worker-safety failures", () => {
     });
     await tick();
     expect(renderPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores retryPage completion if the page identity changed while awaiting retryPage", async () => {
+    let resolveRetry;
+    retryPage.mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve; }));
+    renderPage.mockRejectedValueOnce(workerFailure("PDFIUM_PAGE_QUARANTINED"));
+    const view = renderPdfPage({ props: singlePage });
+    const retry = await waitFor(() => {
+      const button = view.container.querySelector(".page-retry");
+      expect(button).not.toBeNull();
+      return button;
+    });
+
+    await fireEvent.click(retry);
+    await waitFor(() => expect(retryPage).toHaveBeenCalledTimes(1));
+
+    await view.rerender({ ...singlePage, sessionId: "other-doc", documentGenerationId: 2 });
+    resolveRetry(true);
+    await tick();
+
+    // Old document failure entry was NOT cleared for the old identity because the component switched.
+    expect(pageFailureRegistry.failure({ sessionId: "test-document", contentGeneration: 1, pageIndex: 0, surface: "render" }))
+      .toBe("PDFIUM_PAGE_QUARANTINED");
   });
 
   it("blocks every page of a quarantined document and offers no page retry", async () => {

@@ -228,4 +228,24 @@ describe("SigningDialog", () => {
     expect(screen.queryByLabelText("Anahtar Zinciri")).toBeNull();
     expect(screen.getByRole("button", { name: "Dosya seç…" })).toBeTruthy();
   });
+
+  it("locks buttons before save() resolves and aborts signing if session changes during Save picker", async () => {
+    let resolveSave;
+    dialogMocks.save.mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve; }));
+    const view = render(SigningDialog, { props: { sessionId: "doc-a", contentGeneration: 1 } });
+    await chooseAndInspect();
+    await screen.findByText("CN=TEST ONLY Signer RSA,O=TEST ONLY,C=TR");
+
+    await fireEvent.click(screen.getByRole("button", { name: "İmzala ve kaydet…" }));
+    await waitFor(() => expect(dialogMocks.save).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "İmzalanıyor…" }).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Kapat" })).toBeNull();
+
+    await view.rerender({ sessionId: "doc-b", contentGeneration: 1 });
+    resolveSave("/tmp/switched_signed.pdf");
+
+    expect(await screen.findByText(/değişti; işlem başlatılmadı/)).toBeTruthy();
+    expect(actionMocks.startPadesSigningAction).not.toHaveBeenCalled();
+    expect(passwordInput().value).toBe("");
+  });
 });

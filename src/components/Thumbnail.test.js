@@ -280,3 +280,39 @@ describe("sidebar thumbnail caption", () => {
     expect(caption.hasAttribute("title")).toBe(false);
   });
 });
+
+describe("sidebar thumbnail intersection & loading races (M25)", () => {
+  it("uses the newest entry when IntersectionObserver batches multiple transitions", async () => {
+    const observers = [];
+    globalThis.IntersectionObserver = class IntersectionObserverMock {
+      constructor(callback, options = {}) {
+        this.callback = callback;
+        this.options = options;
+        observers.push(this);
+      }
+      observe(element) {
+        this.element = element;
+        // Batched enter -> leave: last entry is not intersecting, so render should not fire.
+        this.callback([
+          { isIntersecting: true, target: element },
+          { isIntersecting: false, target: element },
+        ]);
+      }
+      disconnect() {}
+    };
+
+    render(Thumbnail, {
+      props: { sessionId: "document-1", contentGeneration: 4, pageIndex: 0 },
+    });
+    await sleep(160);
+    expect(renderThumbnail).not.toHaveBeenCalled();
+
+    // Batched leave -> enter: last entry is intersecting, so render should fire.
+    const loadObserver = observers.find((o) => o.options.rootMargin === "200px");
+    loadObserver.callback([
+      { isIntersecting: false, target: loadObserver.element },
+      { isIntersecting: true, target: loadObserver.element },
+    ]);
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledOnce());
+  });
+});

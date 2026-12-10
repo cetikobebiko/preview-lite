@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy, untrack } from "svelte";
   import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
   import { getPageAnnotations, addAnnotation, addInkAnnotation, deleteAnnotation } from "../pdfState.js";
   import { requireAsyncPromptCoordinator } from "../services/asyncPrompt.svelte.js";
@@ -55,24 +56,81 @@
   let inkPoints = $state([]);
 
   let layerRef = $state();
+  let destroyed = false;
+  let loadSequence = 0;
+  let lastSessionId = "";
+  let lastPageIndex = -1;
+
+  onDestroy(() => {
+    destroyed = true;
+    loadSequence += 1;
+  });
+
+  function snapshotIdentity() {
+    return {
+      sessionId,
+      contentGeneration,
+      pageIndex,
+    };
+  }
+
+  function isSameIdentity(snapshot) {
+    return (
+      !destroyed &&
+      snapshot.sessionId === sessionId &&
+      snapshot.contentGeneration === contentGeneration &&
+      snapshot.pageIndex === pageIndex
+    );
+  }
+
+  function resetDrawingState(pointerId) {
+    isDrawing = false;
+    startPoint = null;
+    currentRect = null;
+    inkPoints = [];
+    if (pointerId != null) {
+      try {
+        layerRef?.releasePointerCapture?.(pointerId);
+      } catch {
+        // Ignore if capture was already released.
+      }
+    }
+  }
 
   $effect(() => {
     const request = { sessionId, contentGeneration, pageIndex };
-    if (sessionId && pageIndex >= 0) void loadAnnotations(request);
+    untrack(() => {
+      if (!request.sessionId || request.pageIndex < 0) {
+        loadSequence += 1;
+        annotations = [];
+        lastSessionId = "";
+        lastPageIndex = -1;
+        return;
+      }
+      if (request.sessionId !== lastSessionId || request.pageIndex !== lastPageIndex) {
+        annotations = [];
+        lastSessionId = request.sessionId;
+        lastPageIndex = request.pageIndex;
+      }
+      void loadAnnotations(request);
+    });
   });
 
-  async function loadAnnotations(request = { sessionId, contentGeneration, pageIndex }) {
-    const result = await getPageAnnotations(
-      request.sessionId,
-      request.contentGeneration,
-      request.pageIndex,
-    );
-    if (
-      request.sessionId === sessionId &&
-      request.contentGeneration === contentGeneration &&
-      request.pageIndex === pageIndex
-    ) {
-      annotations = result;
+  async function loadAnnotations(request = snapshotIdentity()) {
+    const sequence = ++loadSequence;
+    try {
+      const result = await getPageAnnotations(
+        request.sessionId,
+        request.contentGeneration,
+        request.pageIndex,
+      );
+      if (sequence === loadSequence && isSameIdentity(request)) {
+        annotations = Array.isArray(result) ? result : [];
+      }
+    } catch (err) {
+      if (sequence === loadSequence && isSameIdentity(request)) {
+        console.error("Açıklamalar yüklenemedi", err);
+      }
     }
   }
 
@@ -124,37 +182,67 @@
     currentRect = normalizedRectBetween(startPoint, point);
   }
 
-  async function finishInk() {
+  function handlePointerCancel(e) {
+    if (!isDrawing) return;
+    resetDrawingState(e?.pointerId);
+  }
+
+  async function finishInk(identity, color) {
     const strokes = [inkPoints.map(({ x, y }) => ({ x, y }))];
     const rect = currentRect;
     inkPoints = [];
     currentRect = null;
-    if (strokes[0].length < 2 || !rect) return;
+    startPoint = null;
+    if (strokes[0].length < 2 || !rect || !identity.sessionId) return;
     try {
-      const sessionSnapshot = await addInkAnnotation(sessionId, contentGeneration, pageIndex, { ...rect }, activeColor, strokes);
-      contentGeneration = sessionSnapshot.contentGeneration;
-      await loadAnnotations();
-      onsessionSnapshot?.(sessionSnapshot);
+      const sessionSnapshot = await addInkAnnotation(
+        identity.sessionId,
+        identity.contentGeneration,
+        identity.pageIndex,
+        { ...rect },
+        color,
+        strokes,
+      );
+      if (!destroyed && identity.sessionId === sessionId) {
+        onsessionSnapshot?.(sessionSnapshot);
+      }
     } catch (err) {
       if (!isSignatureLossDeclined(err)) console.error("Açıklama kaydedilemedi", err);
     }
   }
 
-  async function handlePointerUp() {
+  async function handlePointerUp(e) {
     if (!isDrawing) return;
+    const identity = snapshotIdentity();
+    const tool = activeTool;
+    const color = activeColor;
+    const dragStart = startPoint;
+    const dragRect = currentRect;
+
     isDrawing = false;
-    if (activeTool === "ink") {
-      await finishInk();
+    if (e?.pointerId != null) {
+      try {
+        layerRef?.releasePointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore if capture was already released.
+      }
+    }
+    if (tool === "ink") {
+      await finishInk(identity, color);
       return;
     }
 
     const isDrag =
-      currentRect &&
-      currentRect.width * layerRef.offsetWidth > MIN_DRAG_PX &&
-      currentRect.height * layerRef.offsetHeight > MIN_DRAG_PX;
+      dragRect &&
+      dragRect.width * layerRef.offsetWidth > MIN_DRAG_PX &&
+      dragRect.height * layerRef.offsetHeight > MIN_DRAG_PX;
+    startPoint = null;
+
     if (isDrag) {
-      const normalizedRect = { ...currentRect };
-      const annotType = ANNOT_TYPES[activeTool];
+      const normalizedRect = { ...dragRect };
+      const annotType = ANNOT_TYPES[tool];
+      currentRect = null;
+      if (!annotType || !identity.sessionId) return;
 
       let contents = null;
       if (annotType === "Text") {
@@ -162,84 +250,85 @@
           title: "Not Açıklaması",
           label: "Notunuz",
         });
-        if (!contents) {
-          currentRect = null;
+        if (!contents || !isSameIdentity(identity)) {
           return;
         }
       }
 
       try {
         const sessionSnapshot = await addAnnotation(
-          sessionId,
-          contentGeneration,
-          pageIndex,
+          identity.sessionId,
+          identity.contentGeneration,
+          identity.pageIndex,
           annotType,
           normalizedRect,
-          activeColor,
+          color,
           contents,
         );
-        contentGeneration = sessionSnapshot.contentGeneration;
-        await loadAnnotations();
-        onsessionSnapshot?.(sessionSnapshot);
+        if (!destroyed && identity.sessionId === sessionId) {
+          onsessionSnapshot?.(sessionSnapshot);
+        }
       } catch (err) {
         if (!isSignatureLossDeclined(err)) console.error("Açıklama kaydedilemedi", err);
       }
-    } else if (activeTool === "text") {
-       // Küçük tıklama ise sabit boyutlu not ekle
-       const normalizedRect = fixedSizeNormalizedRect(
-         startPoint,
-         NOTE_SIZE_PT,
-         pageWidth,
-         pageHeight,
-       );
-       const contents = normalizedRect
-         ? await asyncPrompt.request({
-             title: "Not Açıklaması",
-             label: "Notunuz",
-           })
-         : null;
-       if (contents) {
-         try {
-           const sessionSnapshot = await addAnnotation(
-             sessionId,
-             contentGeneration,
-             pageIndex,
-             "Text",
-             normalizedRect,
-             activeColor,
-             contents,
-           );
-           contentGeneration = sessionSnapshot.contentGeneration;
-           await loadAnnotations();
-           onsessionSnapshot?.(sessionSnapshot);
-         } catch (err) {
-           if (!isSignatureLossDeclined(err)) console.error("Açıklama kaydedilemedi", err);
-         }
-       }
+    } else if (tool === "text") {
+      currentRect = null;
+      if (!identity.sessionId || !dragStart) return;
+      // Küçük tıklama ise sabit boyutlu not ekle
+      const normalizedRect = fixedSizeNormalizedRect(
+        dragStart,
+        NOTE_SIZE_PT,
+        pageWidth,
+        pageHeight,
+      );
+      const contents = normalizedRect
+        ? await asyncPrompt.request({
+            title: "Not Açıklaması",
+            label: "Notunuz",
+          })
+        : null;
+      if (!contents || !isSameIdentity(identity)) return;
+      try {
+        const sessionSnapshot = await addAnnotation(
+          identity.sessionId,
+          identity.contentGeneration,
+          identity.pageIndex,
+          "Text",
+          normalizedRect,
+          color,
+          contents,
+        );
+        if (!destroyed && identity.sessionId === sessionId) {
+          onsessionSnapshot?.(sessionSnapshot);
+        }
+      } catch (err) {
+        if (!isSignatureLossDeclined(err)) console.error("Açıklama kaydedilemedi", err);
+      }
+    } else {
+      currentRect = null;
     }
-    
-    currentRect = null;
   }
-  
+
   async function removeAnnotation(id) {
+    const identity = snapshotIdentity();
+    if (!identity.sessionId) return;
     const confirmed = await confirmDialog(
       "Bu açıklamayı silmek istediğinize emin misiniz?",
       { title: "Açıklamayı Sil", kind: "warning" },
     );
-    if (confirmed) {
-      try {
-        const sessionSnapshot = await deleteAnnotation(
-          sessionId,
-          contentGeneration,
-          pageIndex,
-          id,
-        );
-        contentGeneration = sessionSnapshot.contentGeneration;
-        await loadAnnotations();
+    if (!confirmed || !isSameIdentity(identity)) return;
+    try {
+      const sessionSnapshot = await deleteAnnotation(
+        identity.sessionId,
+        identity.contentGeneration,
+        identity.pageIndex,
+        id,
+      );
+      if (!destroyed && identity.sessionId === sessionId) {
         onsessionSnapshot?.(sessionSnapshot);
-      } catch (e) {
-        if (!isSignatureLossDeclined(e)) console.error(e);
       }
+    } catch (e) {
+      if (!isSignatureLossDeclined(e)) console.error(e);
     }
   }
 
@@ -253,6 +342,7 @@
   onpointerdown={handlePointerDown}
   onpointermove={handlePointerMove}
   onpointerup={handlePointerUp}
+  onpointercancel={handlePointerCancel}
 >
   {#each annotations as ann (ann.id)}
     <button

@@ -37,6 +37,7 @@ export function createBatchTracker({
   let status = null;
   let batchId = null;
   let unlisten = null;
+  let listenPromise = null;
   let disposed = false;
   let pending = [];
   let syncing = false;
@@ -87,9 +88,22 @@ export function createBatchTracker({
 
   async function ensureListening() {
     if (unlisten || disposed) return;
-    const stop = await listen(BATCH_PROGRESS_EVENT, (message) => handle(message.payload));
-    if (disposed) stop();
-    else unlisten = stop;
+    if (!listenPromise) {
+      listenPromise = Promise.resolve(
+        listen(BATCH_PROGRESS_EVENT, (message) => handle(message.payload)),
+      )
+        .then((stop) => {
+          if (disposed) {
+            stop();
+          } else {
+            unlisten = stop;
+          }
+        })
+        .finally(() => {
+          listenPromise = null;
+        });
+    }
+    await listenPromise;
   }
 
   /** Follows `id`; with `null`, adopts the backend's current or last batch. */

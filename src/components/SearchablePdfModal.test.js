@@ -153,4 +153,22 @@ describe("SearchablePdfModal", () => {
     await fireEvent.click(saveButton());
     expect((await screen.findByRole("alert")).textContent).toMatch(/kurulu değil: tur\. Kurulum:/);
   });
+
+  it("locks buttons before save() resolves and aborts if the session changes during the Save picker", async () => {
+    let resolveSave;
+    dialogMocks.save.mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve; }));
+    const view = render(SearchablePdfModal, { props: { sessionId: "doc-a", contentGeneration: 1, pageCount: 2 } });
+    await waitFor(() => expect(saveButton().disabled).toBe(false));
+
+    await fireEvent.click(saveButton());
+    await waitFor(() => expect(dialogMocks.save).toHaveBeenCalledOnce());
+    expect(screen.getByRole("button", { name: "Kaydediliyor…" }).disabled).toBe(true);
+    expect(screen.queryByRole("button", { name: "Kapat" })).toBeNull();
+
+    await view.rerender({ sessionId: "doc-b", contentGeneration: 1, pageCount: 2 });
+    resolveSave("/tmp/switched.pdf");
+
+    expect(await screen.findByText(/değişti; işlem başlatılmadı/)).toBeTruthy();
+    expect(pdfStateMocks.startSearchablePdfExport).not.toHaveBeenCalled();
+  });
 });

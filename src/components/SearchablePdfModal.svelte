@@ -92,7 +92,7 @@
     const currentGeneration = contentGeneration;
     if (activeJob && (activeJob.sessionId !== currentSession || activeJob.generation !== currentGeneration)) {
       activeJob.stale = true;
-      void Promise.resolve(activeJob.handle.cancel()).catch(() => {});
+      void Promise.resolve(activeJob.handle?.cancel()).catch(() => {});
     }
   });
 
@@ -104,6 +104,7 @@
   }
 
   async function run() {
+    if (!canRun) return;
     error = "";
     notice = "";
     report = null;
@@ -113,18 +114,25 @@
       error = selection.error;
       return;
     }
+    const requestSessionId = sessionId;
+    const requestGeneration = contentGeneration;
+    const requestLang = lang;
     const stem = (fileName || "belge").replace(/\.pdf$/i, "");
-    const target = await save({
-      title: "Aranabilir kopyayı kaydet",
-      defaultPath: `${stem}_aranabilir.pdf`,
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-    });
-    if (!target) return;
     running = true;
-    const job = { sessionId, generation: contentGeneration, stale: false, handle: null };
+    const job = { sessionId: requestSessionId, generation: requestGeneration, stale: false, handle: null };
+    activeJob = job;
     try {
-      job.handle = startSearchablePdfExport(sessionId, contentGeneration, target, lang, selection.pages);
-      activeJob = job;
+      const target = await save({
+        title: "Aranabilir kopyayı kaydet",
+        defaultPath: `${stem}_aranabilir.pdf`,
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (!target) return;
+      if (job.stale || requestSessionId !== sessionId || requestGeneration !== contentGeneration) {
+        notice = "Belge iş sürerken değişti; işlem başlatılmadı.";
+        return;
+      }
+      job.handle = startSearchablePdfExport(requestSessionId, requestGeneration, target, requestLang, selection.pages);
       const result = await job.handle.promise;
       if (job.stale) {
         notice = "Belge iş sürerken değişti; sonuç gösterilmiyor.";
@@ -146,7 +154,7 @@
   }
 
   function cancel() {
-    if (activeJob) void Promise.resolve(activeJob.handle.cancel()).catch(() => {});
+    if (activeJob?.handle) void Promise.resolve(activeJob.handle.cancel()).catch(() => {});
   }
 
   function close() {

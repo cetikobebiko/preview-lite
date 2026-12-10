@@ -217,7 +217,7 @@ describe("OcrLayer session identity", () => {
     expect(view.getByRole("button", { name: "OCR Başlat" }).disabled).toBe(false);
   });
 
-  it("reports the current OCR error and clears loading", async () => {
+  it("reports the current OCR error inline without alert() or macOS-only hint and clears loading", async () => {
     runOcrOnPage.mockRejectedValue(new Error("current OCR failure"));
     const view = render(OcrLayer, {
       props: {
@@ -230,9 +230,31 @@ describe("OcrLayer session identity", () => {
       await waitFor(() => view.getByRole("button", { name: "OCR Başlat" })),
     );
 
-    await waitFor(() => expect(globalThis.alert).toHaveBeenCalledOnce());
-    expect(globalThis.alert.mock.calls[0][0]).toContain("current OCR failure");
+    const alertEl = await waitFor(() => view.getByRole("alert"));
+    expect(alertEl.textContent).toContain("current OCR failure");
+    expect(alertEl.textContent).not.toContain("brew install tesseract");
+    expect(globalThis.alert).not.toHaveBeenCalled();
     expect(view.getByRole("button", { name: "OCR Başlat" }).disabled).toBe(false);
+  });
+
+  it("ignores an OCR error after the layer unmounts (scroll away)", async () => {
+    const pending = createDeferred();
+    runOcrOnPage.mockReturnValue(pending.promise);
+    const view = render(OcrLayer, {
+      props: {
+        sessionId: "unmount-session",
+        contentGeneration: 1,
+        pageIndex: 0,
+      },
+    });
+    await fireEvent.click(
+      await waitFor(() => view.getByRole("button", { name: "OCR Başlat" })),
+    );
+
+    view.unmount();
+    pending.reject(new Error("late OCR failure"));
+    await flushAsync();
+    expect(globalThis.alert).not.toHaveBeenCalled();
   });
 });
 
