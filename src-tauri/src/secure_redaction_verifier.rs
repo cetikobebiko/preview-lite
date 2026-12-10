@@ -166,8 +166,143 @@ fn full_rewrite_structure(
     Ok(())
 }
 
-/// Proves the absence of active/interactive/security payloads. Serialization
-/// reachability is intentionally owned by `full_rewrite_structure()`.
+const VERIFIER_MAX_GRAPH_DEPTH: usize = 32;
+const VERIFIER_MAX_GRAPH_NODES: usize = 100_000;
+
+fn resolve_verifier_name<'a>(
+    doc: &'a lopdf::Document,
+    obj: &'a lopdf::Object,
+) -> Result<Option<&'a [u8]>, SessionJobOperationError> {
+    match obj {
+        lopdf::Object::Name(name) => Ok(Some(name.as_slice())),
+        lopdf::Object::Reference(id) => {
+            let target = doc.get_object(*id).map_err(|_| {
+                verification_error("Output contains an unresolvable indirect name reference")
+            })?;
+            Ok(target.as_name().ok())
+        }
+        _ => Ok(None),
+    }
+}
+
+fn check_forbidden_dictionary(
+    doc: &lopdf::Document,
+    dict: &lopdf::Dictionary,
+    depth: usize,
+    visited_ids: &mut std::collections::HashSet<lopdf::ObjectId>,
+    node_budget: &mut usize,
+) -> Result<(), SessionJobOperationError> {
+    if depth > VERIFIER_MAX_GRAPH_DEPTH {
+        return Err(verification_error(
+            "Output object graph exceeded verification nesting depth limit",
+        ));
+    }
+    if *node_budget == 0 {
+        return Err(verification_error(
+            "Output object graph exceeded verification node budget",
+        ));
+    }
+    *node_budget -= 1;
+
+    for key in [
+        b"ByteRange".as_slice(),
+        b"XFA",
+        b"EF",
+        b"AF",
+        b"EmbeddedFiles",
+        b"JavaScript",
+        b"JS",
+        b"OCProperties",
+        b"OC",
+    ] {
+        if dict.has(key) {
+            return Err(verification_error(format!(
+                "Output object graph contains forbidden key /{}",
+                String::from_utf8_lossy(key)
+            )));
+        }
+    }
+    if let Ok(type_obj) = dict.get(b"Type") {
+        if matches!(resolve_verifier_name(doc, type_obj)?, Some(b"Sig")) {
+            return Err(verification_error("Output contains a signature dictionary"));
+        }
+    }
+    if let Ok(ft_obj) = dict.get(b"FT") {
+        if matches!(resolve_verifier_name(doc, ft_obj)?, Some(b"Sig")) {
+            return Err(verification_error("Output contains a signature field"));
+        }
+    }
+    if let Ok(subtype_obj) = dict.get(b"Subtype") {
+        if matches!(
+            resolve_verifier_name(doc, subtype_obj)?,
+            Some(b"FileAttachment")
+        ) {
+            return Err(verification_error(
+                "Output contains a forbidden /FileAttachment structure",
+            ));
+        }
+    }
+    if let Ok(s_obj) = dict.get(b"S") {
+        if matches!(resolve_verifier_name(doc, s_obj)?, Some(b"JavaScript")) {
+            return Err(verification_error(
+                "Output contains a forbidden /JavaScript action",
+            ));
+        }
+    }
+
+    for (_k, value) in dict.iter() {
+        check_forbidden_object(doc, value, depth + 1, visited_ids, node_budget)?;
+    }
+    Ok(())
+}
+
+fn check_forbidden_object(
+    doc: &lopdf::Document,
+    object: &lopdf::Object,
+    depth: usize,
+    visited_ids: &mut std::collections::HashSet<lopdf::ObjectId>,
+    node_budget: &mut usize,
+) -> Result<(), SessionJobOperationError> {
+    if depth > VERIFIER_MAX_GRAPH_DEPTH {
+        return Err(verification_error(
+            "Output object graph exceeded verification nesting depth limit",
+        ));
+    }
+    if *node_budget == 0 {
+        return Err(verification_error(
+            "Output object graph exceeded verification node budget",
+        ));
+    }
+    match object {
+        lopdf::Object::Dictionary(dict) => {
+            check_forbidden_dictionary(doc, dict, depth, visited_ids, node_budget)
+        }
+        lopdf::Object::Stream(stream) => {
+            check_forbidden_dictionary(doc, &stream.dict, depth, visited_ids, node_budget)
+        }
+        lopdf::Object::Array(arr) => {
+            *node_budget -= 1;
+            for item in arr {
+                check_forbidden_object(doc, item, depth + 1, visited_ids, node_budget)?;
+            }
+            Ok(())
+        }
+        lopdf::Object::Reference(id) => {
+            if !visited_ids.insert(*id) {
+                return Ok(());
+            }
+            let target = doc.get_object(*id).map_err(|_| {
+                verification_error("Output contains an unresolvable indirect reference")
+            })?;
+            check_forbidden_object(doc, target, depth + 1, visited_ids, node_budget)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Proves the absence of active/interactive/security payloads across top-level objects,
+/// nested inline dictionaries, arrays, and stream dictionaries. Serialization reachability
+/// is intentionally owned by `full_rewrite_structure()`.
 fn no_forbidden_document_structures(doc: &lopdf::Document) -> Result<(), SessionJobOperationError> {
     if doc.trailer.has(b"Encrypt") {
         return Err(verification_error("Output trailer contains /Encrypt"));
@@ -194,34 +329,13 @@ fn no_forbidden_document_structures(doc: &lopdf::Document) -> Result<(), Session
             )));
         }
     }
-    for object in doc.objects.values() {
-        if let lopdf::Object::Dictionary(dict) = object {
-            for key in [
-                b"ByteRange".as_slice(),
-                b"XFA",
-                b"EF",
-                b"EmbeddedFiles",
-                b"JavaScript",
-                b"JS",
-            ] {
-                if dict.has(key) {
-                    return Err(verification_error(format!(
-                        "Output object graph contains forbidden key /{}",
-                        String::from_utf8_lossy(key)
-                    )));
-                }
-            }
-            if let Ok(lopdf::Object::Name(kind)) = dict.get(b"Type") {
-                if kind.as_slice() == b"Sig" {
-                    return Err(verification_error("Output contains a signature dictionary"));
-                }
-            }
-            if let Ok(lopdf::Object::Name(kind)) = dict.get(b"FT") {
-                if kind.as_slice() == b"Sig" {
-                    return Err(verification_error("Output contains a signature field"));
-                }
-            }
+    let mut visited_ids = std::collections::HashSet::new();
+    let mut node_budget = VERIFIER_MAX_GRAPH_NODES;
+    for (id, object) in &doc.objects {
+        if !visited_ids.insert(*id) {
+            continue;
         }
+        check_forbidden_object(doc, object, 0, &mut visited_ids, &mut node_budget)?;
     }
     Ok(())
 }
@@ -560,7 +674,116 @@ fn page_has_structural_interactive_content(doc: &lopdf::Document, page_number: u
     let Ok(page) = doc.get_dictionary(id) else {
         return true;
     };
-    page.has(b"Annots") || page.has(b"AA") || page.has(b"StructParents")
+    page.has(b"Annots")
+        || page.has(b"AA")
+        || page.has(b"Actions")
+        || page.has(b"StructParents")
+        || page.has(b"Thumb")
+        || page.has(b"Metadata")
+        || page.has(b"PieceInfo")
+        || page.has(b"OC")
+        || page.has(b"AF")
+}
+
+/// Independently verifies that an imported unaffected page does not carry unverified
+/// active/hidden payloads (`/AA`, `/Actions`, `/Thumb`, `/Metadata`, `/PieceInfo`, `/OC`, `/AF`,
+/// or attachment/action annotations).
+fn verify_unaffected_page_clean(
+    doc: &lopdf::Document,
+    page_number: u32,
+) -> Result<(), SessionJobOperationError> {
+    let id =
+        doc.get_pages().get(&page_number).copied().ok_or_else(|| {
+            verification_error("Output unaffected page missing from lopdf page tree")
+        })?;
+    let page = doc
+        .get_dictionary(id)
+        .map_err(|_| verification_error("Output unaffected page dictionary cannot be resolved"))?;
+    for key in [
+        b"AA".as_slice(),
+        b"Actions",
+        b"Thumb",
+        b"Metadata",
+        b"PieceInfo",
+        b"OC",
+        b"AF",
+    ] {
+        if page.has(key) {
+            return Err(verification_error(format!(
+                "Unaffected page {page_number} retains forbidden key /{}",
+                String::from_utf8_lossy(key)
+            )));
+        }
+    }
+    if let Ok(annots_obj) = page.get(b"Annots") {
+        let annots_array = match annots_obj {
+            lopdf::Object::Array(arr) => arr,
+            lopdf::Object::Reference(arr_id) => doc
+                .get_object(*arr_id)
+                .and_then(lopdf::Object::as_array)
+                .map_err(|_| {
+                    verification_error(format!(
+                        "Unaffected page {page_number} /Annots reference cannot be resolved"
+                    ))
+                })?,
+            _ => {
+                return Err(verification_error(format!(
+                    "Unaffected page {page_number} /Annots is malformed"
+                )));
+            }
+        };
+        for item in annots_array {
+            let annot_dict = match item {
+                lopdf::Object::Dictionary(d) => d,
+                lopdf::Object::Reference(annot_id) => {
+                    doc.get_dictionary(*annot_id).map_err(|_| {
+                        verification_error(format!(
+                            "Unaffected page {page_number} annotation reference cannot be resolved"
+                        ))
+                    })?
+                }
+                _ => continue,
+            };
+            for key in [b"AA".as_slice(), b"FS", b"EF", b"AF", b"OC", b"PieceInfo"] {
+                if annot_dict.has(key) {
+                    return Err(verification_error(format!(
+                        "Unaffected page {page_number} annotation retains forbidden key /{}",
+                        String::from_utf8_lossy(key)
+                    )));
+                }
+            }
+            if let Ok(subtype_obj) = annot_dict.get(b"Subtype") {
+                if matches!(
+                    resolve_verifier_name(doc, subtype_obj)?,
+                    Some(b"FileAttachment")
+                ) {
+                    return Err(verification_error(format!(
+                        "Unaffected page {page_number} retains a /FileAttachment annotation"
+                    )));
+                }
+            }
+            if let Ok(action_obj) = annot_dict.get(b"A") {
+                let action_dict = match action_obj {
+                    lopdf::Object::Dictionary(d) => Some(d),
+                    lopdf::Object::Reference(aid) => doc.get_dictionary(*aid).ok(),
+                    _ => None,
+                };
+                if let Some(action_dict) = action_dict {
+                    if let Ok(s_obj) = action_dict.get(b"S") {
+                        if matches!(
+                            resolve_verifier_name(doc, s_obj)?,
+                            Some(b"JavaScript" | b"Launch")
+                        ) {
+                            return Err(verification_error(format!(
+                                "Unaffected page {page_number} annotation retains active action"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn canonical_page_lists(plan: &SecureRedactionPlan) -> (Vec<u32>, Vec<u32>) {
@@ -859,21 +1082,23 @@ pub fn verify_secure_redaction(
         set(9, image_only, "REDACTION_VERIFICATION_UNSAFE_CONTENT");
         let interactive = (|| {
             for (i, page_plan) in plan.page_plans.iter().enumerate() {
+                let page_number = (i + 1) as u32;
                 if page_plan.strategy
-                    != crate::secure_redaction::PageRedactionStrategy::RasterizePage
+                    == crate::secure_redaction::PageRedactionStrategy::RasterizePage
                 {
-                    continue;
-                }
-                let page = output
-                    .pages()
-                    .get(i as u16)
-                    .map_err(|_| verification_error("Output affected page missing"))?;
-                if !page.annotations().is_empty()
-                    || page_has_structural_interactive_content(&lopdf, (i + 1) as u32)
-                {
-                    return Err(verification_error(
-                        "Affected page retains annotation or interactive structure",
-                    ));
+                    let page = output
+                        .pages()
+                        .get(i as u16)
+                        .map_err(|_| verification_error("Output affected page missing"))?;
+                    if !page.annotations().is_empty()
+                        || page_has_structural_interactive_content(&lopdf, page_number)
+                    {
+                        return Err(verification_error(
+                            "Affected page retains annotation or interactive structure",
+                        ));
+                    }
+                } else {
+                    verify_unaffected_page_clean(&lopdf, page_number)?;
                 }
             }
             Ok(())
@@ -1124,7 +1349,10 @@ pub fn verify_secure_redaction(
 
 #[cfg(test)]
 mod tests {
-    use super::{compare_pdfium_object_bounds, pdfium_object_bounds_precision, PdfiumObjectBounds};
+    use super::{
+        compare_pdfium_object_bounds, no_forbidden_document_structures,
+        pdfium_object_bounds_precision, verify_unaffected_page_clean, PdfiumObjectBounds,
+    };
     use crate::secure_redaction::{MAX_RASTER_DPI, MIN_RASTER_DPI};
 
     fn expected_bounds() -> PdfiumObjectBounds {
@@ -1252,5 +1480,131 @@ mod tests {
                 "DPI {dpi} must not change the page-coordinate f32 ULP budget"
             );
         }
+    }
+
+    #[test]
+    fn no_forbidden_document_structures_recursively_checks_inline_dicts_arrays_and_streams() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        fn base_doc() -> Document {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![Object::Reference(page_id)],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc
+        }
+
+        // Clean doc passes.
+        assert!(no_forbidden_document_structures(&base_doc()).is_ok());
+
+        // Nested inline FileAttachment inside array fails.
+        let mut inline_attach = base_doc();
+        inline_attach.add_object(dictionary! {
+            "Annots" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "Subtype" => "FileAttachment",
+                "FS" => dictionary! { "EF" => dictionary! { "F" => Object::Null } },
+            })]),
+        });
+        assert!(no_forbidden_document_structures(&inline_attach).is_err());
+
+        // Stream dictionary carrying /AF or /JS fails.
+        let mut stream_af = base_doc();
+        stream_af.add_object(Object::Stream(Stream::new(
+            dictionary! { "AF" => Object::Array(vec![]) },
+            b"payload".to_vec(),
+        )));
+        assert!(no_forbidden_document_structures(&stream_af).is_err());
+
+        let mut stream_js = base_doc();
+        stream_js.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Nested" => Object::Array(vec![Object::Array(vec![Object::Dictionary(dictionary! {
+                    "S" => "JavaScript",
+                })])]),
+            },
+            b"payload".to_vec(),
+        )));
+        assert!(no_forbidden_document_structures(&stream_js).is_err());
+
+        // Cyclic indirect references without forbidden keys do not loop infinitely.
+        let mut cyclic = base_doc();
+        let a = cyclic.new_object_id();
+        let b = cyclic.new_object_id();
+        cyclic
+            .objects
+            .insert(a, Object::Dictionary(dictionary! { "Peer" => b }));
+        cyclic
+            .objects
+            .insert(b, Object::Dictionary(dictionary! { "Peer" => a }));
+        assert!(no_forbidden_document_structures(&cyclic).is_ok());
+    }
+
+    #[test]
+    fn verify_unaffected_page_clean_rejects_aa_thumb_metadata_pieceinfo_and_inline_attachments() {
+        use lopdf::{dictionary, Document, Object};
+
+        fn doc_with_page_extra(extra_key: &str, extra_val: Object) -> Document {
+            let mut doc = Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let mut page_dict = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 300.into(), 400.into()],
+            };
+            page_dict.set(extra_key, extra_val);
+            let page_id = doc.add_object(page_dict);
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![Object::Reference(page_id)],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = doc.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            doc.trailer.set("Root", catalog_id);
+            doc
+        }
+
+        // Clean unaffected page passes.
+        let clean = doc_with_page_extra("Rotate", Object::Integer(0));
+        assert!(verify_unaffected_page_clean(&clean, 1).is_ok());
+
+        for key in ["AA", "Thumb", "Metadata", "PieceInfo", "OC", "AF"] {
+            let dirty = doc_with_page_extra(key, Object::Dictionary(dictionary! {}));
+            assert!(
+                verify_unaffected_page_clean(&dirty, 1).is_err(),
+                "unaffected page with /{key} must fail verification"
+            );
+        }
+
+        // Inline /FileAttachment annotation on unaffected page fails.
+        let attach_page = doc_with_page_extra(
+            "Annots",
+            Object::Array(vec![Object::Dictionary(dictionary! {
+                "Subtype" => "FileAttachment",
+                "FS" => dictionary! { "EF" => dictionary! {} },
+            })]),
+        );
+        assert!(verify_unaffected_page_clean(&attach_page, 1).is_err());
     }
 }

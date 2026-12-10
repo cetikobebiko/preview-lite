@@ -127,8 +127,46 @@ pub fn classify_ip(ip: &IpAddr) -> IpCategory {
             }
 
             let segments = ipv6.segments();
+            // IPv4-compatible IPv6 ::/96 (:: and ::1 already handled above)
+            if segments[0] == 0
+                && segments[1] == 0
+                && segments[2] == 0
+                && segments[3] == 0
+                && segments[4] == 0
+                && segments[5] == 0
+            {
+                return IpCategory::Rejected;
+            }
+            // IPv4-translated IPv6 ::ffff:0:0:0/96 (RFC 2765)
+            if segments[0] == 0
+                && segments[1] == 0
+                && segments[2] == 0
+                && segments[3] == 0
+                && segments[4] == 0xffff
+                && segments[5] == 0
+            {
+                return IpCategory::Rejected;
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            if segments[0] == 0x0064
+                && segments[1] == 0xff9b
+                && segments[2] == 0
+                && segments[3] == 0
+                && segments[4] == 0
+                && segments[5] == 0
+            {
+                return IpCategory::Rejected;
+            }
+            // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+            if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+                return IpCategory::Rejected;
+            }
             // Discard-only prefix 100::/64 (RFC 6666)
             if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+                return IpCategory::Rejected;
+            }
+            // Teredo tunneling 2001::/32 (RFC 4380)
+            if segments[0] == 0x2001 && segments[1] == 0 {
                 return IpCategory::Rejected;
             }
             // IPv6 Benchmarking 2001:2::/48 (RFC 5180)
@@ -141,6 +179,10 @@ pub fn classify_ip(ip: &IpAddr) -> IpCategory {
             }
             // IPv6 Documentation 2001:db8::/32
             if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+                return IpCategory::Rejected;
+            }
+            // 6to4 tunneling 2002::/16 (RFC 3056)
+            if segments[0] == 0x2002 {
                 return IpCategory::Rejected;
             }
             // IPv6 ULA fc00::/7 (fc00 - fdff)
@@ -619,6 +661,48 @@ mod endpoint_tests {
         assert_eq!(
             classify_ip(&"192.0.2.1".parse().unwrap()),
             IpCategory::Rejected
+        );
+    }
+
+    #[test]
+    fn test_ipv6_translation_and_special_purpose_prefixes_rejected() {
+        for addr in [
+            // NAT64 well-known 64:ff9b::/96
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::8.8.8.8",
+            // NAT64 local-use 64:ff9b:1::/48
+            "64:ff9b:1::127.0.0.1",
+            "64:ff9b:1:abcd::1",
+            // IPv4-compatible ::/96 (excluding ::1)
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::8.8.8.8",
+            "::2",
+            // IPv4-translated ::ffff:0:0:0/96
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:8.8.8.8",
+            // 6to4 2002::/16
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0808:0808::1",
+            // Teredo 2001::/32
+            "2001::4136:e378:8000:63bf:3fff:fdd2",
+            "2001::1",
+        ] {
+            assert_eq!(
+                classify_ip(&addr.parse().unwrap()),
+                IpCategory::Rejected,
+                "expected {addr} to be Rejected"
+            );
+        }
+
+        // Loopback ::1 and IPv4-mapped public addresses remain unaffected
+        assert_eq!(classify_ip(&"::1".parse().unwrap()), IpCategory::Loopback);
+        assert_eq!(
+            classify_ip(&"::ffff:8.8.8.8".parse().unwrap()),
+            IpCategory::PublicRoutable
         );
     }
 

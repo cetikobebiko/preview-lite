@@ -175,10 +175,10 @@ pub fn build_report(
             "Belgede imzalı imza alanı yok",
         ));
         DocumentModificationStatus::Indeterminate
-    } else if signatures
-        .iter()
-        .any(|signature| signature.byte_range_status != ByteRangeStatus::Valid)
-    {
+    } else if signatures.iter().any(|signature| {
+        signature.byte_range_status != ByteRangeStatus::Valid
+            || signature.cryptographic_integrity != CryptographicIntegrityStatus::Valid
+    }) {
         DocumentModificationStatus::Indeterminate
     } else {
         let last_revision = revisions
@@ -737,5 +737,58 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "SIGNATURE_BYTE_RANGE_INVALID"));
+    }
+
+    #[test]
+    fn invalid_cryptographic_integrity_never_reports_no_modifications() {
+        // Valid ByteRange covering the whole file with 0 trailing bytes, matching reported
+        // /Contents, but invalid/malformed CMS payload (e.g. in-place tampering within signed
+        // byte ranges) must NOT report DocumentModificationStatus::NoModifications.
+        let (temp, file_length, byte_range, revisions) = write_gap_fixture("30820102deadbeef");
+        let reported_bytes = vec![0x30, 0x82, 0x01, 0x02, 0xde, 0xad, 0xbe, 0xef];
+        let discovery = SignatureDiscovery {
+            signatures: vec![DiscoveredSignature {
+                source: SignatureSource::Structure,
+                field_name: Some("SigTampered".to_string()),
+                byte_range,
+                contents: Some(reported_bytes),
+                sub_filter: Some("adbe.pkcs7.detached".to_string()),
+                is_document_timestamp: false,
+                pdf_m: None,
+                reason: None,
+                pdfium_docmdp: None,
+                structural_docmdp_p: None,
+                field_mdp: None,
+                certification: false,
+            }],
+            pdfium_object_count: Some(1),
+            empty_signature_fields: 0,
+            unreferenced_signature_dictionaries: 0,
+            structural_status: StructuralStatus::Complete,
+            dss_present: false,
+            findings: Vec::new(),
+        };
+
+        let mut file = File::open(temp.path()).unwrap();
+        let report = build_report(
+            &mut file,
+            file_length,
+            "0".repeat(64),
+            "session-m4",
+            1,
+            &revisions,
+            discovery,
+        );
+        assert_eq!(report.signatures.len(), 1);
+        let sig = &report.signatures[0];
+        assert_eq!(sig.byte_range_status, ByteRangeStatus::Valid);
+        assert_ne!(
+            sig.cryptographic_integrity,
+            CryptographicIntegrityStatus::Valid
+        );
+        assert_eq!(
+            report.document_modification_status,
+            DocumentModificationStatus::Indeterminate
+        );
     }
 }

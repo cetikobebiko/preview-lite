@@ -1167,6 +1167,53 @@ impl<'a> InspectionScanner<'a> {
     }
 }
 
+const MAX_PREPRESS_INPUT_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_bounded_prepress_pdf(
+    file_path: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, SessionJobOperationError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(file_path).map_err(|error| {
+        SessionJobOperationError::failed_with_code(
+            "PRINT_INSPECTION_PARSE_FAILED",
+            format!("Print resource inspection PDF snapshot'ını okuyamadı: {error}"),
+        )
+    })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|error| {
+            SessionJobOperationError::failed_with_code(
+                "PRINT_INSPECTION_PARSE_FAILED",
+                format!("Print resource inspection PDF snapshot'ını okuyamadı: {error}"),
+            )
+        })?
+        .len();
+    let max_u64 = max_bytes as u64;
+    if meta_len > max_u64 {
+        return Err(SessionJobOperationError::failed_with_code(
+            "PRINT_INSPECTION_INPUT_TOO_LARGE",
+            "Print resource inspection PDF snapshot'ı 256 MiB sınırını aşıyor",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta_len).unwrap_or(0).min(max_bytes));
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            SessionJobOperationError::failed_with_code(
+                "PRINT_INSPECTION_PARSE_FAILED",
+                format!("Print resource inspection PDF snapshot'ını okuyamadı: {error}"),
+            )
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(SessionJobOperationError::failed_with_code(
+            "PRINT_INSPECTION_INPUT_TOO_LARGE",
+            "Print resource inspection PDF snapshot'ı 256 MiB sınırını aşıyor",
+        ));
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn inspect_print_resources(
     file_path: String,
     password: Option<String>,
@@ -1180,7 +1227,8 @@ pub(crate) fn inspect_print_resources(
             "Print resource inspection encrypted session snapshot girdisini desteklemiyor",
         ));
     }
-    let document = Document::load(&file_path).map_err(|error| {
+    let bytes = read_bounded_prepress_pdf(&file_path, MAX_PREPRESS_INPUT_BYTES)?;
+    let document = Document::load_mem(&bytes).map_err(|error| {
         SessionJobOperationError::failed_with_code(
             "PRINT_INSPECTION_PARSE_FAILED",
             format!("Print resource inspection PDF snapshot'ını okuyamadı: {error}"),
@@ -2320,6 +2368,31 @@ mod tests {
         let cancelled = PrepressCancellation::marker(&marker).check();
         assert!(
             matches!(cancelled, Err(SessionJobOperationError::Failed(ref failure)) if failure.code == "SESSION_JOB_WORKER_CANCELLED")
+        );
+    }
+
+    #[test]
+    fn inspect_print_resources_rejects_oversized_pdf_before_loading_lopdf() {
+        let directory = tempfile::tempdir().unwrap();
+        let oversized = directory.path().join("huge.pdf");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_PREPRESS_INPUT_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let identity = PrepressResultIdentity {
+            session_id: "s".into(),
+            content_generation: 1,
+            physical_page_index: 0,
+            request_id: "r".into(),
+            methodology_version: PRINT_INSPECTION_VERSION.into(),
+        };
+        let result = inspect_print_resources(
+            oversized.to_string_lossy().into_owned(),
+            None,
+            identity,
+            PrepressCancellation::none(),
+        );
+        assert!(
+            matches!(result, Err(SessionJobOperationError::Failed(ref failure)) if failure.code == "PRINT_INSPECTION_INPUT_TOO_LARGE")
         );
     }
 }

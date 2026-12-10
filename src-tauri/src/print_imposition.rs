@@ -13,8 +13,8 @@
 use crate::incremental_save::RawDocument;
 use crate::job_worker::JobFailure;
 use crate::print_layout::{
-    booklet_duplex, cups_media, layout, Binding, BookletSubset, Duplex, Layout, Matrix,
-    Orientation, PageOrder, Settings, Sheet, SizeMode, PAPERS,
+    booklet_duplex, cups_media, layout_with_limit, Binding, BookletSubset, Duplex, Layout,
+    LayoutError, Matrix, Orientation, PageOrder, Settings, Sheet, SizeMode, PAPERS,
 };
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -382,14 +382,16 @@ pub(crate) fn impose(
         flattened[page] = true;
     }
 
-    let sheets = layout(&sizes, settings)
-        .map_err(|error| JobFailure::new("SESSION_JOB_PRINT_LAYOUT_INVALID", error.to_string()))?;
-    if sheets.len() > crate::job_worker::MAX_JOB_PAGES {
-        return Err(JobFailure::new(
-            "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
-            "Yazdırma tabaka sayısı sınırı aşıldı",
-        ));
-    }
+    let sheets =
+        layout_with_limit(&sizes, settings, crate::job_worker::MAX_JOB_PAGES).map_err(|error| {
+            match error {
+                LayoutError::SheetLimitExceeded(_) => JobFailure::new(
+                    "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
+                    "Yazdırma tabaka sayısı sınırı aşıldı",
+                ),
+                other => JobFailure::new("SESSION_JOB_PRINT_LAYOUT_INVALID", other.to_string()),
+            }
+        })?;
 
     let out = new_document(bindings)?;
     // Windows onto pages (poster tiles), each its own page here.

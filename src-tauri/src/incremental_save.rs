@@ -556,11 +556,26 @@ unsafe extern "C" fn write_block(
     data: *const c_void,
     size: c_ulong,
 ) -> c_int {
-    // SAFETY: `this` points at the `base` field of the live, pinned `FileWriter` passed to
-    // `FPDF_SaveAsCopy` below (`#[repr(C)]`, `base` first), and PDFium passes a readable
-    // buffer of `size` bytes that is valid for the duration of this call.
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is non-null and points at the `base` field of the live, pinned
+    // `FileWriter` passed to `FPDF_SaveAsCopy` below (`#[repr(C)]`, `base` first).
     let writer = unsafe { &mut *this.cast::<FileWriter>() };
-    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+    if size == 0 {
+        return 1;
+    }
+    if data.is_null() {
+        writer.failed = true;
+        return 0;
+    }
+    let Ok(len) = usize::try_from(size) else {
+        writer.failed = true;
+        return 0;
+    };
+    // SAFETY: `data` is non-null and `len > 0`; PDFium passes a readable buffer of `len`
+    // bytes valid for the duration of this call.
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
     if writer.file.write_all(bytes).is_err() {
         writer.failed = true;
         return 0;
@@ -906,5 +921,54 @@ mod tests {
             .unwrap(),
             r#"["appended","appended-unminimized","rewritten"]"#
         );
+    }
+
+    #[test]
+    fn write_block_guards_null_pointers_and_zero_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.pdf");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open(&path)
+            .unwrap();
+        let mut writer = Box::new(FileWriter {
+            base: FPDF_FILEWRITE {
+                version: 1,
+                WriteBlock: Some(write_block),
+            },
+            file,
+            failed: false,
+        });
+
+        // Null `this` returns 0 without dereferencing.
+        let rc_null_this = unsafe { write_block(std::ptr::null_mut(), std::ptr::null(), 0) };
+        assert_eq!(rc_null_this, 0);
+
+        // Zero-length write with null `data` succeeds without UB or setting `failed`.
+        let rc_zero = unsafe { write_block(&mut writer.base, std::ptr::null(), 0) };
+        assert_eq!(rc_zero, 1);
+        assert!(!writer.failed);
+
+        // Non-zero write with null `data` marks failure and returns 0 without UB.
+        let rc_null_data = unsafe { write_block(&mut writer.base, std::ptr::null(), 4) };
+        assert_eq!(rc_null_data, 0);
+        assert!(writer.failed);
+
+        // Reset failure and verify normal write works.
+        writer.failed = false;
+        let payload = b"%PDF-1.7\n";
+        let rc_ok = unsafe {
+            write_block(
+                &mut writer.base,
+                payload.as_ptr().cast::<c_void>(),
+                payload.len() as c_ulong,
+            )
+        };
+        assert_eq!(rc_ok, 1);
+        assert!(!writer.failed);
+        drop(writer);
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
     }
 }

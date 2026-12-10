@@ -448,7 +448,24 @@ fn inspect_document_facts(
             {
                 InspectionFactState::Present
             } else {
-                InspectionFactState::Absent
+                let mut page_resource_state = InspectionFactState::Absent;
+                for (_page_num, page_id) in lopdf_doc.get_pages() {
+                    match lopdf_doc.get_dictionary(page_id) {
+                        Ok(page_dict) => {
+                            if page_dict.has(b"Thumb")
+                                || page_dict.has(b"Metadata")
+                                || page_dict.has(b"PieceInfo")
+                            {
+                                page_resource_state = InspectionFactState::Present;
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            page_resource_state = InspectionFactState::Unknown;
+                        }
+                    }
+                }
+                page_resource_state
             }
         } else {
             InspectionFactState::Unknown
@@ -477,6 +494,106 @@ fn inspect_document_facts(
         document_actions,
         complex_document_resources,
     })
+}
+
+const EMBEDDED_FILES_MAX_DEPTH: usize = 16;
+
+fn resolve_name<'a>(obj: &'a Object, lopdf_doc: &'a lopdf::Document) -> Option<&'a [u8]> {
+    match obj {
+        Object::Name(name) => Some(name.as_slice()),
+        Object::Reference(id) => lopdf_doc.get_object(*id).ok()?.as_name().ok(),
+        _ => None,
+    }
+}
+
+fn dict_has_embedded_files(
+    dict: &lopdf::Dictionary,
+    lopdf_doc: &lopdf::Document,
+    depth: usize,
+    max_depth: usize,
+    visited_ids: &mut HashSet<lopdf::ObjectId>,
+) -> JsSearchResult {
+    if depth > max_depth {
+        return JsSearchResult::Indeterminate;
+    }
+    if dict.has(b"EF") || dict.has(b"AF") || dict.has(b"EmbeddedFiles") {
+        return JsSearchResult::Found;
+    }
+    if let Ok(type_obj) = dict.get(b"Type") {
+        if matches!(resolve_name(type_obj, lopdf_doc), Some(b"Filespec" | b"F")) && dict.has(b"EF")
+        {
+            return JsSearchResult::Found;
+        }
+    }
+    if let Ok(subtype_obj) = dict.get(b"Subtype") {
+        if matches!(
+            resolve_name(subtype_obj, lopdf_doc),
+            Some(b"FileAttachment")
+        ) {
+            return JsSearchResult::Found;
+        }
+    }
+
+    let mut indeterminate = false;
+    for (_k, v) in dict.iter() {
+        match value_has_embedded_files(v, lopdf_doc, depth + 1, max_depth, visited_ids) {
+            JsSearchResult::Found => return JsSearchResult::Found,
+            JsSearchResult::Indeterminate => indeterminate = true,
+            JsSearchResult::NotFound => {}
+        }
+    }
+    if indeterminate {
+        JsSearchResult::Indeterminate
+    } else {
+        JsSearchResult::NotFound
+    }
+}
+
+fn value_has_embedded_files(
+    obj: &Object,
+    lopdf_doc: &lopdf::Document,
+    depth: usize,
+    max_depth: usize,
+    visited_ids: &mut HashSet<lopdf::ObjectId>,
+) -> JsSearchResult {
+    if depth > max_depth {
+        return JsSearchResult::Indeterminate;
+    }
+    match obj {
+        Object::Reference(id) => {
+            if !visited_ids.insert(*id) {
+                return JsSearchResult::NotFound;
+            }
+            match lopdf_doc.get_object(*id) {
+                Ok(target) => {
+                    value_has_embedded_files(target, lopdf_doc, depth, max_depth, visited_ids)
+                }
+                Err(_) => JsSearchResult::Indeterminate,
+            }
+        }
+        Object::Dictionary(inner_dict) => {
+            dict_has_embedded_files(inner_dict, lopdf_doc, depth, max_depth, visited_ids)
+        }
+        Object::Stream(stream) => {
+            dict_has_embedded_files(&stream.dict, lopdf_doc, depth, max_depth, visited_ids)
+        }
+        Object::Array(arr) => {
+            let mut indeterminate = false;
+            for item in arr {
+                match value_has_embedded_files(item, lopdf_doc, depth + 1, max_depth, visited_ids) {
+                    JsSearchResult::Found => return JsSearchResult::Found,
+                    JsSearchResult::Indeterminate => indeterminate = true,
+                    JsSearchResult::NotFound => {}
+                }
+            }
+            if indeterminate {
+                JsSearchResult::Indeterminate
+            } else {
+                JsSearchResult::NotFound
+            }
+        }
+        _ => JsSearchResult::NotFound,
+    }
 }
 
 fn inspect_embedded_files(lopdf_doc: &lopdf::Document) -> InspectionFactState {
@@ -510,36 +627,38 @@ fn inspect_embedded_files_with_budget(
     let mut scanned_count = 0;
     let total_objects = lopdf_doc.objects.len();
 
-    for (_id, object) in lopdf_doc.objects.iter().take(limit) {
+    for (id, object) in lopdf_doc.objects.iter().take(limit) {
         scanned_count += 1;
-        if let Object::Dictionary(dict) = object {
-            if dict.has(b"EF") || dict.has(b"AF") {
-                return InspectionFactState::Present;
-            }
-            if let Ok(type_obj) = dict.get(b"Type") {
-                if type_obj
-                    .as_name()
-                    .map(|n| n == b"Filespec" || n == b"F")
-                    .unwrap_or(false)
-                    && dict.has(b"EF")
-                {
-                    return InspectionFactState::Present;
-                }
-            }
-            if let Ok(subtype_obj) = dict.get(b"Subtype") {
-                if subtype_obj
-                    .as_name()
-                    .map(|n| n == b"FileAttachment")
-                    .unwrap_or(false)
-                    && (dict.has(b"FS") || dict.has(b"EF"))
-                {
-                    return InspectionFactState::Present;
-                }
-            }
-        } else if let Object::Reference(id) = object {
-            if lopdf_doc.get_object(*id).is_err() {
-                unresolvable_candidate = true;
-            }
+        let mut visited_ids = HashSet::new();
+        visited_ids.insert(*id);
+        let outcome = match object {
+            Object::Dictionary(dict) => dict_has_embedded_files(
+                dict,
+                lopdf_doc,
+                0,
+                EMBEDDED_FILES_MAX_DEPTH,
+                &mut visited_ids,
+            ),
+            Object::Stream(stream) => dict_has_embedded_files(
+                &stream.dict,
+                lopdf_doc,
+                0,
+                EMBEDDED_FILES_MAX_DEPTH,
+                &mut visited_ids,
+            ),
+            Object::Array(_) | Object::Reference(_) => value_has_embedded_files(
+                object,
+                lopdf_doc,
+                0,
+                EMBEDDED_FILES_MAX_DEPTH,
+                &mut visited_ids,
+            ),
+            _ => JsSearchResult::NotFound,
+        };
+        match outcome {
+            JsSearchResult::Found => return InspectionFactState::Present,
+            JsSearchResult::Indeterminate => unresolvable_candidate = true,
+            JsSearchResult::NotFound => {}
         }
     }
 
@@ -561,6 +680,51 @@ enum JsSearchResult {
     Indeterminate,
 }
 
+fn value_has_js(
+    obj: &Object,
+    lopdf_doc: &lopdf::Document,
+    depth: usize,
+    max_depth: usize,
+    visited_ids: &mut HashSet<lopdf::ObjectId>,
+) -> JsSearchResult {
+    if depth > max_depth {
+        return JsSearchResult::Indeterminate;
+    }
+    match obj {
+        Object::Reference(id) => {
+            if !visited_ids.insert(*id) {
+                return JsSearchResult::NotFound;
+            }
+            match lopdf_doc.get_object(*id) {
+                Ok(target) => value_has_js(target, lopdf_doc, depth, max_depth, visited_ids),
+                Err(_) => JsSearchResult::Indeterminate,
+            }
+        }
+        Object::Dictionary(inner_dict) => {
+            dict_has_js(inner_dict, lopdf_doc, depth, max_depth, visited_ids)
+        }
+        Object::Stream(stream) => {
+            dict_has_js(&stream.dict, lopdf_doc, depth, max_depth, visited_ids)
+        }
+        Object::Array(arr) => {
+            let mut indeterminate = false;
+            for item in arr {
+                match value_has_js(item, lopdf_doc, depth + 1, max_depth, visited_ids) {
+                    JsSearchResult::Found => return JsSearchResult::Found,
+                    JsSearchResult::Indeterminate => indeterminate = true,
+                    JsSearchResult::NotFound => {}
+                }
+            }
+            if indeterminate {
+                JsSearchResult::Indeterminate
+            } else {
+                JsSearchResult::NotFound
+            }
+        }
+        _ => JsSearchResult::NotFound,
+    }
+}
+
 fn dict_has_js(
     dict: &lopdf::Dictionary,
     lopdf_doc: &lopdf::Document,
@@ -575,16 +739,7 @@ fn dict_has_js(
         return JsSearchResult::Found;
     }
     if let Ok(s_obj) = dict.get(b"S") {
-        let deref_s = match s_obj {
-            Object::Reference(id) => lopdf_doc.get_object(*id).ok(),
-            _ => None,
-        };
-        let s_target = deref_s.as_ref().map_or(s_obj, |v| v);
-        if s_target
-            .as_name()
-            .map(|n| n == b"JavaScript")
-            .unwrap_or(false)
-        {
+        if matches!(resolve_name(s_obj, lopdf_doc), Some(b"JavaScript")) {
             return JsSearchResult::Found;
         }
     }
@@ -592,59 +747,10 @@ fn dict_has_js(
     let mut indeterminate = false;
 
     for (_k, v) in dict.iter() {
-        let deref_v = match v {
-            Object::Reference(id) => {
-                if !visited_ids.insert(*id) {
-                    continue;
-                }
-                match lopdf_doc.get_object(*id) {
-                    Ok(obj) => Some(obj),
-                    Err(_) => {
-                        indeterminate = true;
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-        let target = deref_v.unwrap_or(v);
-        match target {
-            Object::Dictionary(inner_dict) => {
-                match dict_has_js(inner_dict, lopdf_doc, depth + 1, max_depth, visited_ids) {
-                    JsSearchResult::Found => return JsSearchResult::Found,
-                    JsSearchResult::Indeterminate => indeterminate = true,
-                    JsSearchResult::NotFound => {}
-                }
-            }
-            Object::Array(arr) => {
-                for item in arr {
-                    let deref_item = match item {
-                        Object::Reference(id) => {
-                            if !visited_ids.insert(*id) {
-                                continue;
-                            }
-                            match lopdf_doc.get_object(*id) {
-                                Ok(obj) => Some(obj),
-                                Err(_) => {
-                                    indeterminate = true;
-                                    None
-                                }
-                            }
-                        }
-                        _ => None,
-                    };
-                    let item_target = deref_item.unwrap_or(item);
-                    if let Object::Dictionary(inner_dict) = item_target {
-                        match dict_has_js(inner_dict, lopdf_doc, depth + 1, max_depth, visited_ids)
-                        {
-                            JsSearchResult::Found => return JsSearchResult::Found,
-                            JsSearchResult::Indeterminate => indeterminate = true,
-                            JsSearchResult::NotFound => {}
-                        }
-                    }
-                }
-            }
-            _ => {}
+        match value_has_js(v, lopdf_doc, depth + 1, max_depth, visited_ids) {
+            JsSearchResult::Found => return JsSearchResult::Found,
+            JsSearchResult::Indeterminate => indeterminate = true,
+            JsSearchResult::NotFound => {}
         }
     }
 
@@ -685,14 +791,24 @@ fn inspect_javascript_with_budget(
 
     for (id, object) in lopdf_doc.objects.iter().take(limit) {
         scanned_count += 1;
-        if let Object::Dictionary(dict) = object {
-            let mut visited_ids = HashSet::new();
-            visited_ids.insert(*id);
-            match dict_has_js(dict, lopdf_doc, 0, max_depth, &mut visited_ids) {
-                JsSearchResult::Found => return InspectionFactState::Present,
-                JsSearchResult::Indeterminate => indeterminate_found = true,
-                JsSearchResult::NotFound => {}
+        let mut visited_ids = HashSet::new();
+        visited_ids.insert(*id);
+        let outcome = match object {
+            Object::Dictionary(dict) => {
+                dict_has_js(dict, lopdf_doc, 0, max_depth, &mut visited_ids)
             }
+            Object::Stream(stream) => {
+                dict_has_js(&stream.dict, lopdf_doc, 0, max_depth, &mut visited_ids)
+            }
+            Object::Array(_) | Object::Reference(_) => {
+                value_has_js(object, lopdf_doc, 0, max_depth, &mut visited_ids)
+            }
+            _ => JsSearchResult::NotFound,
+        };
+        match outcome {
+            JsSearchResult::Found => return InspectionFactState::Present,
+            JsSearchResult::Indeterminate => indeterminate_found = true,
+            JsSearchResult::NotFound => {}
         }
     }
 
@@ -2163,6 +2279,62 @@ mod tests {
         assert_eq!(
             facts_after(Err(DiscoveryError::TooManySignatures), Absent),
             Present
+        );
+    }
+
+    #[test]
+    fn deep_inspection_detects_inline_attachments_and_stream_dict_payloads() {
+        // 1. Inline /FileAttachment with nested /FS << /EF ... >> inside /Annots array
+        let mut doc_inline_attach = lopdf::Document::new();
+        let page = doc_inline_attach.add_object(dictionary! {
+            "Type" => "Page",
+            "Annots" => Object::Array(vec![Object::Dictionary(dictionary! {
+                "Subtype" => "FileAttachment",
+                "FS" => dictionary! {
+                    "Type" => "Filespec",
+                    "EF" => dictionary! { "F" => Object::Null },
+                },
+            })]),
+        });
+        let cat = doc_inline_attach.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => page,
+        });
+        doc_inline_attach.trailer.set("Root", cat);
+        assert_eq!(
+            inspect_embedded_files_with_budget(&doc_inline_attach, 100),
+            InspectionFactState::Present
+        );
+
+        // 2. /AF on a Stream dictionary
+        let mut doc_stream_af = lopdf::Document::new();
+        let cat = doc_stream_af.add_object(dictionary! { "Type" => "Catalog" });
+        doc_stream_af.trailer.set("Root", cat);
+        doc_stream_af.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! { "AF" => Object::Array(vec![]) },
+            b"data".to_vec(),
+        )));
+        assert_eq!(
+            inspect_embedded_files_with_budget(&doc_stream_af, 100),
+            InspectionFactState::Present
+        );
+
+        // 3. JavaScript hidden inside a Stream dictionary and nested arrays
+        let mut doc_stream_js = lopdf::Document::new();
+        let cat = doc_stream_js.add_object(dictionary! { "Type" => "Catalog" });
+        doc_stream_js.trailer.set("Root", cat);
+        doc_stream_js.add_object(Object::Stream(lopdf::Stream::new(
+            dictionary! {
+                "Nested" => Object::Array(vec![Object::Array(vec![Object::Dictionary(dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::String(b"app.alert(1)".to_vec(), lopdf::StringFormat::Literal),
+                })])]),
+            },
+            b"stream".to_vec(),
+        )));
+        assert_eq!(
+            inspect_javascript_with_budget(&doc_stream_js, 100, 16),
+            InspectionFactState::Present
         );
     }
 }

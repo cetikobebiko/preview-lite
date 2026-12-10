@@ -450,6 +450,30 @@ pub fn reorder_pdf_to_target(
         .map_err(|error| error.to_string())
 }
 
+const MAX_INCREMENTAL_REORDER_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_bounded_reorder_input(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Kaynak PDF okunamadı: {error}"))?;
+    let meta_len = file
+        .metadata()
+        .map_err(|error| format!("Kaynak PDF okunamadı: {error}"))?
+        .len();
+    let max_u64 = max_bytes as u64;
+    if meta_len > max_u64 {
+        return Err("Kaynak PDF artımlı sıralama için çok büyük (256 MiB sınırı)".to_string());
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta_len).unwrap_or(0).min(max_bytes));
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Kaynak PDF okunamadı: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err("Kaynak PDF artımlı sıralama için çok büyük (256 MiB sınırı)".to_string());
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn reorder_pdf_to_target_report(
     source_path: String,
     page_order: Vec<u32>,
@@ -485,10 +509,17 @@ pub(crate) fn reorder_pdf_to_target_report(
             // Yerinde sıralama önce artımlı denenir; böylece imzalı baytlar ve sayfa dışındaki
             // bütün yapılar korunur. Ayıklama (OrderedSubset) yeni bir belgedir, PDFium'la kalır.
             if matches!(mode, ReorderMode::FullPermutation) {
-                let input = std::fs::read(&source_for_write).map_err(|error| {
-                    DocumentIoFailure::write(format!("Kaynak PDF okunamadı: {error}"))
-                })?;
-                match reorder_incrementally(input, &page_order, usize::from(source_count), temp) {
+                let incremental_result =
+                    read_bounded_reorder_input(&source_for_write, MAX_INCREMENTAL_REORDER_BYTES)
+                        .and_then(|input| {
+                            reorder_incrementally(
+                                input,
+                                &page_order,
+                                usize::from(source_count),
+                                temp,
+                            )
+                        });
+                match incremental_result {
                     Ok(()) => {
                         tracing::info!(
                             operation = "reorder_pages",
@@ -1792,5 +1823,18 @@ mod tests {
                 (500.0, 600.0),
             ],
         );
+    }
+
+    #[test]
+    fn incremental_reorder_rejects_oversized_input_before_allocating() {
+        let directory = tempfile::tempdir().unwrap();
+        let oversized = directory.path().join("huge.pdf");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_INCREMENTAL_REORDER_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        let err =
+            read_bounded_reorder_input(&oversized, MAX_INCREMENTAL_REORDER_BYTES).unwrap_err();
+        assert!(err.contains("256 MiB"), "{err}");
     }
 }

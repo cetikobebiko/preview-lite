@@ -214,37 +214,76 @@ fn numbers(values: &[f32]) -> String {
 struct FieldNode {
     name: String,
     values: Option<Vec<String>>,
-    children: Vec<FieldNode>,
+    children: Vec<usize>,
 }
 
-impl FieldNode {
-    fn insert(&mut self, path: &[&str], values: &[String]) {
-        let Some((first, rest)) = path.split_first() else {
-            self.values = Some(values.to_vec());
-            return;
-        };
-        let index = match self.children.iter().position(|child| child.name == *first) {
-            Some(index) => index,
-            None => {
-                self.children.push(FieldNode {
-                    name: (*first).to_string(),
-                    ..FieldNode::default()
-                });
-                self.children.len() - 1
-            }
-        };
-        self.children[index].insert(rest, values);
+/// Arena-backed field hierarchy tree: iterative insert, serialize, and drop avoid stack
+/// overflows even for deeply dotted field names (tens of thousands of `.`-separated segments).
+struct FieldTree {
+    nodes: Vec<FieldNode>,
+}
+
+impl FieldTree {
+    fn new() -> Self {
+        Self {
+            nodes: vec![FieldNode::default()],
+        }
     }
 
-    fn write(&self, out: &mut String) {
-        out.push_str(&format!("<field name=\"{}\">", escape(&self.name)));
-        for value in self.values.iter().flatten() {
-            out.push_str(&format!("<value>{}</value>", escape(value)));
+    fn insert<'a>(&mut self, path: impl Iterator<Item = &'a str>, values: &[String]) {
+        let mut current = 0usize;
+        for segment in path {
+            let existing = self.nodes[current]
+                .children
+                .iter()
+                .copied()
+                .find(|&child_idx| self.nodes[child_idx].name == segment);
+            current = match existing {
+                Some(child_idx) => child_idx,
+                None => {
+                    let child_idx = self.nodes.len();
+                    self.nodes.push(FieldNode {
+                        name: segment.to_string(),
+                        ..FieldNode::default()
+                    });
+                    self.nodes[current].children.push(child_idx);
+                    child_idx
+                }
+            };
         }
-        for child in &self.children {
-            child.write(out);
+        self.nodes[current].values = Some(values.to_vec());
+    }
+
+    fn write_children(&self, out: &mut String) {
+        enum Frame {
+            Enter(usize),
+            Exit,
         }
-        out.push_str("</field>\n");
+        let mut stack: Vec<Frame> = self.nodes[0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .map(Frame::Enter)
+            .collect();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(idx) => {
+                    let node = &self.nodes[idx];
+                    out.push_str(&format!("<field name=\"{}\">", escape(&node.name)));
+                    for value in node.values.iter().flatten() {
+                        out.push_str(&format!("<value>{}</value>", escape(value)));
+                    }
+                    stack.push(Frame::Exit);
+                    for &child_idx in node.children.iter().rev() {
+                        stack.push(Frame::Enter(child_idx));
+                    }
+                }
+                Frame::Exit => {
+                    out.push_str("</field>\n");
+                }
+            }
+        }
     }
 }
 
@@ -255,15 +294,12 @@ pub fn write(data: &XfdfData, file_name: &str) -> String {
     );
     out.push_str(&format!("<f href=\"{}\"/>\n", escape(file_name)));
     if !data.fields.is_empty() {
-        let mut root = FieldNode::default();
+        let mut tree = FieldTree::new();
         for field in &data.fields {
-            let path: Vec<&str> = field.name.split('.').collect();
-            root.insert(&path, &field.values);
+            tree.insert(field.name.split('.'), &field.values);
         }
         out.push_str("<fields>\n");
-        for child in &root.children {
-            child.write(&mut out);
-        }
+        tree.write_children(&mut out);
         out.push_str("</fields>\n");
     }
     if !data.annotations.is_empty() {
@@ -1423,5 +1459,26 @@ mod tests {
             parse(&bomb).unwrap_err().contains("veri sınırı"),
             "cumulative field byte amplification should be bounded"
         );
+    }
+
+    #[test]
+    fn write_handles_deeply_dotted_field_names_iteratively_without_stack_overflow() {
+        // 16_000 dotted segments would overflow the default thread stack with recursive insert/write/drop.
+        let depth = 16_000usize;
+        let deep_name = std::iter::repeat_n("s", depth)
+            .collect::<Vec<_>>()
+            .join(".");
+        let data = XfdfData {
+            fields: vec![XfdfField {
+                name: deep_name,
+                values: vec!["leaf".to_string()],
+            }],
+            annotations: Vec::new(),
+            skipped_annotations: 0,
+        };
+        let xml = write(&data, "deep.pdf");
+        assert!(xml.contains("<value>leaf</value>"));
+        assert_eq!(xml.matches("<field name=\"s\">").count(), depth);
+        assert_eq!(xml.matches("</field>").count(), depth);
     }
 }

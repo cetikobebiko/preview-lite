@@ -221,6 +221,11 @@ fn tampering_is_invalid() {
             CryptographicIntegrityStatus::Invalid,
             "{name}"
         );
+        assert_eq!(
+            report.document_modification_status,
+            DocumentModificationStatus::Indeterminate,
+            "{name}: tampered document must not report NoModifications"
+        );
         assert!(
             codes(&signature.findings).contains(&code),
             "{name}: {:?}",
