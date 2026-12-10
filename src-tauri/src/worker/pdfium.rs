@@ -18,19 +18,21 @@ use unicode_normalization::{char::canonical_combining_class, UnicodeNormalizatio
 
 struct WorkerDocument<'a> {
     document: PdfDocument<'a>,
-    source_path: PathBuf,
+    accessibility_source: Option<fs::File>,
     accessibility: Option<Result<lopdf::Document, String>>,
     credential: Option<crate::worker::ipc::WorkerCredential>,
 }
 
 impl WorkerDocument<'_> {
     fn accessibility_document(&mut self) -> Result<&lopdf::Document, WorkerFailure> {
-        let loaded = self.accessibility.get_or_insert_with(|| {
-            load_accessibility_document_from_path(
-                &self.source_path,
-                self.credential.as_ref().map(|c| c.expose()),
-            )
-        });
+        let credential = self.credential.as_ref().map(|c| c.expose());
+        let source = &mut self.accessibility_source;
+        let loaded = self
+            .accessibility
+            .get_or_insert_with(|| match source.take() {
+                Some(file) => load_accessibility_document_from_file(file, credential),
+                None => Err("PDF accessibility source metadata is unavailable".to_string()),
+            });
         loaded.as_ref().map_err(|message| {
             WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message.clone())
         })
@@ -147,6 +149,7 @@ fn handle_command<'a>(
                 ));
             }
 
+            let accessibility_source = fs::File::open(path).ok();
             let document = if let Some(credential) = credential.as_ref() {
                 let metadata = fs::metadata(path).map_err(|_| {
                     WorkerFailure::new(
@@ -202,7 +205,7 @@ fn handle_command<'a>(
                 document_id,
                 WorkerDocument {
                     document,
-                    source_path: PathBuf::from(path),
+                    accessibility_source,
                     accessibility: None,
                     credential: credential.clone(),
                 },
@@ -387,18 +390,26 @@ fn handle_command<'a>(
     }
 }
 
-fn load_accessibility_document_from_path(
-    path: &Path,
+fn load_accessibility_document_from_file(
+    file: fs::File,
     credential: Option<&str>,
 ) -> Result<lopdf::Document, String> {
-    let length = fs::metadata(path)
+    use std::io::Read;
+
+    let length = file
+        .metadata()
         .map_err(|_| "PDF accessibility source metadata is unavailable".to_string())?
         .len();
     if length > MAX_WORKER_ACCESSIBILITY_DOCUMENT_BYTES {
         return Err("PDF exceeds the worker accessibility read limit".to_string());
     }
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+    file.take(MAX_WORKER_ACCESSIBILITY_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| "PDF accessibility data could not be parsed in the worker".to_string())?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_WORKER_ACCESSIBILITY_DOCUMENT_BYTES {
+        return Err("PDF exceeds the worker accessibility read limit".to_string());
+    }
     load_accessibility_document(&bytes, credential)
 }
 
@@ -1666,6 +1677,19 @@ mod tests {
             documents.get(&document_id).unwrap().accessibility.is_none(),
             "OpenDocument must not eagerly parse lopdf accessibility state"
         );
+        assert!(
+            documents
+                .get(&document_id)
+                .unwrap()
+                .accessibility_source
+                .is_some(),
+            "OpenDocument should retain an already-open backing handle for lazy accessibility loads"
+        );
+
+        // Removing the backing path on Unix before the first accessibility request proves
+        // interactive reads never reopen the source path on disk.
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
 
         let audit = handle_command(
             &WorkerCommand::AuditAccessibility { document_id },
@@ -1685,10 +1709,15 @@ mod tests {
                 .is_some_and(Result::is_ok),
             "AuditAccessibility should lazily load and cache the lopdf document"
         );
+        assert!(
+            documents
+                .get(&document_id)
+                .unwrap()
+                .accessibility_source
+                .is_none(),
+            "Backing file handle should be dropped once accessibility state is cached"
+        );
 
-        // Removing the backing file on Unix proves subsequent calls use the cached lopdf::Document.
-        #[cfg(unix)]
-        std::fs::remove_file(&path).unwrap();
         let tree = handle_command(
             &WorkerCommand::GetStructureTree { document_id },
             &pdfium_state,
