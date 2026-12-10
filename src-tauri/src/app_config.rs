@@ -69,6 +69,11 @@ pub(crate) fn write_config_in(dir: &Path, contents: &str) -> Result<(), String> 
     validate_config(contents.as_bytes())?;
     fs::create_dir_all(dir).map_err(|error| format!("AppData dizini oluşturulamadı: {error}"))?;
     crate::document_io::write_atomically(&dir.join(CONFIG_FILE), |staged| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            staged.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         std::io::Write::write_all(staged, contents.as_bytes())
     })
     .map_err(|error| format!("Ayar dosyası yazılamadı: {error}"))
@@ -179,5 +184,24 @@ mod tests {
         // The next save starts a fresh config next to the preserved copy.
         write_config_in(dir.path(), "{}").unwrap();
         assert_eq!(read_config_in(dir.path()).unwrap().as_deref(), Some("{}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_sets_0600_permissions_for_new_and_existing_config_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+
+        write_config_in(dir.path(), "{\"recentFiles\":[]}").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Even if an older file had permissive permissions, rewriting tightens it to 0o600.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_config_in(dir.path(), "{\"recentFiles\":[\"/b.pdf\"]}").unwrap();
+        let mode_after = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600);
     }
 }

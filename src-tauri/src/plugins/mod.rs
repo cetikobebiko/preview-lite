@@ -479,7 +479,22 @@ impl PluginState {
                 hook_name_str.clone(),
                 cancel_tx,
             )
-            .await;
+            .await
+            .map_err(|err| match err {
+                registry::RegisterExecutionError::PluginBusy => PluginError::new(
+                    PluginErrorCode::PluginExecutionBusy,
+                    format!(
+                        "Eklenti ('{}') için zaten devam eden bir yürütme var.",
+                        plugin_id
+                    ),
+                )
+                .to_wire(),
+                registry::RegisterExecutionError::DuplicateExecutionId => PluginError::new(
+                    PluginErrorCode::PluginExecutionBusy,
+                    format!("Yürütme kimliği ('{}') zaten kullanılmış.", execution_id),
+                )
+                .to_wire(),
+            })?;
 
         let registry_clone = self.execution_registry.clone();
         let exec_id_for_task = exec_id_str.clone();
@@ -1174,7 +1189,8 @@ mod tests {
                 "hook".to_string(),
                 tx,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert!(registry.is_plugin_busy("busy-plugin").await);
         assert!(!registry.is_plugin_busy("other-plugin").await);
@@ -2030,7 +2046,8 @@ mod tests {
                 "on_custom_command".to_string(),
                 tx,
             )
-            .await;
+            .await
+            .unwrap();
         state.cancel_execution("exec-live").await.unwrap();
         let disabled_entry = state
             .set_plugin_enabled("gate-target", false)

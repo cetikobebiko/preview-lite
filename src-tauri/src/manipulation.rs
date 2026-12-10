@@ -22,6 +22,16 @@ fn degrees_from_rotation(rotation: PdfPageRenderRotation) -> i32 {
     }
 }
 
+fn combine_rotation_degrees(
+    current_quarter_turns: i32,
+    delta_degrees: i32,
+) -> Result<PdfPageRenderRotation, String> {
+    rotation_from_degrees(delta_degrees)?;
+    let normalized_current = current_quarter_turns.rem_euclid(4) * 90;
+    let normalized_delta = delta_degrees.rem_euclid(360);
+    rotation_from_degrees(normalized_current + normalized_delta)
+}
+
 fn rotation_from_degrees(degrees: i32) -> Result<PdfPageRenderRotation, String> {
     if degrees % 90 != 0 {
         return Err(format!(
@@ -603,10 +613,9 @@ pub(crate) fn rotate_page_report(
             let rotation = {
                 let page = RawPage::load(&document, page_index)?;
                 // FPDFPage_{Get,Set}Rotation çeyrek dönüş sayısıdır (0–3).
-                let rotation = rotation_from_degrees(
-                    bindings.FPDFPage_GetRotation(page.handle) * 90 + degrees,
-                )
-                .map_err(DocumentIoFailure::preflight)?;
+                let rotation =
+                    combine_rotation_degrees(bindings.FPDFPage_GetRotation(page.handle), degrees)
+                        .map_err(DocumentIoFailure::preflight)?;
                 bindings.FPDFPage_SetRotation(page.handle, degrees_from_rotation(rotation) / 90);
                 rotation
             };
@@ -1836,5 +1845,41 @@ mod tests {
         let err =
             read_bounded_reorder_input(&oversized, MAX_INCREMENTAL_REORDER_BYTES).unwrap_err();
         assert!(err.contains("256 MiB"), "{err}");
+    }
+
+    #[test]
+    fn combine_rotation_degrees_avoids_i32_overflow_for_extreme_multiples_of_90() {
+        // Largest multiple of 90 <= i32::MAX (2_147_483_610 == 90 mod 360);
+        // adding 3 * 90 without reducing mod 360 first would overflow i32.
+        let near_max_multiple = (i32::MAX / 90) * 90;
+        assert_eq!(near_max_multiple % 90, 0);
+        assert_eq!(near_max_multiple.rem_euclid(360), 90);
+        assert!(3_i32
+            .checked_mul(90)
+            .unwrap()
+            .checked_add(near_max_multiple)
+            .is_none());
+        assert_eq!(
+            combine_rotation_degrees(3, near_max_multiple).unwrap(),
+            PdfPageRenderRotation::None
+        );
+        assert_eq!(
+            combine_rotation_degrees(2, near_max_multiple).unwrap(),
+            PdfPageRenderRotation::Degrees270
+        );
+
+        let near_min_multiple = (i32::MIN / 90) * 90;
+        assert_eq!(near_min_multiple % 90, 0);
+        assert_eq!(near_min_multiple.rem_euclid(360), 270);
+        assert_eq!(
+            combine_rotation_degrees(1, near_min_multiple).unwrap(),
+            PdfPageRenderRotation::None
+        );
+        assert_eq!(
+            combine_rotation_degrees(2, near_min_multiple).unwrap(),
+            PdfPageRenderRotation::Degrees90
+        );
+
+        assert!(combine_rotation_degrees(0, 45).is_err());
     }
 }

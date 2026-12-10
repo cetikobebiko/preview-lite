@@ -442,16 +442,19 @@ impl<'a> Mutator<'a> {
         if is_page
             && (self.requested("file_attachment_annotations") || self.requested("embedded_files"))
         {
-            if let Ok(annots) = dictionary
+            if let Some((annots_id, annots)) = dictionary
                 .get(b"Annots")
-                .and_then(Object::as_array)
-                .cloned()
+                .ok()
+                .and_then(|value| resolve_array_with_id(self.document, value))
+                .map(|(id, items)| (id, items.to_vec()))
             {
                 let mut retained = Vec::with_capacity(annots.len());
+                let mut removed_any = false;
                 for annotation in annots {
                     if object_dictionary_name(self.document, &annotation, b"Subtype").as_deref()
                         == Some(b"FileAttachment")
                     {
+                        removed_any = true;
                         let mut controls = Vec::new();
                         if self.requested("file_attachment_annotations") {
                             controls.push("file_attachment_annotations");
@@ -469,10 +472,16 @@ impl<'a> Mutator<'a> {
                         retained.push(annotation);
                     }
                 }
-                if retained.is_empty() {
-                    dictionary.remove(b"Annots");
-                } else {
-                    dictionary.set("Annots", retained);
+                if removed_any {
+                    if retained.is_empty() {
+                        dictionary.remove(b"Annots");
+                    } else if let Some(target_id) = annots_id {
+                        self.document
+                            .objects
+                            .insert(target_id, Object::Array(retained));
+                    } else {
+                        dictionary.set("Annots", retained);
+                    }
                 }
             }
         }
@@ -829,6 +838,29 @@ fn resolve_object<'a>(document: &'a Document, object: &'a Object) -> Option<&'a 
         Object::Reference(id) => document.get_object(*id).ok(),
         value => Some(value),
     }
+}
+
+fn resolve_array_with_id<'a>(
+    document: &'a Document,
+    object: &'a Object,
+) -> Option<(Option<ObjectId>, &'a [Object])> {
+    let mut current = object;
+    let mut resolved_id = None;
+    let mut seen = HashSet::new();
+    for _ in 0..=crate::sanitization::MAX_SANITIZATION_TRAVERSAL_DEPTH {
+        match current {
+            Object::Reference(id) => {
+                if !seen.insert(*id) {
+                    return None;
+                }
+                resolved_id = Some(*id);
+                current = document.get_object(*id).ok()?;
+            }
+            Object::Array(items) => return Some((resolved_id, items.as_slice())),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn resolve_dictionary<'a>(document: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
@@ -2612,5 +2644,110 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.code == "SANITIZATION_SIGNATURES_INVALIDATED"));
+    }
+
+    #[test]
+    fn indirect_page_annots_array_removes_file_attachment_and_keeps_benign_annotations() {
+        let dir = tempdir().unwrap();
+        let snapshot = dir.path().join("indirect-annots.pdf");
+        let mut doc = Document::load(fixture("embedded-files-af.pdf")).unwrap();
+
+        // Find a page with a direct /Annots array containing a FileAttachment, add a benign
+        // /Text annotation alongside it, and move /Annots to an indirect array object.
+        let mut modified_page = false;
+        let benign_annot_id = doc.add_object(Object::Dictionary(lopdf::dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+            "Contents" => Object::string_literal("Keep me"),
+        }));
+        let page_ids: Vec<ObjectId> = doc.page_iter().collect();
+        for page_id in page_ids {
+            let existing_annots = doc
+                .get_dictionary(page_id)
+                .ok()
+                .and_then(|d| d.get(b"Annots").ok())
+                .and_then(|obj| resolve_array_with_id(&doc, obj).map(|(_, arr)| arr.to_vec()));
+            if let Some(mut annots) = existing_annots {
+                let has_file_attachment = annots.iter().any(|annot| {
+                    object_dictionary_name(&doc, annot, b"Subtype").as_deref()
+                        == Some(b"FileAttachment")
+                });
+                if has_file_attachment {
+                    annots.push(Object::Reference(benign_annot_id));
+                    let annots_id = doc.add_object(Object::Array(annots));
+                    doc.get_dictionary_mut(page_id)
+                        .unwrap()
+                        .set("Annots", Object::Reference(annots_id));
+                    modified_page = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            modified_page,
+            "fixture should contain a FileAttachment annot"
+        );
+        doc.save(&snapshot).unwrap();
+
+        let inspection = crate::sanitization_inspection::inspect_snapshot(
+            &snapshot,
+            None,
+            SANITIZATION_REPORT_SCHEMA_VERSION,
+            SANITIZATION_POLICY_SCHEMA_VERSION,
+            SANITIZATION_INSPECTION_PROFILE,
+        )
+        .unwrap();
+        let report = execute_transform(SanitizationTransformExecutionArgs {
+            job_dir: dir.path(),
+            snapshot_path: &snapshot,
+            credential: None,
+            content_generation: 1,
+            policy: policy(
+                &[
+                    "embedded_files",
+                    "associated_files",
+                    "file_attachment_annotations",
+                ],
+                false,
+            ),
+            expected_input_digest: &inspection.input_digest,
+            expected_inspection_digest: &inspection_digest(&inspection).unwrap(),
+            output_name: SANITIZATION_TRANSFORM_OUTPUT_NAME,
+            #[cfg(feature = "sanitization-test-support")]
+            test_behavior: SanitizationTransformTestBehavior::Real,
+        })
+        .unwrap();
+
+        let fa_result = report
+            .controls
+            .iter()
+            .find(|c| c.control_id == "file_attachment_annotations")
+            .unwrap();
+        assert!(fa_result.detected_before);
+        assert!(fa_result.removed_count >= 1);
+
+        let output_path = dir.path().join(SANITIZATION_TRANSFORM_OUTPUT_NAME);
+        let sanitized = Document::load(&output_path).unwrap();
+        let has_remaining_fa = sanitized.objects.values().any(|obj| {
+            obj.as_dict()
+                .ok()
+                .and_then(|d| dictionary_name(d, b"Subtype"))
+                .as_deref()
+                == Some(b"FileAttachment")
+        });
+        assert!(!has_remaining_fa, "FileAttachment should be pruned");
+
+        let has_benign_text_annot = sanitized.objects.values().any(|obj| {
+            obj.as_dict()
+                .ok()
+                .and_then(|d| dictionary_name(d, b"Subtype"))
+                .as_deref()
+                == Some(b"Text")
+        });
+        assert!(
+            has_benign_text_annot,
+            "benign annotation in indirect /Annots should be preserved"
+        );
     }
 }

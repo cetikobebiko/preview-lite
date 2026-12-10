@@ -895,6 +895,10 @@ impl Scheme {
             {
                 (AlgorithmPolicyStatus::Disallowed, Vec::new())
             }
+            Self::RsaPss {
+                hash: DigestChoice::Disallowed,
+                ..
+            } => (AlgorithmPolicyStatus::Disallowed, Vec::new()),
             Self::RsaPkcs1v15 { .. } | Self::RsaPss { .. } => (
                 AlgorithmPolicyStatus::Allowed,
                 vec![AlgorithmStandardReference::Pkcs1v2_2],
@@ -1220,5 +1224,38 @@ mod tests {
             );
             assert!(!outcome.findings.is_empty());
         }
+    }
+
+    #[test]
+    fn rsa_pss_with_disallowed_hash_reports_disallowed_policy() {
+        let mut modulus = vec![0x81_u8; 256];
+        modulus[255] = 0x01;
+        let pkcs1 = rsa::pkcs1::RsaPublicKey {
+            modulus: der::asn1::UintRef::new(&modulus).unwrap(),
+            public_exponent: der::asn1::UintRef::new(&[0x01, 0x00, 0x01]).unwrap(),
+        };
+        let der = pkcs1.to_der().unwrap();
+        let key = <rsa::PublicKey as rsa::pkcs1::DecodeRsaPublicKey>::from_pkcs1_der(&der).unwrap();
+
+        let disallowed = Scheme::RsaPss {
+            key: key.clone(),
+            bits: 2048,
+            hash: DigestChoice::Disallowed,
+            salt: 20,
+        };
+        let policy = disallowed.policy();
+        assert_eq!(policy.policy_status, AlgorithmPolicyStatus::Disallowed);
+        assert!(policy.normative_references.is_empty());
+
+        let allowed = Scheme::RsaPss {
+            key,
+            bits: 2048,
+            hash: DigestChoice::Supported(DigestAlgorithm::Sha256),
+            salt: 32,
+        };
+        assert_eq!(
+            allowed.policy().policy_status,
+            AlgorithmPolicyStatus::Allowed
+        );
     }
 }

@@ -9169,6 +9169,18 @@ pub async fn split_session_pdf(
         .await
 }
 
+fn validate_merge_additional_paths(
+    additional_paths: &[String],
+) -> Result<(), DocumentSessionError> {
+    if additional_paths.len() >= crate::job_worker::MAX_JOB_PAGES {
+        return Err(DocumentSessionError::new(
+            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
+            "Merge girdi limiti aşıldı",
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn merge_session_pdfs(
     job_id: String,
@@ -9179,6 +9191,7 @@ pub async fn merge_session_pdfs(
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<crate::copy_jobs::CopySignatureReport>, DocumentSessionError> {
     reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    validate_merge_additional_paths(&additional_paths)?;
     store
         .run_snapshot_job(
             &job_id,
@@ -13682,7 +13695,13 @@ fn now_ms() -> u64 {
 }
 
 pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError> {
-    let created = match fs::create_dir(path) {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let created = match builder.create(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(error) => {
@@ -13710,12 +13729,14 @@ pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError>
                 "Temp dizini symlink veya başka kullanıcıya ait",
             ));
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            DocumentSessionError::new(
-                "TEMP_SECURITY_ERROR",
-                format!("Temp dizin izni 0700 yapılamadı: {error}"),
-            )
-        })?;
+        if !created || (metadata.mode() & 0o777) != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+                DocumentSessionError::new(
+                    "TEMP_SECURITY_ERROR",
+                    format!("Temp dizin izni 0700 yapılamadı: {error}"),
+                )
+            })?;
+        }
     }
     // Var olan paylaşılan dizinlere (temp root, jobs root) DACL her çağrıda yeniden yazılmaz:
     // SetNamedSecurityInfoW kalıtılabilir ACE'leri bütün alt nesnelere yayar ve bu yayılım, o
@@ -13724,26 +13745,28 @@ pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError>
     if created || !windows_current_user_acl_already_enforced(path) {
         ensure_windows_current_user_acl(path, true)?;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(unix, windows)))]
     let _ = created;
     Ok(())
 }
 
 fn create_secure_file(path: &Path) -> Result<File, DocumentSessionError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            DocumentSessionError::new(
-                "TEMP_SECURITY_ERROR",
-                format!(
-                    "Güvenli temp dosyası oluşturulamadı ({}): {error}",
-                    path.display()
-                ),
-            )
-        })?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|error| {
+        DocumentSessionError::new(
+            "TEMP_SECURITY_ERROR",
+            format!(
+                "Güvenli temp dosyası oluşturulamadı ({}): {error}",
+                path.display()
+            ),
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -22282,5 +22305,40 @@ mod tests {
             started.elapsed()
         );
         assert!(owner.children.lock().is_empty());
+    }
+
+    #[test]
+    fn merge_session_pdfs_validates_additional_paths_limit_before_copying() {
+        let within_limit = vec!["a.pdf".to_string(); crate::job_worker::MAX_JOB_PAGES - 1];
+        assert!(validate_merge_additional_paths(&within_limit).is_ok());
+
+        let at_limit = vec!["a.pdf".to_string(); crate::job_worker::MAX_JOB_PAGES];
+        let err = validate_merge_additional_paths(&at_limit).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INPUT_LIMIT_EXCEEDED");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_secure_dir_and_file_set_strict_unix_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let secure_dir = root.path().join("private-dir");
+        create_secure_dir(&secure_dir).unwrap();
+        let dir_mode = fs::symlink_metadata(&secure_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let secure_file = secure_dir.join("private-file.tmp");
+        let _file = create_secure_file(&secure_file).unwrap();
+        let file_mode = fs::symlink_metadata(&secure_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
     }
 }

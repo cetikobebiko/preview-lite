@@ -892,7 +892,6 @@ pub struct RenderCancellationResult {
     pub(crate) cancelled: bool,
 }
 
-#[tauri::command]
 pub fn set_active_render_document(
     document_id: Option<String>,
     path: Option<String>,
@@ -913,7 +912,6 @@ pub fn set_active_render_document(
     Ok(RenderDocumentChange { changed })
 }
 
-#[tauri::command]
 pub fn cancel_render_request(
     path: String,
     document_id: String,
@@ -1446,16 +1444,6 @@ fn pdf_rotation(rotation: i32) -> Result<PdfPageRenderRotation, String> {
         270 => Ok(PdfPageRenderRotation::Degrees270),
         _ => Err(format!("Geçersiz rotasyon (rotation) değeri: {}", rotation)),
     }
-}
-
-#[tauri::command]
-pub fn clear_search_cache(
-    _path: Option<String>,
-    search_cache: State<'_, crate::SearchCache>,
-) -> Result<(), String> {
-    let mut cache = search_cache.0.lock();
-    cache.clear();
-    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

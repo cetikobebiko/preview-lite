@@ -65,6 +65,7 @@ struct RegisteredDocument {
     // Fixed for a worker document: the worker opens it read-only and every
     // mutation commits a new content generation, which is a new key.
     page_count: u32,
+    protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -780,9 +781,13 @@ impl PdfiumWorkerBroker {
             .ok_or_else(|| BrokerError::unavailable("PDF worker is not running"))?;
         if let Some(registered) = state.documents.get(&key).copied() {
             if registered.reference.worker_epoch == current_epoch {
-                // The page count recorded at OpenDocument stays valid for this
-                // key, so a reused document costs no worker round-trip.
-                return Ok((registered.reference, registered.page_count, false));
+                // The page count and protection flag recorded at OpenDocument stay
+                // valid for this key, so a reused document costs no worker round-trip.
+                return Ok((
+                    registered.reference,
+                    registered.page_count,
+                    registered.protected,
+                ));
             }
             state.documents.remove(&key);
         }
@@ -824,6 +829,7 @@ impl PdfiumWorkerBroker {
             RegisteredDocument {
                 reference,
                 page_count,
+                protected,
             },
         );
         Ok((reference, page_count, protected))
@@ -2761,5 +2767,19 @@ mod tests {
         let launcher = guard.as_ref().expect("launcher should remain Ok");
         assert_eq!(launcher.resource_dir(), Some(&temp.path().to_path_buf()));
         assert_eq!(launcher.resolved_runtime_path(), Some(&expected_canonical));
+    }
+
+    #[test]
+    fn registered_document_preserves_protected_flag() {
+        let entry = RegisteredDocument {
+            reference: WorkerDocumentRef {
+                worker_epoch: 1,
+                worker_document_id: 7,
+            },
+            page_count: 3,
+            protected: true,
+        };
+        assert!(entry.protected);
+        assert_eq!(entry.page_count, 3);
     }
 }

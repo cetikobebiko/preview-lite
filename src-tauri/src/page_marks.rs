@@ -328,6 +328,10 @@ pub(crate) fn validate_request(op: &PageMarkOp, pages: &[u32]) -> Result<(), Str
     if pages.len() > crate::job_worker::MAX_JOB_PAGES {
         return Err("Sayfa listesi çok uzun".to_string());
     }
+    let mut seen_pages = std::collections::HashSet::with_capacity(pages.len());
+    if !pages.iter().all(|page| seen_pages.insert(*page)) {
+        return Err("Sayfa listesi yinelenen sayfa indeksleri içeremez".to_string());
+    }
     match op {
         PageMarkOp::HeaderFooter { spec, .. } => {
             if spec.texts.len() != 6 {
@@ -1348,5 +1352,14 @@ mod tests {
         assert!(!win_ansi("ağaç"));
         assert!(!win_ansi("İstanbul"));
         assert!(!win_ansi("ışık"));
+    }
+
+    #[test]
+    fn validate_request_rejects_duplicate_page_indices() {
+        let op = watermark("TASLAK", true);
+        let err = validate_request(&op, &[0, 0]).unwrap_err();
+        assert!(err.contains("yinelenen"), "{err}");
+        assert!(validate_request(&op, &[2, 0, 2]).is_err());
+        assert!(validate_request(&op, &[0, 1, 2]).is_ok());
     }
 }

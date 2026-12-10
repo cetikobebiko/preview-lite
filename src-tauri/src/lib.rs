@@ -74,7 +74,7 @@ pub fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
 }
 
 use pdf_engine::render_service::RenderService;
-pub use pdf_engine::{clear_search_cache, get_cached_password, get_pdfium, open_pdfium_doc};
+pub use pdf_engine::{get_cached_password, get_pdfium, open_pdfium_doc};
 
 #[derive(Serialize)]
 pub struct RenderedPage {

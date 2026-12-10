@@ -266,8 +266,13 @@ impl VerapdfHarness {
 
         let mut cmd = Command::new(&self.config.executable);
         cmd.args(&args);
-        for jvm_arg in &self.config.jvm_args {
-            cmd.env("JAVA_TOOL_OPTIONS", jvm_arg);
+        if !self.config.jvm_args.is_empty() {
+            let existing = std::env::var("JAVA_TOOL_OPTIONS").ok();
+            if let Some(options) =
+                Self::build_java_tool_options(existing.as_deref(), &self.config.jvm_args)
+            {
+                cmd.env("JAVA_TOOL_OPTIONS", options);
+            }
         }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -332,6 +337,28 @@ impl VerapdfHarness {
         })
     }
 
+    /// Combine any existing `JAVA_TOOL_OPTIONS` with configured JVM args without overwriting.
+    fn build_java_tool_options(existing: Option<&str>, jvm_args: &[String]) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(existing) = existing {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+        for arg in jvm_args {
+            let trimmed = arg.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
     /// Run a command and capture output with timeout.
     fn run_command_with_timeout(
         &self,
@@ -341,27 +368,61 @@ impl VerapdfHarness {
         let mut child = cmd
             .spawn()
             .map_err(|e| ExternalValidationError::ExecutionFailed(e.to_string()))?;
+
+        // Drain stdout and stderr concurrently to avoid pipe deadlocks before wait.
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+                buf
+            })
+        });
+
         let start = Instant::now();
         let timeout = Duration::from_secs(timeout_secs);
 
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_status)) => {
-                    let output = child
-                        .wait_with_output()
-                        .map_err(|e| ExternalValidationError::ExecutionFailed(e.to_string()))?;
-                    return Ok(output);
-                }
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if start.elapsed() > timeout {
                         let _ = child.kill();
+                        let _ = child.wait();
+                        drop(stdout_handle);
+                        drop(stderr_handle);
                         return Err(ExternalValidationError::Timeout(timeout_secs));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(e) => return Err(ExternalValidationError::ExecutionFailed(e.to_string())),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return Err(ExternalValidationError::ExecutionFailed(e.to_string()));
+                }
             }
-        }
+        };
+
+        let stdout = stdout_handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     /// Run a simple command and return stdout.
@@ -423,15 +484,19 @@ impl VerapdfHarness {
         }
     }
 
-    /// Truncate output to max bytes.
+    /// Truncate output to max bytes on a valid UTF-8 character boundary.
     fn truncate_output(output: &str, max_bytes: usize) -> String {
         if output.len() <= max_bytes {
             output.to_string()
         } else {
+            let mut cut = max_bytes;
+            while cut > 0 && !output.is_char_boundary(cut) {
+                cut -= 1;
+            }
             format!(
                 "{}... [TRUNCATED {} bytes]",
-                &output[..max_bytes],
-                output.len() - max_bytes
+                &output[..cut],
+                output.len() - cut
             )
         }
     }
@@ -913,5 +978,35 @@ mod tests {
         // Directory
         let temp_dir = std::env::temp_dir();
         assert!(validate_input_pdf_path(&temp_dir).is_err());
+    }
+
+    #[test]
+    fn java_tool_options_appends_to_existing_value_and_joins_all_jvm_args() {
+        let args = vec!["-Xmx512m".to_string(), "-Dfile.encoding=UTF-8".to_string()];
+        assert_eq!(
+            VerapdfHarness::build_java_tool_options(Some("-Dexisting=1"), &args).as_deref(),
+            Some("-Dexisting=1 -Xmx512m -Dfile.encoding=UTF-8")
+        );
+        assert_eq!(
+            VerapdfHarness::build_java_tool_options(None, &args).as_deref(),
+            Some("-Xmx512m -Dfile.encoding=UTF-8")
+        );
+        assert_eq!(
+            VerapdfHarness::build_java_tool_options(Some("  "), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn truncate_output_respects_utf8_char_boundaries() {
+        let sample = "Şğüöçı🚀PDF";
+        for max_bytes in 0..=sample.len() {
+            let truncated = VerapdfHarness::truncate_output(sample, max_bytes);
+            if max_bytes == sample.len() {
+                assert_eq!(truncated, sample);
+            } else {
+                assert!(truncated.contains("[TRUNCATED"), "max_bytes={max_bytes}");
+            }
+        }
     }
 }

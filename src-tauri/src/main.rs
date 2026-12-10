@@ -14,6 +14,7 @@ fn main() {
         preview_alternative_lib::worker::run_worker();
         return;
     }
+    #[cfg(debug_assertions)]
     if std::env::args().any(|arg| arg == "--run-plugin-worker") {
         preview_alternative_lib::plugins::worker::run_plugin_worker();
         return;
