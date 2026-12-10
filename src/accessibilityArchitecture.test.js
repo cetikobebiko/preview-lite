@@ -44,7 +44,7 @@ describe("basic accessibility audit architecture", () => {
     expect(body).toMatch(/acquire_worker_read/);
     expect(body).toMatch(/WorkerCommand::AuditAccessibility/);
     expect(body).not.toMatch(/Document::load|mutate|save\(/);
-    expect(worker).toMatch(/document\.accessibility\.as_ref/);
+    expect(worker).toMatch(/document\.accessibility(?:_document\(\)|\.as_ref)/);
     expect(audit).toMatch(/MAX_STRUCTURE_DEPTH|MAX_STRUCTURE_NODES|MAX_ROLE_MAP_ENTRIES|MAX_PARENT_TREE_ENTRIES|MAX_REPORT_BYTES/);
     expect(audit).toMatch(/HashSet<ObjectId>/);
   });
