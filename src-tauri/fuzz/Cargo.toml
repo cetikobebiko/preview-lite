@@ -11,8 +11,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 pdfium-render = "0.8"
 
-[dependencies.preview_alternative_lib]
-path = "../"
+# To fuzz app-layer parsers in future targets, depend on the parent crate by its
+# Cargo package name:
+# preview_alternative_lib = { package = "preview-alternative", path = "../" }
 
 [[bin]]
 name = "pdfium_lifecycle"

@@ -1,8 +1,8 @@
 name: Dependency audit
 
-# RustSec advisory check for src-tauri/Cargo.lock. Separate from FAST_LOCAL:
-# fetching the advisory database is network access FAST_LOCAL's
-# DEPENDENCY_PROVISIONING_ONLY model does not allow (ci-architecture.md §9).
+# RustSec (src-tauri/Cargo.lock) and npm (package-lock.json) advisory checks.
+# Separate from FAST_LOCAL: fetching advisory databases is network access
+# FAST_LOCAL's DEPENDENCY_PROVISIONING_ONLY model does not allow (ci-architecture.md §9).
 # The weekly run catches advisories published without any code change.
 
 on:
@@ -43,3 +43,24 @@ jobs:
       - name: Audit Cargo.lock
         run: cargo audit
         working-directory: src-tauri
+
+  npm-audit:
+    name: npm audit (JS dependencies)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+          cache: npm
+
+      - name: Pin npm used by the lockfile
+        run: npm install --global npm@10.9.2
+
+      - name: Audit package-lock.json
+        run: npm audit

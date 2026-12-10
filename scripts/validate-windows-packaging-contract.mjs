@@ -213,8 +213,8 @@ const buildRs = readSourceFile("src-tauri/build.rs");
 if (!modRs.includes("IMAGE_FILE_MACHINE_AMD64") || !modRs.includes("0x8664")) {
   error("pdf_engine/mod.rs verify_pe_header_bytes must validate IMAGE_FILE_MACHINE_AMD64 (0x8664)");
 }
-if (!modRs.includes("IMAGE_FILE_32BIT_MACHINE") || !modRs.includes("0x0020")) {
-  error("pdf_engine/mod.rs verify_pe_header_bytes must reject 32-bit PE flag (IMAGE_FILE_32BIT_MACHINE / 0x0020)");
+if (!modRs.includes("IMAGE_FILE_32BIT_MACHINE") || !modRs.includes("0x0100")) {
+  error("pdf_engine/mod.rs verify_pe_header_bytes must reject 32-bit PE flag (IMAGE_FILE_32BIT_MACHINE / 0x0100)");
 }
 if (!buildRs.includes("verify_windows_runtime_pre_package")) {
   error("build.rs must define and invoke verify_windows_runtime_pre_package()");
@@ -222,8 +222,8 @@ if (!buildRs.includes("verify_windows_runtime_pre_package")) {
 if (!buildRs.includes("IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;")) {
   error("build.rs verify_windows_dll_architecture must check IMAGE_FILE_MACHINE_AMD64 (0x8664)");
 }
-if (!buildRs.includes("IMAGE_FILE_32BIT_MACHINE: u16 = 0x0020;")) {
-  error("build.rs verify_windows_dll_architecture must reject IMAGE_FILE_32BIT_MACHINE (0x0020)");
+if (!buildRs.includes("IMAGE_FILE_32BIT_MACHINE: u16 = 0x0100;")) {
+  error("build.rs verify_windows_dll_architecture must reject IMAGE_FILE_32BIT_MACHINE (0x0100)");
 }
 
 // ─── 7. Binary Presence & Pre-Package Gate Semantics (§6, §7, §8, §15, §16) ───

@@ -6,10 +6,18 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+concurrency:
+  group: atomic-document-io-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   filesystem:
     name: Cross-platform validation (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -62,29 +70,21 @@ jobs:
         run: cargo test --locked
         working-directory: src-tauri
 
-      - name: Run PDFium-independent atomic filesystem tests
-        run: cargo test --locked --test document_io_fs
+      - name: Run plugin worker supervisor adversarial tests
+        run: cargo test --locked --features plugin-test-support --test plugin_worker_supervisor
         working-directory: src-tauri
 
-      - name: Run bounded worker protocol tests
-        run: cargo test --locked --lib worker::ipc::tests
-        working-directory: src-tauri
+      - name: Validate packaging contracts (macOS, Linux, Windows)
+        run: |
+          node scripts/validate-macos-packaging-contract.mjs
+          node scripts/validate-linux-packaging-contract.mjs
+          node scripts/validate-windows-packaging-contract.mjs
 
-      - name: Run worker resource and Unicode normalization invariants
-        run: cargo test --locked --lib worker::pdfium::tests
-        working-directory: src-tauri
-
-      - name: Run cancellation-safe admission, authority, epoch, and quarantine tests
-        run: cargo test --locked --lib pdf_engine::subprocess_manager::tests
-        working-directory: src-tauri
-
-      - name: Run fake worker shutdown, ACK-reap, reservation, and lifecycle tests
-        run: cargo test --locked --test worker_broker_process
-        working-directory: src-tauri
-
-      - name: Run document-session ownership, recovery, and ACL tests
-        run: cargo test --locked --lib document_session::tests
-        working-directory: src-tauri
+      - name: Run smoke harness self-tests (macOS, Linux, Windows)
+        run: |
+          node scripts/test-macos-smoke-harness.mjs
+          node scripts/test-linux-smoke-harness.mjs
+          node scripts/test-windows-smoke-harness.mjs
 
       - name: Install frontend dependencies
         run: npm ci
@@ -101,6 +101,7 @@ jobs:
   pdfium:
     name: PDFium mutation invariants (macOS arm64)
     runs-on: macos-15
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository

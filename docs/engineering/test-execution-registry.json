@@ -299,7 +299,7 @@
         "pdfium_dynamic_lib"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 26,
+      "expectedTestCount": 25,
       "expectedTestPresence": "at_least_one"
     },
     {
@@ -678,13 +678,13 @@
         "aarch64"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 8,
+      "expectedTestCount": 15,
       "expectedTestPresence": "conditional",
       "expectedTestCountByProfile": {
         "default": 0,
-        "on_macos_aarch64": 8
+        "on_macos_aarch64": 15
       },
-      "notes": "#[cfg(all(target_os=\"macos\", target_arch=\"aarch64\"))] — default 0 tests"
+      "notes": "#[cfg(all(target_os=\"macos\", target_arch=\"aarch64\"))] — default 0 tests; 15 active tests + 3 manual #[ignore] watchdog/baseline tests on macOS arm64 (ignored tests never count as PASS)"
     },
     {
       "id": "js:vitest",
@@ -704,9 +704,9 @@
       ],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 156,
+      "expectedTestCount": 175,
       "expectedTestPresence": "at_least_one",
-      "notes": "Aggregate of 156 test files (154 *.test.* under src + scripts/worker-metrics-report.test.mjs + scripts/provision-pdfium-runtime.test.mjs) (vitest jsdom, vi.mock tauri). Invocation: npm run test. Sub-target js:cross-platform is alias for src/crossPlatformBuildArchitecture.test.js."
+      "notes": "Aggregate of 175 test files (172 *.test.* under src + scripts/cancel-baseline-report.test.mjs + scripts/provision-pdfium-runtime.test.mjs + scripts/worker-metrics-report.test.mjs) (vitest jsdom, vi.mock tauri). Invocation: npm run test. Sub-target js:cross-platform is alias for src/crossPlatformBuildArchitecture.test.js."
     },
     {
       "id": "rust:b4_integration_gaps",
@@ -1004,16 +1004,89 @@
       "expectedTestCount": 3,
       "expectedTestPresence": "at_least_one",
       "notes": "Prompt 11 G3b Keychain key source. #![cfg(all(feature = \"signing-test-support\", target_os = \"macos\", target_arch = \"aarch64\"))]: runs in every `cargo test` on macOS arm64 (the feature comes through the self dev-dependency), 0 tests elsewhere by design. TEST ONLY exception (user approval 2026-12-01): each test creates its own temporary keychain with /usr/bin/security, imports TEST ONLY PKCS#12 files (-A, partition list apple-tool:,apple:,unsigned:), restores the user's keychain search list right after creation and at the end, and deletes the keychain; the broker searches only that keychain."
+    },
+    {
+      "id": "rust:external_validation_contract",
+      "target": "src-tauri/tests/external_validation_contract.rs",
+      "language": "rust",
+      "executionClass": "FAST_LOCAL",
+      "usesPdfium": false,
+      "realWorker": false,
+      "supportedPlatforms": [
+        "any"
+      ],
+      "fixtureIds": [
+        "core-release-smoke"
+      ],
+      "syntheticInputs": [],
+      "nativeRequirements": [],
+      "artifactRequirement": null,
+      "expectedTestCount": 6,
+      "expectedTestPresence": "exact",
+      "notes": "11I-E5 external validation contract tests: fail-closed required vs optional diagnostic semantics, offline ToolUnavailableOffline classification, mock isolation, path safety, and evidence round-trip."
+    },
+    {
+      "id": "rust:form_fill_spike",
+      "target": "src-tauri/tests/form_fill_spike.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": false,
+      "supportedPlatforms": [
+        "macos"
+      ],
+      "fixtureIds": [],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "synthetic_lopdf_document"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 2,
+      "expectedTestPresence": "conditional",
+      "expectedTestCountByProfile": {
+        "default": 0,
+        "with_ignored_manual": 2
+      },
+      "notes": "2 manual #[ignore] form-fill measurement spike tests (0 run by default; run explicitly with --ignored and never counted as PASS when ignored)."
+    },
+    {
+      "id": "rust:incremental_undo_spike",
+      "target": "src-tauri/tests/incremental_undo_spike.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": false,
+      "supportedPlatforms": [
+        "macos"
+      ],
+      "fixtureIds": [],
+      "syntheticInputs": [
+        "synthetic_tempdir"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 9,
+      "expectedTestPresence": "conditional",
+      "expectedTestCountByProfile": {
+        "default": 0,
+        "with_ignored_manual": 9
+      },
+      "notes": "9 manual #[ignore] incremental-save/undo measurement spike tests (0 run by default; run explicitly with --ignored and never counted as PASS when ignored)."
     }
   ],
   "summary": {
-    "totalTargets": 33,
+    "totalTargets": 36,
     "byExecutionClass": {
-      "FAST_LOCAL": 12,
-      "NATIVE_PLATFORM": 18,
+      "FAST_LOCAL": 13,
+      "NATIVE_PLATFORM": 20,
       "EXACT_ARTIFACT": 3
     },
-    "pdfiumRuntimeRequired": 21,
+    "pdfiumRuntimeRequired": 23,
     "realWorkerRequired": 13,
     "exactArtifactRequired": 3
   }

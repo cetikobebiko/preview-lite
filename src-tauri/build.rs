@@ -472,9 +472,22 @@ fn main() {
     std::fs::write(&dest_path, content).expect("Failed to write runtime_metadata.rs");
 
     println!("cargo:rerun-if-changed=../docs/engineering/platform-support.json");
-    println!("cargo:rerun-if-changed=../src-tauri/lib/pdfium.dll");
-    println!("cargo:rerun-if-changed=../src-tauri/lib/libpdfium.so");
-    println!("cargo:rerun-if-changed=../src-tauri/lib/libpdfium.dylib");
+
+    // Emit rerun-if-changed only for the current target OS's PDFium library (when present
+    // or in release builds) so missing cross-OS binaries do not force full rebuilds on
+    // every incremental cargo invocation.
+    let target_pdfium_rel = match target_os.as_str() {
+        "macos" => Some("lib/libpdfium.dylib"),
+        "linux" => Some("lib/libpdfium.so"),
+        "windows" => Some("lib/pdfium.dll"),
+        _ => None,
+    };
+    if let Some(rel_path) = target_pdfium_rel {
+        let abs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+        if abs_path.exists() || !cfg!(debug_assertions) {
+            println!("cargo:rerun-if-changed={rel_path}");
+        }
+    }
 }
 
 /// `antigravity-macos-helper` adı `src/macos_helper.rs` ve
