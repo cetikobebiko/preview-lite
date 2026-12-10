@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createApplicationRuntime } from "./applicationRuntime.js";
+import { createApplicationRuntime, isInteractiveKeyboardTarget } from "./applicationRuntime.js";
 
 describe("applicationRuntime", () => {
   it("registers synchronous cleanup and preserves coordinator-before-deactivation order", async () => {
@@ -57,5 +57,22 @@ describe("applicationRuntime", () => {
     expect(calls.indexOf("coordinator-stop")).toBeLessThan(calls.indexOf("viewer-deactivate"));
     expect(calls).toContain("document-stop");
     expect(calls).toContain("presentation-stop");
+  });
+
+  it("H12: recognizes select and ARIA interactive controls as keyboard-owning targets", () => {
+    const select = document.createElement("select");
+    expect(isInteractiveKeyboardTarget(select)).toBe(true);
+
+    for (const role of ["slider", "menuitem", "listbox", "option", "combobox"]) {
+      const el = document.createElement("div");
+      el.setAttribute("role", role);
+      const child = document.createElement("span");
+      el.append(child);
+      expect(isInteractiveKeyboardTarget(el)).toBe(true);
+      expect(isInteractiveKeyboardTarget(child)).toBe(true);
+    }
+
+    const plainDiv = document.createElement("div");
+    expect(isInteractiveKeyboardTarget(plainDiv)).toBe(false);
   });
 });

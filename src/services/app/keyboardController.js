@@ -1,10 +1,12 @@
 /** Owns keyboard routing, while injected callbacks keep state ownership in stores. */
 export function createKeyboardController({
-  hasDocument, isEditableTarget, save, saveAs, toggleSidebar, openFile,
+  hasDocument, isEditableTarget, isModalOpen = () => false, save, saveAs, toggleSidebar, openFile,
   toggleCommandPalette, openSearch, openExport, requestPage, goToPage,
   adjustZoom, toggleShortcuts, nextPage, previousPage, undo, redo,
 } = {}) {
   async function handleKeyDown(event) {
+    if (event?.defaultPrevented) return false;
+    if (isModalOpen()) return false;
     const modifier = event.metaKey || event.ctrlKey;
     const key = event.key?.toLowerCase();
     const handled = (action) => { event.preventDefault(); return action(); };
@@ -20,8 +22,8 @@ export function createKeyboardController({
     if (modifier && event.key === "-") return handled(() => adjustZoom(-0.1));
     if (modifier && event.key === "0") return handled(() => adjustZoom(null));
     if (modifier && event.key === "/") return handled(toggleShortcuts);
-    // Metin alanında tarayıcının kendi undo'su çalışır; belge undo'su yalnız onun dışında.
-    if (isEditableTarget()) return false;
+    // Metin alanında veya etkileşimli kontrollerde tarayıcı/kontrol kendi tuşlarını yönetir.
+    if (isEditableTarget(event)) return false;
     if (modifier && key === "z") return handled(() => event.shiftKey ? redo() : undo());
     if (modifier && key === "y") return handled(redo);
     if (event.key === "?") return handled(toggleShortcuts);

@@ -284,4 +284,43 @@ describe("featureRuntime lifecycle & façade assertions", () => {
     });
     expect(exportContext()).toMatchObject({ pageIndex: 2, displayPageIndex: 0 });
   });
+
+  it("M18: auto-opens the secureRedaction panel before promoting a sensitive scan item and catches errors cleanly", async () => {
+    const ui = { openModal: vi.fn(), closeModal: vi.fn(), togglePanel: vi.fn(), setPanel: vi.fn(), isModalOpen: vi.fn(() => false), panels: { sensitiveDataScan: true, secureRedaction: false } };
+    const onToast = vi.fn();
+    const { runtime, secureRedactionControllerMock } = setupTestRuntime({ ui, onToast });
+    const item = { pageIndex: 0, geometryStatus: "resolved" };
+
+    await runtime.secureRedaction.promoteSensitiveScanItem(item);
+    expect(ui.setPanel).toHaveBeenCalledWith("secureRedaction", true);
+    expect(secureRedactionControllerMock.promoteSensitiveScanItem).toHaveBeenCalledWith(item);
+
+    secureRedactionControllerMock.promoteSensitiveScanItem.mockImplementationOnce(() => {
+      throw new Error("Redaksiyon adayı eklenemedi");
+    });
+    await expect(runtime.secureRedaction.promoteSensitiveScanItem(item)).resolves.toEqual([]);
+    expect(onToast).toHaveBeenCalledWith("Redaksiyon adayı eklenemedi");
+  });
+
+  it("M24: keeps 1:1 command parity with COMMANDS, removes toggle-split-view, and blocks PDF-only commands without a PDF session", async () => {
+    const { COMMANDS } = await import("../../commandRegistry.js");
+    const ui = { openModal: vi.fn(), closeModal: vi.fn(), togglePanel: vi.fn(), setPanel: vi.fn(), isModalOpen: vi.fn(() => false), panels: {} };
+    const onToast = vi.fn();
+    const { runtime } = setupTestRuntime({
+      ui,
+      onToast,
+      documentSession: { activeSessionId: null, contentGeneration: 0 },
+      documentRuntime: { isPdf: false, isLoadedPdfDocument: false, activeDisplayPath: "", fileName: "photo.png", openFile: vi.fn() },
+    });
+
+    expect(runtime.commandRouter.commandIds).not.toContain("toggle-split-view");
+    expect([...runtime.commandRouter.commandIds].sort()).toEqual(COMMANDS.map((c) => c.id).sort());
+
+    await expect(runtime.commandRouter.dispatch("open-metadata")).resolves.toEqual({ status: "unavailable" });
+    expect(ui.openModal).not.toHaveBeenCalled();
+    expect(onToast).toHaveBeenCalledWith("Bu işlem için açık bir PDF belgesi gerekir.");
+
+    await expect(runtime.commandRouter.dispatch("open-ai-assistant")).resolves.toEqual({ status: "handled" });
+    expect(ui.setPanel).toHaveBeenCalledWith("aiAssistant", true);
+  });
 });

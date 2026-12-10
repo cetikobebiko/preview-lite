@@ -48,4 +48,40 @@ describe("documentPositionMemory", () => {
     expect(schedule).toHaveBeenCalledWith(expect.any(Function), 300);
     expect(scrollToPage).toHaveBeenCalledWith(2);
   });
+
+  it("M22: cancels prior scroll timer and ignores firing after switching documents or unmount", () => {
+    let activePath = "/tmp/doc-a.pdf";
+    let mounted = true;
+    const scheduled = [];
+    const cancelSchedule = vi.fn();
+    const getState = vi.fn(() => ({ pageIndex: 2, scale: 1.5, isBookMode: false, isSinglePageMode: false }));
+    const { positionMemory, scrollToPage } = setup({
+      getPath: () => activePath,
+      getIsMounted: () => mounted,
+      getState,
+      schedule: (cb) => {
+        const id = scheduled.length + 1;
+        scheduled.push({ id, cb });
+        return id;
+      },
+      cancelSchedule,
+    });
+
+    positionMemory.restore("/tmp/doc-a.pdf");
+    expect(scheduled).toHaveLength(1);
+
+    // Switching to another file before the 300ms timer fires suppresses stale scroll
+    activePath = "/tmp/doc-b.pdf";
+    scheduled[0].cb();
+    expect(scrollToPage).not.toHaveBeenCalled();
+
+    // Restoring doc-b and then cancelling/unmounting cancels timer and suppresses scroll
+    positionMemory.restore("/tmp/doc-b.pdf");
+    positionMemory.restore("/tmp/doc-b.pdf");
+    expect(cancelSchedule).toHaveBeenCalledWith(2);
+
+    mounted = false;
+    scheduled[2].cb();
+    expect(scrollToPage).not.toHaveBeenCalled();
+  });
 });

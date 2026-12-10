@@ -146,22 +146,81 @@ describe("AiSidebar data-flow disclosure tests", () => {
     expect(screen.getByText(/\[İptal Edildi\]/)).toBeTruthy();
   });
 
-  it("2.5: Failed document indexing does NOT present false success in chat messages", async () => {
+  it("2.5: Failed document indexing shows an inline error banner without blocking alert or false success", async () => {
     const alertMock = vi.spyOn(window, "alert").mockImplementation(() => {});
-    backendAi.buildSemanticIndex.mockRejectedValueOnce(new Error("Ollama unavailable"));
+    backendAi.buildSemanticIndex.mockRejectedValueOnce({ code: "AI_ERR", message: "Ollama unavailable" });
 
     render(AiSidebar, { sessionId: "s1", contentGeneration: 1 });
 
     const indexBtn = screen.getByText("Endpoint’e Göndererek İndeksle");
     await fireEvent.click(indexBtn);
 
-    // Alert was triggered with error
-    expect(alertMock).toHaveBeenCalled();
-    expect(alertMock.mock.calls[0][0]).toContain("İndeksleme başarısız oldu");
+    expect(alertMock).not.toHaveBeenCalled();
+    const banner = document.querySelector(".error-banner");
+    expect(banner).not.toBeNull();
+    expect(banner.getAttribute("role")).toBe("alert");
+    expect(banner.textContent).toContain("İndeksleme başarısız oldu");
+    expect(banner.textContent).toContain("Ollama unavailable");
+    expect(banner.textContent).not.toContain("[object Object]");
 
     // Success message is NOT shown
     expect(
       screen.queryByText(/Belge başarıyla okundu ve yapay zeka hafızasına eklendi/),
     ).toBeNull();
+  });
+
+  it("M26: passes prior user and assistant turns in RAG history without duplicating the current prompt", async () => {
+    const ragSpy = vi.spyOn(aiController, "startQueryDocumentRag").mockImplementation(
+      (_sessionId, _gen, _prompt, _history, onChunk) => {
+        onChunk?.("İlk cevap");
+        return {
+          requestId: "req_hist_1",
+          done: Promise.resolve({}),
+          cancel: vi.fn(async () => {}),
+        };
+      },
+    );
+
+    render(AiSidebar, { sessionId: "s1", contentGeneration: 1 });
+    const input = screen.getByPlaceholderText("Belge hakkında soru sorun...");
+
+    // Turn 1: history should be empty (not duplicating "Soru 1")
+    await fireEvent.input(input, { target: { value: "Soru 1" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(ragSpy).toHaveBeenNthCalledWith(1, "s1", 1, "Soru 1", [], expect.any(Function));
+
+    // Turn 2: history should include both prior user and assistant turns, excluding "Soru 2"
+    await fireEvent.input(input, { target: { value: "Soru 2" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(ragSpy).toHaveBeenNthCalledWith(
+      2,
+      "s1",
+      1,
+      "Soru 2",
+      [
+        { role: "user", content: "Soru 1" },
+        { role: "assistant", content: "İlk cevap" },
+      ],
+      expect.any(Function),
+    );
+  });
+
+  it("H11: resets chat transcript and cancels active handle when sessionId changes", async () => {
+    const cancel = vi.fn(async () => {});
+    vi.spyOn(aiController, "startQueryDocumentRag").mockImplementation(() => ({
+      requestId: "req_switch",
+      done: new Promise(() => {}),
+      cancel,
+    }));
+
+    const view = render(AiSidebar, { sessionId: "doc-a", contentGeneration: 1 });
+    const input = screen.getByPlaceholderText("Belge hakkında soru sorun...");
+    await fireEvent.input(input, { target: { value: "Doc A sorusu" } });
+    await fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("Doc A sorusu")).toBeTruthy();
+
+    await view.rerender({ sessionId: "doc-b", contentGeneration: 1 });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Doc A sorusu")).toBeNull();
   });
 });

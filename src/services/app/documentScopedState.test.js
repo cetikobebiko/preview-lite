@@ -106,4 +106,27 @@ describe("document-scoped state reconciler", () => {
     expect(reconciler.applyPageMutation("doc-a", { mapPageIndex })).toBe(true);
     expect(annotation.annotationsMap).toEqual({ 1: [{ page_index: 1 }] });
   });
+
+  it("H11 & M21: cancels AI and reconciles form/compare stores on session or generation change", () => {
+    const viewer = { documentTextContext: "", documentTextPageIndex: -1, bionicText: "", bionicSource: null };
+    const annotation = { annotationsMap: {}, isDrawing: false, currentPoints: [], currentAnnoItem: null };
+    const aiController = { cancelActiveRequest: vi.fn() };
+    const formDrafts = { bindSession: vi.fn() };
+    const formCommits = { reconcileContext: vi.fn() };
+    const formDesign = { reconcileContext: vi.fn() };
+    const documentCompareState = { reset: vi.fn() };
+    const reconciler = createDocumentScopedStateReconciler({
+      viewer, annotation, aiController, formDrafts, formCommits, formDesign, documentCompareState,
+    });
+
+    reconciler.reconcile({ sessionId: "doc-a", contentGeneration: 1, imagePath: "" });
+    reconciler.reconcile({ sessionId: "doc-a", contentGeneration: 2, imagePath: "" });
+    reconciler.reconcile({ sessionId: null, contentGeneration: 0, imagePath: "/photo.png" });
+
+    expect(aiController.cancelActiveRequest).toHaveBeenCalledTimes(3);
+    expect(documentCompareState.reset).toHaveBeenCalledTimes(3);
+    expect(formDrafts.bindSession).toHaveBeenLastCalledWith("");
+    expect(formCommits.reconcileContext).toHaveBeenLastCalledWith({ sessionId: "", contentGeneration: 0 });
+    expect(formDesign.reconcileContext).toHaveBeenLastCalledWith({ sessionId: "", contentGeneration: 0 });
+  });
 });

@@ -215,6 +215,22 @@ describe("secureRedactionController", () => {
     expect(new Set(promoted.map((item) => item.id)).size).toBe(2);
     expect(promoted[0].normalizedTopLeftRect).toEqual({ x: 0.1, y: 0.1, width: 0.2, height: 0.1 });
   });
+
+  it("M18: allows promoting a sensitive scan item even when the secure redaction panel is closed", () => {
+    context.panelOpen = false;
+    const promoted = controller.promoteSensitiveScanItem({
+      geometryStatus: "resolved",
+      pageIndex: 1,
+      pageGeometry: {
+        coordinateSpace: "pdf_user_space", unit: "pdf_point", origin: "bottom_left",
+        mediaBox: { left: 0, bottom: 0, width: 400, height: 600 }, cropBox: null,
+        effectiveBox: { left: 0, bottom: 0, width: 400, height: 600 }, intrinsicRotation: 0,
+      },
+      sourceRectsPdfPoints: [{ x: 40, y: 480, width: 80, height: 60 }],
+    });
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0].source).toBe("sensitive_scan_candidate");
+  });
 });
 
 describe("secure redaction typed publication failure mapping", () => {

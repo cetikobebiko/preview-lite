@@ -20,7 +20,7 @@ export function createSearchState() {
       state.currentMatchIndex = 0; state.isSearching = false; state.error = "";
       state.normalizationStats = emptyStats(); completedHighlightScrollKeys.clear();
     },
-    begin(requestId) { state.requestId = requestId; state.isSearching = true; api.reset(); state.requestId = requestId; },
+    begin(requestId) { api.reset(); state.requestId = requestId; state.isSearching = true; },
     applyResult({ response, normalized }) {
       state.results = normalized.results;
       state.totalMatches = normalized.totalMatches;

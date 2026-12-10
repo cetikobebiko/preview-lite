@@ -2,37 +2,36 @@ import { FeatureUnavailableError, guardFeatureAction } from "./featureActionGuar
 import { getFeature, getFeaturePresentation } from "./featureRegistry.js";
 
 export const COMMANDS = Object.freeze([
-  { id: "open-metadata", title: "Belge Meta Verilerini Düzenle (Title, Author, Keywords)", icon: "🏷️", category: "Güvenlik & Meta", featureId: null },
-  { id: "open-security", title: "Parola ile Koru / Güvenliği Kaldır (Kopya Kaydet)", icon: "🔒", category: "Güvenlik & Meta", featureId: null },
-  { id: "open-optimize", title: "Dosya Boyutunu Küçült (Optimize Edilmiş Kopya Kaydet)", icon: "🗜️", category: "Dışa Aktar", featureId: null },
-  { id: "open-sanitization", title: "Belgeyi Temizle (Gizli İçerik ve Metadata, Yeni Dosyaya Kaydet)", icon: "🧹", category: "Güvenlik & Meta", featureId: "sanitization", hideUnlessRunnable: true },
+  { id: "open-metadata", title: "Belge Meta Verilerini Düzenle (Title, Author, Keywords)", icon: "🏷️", category: "Güvenlik & Meta", featureId: null, requiresPdf: true },
+  { id: "open-security", title: "Parola ile Koru / Güvenliği Kaldır (Kopya Kaydet)", icon: "🔒", category: "Güvenlik & Meta", featureId: null, requiresPdf: true },
+  { id: "open-optimize", title: "Dosya Boyutunu Küçült (Optimize Edilmiş Kopya Kaydet)", icon: "🗜️", category: "Dışa Aktar", featureId: null, requiresPdf: true },
+  { id: "open-sanitization", title: "Belgeyi Temizle (Gizli İçerik ve Metadata, Yeni Dosyaya Kaydet)", icon: "🧹", category: "Güvenlik & Meta", featureId: "sanitization", hideUnlessRunnable: true, requiresPdf: true },
   { id: "open-batch", title: "Toplu İşlem (Birden Çok PDF'e Aynı İşlemi Uygula)", icon: "🗂️", category: "Dışa Aktar", featureId: "batch_processing" },
-  { id: "open-xfdf", title: "Açıklamaları ve Form Verisini Dışa / İçe Aktar (XFDF)", icon: "💬", category: "Dışa Aktar", featureId: null },
-  { id: "open-page-labels", title: "Sayfa Etiketlerini Düzenle (i, ii, 1, 2…)", icon: "🔢", category: "Düzenleme", featureId: "page_manipulation" },
-  { id: "open-outline-editor", title: "Yer İmlerini Düzenle", icon: "🔖", category: "Düzenleme", featureId: "page_manipulation" },
-  { id: "open-page-marks", title: "Üstbilgi / Altbilgi, Bates, Filigran ve Arka Plan", icon: "🖋️", category: "Düzenleme", featureId: "page_manipulation" },
-  { id: "export-page-image", title: "Aktif Sayfayı Yüksek Çözünürlüklü Görsel (PNG / JPEG) Olarak Aktar", icon: "🎨", category: "Dışa Aktar", featureId: null },
+  { id: "open-xfdf", title: "Açıklamaları ve Form Verisini Dışa / İçe Aktar (XFDF)", icon: "💬", category: "Dışa Aktar", featureId: null, requiresPdf: true },
+  { id: "open-page-labels", title: "Sayfa Etiketlerini Düzenle (i, ii, 1, 2…)", icon: "🔢", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
+  { id: "open-outline-editor", title: "Yer İmlerini Düzenle", icon: "🔖", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
+  { id: "open-page-marks", title: "Üstbilgi / Altbilgi, Bates, Filigran ve Arka Plan", icon: "🖋️", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
+  { id: "export-page-image", title: "Aktif Sayfayı Yüksek Çözünürlüklü Görsel (PNG / JPEG) Olarak Aktar", icon: "🎨", category: "Dışa Aktar", featureId: null, requiresPdf: true },
   { id: "open-bionic", title: "Biyonik Okuma Katmanı (Bionic Reading)", icon: "🧠", category: "Okuma Modları", featureId: null },
   { id: "toggle-ruler", title: "Odak Cetvelini Aç / Gizle (Line Focus)", icon: "📏", category: "Okuma Modları", featureId: null },
   { id: "open-analytics", title: "Oturum ve Okuma İstatistikleri", icon: "📊", category: "İstatistik", featureId: null },
-  { id: "camera-scan", title: "iPhone/iPad ile Tara ve Ekle (Continuity Camera)", icon: "📱", category: "Donanım", featureId: "macos_continuity_camera" },
+  { id: "camera-scan", title: "iPhone/iPad ile Tara ve Ekle (Continuity Camera)", icon: "📱", category: "Donanım", featureId: "macos_continuity_camera", requiresPdf: true },
   { id: "speak-page", title: "Sayfayı Sesli Oku", icon: "🔊", category: "Ses", featureId: "text_to_speech" },
   { id: "stop-speak", title: "Sesli Okumayı Durdur", icon: "⏹️", category: "Ses", featureId: "text_to_speech" },
   { id: "share-macos", title: "macOS Paylaşım Menüsü (Share Sheet)", icon: "📤", category: "Paylaşım", featureId: "macos_share" },
   { id: "open-ai-assistant", title: "Yapay Zeka Asistanı / Belge Özetle", icon: "🤖", category: "Yapay Zeka", featureId: "local_ai" },
-  { id: "run-ocr-page", title: "Taranmış Sayfaya OCR Uygula (Apple Vision)", icon: "👁️", category: "OCR", featureId: "macos_vision_ocr" },
-  { id: "open-searchable-pdf", title: "Aranabilir PDF Olarak Kaydet (OCR Metin Katmanı)", icon: "🔎", category: "OCR", featureId: "searchable_pdf_export" },
+  { id: "run-ocr-page", title: "Taranmış Sayfaya OCR Uygula (Apple Vision)", icon: "👁️", category: "OCR", featureId: "macos_vision_ocr", requiresPdf: true },
+  { id: "open-searchable-pdf", title: "Aranabilir PDF Olarak Kaydet (OCR Metin Katmanı)", icon: "🔎", category: "OCR", featureId: "searchable_pdf_export", requiresPdf: true },
   { id: "toggle-dark-mode", title: "Akıllı Gece Modu (Smart Dark Mode)", icon: "🌙", category: "Görünüm", featureId: "pdf_viewer" },
-  { id: "toggle-book-mode", title: "Kitap Modu (Çift Sayfa)", icon: "📖", category: "Görünüm", featureId: "pdf_viewer" },
-  { id: "toggle-split-view", title: "Çift Görünüm / Split View", icon: "📑", category: "Görünüm", featureId: "pdf_viewer" },
+  { id: "toggle-book-mode", title: "Kitap Modu (Çift Sayfa)", icon: "📖", category: "Görünüm", featureId: "pdf_viewer", requiresPdf: true },
   { id: "toggle-sidebar", title: "Sol Paneli Göster / Gizle", icon: "🖼️", category: "Arayüz", featureId: "pdf_viewer" },
-  { id: "open-search", title: "Belge İçi Metin Arama (Cmd+F)", icon: "🔍", category: "Gezinti", featureId: "search" },
-  { id: "export-notes-md", title: "Notları Markdown (.md) Olarak Dışa Aktar", icon: "📝", category: "Not Alma", featureId: "markdown_notes_export" },
-  { id: "undo-mutation", title: "Son Değişikliği Geri Al (Cmd+Z)", icon: "↩️", category: "Düzenleme", featureId: "undo_redo" },
-  { id: "redo-mutation", title: "Geri Alınan Değişikliği Yinele (Shift+Cmd+Z)", icon: "↪️", category: "Düzenleme", featureId: "undo_redo" },
-  { id: "insert-blank-page-after-current", title: "Geçerli Sayfadan Sonra Boş Sayfa Ekle", icon: "📄", category: "Düzenleme", featureId: "page_insert_blank" },
-  { id: "split-pdf", title: "PDF Sayfalarını Böl / Seçili Sayfaları Dışa Aktar", icon: "✂️", category: "Düzenleme", featureId: "page_manipulation" },
-  { id: "merge-pdf", title: "Başka Bir PDF ile Birleştir", icon: "➕", category: "Düzenleme", featureId: "page_merge_direct" },
+  { id: "open-search", title: "Belge İçi Metin Arama (Cmd+F)", icon: "🔍", category: "Gezinti", featureId: "search", requiresPdf: true },
+  { id: "export-notes-md", title: "Notları Markdown (.md) Olarak Dışa Aktar", icon: "📝", category: "Not Alma", featureId: "markdown_notes_export", requiresPdf: true },
+  { id: "undo-mutation", title: "Son Değişikliği Geri Al (Cmd+Z)", icon: "↩️", category: "Düzenleme", featureId: "undo_redo", requiresPdf: true },
+  { id: "redo-mutation", title: "Geri Alınan Değişikliği Yinele (Shift+Cmd+Z)", icon: "↪️", category: "Düzenleme", featureId: "undo_redo", requiresPdf: true },
+  { id: "insert-blank-page-after-current", title: "Geçerli Sayfadan Sonra Boş Sayfa Ekle", icon: "📄", category: "Düzenleme", featureId: "page_insert_blank", requiresPdf: true },
+  { id: "split-pdf", title: "PDF Sayfalarını Böl / Seçili Sayfaları Dışa Aktar", icon: "✂️", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
+  { id: "merge-pdf", title: "Başka Bir PDF ile Birleştir", icon: "➕", category: "Düzenleme", featureId: "page_merge_direct", requiresPdf: true },
   { id: "reset-zoom", title: "Yakınlaştırmayı Sıfırla (%100)", icon: "🎯", category: "Görünüm", featureId: "pdf_viewer" },
 ].map((command) => Object.freeze(command)));
 
@@ -68,17 +67,26 @@ export function getCommandPresentation(command, context = {}) {
       reason: "Bilinmeyen komut.",
     });
   }
-  if (command.featureId === null) {
+  const base = command.featureId === null
+    ? Object.freeze({
+        visible: true,
+        runnable: true,
+        status: "stable",
+        badge: "",
+        warning: "",
+        reason: "",
+      })
+    : getFeaturePresentation(command.featureId, context);
+
+  if (command.requiresPdf && context?.isPdf === false) {
     return Object.freeze({
-      visible: true,
-      runnable: true,
-      status: "stable",
-      badge: "",
-      warning: "",
-      reason: "",
+      ...base,
+      runnable: false,
+      warning: base.warning || "Bu işlem için açık bir PDF belgesi gerekir.",
+      reason: base.reason || "Açık bir PDF belgesi yok.",
     });
   }
-  return getFeaturePresentation(command.featureId, context);
+  return base;
 }
 
 export function filterCommands(query = "", context = {}, commands = COMMANDS) {
@@ -110,6 +118,9 @@ export async function selectCommand(command, context, onSelect) {
   }
   if (typeof onSelect !== "function") {
     throw new TypeError("Command select callback must be a function.");
+  }
+  if (command.requiresPdf && context?.isPdf === false) {
+    throw new FeatureUnavailableError(command.featureId || command.id, getCommandPresentation(command, context));
   }
   if (command.featureId === null) {
     return await onSelect(command.id);

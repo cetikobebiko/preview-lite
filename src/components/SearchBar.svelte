@@ -12,6 +12,7 @@
     currentMatchIndex = 0,
     isSearching = false,
     error = "",
+    semanticEnabled = false,
     onsearch,
     onsemanticSearch,
     onnext,
@@ -21,7 +22,13 @@
 
   let inputRef = $state(null);
   let isSemanticMode = $state(false);
-  let semanticResults = $state([]);
+  const canUseSemantic = $derived(Boolean(semanticEnabled && typeof onsemanticSearch === "function"));
+
+  $effect(() => {
+    if (!canUseSemantic && isSemanticMode) {
+      isSemanticMode = false;
+    }
+  });
 
   $effect(() => {
     if (isOpen) {
@@ -30,6 +37,14 @@
       });
     }
   });
+
+  function toggleSearchMode() {
+    if (!canUseSemantic) return;
+    isSemanticMode = !isSemanticMode;
+    if (typeof onsearch === "function") {
+      onsearch({ detail: { query, isSemanticMode } });
+    }
+  }
 
   function handleSearchInput(event) {
     const detail = {
@@ -42,7 +57,7 @@
   }
 
   function handleSemanticSearch() {
-    if (!query.trim()) return;
+    if (!canUseSemantic || !query.trim()) return;
     if (typeof onsemanticSearch === "function") {
       onsemanticSearch({ detail: query });
     }
@@ -85,15 +100,17 @@
 
 {#if isOpen}
   <div class="search-bar absolute top-3 right-4 z-40 flex items-center gap-1 rounded-lg border bg-popover p-1 pl-2 text-popover-foreground shadow-md" role="search">
-    <button
-      type="button"
-      class="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground aria-pressed:bg-primary/10 aria-pressed:text-primary"
-      aria-pressed={isSemanticMode}
-      onclick={() => (isSemanticMode = !isSemanticMode)}
-      title="Arama Modunu Değiştir"
-    >
-      {isSemanticMode ? 'Anlamsal' : 'Tam eşleşme'}
-    </button>
+    {#if canUseSemantic}
+      <button
+        type="button"
+        class="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground aria-pressed:bg-primary/10 aria-pressed:text-primary"
+        aria-pressed={isSemanticMode}
+        onclick={toggleSearchMode}
+        title="Arama Modunu Değiştir"
+      >
+        {isSemanticMode ? 'Anlamsal' : 'Tam eşleşme'}
+      </button>
+    {/if}
     <div class="relative">
       <SearchIcon class="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
       <input

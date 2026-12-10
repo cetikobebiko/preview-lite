@@ -19,8 +19,22 @@
     { label: "ABD Sosyal Güvenlik Numarası (SSN)", builtin: "ssn", active: false },
   ]);
 
+  let promoteError = $state("");
+
   function handleScan() {
+    promoteError = "";
     onScan(patterns);
+  }
+
+  async function handlePromote(event, item) {
+    event.stopPropagation();
+    promoteError = "";
+    if (typeof onPromote !== "function") return;
+    try {
+      await onPromote(item);
+    } catch (error) {
+      promoteError = error?.message || String(error);
+    }
   }
 
   function handleItemClick(pageIndex) {
@@ -42,11 +56,13 @@
     <p>• OCR yapılmamış görsel metni bulmayabilir.</p>
     <p>• Sonuçlar eksik veya hatalı olabilir.</p>
     <p>• Sonuçlar PDF’den içerik kaldırmaz.</p>
-    <p>• Güvenli redaksiyon bu sürümde kullanılamaz.</p>
   </div>
 
   {#if scanState?.error}
     <p class="desc warning-text">{scanState.error}</p>
+  {/if}
+  {#if promoteError}
+    <p class="desc warning-text" role="alert">{promoteError}</p>
   {/if}
 
   <div class="patterns">
@@ -89,7 +105,10 @@
               tabindex="0"
               onclick={() => handleItemClick(item.pageIndex)}
               onkeydown={(e) => {
-                if (e.key === "Enter" || e.key === " ") handleItemClick(item.pageIndex);
+                if (e.key === "Enter" || e.key === " ") {
+                  if (e.key === " ") e.preventDefault();
+                  handleItemClick(item.pageIndex);
+                }
               }}
             >
               <div class="item-type">{getCategoryLabel(item.patternIndex)}</div>
@@ -99,7 +118,7 @@
                 <button
                   type="button"
                   class="promote-btn"
-                  onclick={(event) => { event.stopPropagation(); onPromote(item); }}
+                  onclick={(event) => void handlePromote(event, item)}
                 >Redaksiyon adayı olarak ekle</button>
               {/if}
             </div>

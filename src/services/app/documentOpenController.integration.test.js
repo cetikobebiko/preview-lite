@@ -337,6 +337,7 @@ describe("createDocumentOpenController integration boundary", () => {
     expect(harness.backend.commitCandidateActivation).toHaveBeenCalledOnce();
     expect(harness.viewerController.activatePdf).toHaveBeenCalledOnce();
     expect(harness.setError).toHaveBeenLastCalledWith("");
+    expect(harness.viewer.isRendering).toBe(false);
   });
 
   it("recovers failed precommit candidate cleanup before returning to idle", async () => {
@@ -474,5 +475,38 @@ describe("createDocumentOpenController integration boundary", () => {
     await flush();
     expect(harness.viewer.outlineList).toEqual([]);
     expect(harness.viewer.pdfMetadata.title).toBe("");
+  });
+
+  it("M22: superseded requestFile does not clear viewer.isRendering and afterPdfCommit cancels pending zoom", async () => {
+    const harness = createHarness();
+    harness.viewerController.cancelPendingZoom = vi.fn();
+    harness.viewer.isZooming = true;
+
+    const slowFirst = deferred();
+    const slowSecond = deferred();
+    harness.backend.openDocumentSession
+      .mockImplementationOnce(() => slowFirst.promise)
+      .mockImplementationOnce(() => slowSecond.promise);
+
+    const first = harness.controller.requestFile("/first.pdf");
+    await vi.waitFor(() => expect(harness.backend.openDocumentSession).toHaveBeenCalledTimes(1));
+    const second = harness.controller.requestFile("/second.pdf");
+
+    const firstCandidate = snapshot("first", "candidate_ready", { displayPath: "/first.pdf" });
+    harness.candidates.set(firstCandidate.id, firstCandidate);
+    slowFirst.resolve({ status: "candidate_ready", sessionId: firstCandidate.id, snapshot: firstCandidate });
+    await expect(first).resolves.toMatchObject({ status: "superseded" });
+
+    // Second open is still in flight, so isRendering MUST stay true
+    expect(harness.viewer.isRendering).toBe(true);
+
+    const secondCandidate = snapshot("second", "candidate_ready", { displayPath: "/second.pdf" });
+    harness.candidates.set(secondCandidate.id, secondCandidate);
+    slowSecond.resolve({ status: "candidate_ready", sessionId: secondCandidate.id, snapshot: secondCandidate });
+    await expect(second).resolves.toMatchObject({ status: "committed" });
+
+    expect(harness.viewer.isRendering).toBe(false);
+    expect(harness.viewerController.cancelPendingZoom).toHaveBeenCalledOnce();
+    expect(harness.viewer.isZooming).toBe(false);
   });
 });

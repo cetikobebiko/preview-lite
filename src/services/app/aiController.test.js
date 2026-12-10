@@ -1266,4 +1266,115 @@ describe("aiController unit and integration tests", () => {
       expect(unlistenSecond).toHaveBeenCalledTimes(1);
     });
   });
+
+  describe("H11: Stale stream cleanup, cancel-error cleanup, and index model capture", () => {
+    it("finishes and cleans up active streaming state when handleStreamEvent hits stale guard or endpoint mismatch", async () => {
+      let currentSessionId = "session_A";
+      let currentGen = 1;
+
+      aiController.init({
+        getGuard: () => ({ sessionId: currentSessionId, contentGeneration: currentGen }),
+        isGuardCurrent: (guard) =>
+          guard && guard.sessionId === currentSessionId && guard.contentGeneration === currentGen,
+      });
+
+      const handle = aiController.startQueryDocumentRag("session_A", 1, "Question");
+      expect(aiState.activeStreamingCount).toBe(1);
+      expect(aiState.isStreaming).toBe(true);
+
+      // Switch document before stream completes
+      currentSessionId = "session_B";
+      aiController.handleStreamEvent({
+        schemaVersion: 1,
+        requestId: handle.requestId,
+        sequence: 1,
+        kind: "delta",
+        delta: "stale chunk",
+        endpointFingerprint: aiState.activeProfile.endpoint_fingerprint,
+        terminal: false,
+      });
+
+      await expect(handle.done).rejects.toMatchObject({ code: "AI_REQUEST_CANCELLED" });
+      expect(aiState.activeStreamingCount).toBe(0);
+      expect(aiState.isStreaming).toBe(false);
+      expect(aiController._requests.size).toBe(0);
+      expect(aiController._lastSequenceByRequest.size).toBe(0);
+
+      // Endpoint mismatch also finishes and cleans up
+      const handle2 = aiController.startSummary("text", "short");
+      expect(aiState.activeStreamingCount).toBe(1);
+      aiController.handleStreamEvent({
+        schemaVersion: 1,
+        requestId: handle2.requestId,
+        sequence: 1,
+        kind: "delta",
+        delta: "wrong endpoint",
+        endpointFingerprint: "fp_other",
+        terminal: false,
+      });
+      await expect(handle2.done).rejects.toMatchObject({ code: "AI_REQUEST_CANCELLED" });
+      expect(aiState.activeStreamingCount).toBe(0);
+      expect(aiController._requests.size).toBe(0);
+    });
+
+    it("still finishes request and decrements activeStreamingCount if cancelAiRequest throws", async () => {
+      const handle = aiController.startSummary("text", "short");
+      expect(aiState.activeStreamingCount).toBe(1);
+
+      const errObj = { code: "CANCEL_IPC_FAILED", message: "Backend unavailable" };
+      callBackend.mockImplementation(async (cmd) => {
+        if (cmd === "cancelAiRequest") throw errObj;
+        return {};
+      });
+
+      await expect(handle.cancel()).rejects.toEqual(errObj);
+      await expect(handle.done).rejects.toMatchObject({ code: "AI_REQUEST_CANCELLED" });
+      expect(aiState.activeStreamingCount).toBe(0);
+      expect(aiState.isStreaming).toBe(false);
+      expect(aiController._requests.size).toBe(0);
+    });
+
+    it("captures embedModel before awaiting buildSemanticIndex and guards isIndexing by request ID", async () => {
+      let resolveFirst;
+      let resolveSecond;
+      callBackend
+        .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }))
+        .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r; }));
+
+      aiState.embedModel = "model-a";
+      const firstPromise = aiController.buildSemanticIndex("s1", 1);
+      await vi.waitFor(() => expect(aiState.isIndexing).toBe(true));
+
+      // User changes embed model mid-index and starts a second index
+      aiState.embedModel = "model-b";
+      const secondPromise = aiController.buildSemanticIndex("s1", 1);
+      await vi.waitFor(() => expect(callBackend).toHaveBeenCalledTimes(2));
+      expect(aiState.isIndexing).toBe(true);
+
+      // First (stale) index resolves while second is still running
+      resolveFirst({
+        status: "completed",
+        jobId: "00000000-0000-4000-8000-000000000011",
+        sessionId: "s1",
+        contentGeneration: 1,
+        value: { chunkCount: 5, totalChars: 100 },
+      });
+      await firstPromise;
+      // Second index is still active: isIndexing remains true and stale metadata is not written
+      expect(aiState.isIndexing).toBe(true);
+      expect(aiState.indexedMetadata).toBeNull();
+
+      // Now second resolves with model-b
+      resolveSecond({
+        status: "completed",
+        jobId: "00000000-0000-4000-8000-000000000012",
+        sessionId: "s1",
+        contentGeneration: 1,
+        value: { chunkCount: 8, totalChars: 200 },
+      });
+      await secondPromise;
+      expect(aiState.isIndexing).toBe(false);
+      expect(aiState.indexedMetadata?.embedModel).toBe("model-b");
+    });
+  });
 });

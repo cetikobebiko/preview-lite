@@ -12,6 +12,7 @@ export class AiController {
     this._pendingBootstraps = new Map();
     this._requests = new Map();
     this._lastSequenceByRequest = new Map();
+    this._activeIndexRequestId = null;
     this._getGuard = null;
     this._isGuardCurrent = null;
     this._initStorageMigration();
@@ -22,6 +23,7 @@ export class AiController {
     this._pendingBootstraps.clear();
     this._requests.clear();
     this._lastSequenceByRequest.clear();
+    this._activeIndexRequestId = null;
     if (getGuard) this._getGuard = getGuard;
     if (isGuardCurrent) this._isGuardCurrent = isGuardCurrent;
     this._setupStreamListener();
@@ -71,6 +73,7 @@ export class AiController {
     }
     this._requests.clear();
     this._lastSequenceByRequest.clear();
+    this._activeIndexRequestId = null;
     aiState.isIndexing = false;
     aiState.activeStreamingCount = 0;
   }
@@ -231,17 +234,21 @@ export class AiController {
     if (!ctx) return;
 
     const activeFp = aiState.activeProfile?.endpoint_fingerprint || aiState.activeProfile?.endpointFingerprint;
-    if (endpointFingerprint && ctx.endpointFingerprint && endpointFingerprint !== ctx.endpointFingerprint) {
+    const endpointMismatch =
+      (endpointFingerprint && ctx.endpointFingerprint && endpointFingerprint !== ctx.endpointFingerprint) ||
+      (activeFp && endpointFingerprint && endpointFingerprint !== activeFp);
+    const staleGuard = Boolean(ctx.capturedGuard && this._isGuardCurrent && !this._isGuardCurrent(ctx.capturedGuard));
+    if (endpointMismatch || staleGuard) {
+      this._finishRequest(requestId, "cancelled", null, null);
+      void backendAi
+        .cancelAiRequest(
+          requestId,
+          ctx.sessionId ?? null,
+          ctx.expectedContentGeneration ?? null,
+          ctx.callerAttemptId ?? null,
+        )
+        .catch(() => {});
       return;
-    }
-    if (activeFp && endpointFingerprint && endpointFingerprint !== activeFp) {
-      return;
-    }
-
-    if (ctx.capturedGuard && this._isGuardCurrent) {
-      if (!this._isGuardCurrent(ctx.capturedGuard)) {
-        return;
-      }
     }
 
     const lastSeq = this._lastSequenceByRequest.get(requestId) || 0;
@@ -404,6 +411,8 @@ export class AiController {
     }
 
     const requestId = `req_${crypto.randomUUID()}`;
+    const capturedEmbedModel = aiState.embedModel;
+    this._activeIndexRequestId = requestId;
     aiState.isIndexing = true;
     aiState.clearError();
 
@@ -435,28 +444,35 @@ export class AiController {
         expectedContentGeneration,
         chunkSize,
         chunkOverlap,
-        aiState.embedModel,
+        capturedEmbedModel,
         requestId,
       );
 
-      aiState.setIndexedMetadata({
-        sessionId,
-        generation: expectedContentGeneration,
-        embedModel: aiState.embedModel,
-        endpointFingerprint: activeFp,
-        chunkSize,
-        chunkOverlap,
-        chunkCount: (res && res.chunkCount) || 0,
-        totalChars: (res && res.totalChars) || 0,
-      });
+      if (!this._disposed && this._activeIndexRequestId === requestId && this._requests.has(requestId)) {
+        aiState.setIndexedMetadata({
+          sessionId,
+          generation: expectedContentGeneration,
+          embedModel: capturedEmbedModel,
+          endpointFingerprint: activeFp,
+          chunkSize,
+          chunkOverlap,
+          chunkCount: (res && res.chunkCount) || 0,
+          totalChars: (res && res.totalChars) || 0,
+        });
+      }
 
       return res;
     } catch (err) {
-      aiState.clearIndexedMetadata();
-      aiState.error = err;
+      if (this._activeIndexRequestId === requestId) {
+        aiState.clearIndexedMetadata();
+        aiState.error = err;
+      }
       throw err;
     } finally {
-      aiState.isIndexing = false;
+      if (this._activeIndexRequestId === requestId) {
+        aiState.isIndexing = false;
+        this._activeIndexRequestId = null;
+      }
       this._requests.delete(requestId);
     }
   }
@@ -937,12 +953,13 @@ export class AiController {
     }
     try {
       await backendAi.cancelAiRequest(requestId, sessionId, expectedContentGeneration, callerAttemptId);
-      if (ctx) {
-        this._finishRequest(requestId, "cancelled", null, null);
-      }
     } catch (err) {
       aiState.error = err;
       throw err;
+    } finally {
+      if (ctx) {
+        this._finishRequest(requestId, "cancelled", null, null);
+      }
     }
   }
 

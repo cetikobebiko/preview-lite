@@ -94,7 +94,13 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
     state.status = "saving";
     state.error = "";
     try {
-      if (!(await signaturesAllowed(current.sessionId, current.contentGeneration))) {
+      const allowed = await signaturesAllowed(current.sessionId, current.contentGeneration);
+      if (drafts.sessionId !== current.sessionId) {
+        state.status = "idle";
+        state.error = "";
+        return;
+      }
+      if (!allowed) {
         state.status = "error";
         state.error = "İmzalı belge kaydedilmedi; taslaklar korunuyor.";
         return;
@@ -104,6 +110,11 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
         current.contentGeneration,
         pending.map(([fieldName, draft]) => draftToEdit(fieldName, draft)),
       );
+      if (drafts.sessionId !== current.sessionId) {
+        state.status = "idle";
+        state.error = "";
+        return;
+      }
       for (const [fieldName, draft] of pending) {
         if (drafts.get(fieldName) === draft) drafts.discard(fieldName);
       }
@@ -120,6 +131,11 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
       state.status = "idle";
       current.onsessionSnapshot?.(snapshot);
     } catch (error) {
+      if (drafts.sessionId !== current.sessionId) {
+        state.status = "idle";
+        state.error = "";
+        return;
+      }
       state.status = "error";
       state.error = error?.message || String(error || "Form alanları kaydedilemedi.");
       console.error("Form alanları kaydedilemedi", error);
@@ -127,7 +143,9 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
       running = false;
       if (rerun) {
         rerun = false;
-        void run();
+        if (request?.sessionId && request.sessionId === drafts.sessionId) {
+          void run();
+        }
       }
     }
   }
@@ -148,6 +166,39 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
         timer = null;
         void run();
       });
+    },
+
+    reconcileContext({ sessionId = "" } = {}) {
+      const normalizedSession = sessionId || "";
+      if (request?.sessionId && request.sessionId !== normalizedSession) {
+        if (timer !== null) {
+          dependencies.cancelDelay(timer);
+          timer = null;
+        }
+        request = null;
+        rerun = false;
+      }
+      if (signaturesClearedFor && signaturesClearedFor !== normalizedSession) {
+        signaturesClearedFor = "";
+      }
+      if (!running || request?.sessionId !== normalizedSession) {
+        if (state.status === "error" || !normalizedSession) {
+          state.status = "idle";
+          state.error = "";
+        }
+      }
+    },
+
+    reset() {
+      if (timer !== null) {
+        dependencies.cancelDelay(timer);
+        timer = null;
+      }
+      request = null;
+      rerun = false;
+      signaturesClearedFor = "";
+      state.status = "idle";
+      state.error = "";
     },
 
     get status() {

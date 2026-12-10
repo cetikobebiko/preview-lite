@@ -45,6 +45,15 @@ export function createFormDesignState(dependencies = defaultDependencies) {
   // selection: { sessionId, contentGeneration, pageIndex, widget, onsessionSnapshot }
   // pendingSelect: { sessionId, pageIndex, fieldName } | { sessionId, pageIndex, newest: true }
   const state = $state({ selection: null, pendingSelect: null, busy: false, error: "" });
+  let trackedContext = null;
+
+  function isContextStale(context) {
+    if (!trackedContext) return false;
+    return (
+      trackedContext.sessionId !== (context?.sessionId || "") ||
+      trackedContext.contentGeneration !== context?.contentGeneration
+    );
+  }
 
   async function run(context, ops, pendingSelect = null) {
     return mutate(context, () => dependencies.author(context.sessionId, context.contentGeneration, ops), pendingSelect);
@@ -56,13 +65,15 @@ export function createFormDesignState(dependencies = defaultDependencies) {
     state.error = "";
     try {
       await dependencies.ensureSigned(context.sessionId, context.contentGeneration, "Form alanı değişikliği");
+      if (isContextStale(context)) return null;
       const snapshot = await write();
+      if (isContextStale(context)) return null;
       state.selection = null;
       state.pendingSelect = pendingSelect ? { sessionId: context.sessionId, ...pendingSelect } : null;
       context.onsessionSnapshot?.(snapshot);
       return snapshot;
     } catch (error) {
-      if (!isSignatureLossDeclined(error)) {
+      if (!isSignatureLossDeclined(error) && !isContextStale(context)) {
         state.error = formDesignErrorMessage(error);
         console.error("Form alanı değiştirilemedi", error);
       }
@@ -108,6 +119,29 @@ export function createFormDesignState(dependencies = defaultDependencies) {
 
     clearPendingSelect() {
       state.pendingSelect = null;
+    },
+
+    reconcileContext({ sessionId = "", contentGeneration = 0 } = {}) {
+      const normalizedSession = sessionId || "";
+      trackedContext = { sessionId: normalizedSession, contentGeneration };
+      if (
+        state.selection &&
+        (state.selection.sessionId !== normalizedSession ||
+          state.selection.contentGeneration !== contentGeneration)
+      ) {
+        state.selection = null;
+      }
+      if (state.pendingSelect && state.pendingSelect.sessionId !== normalizedSession) {
+        state.pendingSelect = null;
+      }
+      state.error = "";
+    },
+
+    reset() {
+      trackedContext = null;
+      state.selection = null;
+      state.pendingSelect = null;
+      state.error = "";
     },
 
     run,

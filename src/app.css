@@ -137,10 +137,6 @@
   position: relative;
 }
 
-.canvas-container.book-mode {
-  position: relative;
-}
-
 .book-spread-row {
   display: flex;
   justify-content: center;

@@ -152,4 +152,47 @@ describe("form commit controller", () => {
     // An unsigned document is checked once per session.
     expect(dependencies.getFormInfo).toHaveBeenCalledTimes(1);
   });
+
+  it("M21: drops post-await commit writes and errors when drafts moved to another session", async () => {
+    const { drafts, dependencies, controller, flush } = setup();
+    const write = deferred();
+    dependencies.fill.mockReturnValueOnce(write.promise);
+    const onsessionSnapshot = vi.fn();
+
+    drafts.set("name", { kind: "text", value: "DocA", target: target(0) });
+    controller.request({ sessionId: "session", contentGeneration: 1, onsessionSnapshot });
+    await flush();
+    expect(controller.status).toBe("saving");
+
+    // User switches to DocB before fill resolves
+    drafts.bindSession("session-b");
+    controller.reconcileContext({ sessionId: "session-b", contentGeneration: 1 });
+    drafts.set("name", { kind: "text", value: "DocB", target: target(0) });
+
+    write.resolve({ contentGeneration: 2 });
+    await flush();
+
+    // DocB's draft must not be discarded and DocA's snapshot must not fire
+    expect(drafts.get("name")?.value).toBe("DocB");
+    expect(onsessionSnapshot).not.toHaveBeenCalled();
+    expect(controller.status).toBe("idle");
+    expect(controller.error).toBe("");
+  });
+
+  it("M21: reconcileContext clears stale error state when switching documents", async () => {
+    const { drafts, dependencies, controller, flush } = setup();
+    dependencies.fill.mockRejectedValueOnce(new Error("Kaydedilemedi"));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    drafts.set("x", { kind: "text", value: "1", target: target(0) });
+    controller.request({ sessionId: "session", contentGeneration: 1 });
+    await flush();
+    expect(controller.status).toBe("error");
+    expect(controller.error).toContain("Kaydedilemedi");
+
+    drafts.bindSession("");
+    controller.reconcileContext({ sessionId: "", contentGeneration: 0 });
+    expect(controller.status).toBe("idle");
+    expect(controller.error).toBe("");
+    errorSpy.mockRestore();
+  });
 });

@@ -105,4 +105,28 @@ describe("Command Palette policy", () => {
     expect(command.title).toContain("JPEG");
     expect(command.title.toUpperCase()).not.toContain("SVG");
   });
+
+  it("M24: removes the no-op toggle-split-view command and gates PDF-only commands when isPdf is false", async () => {
+    expect(getCommandById("toggle-split-view")).toBeNull();
+
+    const imageContext = { ...productionMac, isPdf: false };
+    const metadata = getCommandById("open-metadata");
+    expect(metadata?.requiresPdf).toBe(true);
+    expect(getCommandPresentation(metadata, imageContext)).toMatchObject({
+      visible: true,
+      runnable: false,
+    });
+    const onSelect = vi.fn();
+    await expect(selectCommand(metadata, imageContext, onSelect)).rejects.toBeInstanceOf(
+      FeatureUnavailableError,
+    );
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Non-PDF commands stay runnable in image mode
+    const darkMode = getCommandById("toggle-dark-mode");
+    expect(getCommandPresentation(darkMode, imageContext)).toMatchObject({
+      visible: true,
+      runnable: true,
+    });
+  });
 });

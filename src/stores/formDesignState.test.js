@@ -113,4 +113,32 @@ describe("form design state", () => {
     expect(author).not.toHaveBeenCalled();
     expect(design.error).toBe("");
   });
+
+  it("M21: reconciles selection, pendingSelect, and error on document or generation change", async () => {
+    const { design, author, select, onsessionSnapshot } = setup();
+    author.mockRejectedValueOnce(new Error("Alan hatası"));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    select();
+    await design.updateSelected({ name: "Bad" });
+    expect(design.error).toContain("Alan hatası");
+    expect(design.selection).not.toBeNull();
+
+    // Switching to another document or image clears selection, pendingSelect, and error
+    design.reconcileContext({ sessionId: "doc-b", contentGeneration: 1 });
+    expect(design.selection).toBeNull();
+    expect(design.pendingSelect).toBeNull();
+    expect(design.error).toBe("");
+
+    // Same-session generation bump preserves pendingSelect for newly added widget while clearing stale selection
+    author.mockResolvedValueOnce({ contentGeneration: 2 });
+    await design.add({ sessionId: "doc-b", contentGeneration: 1, onsessionSnapshot }, { op: "add", pageIndex: 0 });
+    expect(design.pendingSelect).toEqual({ sessionId: "doc-b", pageIndex: 0, newest: true });
+    design.reconcileContext({ sessionId: "doc-b", contentGeneration: 2 });
+    expect(design.pendingSelect).toEqual({ sessionId: "doc-b", pageIndex: 0, newest: true });
+
+    // Switching to empty/image state clears pendingSelect too
+    design.reconcileContext({ sessionId: "", contentGeneration: 0 });
+    expect(design.pendingSelect).toBeNull();
+    errorSpy.mockRestore();
+  });
 });

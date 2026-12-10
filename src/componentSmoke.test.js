@@ -210,7 +210,7 @@ describe("7R.6 component smoke behavior", () => {
     expect(view.queryByPlaceholderText("Belgede ara")).toBeNull();
   });
 
-  it("routes two typed AI modal identities and never mounts assistant with settings", async () => {
+  it("keeps the docked AI assistant panel open when opening and closing AI settings modal", async () => {
     vi.stubGlobal("localStorage", createMemoryStorage());
     if (!Element.prototype.animate) {
       Element.prototype.animate = vi.fn(() => ({
@@ -222,7 +222,7 @@ describe("7R.6 component smoke behavior", () => {
     const ui = createUiState();
     const view = renderModalHost(ui);
 
-    ui.openModal("ai_assistant");
+    ui.setPanel("aiAssistant", true);
     flushSync();
     expect(view.getByText("Yapay Zeka (Ollama)")).toBeTruthy();
     expect(view.queryByText("Yapay Zeka Ayarları (Ollama)")).toBeNull();
@@ -230,16 +230,20 @@ describe("7R.6 component smoke behavior", () => {
     await fireEvent.click(view.getByTitle("Ayarlar"));
     flushSync();
     expect(ui.isModalOpen("ai_settings")).toBe(true);
+    expect(ui.panels.aiAssistant).toBe(true);
     await waitFor(() => {
-      expect(view.queryByText("Yapay Zeka (Ollama)")).toBeNull();
+      expect(view.getByText("Yapay Zeka (Ollama)")).toBeTruthy();
       expect(view.getByText("Yapay Zeka Ayarları (Ollama)")).toBeTruthy();
     });
 
-    ui.closeModal("ai_assistant");
-    flushSync();
-    expect(ui.isModalOpen("ai_settings")).toBe(true);
     await fireEvent.click(view.getByRole("button", { name: "İptal" }));
     expect(ui.activeModal).toBeNull();
+    expect(ui.panels.aiAssistant).toBe(true);
+    expect(view.getByText("Yapay Zeka (Ollama)")).toBeTruthy();
+
+    ui.setPanel("aiAssistant", false);
+    flushSync();
+    expect(view.queryByText("Yapay Zeka (Ollama)")).toBeNull();
   });
 
   it("loads all persisted AI settings when the typed settings modal opens", () => {
@@ -280,11 +284,12 @@ describe("7R.6 component smoke behavior", () => {
     expect(ui.activeModal).toBeNull();
 
     storage.getItem.mockClear();
-    ui.openModal("ai_assistant");
+    ui.setPanel("aiAssistant", true);
     flushSync();
 
     expect(view.getByText("Yapay Zeka (Ollama)")).toBeTruthy();
-    expect(ui.activeModal?.type).toBe("ai_assistant");
+    expect(ui.panels.aiAssistant).toBe(true);
+    expect(ui.activeModal).toBeNull();
   });
 
   it("closes AI settings without changing persisted values when cancelled", async () => {

@@ -1,5 +1,5 @@
 export function createUiState() {
-  const state = $state({ activeModal: null, panels: { sidebar: true, search: false, a11y: false, prepress: false, sensitiveDataScan: false, documentCompare: false, secureRedaction: false, signatureVerification: false, readingRuler: false, markup: false }, settingsPopover: false, isDraggingFileOver: false, toast: "", error: "" });
+  const state = $state({ activeModal: null, panels: { sidebar: true, search: false, a11y: false, prepress: false, sensitiveDataScan: false, documentCompare: false, secureRedaction: false, signatureVerification: false, readingRuler: false, markup: false, aiAssistant: false }, settingsPopover: false, isDraggingFileOver: false, toast: "", error: "" });
   const api = {
     get activeModal() { return state.activeModal; },
     openModal(type, props = {}) { state.activeModal = { type, props }; },
@@ -16,7 +16,6 @@ export function createUiState() {
   const modalNames = {
     showShortcuts: "shortcuts", showOrganizer: "page_organizer", showMergeSplit: "merge_split",
     isCmdPaletteOpen: "command_palette", isPluginManagerOpen: "plugin_manager",
-    isAiModalOpen: "ai_assistant",
     isAiSettingsOpen: "ai_settings", isBionicModalOpen: "bionic", isAnalyticsModalOpen: "analytics",
     isMetadataModalOpen: "metadata", isPasswordModalOpen: "password", isExportModalOpen: "export",
   };
@@ -35,6 +34,8 @@ export function createUiState() {
     isSensitiveDataScanPanelOpen: { get: () => state.panels.sensitiveDataScan, set: (value) => { state.panels.sensitiveDataScan = value; } },
     isSecureRedactionPanelOpen: { get: () => state.panels.secureRedaction, set: (value) => { state.panels.secureRedaction = value; } },
     isReadingRulerActive: { get: () => state.panels.readingRuler, set: (value) => { state.panels.readingRuler = value; } },
+    isAiModalOpen: { get: () => state.panels.aiAssistant, set: (value) => { state.panels.aiAssistant = value; } },
+    isAiAssistantPanelOpen: { get: () => state.panels.aiAssistant, set: (value) => { state.panels.aiAssistant = value; } },
   });
   return api;
 }

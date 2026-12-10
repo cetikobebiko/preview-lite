@@ -18,19 +18,31 @@
   let isProcessing = $state(false);
   let selectionTimer = null;
   let activeHandle = null;
+  let requestToken = 0;
+
+  const IGNORED_TARGET_SELECTOR = ".ai-context-menu, input, textarea, select, [contenteditable='true']";
+
+  function isIgnoredNode(node) {
+    const element = node?.nodeType === 1 ? node : node?.parentElement;
+    return Boolean(element?.closest?.(IGNORED_TARGET_SELECTOR));
+  }
 
   function cleanupActiveHandle() {
+    requestToken += 1;
     if (activeHandle) {
       void activeHandle.cancel();
       activeHandle = null;
     }
+    isProcessing = false;
   }
 
-  function handleMouseUp() {
+  function handleMouseUp(event) {
+    if (isIgnoredNode(event?.target)) return;
     if (selectionTimer !== null) clearTimeout(selectionTimer);
     selectionTimer = setTimeout(() => {
       selectionTimer = null;
       const selection = window.getSelection();
+      if (isIgnoredNode(selection?.anchorNode) || isIgnoredNode(selection?.focusNode)) return;
       const text = selection ? selection.toString().trim() : "";
 
       if (text.length > 5) {
@@ -51,7 +63,7 @@
   }
 
   function handleMouseDown(e) {
-    if (isVisible && !e.target.closest(".ai-context-menu")) {
+    if (isVisible && !e.target?.closest?.(".ai-context-menu")) {
       cleanupActiveHandle();
       isVisible = false;
       aiResponse = "";
@@ -84,24 +96,29 @@
   }
 
   async function performAiAction(targetLength) {
+    cleanupActiveHandle();
+    const token = ++requestToken;
     isProcessing = true;
     aiResponse = "";
-    cleanupActiveHandle();
     try {
       const handle = aiController.startSummary(selectedText, targetLength, (delta) => {
+        if (token !== requestToken) return;
         aiResponse += delta;
       });
       activeHandle = handle;
       await handle.done;
     } catch (e) {
+      if (token !== requestToken) return;
       if (e?.code === "AI_REQUEST_CANCELLED") {
         aiResponse += " [İptal Edildi]";
       } else {
-        aiResponse = "Hata: " + (e?.message || e);
+        aiResponse = "Hata: " + (e?.message || String(e));
       }
     } finally {
-      isProcessing = false;
-      activeHandle = null;
+      if (token === requestToken) {
+        isProcessing = false;
+        activeHandle = null;
+      }
     }
   }
 </script>

@@ -17,6 +17,7 @@ export function createDocumentOpenController({
 }) {
   let automaticCommitRetryAttemptId = null;
   let automaticRecoveryRetryAttemptId = null;
+  let activeRequestId = 0;
 
   const coordinator = createDocumentOpenCoordinator({
     ...backend,
@@ -48,6 +49,8 @@ export function createDocumentOpenController({
     },
     activateCommittedPdfRender: (snapshot) => viewerController.activatePdf(snapshot),
     afterPdfCommit: async ({ snapshot, pageCount }) => {
+      viewerController.cancelPendingZoom?.();
+      viewer.isZooming = false;
       viewer.pageOrder = Array.from({ length: pageCount }, (_, index) => index);
       viewer.currentPageIndex = 0;
       viewer.scale = 1;
@@ -100,6 +103,8 @@ export function createDocumentOpenController({
       await viewerController.deactivatePdf(renderSession.snapshot().contentGeneration);
     },
     afterImageCommit: async ({ path, decoded }) => {
+      viewerController.cancelPendingZoom?.();
+      viewer.isZooming = false;
       await tick();
       const canvas = getCanvas();
       if (canvas) viewerController.paintImage(canvas, decoded);
@@ -111,8 +116,12 @@ export function createDocumentOpenController({
       setError("Belge geçiş sonucu doğrulanamadı. Yeni açma istekleri bekletiliyor.");
       if (automaticCommitRetryAttemptId === attemptId) return;
       automaticCommitRetryAttemptId = attemptId;
+      const requestId = activeRequestId;
       void Promise.resolve().then(() => coordinator.retryReconciliation()).then((result) => {
-        if (result.status === "committed" || result.status === "rolled_back") setError("");
+        if (result.status === "committed" || result.status === "rolled_back") {
+          setError("");
+          if (requestId === activeRequestId) viewer.isRendering = false;
+        }
       });
     },
     onPrecommitRecoveryRequired: ({ attemptId }) => {
@@ -134,11 +143,14 @@ export function createDocumentOpenController({
 
   async function requestFile(filePath) {
     if (!getIsMounted() || typeof filePath !== "string" || !filePath.trim()) return;
+    const requestId = ++activeRequestId;
     viewer.isRendering = true;
     setError("");
     const extension = filePath.split(".").pop()?.toLowerCase() || "";
     const result = extension === "pdf" ? await coordinator.requestPdf(filePath) : await coordinator.requestImage(filePath);
-    if (result.status !== "commit_outcome_unknown") viewer.isRendering = false;
+    if (requestId === activeRequestId && result.status !== "commit_outcome_unknown") {
+      viewer.isRendering = false;
+    }
     return result;
   }
 
