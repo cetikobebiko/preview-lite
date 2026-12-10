@@ -131,11 +131,13 @@ pub struct TextLayoutData {
     pub text: String,
 }
 
-pub struct PasswordCache(pub std::sync::Arc<parking_lot::Mutex<HashMap<String, String>>>);
+pub struct PasswordCache(
+    pub std::sync::Arc<parking_lot::Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
+);
 pub struct SearchCache(pub parking_lot::Mutex<lru::LruCache<String, SearchResult>>);
 pub struct ActiveSearchId(pub std::sync::Arc<std::sync::atomic::AtomicU64>);
 pub struct ActiveRenderTasks(
-    pub parking_lot::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    pub parking_lot::Mutex<HashMap<String, (u64, tokio_util::sync::CancellationToken)>>,
 );
 pub struct AppShutdownToken(pub tokio_util::sync::CancellationToken);
 pub struct AppShutdownCoordinator(pub std::sync::atomic::AtomicBool);
@@ -250,13 +252,51 @@ fn share_exit_error(status: std::process::ExitStatus, stderr: &[u8]) -> String {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn validate_external_share_path(
+    path: &Path,
+    private_root: &Path,
+) -> Result<std::path::PathBuf, String> {
+    if path.as_os_str().is_empty() || !path.is_absolute() {
+        return Err(format!(
+            "Paylaşılacak dosya yolu geçersiz: {}",
+            path.display()
+        ));
+    }
+    document_session::reject_private_target(path, private_root).map_err(|error| error.message)?;
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("Paylaşılacak dosya bulunamadı: {}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err("Sembolik bağlantılar paylaşılamaz".to_string());
+    }
+    if !metadata.file_type().is_file() {
+        return Err(format!("Paylaşılacak dosya bulunamadı: {}", path.display()));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| format!("Paylaşılacak dosya yolu doğrulanamadı: {}", path.display()))?;
+    document_session::reject_private_target(&canonical, private_root)
+        .map_err(|error| error.message)?;
+    let canonical_metadata = std::fs::symlink_metadata(&canonical)
+        .map_err(|_| format!("Paylaşılacak dosya bulunamadı: {}", canonical.display()))?;
+    if canonical_metadata.file_type().is_symlink() || !canonical_metadata.file_type().is_file() {
+        return Err(format!(
+            "Paylaşılacak dosya düzenli bir dosya değil: {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
 #[cfg(target_os = "macos")]
 fn share_external_path_macos(
     path: &str,
+    private_root: &Path,
     anchor: Option<macos_helper::ShareAnchor>,
 ) -> Result<(), String> {
+    let canonical = validate_external_share_path(Path::new(path), private_root)?;
     let (status, stderr) = run_child_with_timeout(
-        &mut macos_share_command(Path::new(path), anchor)?,
+        &mut macos_share_command(&canonical, anchor)?,
         macos_helper::SHARE_PROCESS_TIMEOUT,
     )?;
     if status.success() {
@@ -285,6 +325,20 @@ where
         .run_snapshot_job(job_id, session_id, expected_content_generation, operation)
         .await
 }
+
+#[cfg(target_os = "macos")]
+const MACOS_SHARE_OUTPUT_LIMITS: document_session::ChildOutputLimits =
+    document_session::ChildOutputLimits {
+        max_stdout_bytes: 16 * 1024,
+        max_stderr_bytes: 16 * 1024,
+    };
+
+#[cfg(target_os = "macos")]
+const MACOS_VISION_OCR_OUTPUT_LIMITS: document_session::ChildOutputLimits =
+    document_session::ChildOutputLimits {
+        max_stdout_bytes: 8 * 1024 * 1024,
+        max_stderr_bytes: 64 * 1024,
+    };
 
 #[cfg(target_os = "macos")]
 #[tauri::command]
@@ -316,10 +370,11 @@ async fn share_file_macos(
             let share_path = document_session::stage_job_share_copy(&context, &file_name)?;
             let mut command = macos_share_command(&share_path, anchor)
                 .map_err(document_session::SessionJobOperationError::from)?;
-            let output = context.child_processes.run_with_output_timeout(
+            let output = context.child_processes.run_with_bounded_output_timeout(
                 &mut command,
                 macos_helper::SHARE_PROCESS_TIMEOUT,
                 &context.cancellation,
+                MACOS_SHARE_OUTPUT_LIMITS,
             )?;
             if output.status.success() {
                 Ok(())
@@ -414,11 +469,15 @@ async fn scan_with_continuity_camera_into_session(
 async fn share_external_file_macos(
     path: String,
     window: tauri::WebviewWindow,
+    store: tauri::State<'_, document_session::DocumentSessionStore>,
 ) -> Result<(), String> {
     let anchor = share_anchor_for_window(&window);
-    tauri::async_runtime::spawn_blocking(move || share_external_path_macos(&path, anchor))
-        .await
-        .map_err(|error| format!("macOS Paylaşım menüsü görevi tamamlanamadı: {error}"))?
+    let private_root = store.temp_root.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        share_external_path_macos(&path, &private_root, anchor)
+    })
+    .await
+    .map_err(|error| format!("macOS Paylaşım menüsü görevi tamamlanamadı: {error}"))?
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -446,56 +505,55 @@ async fn perform_ocr_on_page(
             &session_id,
             expected_content_generation,
             move |context| {
-                tauri::async_runtime::block_on(async move {
-                    context.cancellation.check_cancelled()?;
-                    let temp_img_path = match job_worker::run_job(
-                        &context,
-                        job_worker::JobCommand::RenderOcrPage {
-                            page_index,
-                            output_name: "vision-ocr-input.png".to_string(),
-                            scale: 1.5,
-                        },
-                        std::time::Duration::from_secs(120),
-                    )? {
-                        job_worker::JobResult::File(path) => path,
-                        _ => {
-                            return Err(
-                                document_session::SessionJobOperationError::failed_with_code(
-                                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-                                    "Vision OCR preparation worker beklenmeyen sonuç döndürdü",
-                                ),
-                            )
-                        }
-                    };
-                    let temp_img_path = job_worker::validate_output_file(&context, &temp_img_path)?;
-
-                    let mut command = macos_helper::ocr_command_args(&temp_img_path)
-                        .and_then(macos_helper::helper_command)
-                        .map_err(document_session::SessionJobOperationError::from)?;
-                    let output = context.child_processes.run_with_output_timeout(
-                        &mut command,
-                        std::time::Duration::from_secs(120),
-                        &context.cancellation,
-                    )?;
-
-                    if output.status.success() {
-                        let recognized = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        if recognized.is_empty() {
-                            Ok("Sayfada metin tespit edilemedi.".to_string())
-                        } else {
-                            Ok(recognized)
-                        }
-                    } else {
-                        let detail = child_stderr_detail(&output.stderr);
-                        Err(document_session::SessionJobOperationError::failed(
-                            if detail.is_empty() {
-                                format!("macOS Apple Vision OCR yürütülemedi ({}).", output.status)
-                            } else {
-                                format!("macOS Apple Vision OCR yürütülemedi: {detail}")
-                            },
-                        ))
+                context.cancellation.check_cancelled()?;
+                let temp_img_path = match job_worker::run_job(
+                    &context,
+                    job_worker::JobCommand::RenderOcrPage {
+                        page_index,
+                        output_name: "vision-ocr-input.png".to_string(),
+                        scale: 1.5,
+                    },
+                    std::time::Duration::from_secs(120),
+                )? {
+                    job_worker::JobResult::File(path) => path,
+                    _ => {
+                        return Err(
+                            document_session::SessionJobOperationError::failed_with_code(
+                                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                                "Vision OCR preparation worker beklenmeyen sonuç döndürdü",
+                            ),
+                        )
                     }
-                })
+                };
+                let temp_img_path = job_worker::validate_output_file(&context, &temp_img_path)?;
+
+                let mut command = macos_helper::ocr_command_args(&temp_img_path)
+                    .and_then(macos_helper::helper_command)
+                    .map_err(document_session::SessionJobOperationError::from)?;
+                let output = context.child_processes.run_with_bounded_output_timeout(
+                    &mut command,
+                    std::time::Duration::from_secs(120),
+                    &context.cancellation,
+                    MACOS_VISION_OCR_OUTPUT_LIMITS,
+                )?;
+
+                if output.status.success() {
+                    let recognized = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if recognized.is_empty() {
+                        Ok("Sayfada metin tespit edilemedi.".to_string())
+                    } else {
+                        Ok(recognized)
+                    }
+                } else {
+                    let detail = child_stderr_detail(&output.stderr);
+                    Err(document_session::SessionJobOperationError::failed(
+                        if detail.is_empty() {
+                            format!("macOS Apple Vision OCR yürütülemedi ({}).", output.status)
+                        } else {
+                            format!("macOS Apple Vision OCR yürütülemedi: {detail}")
+                        },
+                    ))
+                }
             },
         )
         .await
@@ -870,11 +928,7 @@ pub fn run_smoke() {
 
     // Propagate the pre-resolved absolute runtime path for main/worker parity.
     // This prevents the worker from diverging to CWD/PATH/system runtime sources.
-    if let Ok(resolved) = crate::pdf_engine::resolve_runtime_path() {
-        command.env("PDFIUM_RESOLVED_PATH", resolved);
-    } else if let Some(path) = std::env::var_os("PDFIUM_PATH") {
-        command.env("PDFIUM_PATH", path);
-    }
+    crate::pdf_engine::apply_worker_runtime_env(&mut command);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -1447,18 +1501,13 @@ pub fn run() {
                 return Ok(());
             }
 
-            app.state::<document_session::DocumentSessionStore>()
-                .start_job_reaper();
+            let store = app.state::<document_session::DocumentSessionStore>();
+            if let Ok(resource_dir) = app.path().resource_dir() {
+                store.configure_resource_dir(resource_dir);
+            }
+            store.start_job_reaper();
             // Bitiş olaylarını yayınlamak için AppHandle gerekir; komutlar setup'tan sonra çalışır.
             app.manage(tts::SpeechController::for_app(app.handle().clone()));
-
-            if let Ok(resource_dir) = app.path().resource_dir() {
-                let runtime_path = resource_dir
-                    .join("lib")
-                    .join(crate::pdf_engine::runtime_metadata::RUNTIME_FILENAME);
-                std::env::set_var("PDFIUM_PATH", &runtime_path);
-                std::env::set_var("TAURI_RESOURCE_DIR", &resource_dir);
-            }
             Ok(())
         })
         .plugin(tauri_plugin_dialog::init())
@@ -1622,6 +1671,11 @@ pub fn run() {
                     app_handle.state::<AppShutdownToken>().0.cancel();
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
+                        if let Some(speech) = handle.try_state::<tts::SpeechController>() {
+                            let speech = speech.inner().clone();
+                            let _ =
+                                tauri::async_runtime::spawn_blocking(move || speech.stop()).await;
+                        }
                         // A running batch is cancelled first, so its job worker is
                         // stopped and its private directory removed before the store
                         // shuts down.
@@ -2197,6 +2251,48 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.starts_with("Görsel işlemi tamamlanamadı"), "{error}");
+    }
+
+    #[test]
+    fn validate_external_share_path_rejects_private_root_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let private_root = root.path().join("session-temp-root");
+        let session_dir = private_root.join("instance-1").join("sessions").join("s1");
+        let public_dir = root.path().join("public");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&public_dir).unwrap();
+
+        let private_file = session_dir.join("working.pdf");
+        std::fs::write(&private_file, b"%PDF-1.4\n").unwrap();
+        let public_file = public_dir.join("export.pdf");
+        std::fs::write(&public_file, b"%PDF-1.4\n").unwrap();
+
+        let err = validate_external_share_path(&private_file, &private_root).unwrap_err();
+        assert!(err.contains("temp root"), "{err}");
+
+        let err =
+            validate_external_share_path(Path::new("relative.pdf"), &private_root).unwrap_err();
+        assert!(err.contains("geçersiz"), "{err}");
+
+        let err = validate_external_share_path(&public_dir, &private_root).unwrap_err();
+        assert!(err.contains("bulunamadı"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link_to_public = public_dir.join("link.pdf");
+            std::os::unix::fs::symlink(&public_file, &link_to_public).unwrap();
+            let err = validate_external_share_path(&link_to_public, &private_root).unwrap_err();
+            assert!(err.contains("Sembolik"), "{err}");
+
+            let link_dir = public_dir.join("dir-link");
+            std::os::unix::fs::symlink(&session_dir, &link_dir).unwrap();
+            let via_dir_link = link_dir.join("working.pdf");
+            let err = validate_external_share_path(&via_dir_link, &private_root).unwrap_err();
+            assert!(err.contains("temp root"), "{err}");
+        }
+
+        let canonical = validate_external_share_path(&public_file, &private_root).unwrap();
+        assert_eq!(canonical, public_file.canonicalize().unwrap());
     }
 }
 

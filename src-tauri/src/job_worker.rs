@@ -23,6 +23,7 @@ const PREPRESS_CANCELLATION_MARKER: &str = "prepress-cancel.requested";
 const MAX_JOB_REQUEST_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_JOB_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_JOB_TEXT_CHARS: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_JOB_TEXT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOB_PAGES: usize = 10_000;
 #[cfg(not(test))]
 static NEXT_JOB_WORKER_EXCHANGE_ID: AtomicU64 = AtomicU64::new(1);
@@ -588,6 +589,7 @@ pub fn run_job(
 
         let executable = job_worker_executable()?;
         let mut child = Command::new(executable);
+        crate::pdf_engine::apply_worker_runtime_env(&mut child);
         child
             .arg("--run-job-worker")
             .arg("--job-request-stdin")
@@ -1264,7 +1266,8 @@ fn execute_command(
             let output_path = checked_output_path(job_dir, &output_name)?;
             with_document(snapshot_path, credential, |document| {
                 let page = get_page(document, page_index)?;
-                let target_width = checked_target_width(page.width().value, scale)?;
+                let target_width =
+                    checked_ocr_render_width(page.width().value, page.height().value, scale)?;
                 let bitmap = page
                     .render_with_config(&PdfRenderConfig::new().set_target_width(target_width))
                     .map_err(|_| {
@@ -1288,6 +1291,8 @@ fn execute_command(
         }
         JobCommand::ExtractSemanticText => with_document(snapshot_path, credential, |document| {
             let mut page_texts = Vec::new();
+            let mut total_chars = 0usize;
+            let mut total_bytes = 0usize;
             for (page_index, page) in document.pages().iter().enumerate() {
                 if page_texts.len() >= MAX_JOB_PAGES {
                     return Err(job_failed(
@@ -1299,6 +1304,13 @@ fn execute_command(
                     .text()
                     .map(|text| crate::worker::pdfium::full_page_text(&text))
                     .unwrap_or_default();
+                accumulate_semantic_text_budget(
+                    &mut total_chars,
+                    &mut total_bytes,
+                    &text,
+                    MAX_JOB_TEXT_CHARS,
+                    MAX_JOB_TEXT_BYTES,
+                )?;
                 page_texts.push(JobPageText {
                     page_index: page_index as u32,
                     text,
@@ -2332,6 +2344,26 @@ fn get_page<'a>(document: &'a PdfDocument<'_>, page_index: u32) -> Result<PdfPag
         .map_err(|_| job_failed("SESSION_JOB_INVALID_PAGE", "Sayfa bulunamadı"))
 }
 
+fn accumulate_semantic_text_budget(
+    total_chars: &mut usize,
+    total_bytes: &mut usize,
+    page_text: &str,
+    max_chars: usize,
+    max_bytes: usize,
+) -> Result<(), JobFailure> {
+    let next_chars = total_chars.saturating_add(page_text.chars().count());
+    let next_bytes = total_bytes.saturating_add(page_text.len());
+    if next_chars > max_chars || next_bytes > max_bytes {
+        return Err(job_failed(
+            "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
+            "Semantic extraction metin limiti aşıldı",
+        ));
+    }
+    *total_chars = next_chars;
+    *total_bytes = next_bytes;
+    Ok(())
+}
+
 fn extract_text(
     snapshot_path: &Path,
     credential: Option<&str>,
@@ -2350,24 +2382,29 @@ fn extract_text(
         }
         let markdown = format.eq_ignore_ascii_case("markdown");
         let mut output = String::new();
+        let mut total_chars = 0usize;
         for page_index in pages {
             let page = get_page(document, page_index)?;
             let page_text = page
                 .text()
                 .map(|text| crate::worker::pdfium::full_page_text(&text))
                 .unwrap_or_default();
-            if markdown {
-                output.push_str(&format!("\n## Sayfa {}\n\n", page_index + 1));
+            let header = if markdown {
+                format!("\n## Sayfa {}\n\n", page_index + 1)
             } else {
-                output.push_str(&format!("\n--- Sayfa {} ---\n\n", page_index + 1));
-            }
-            output.push_str(&page_text);
-            if output.chars().count() > MAX_JOB_TEXT_CHARS {
+                format!("\n--- Sayfa {} ---\n\n", page_index + 1)
+            };
+            total_chars = total_chars
+                .saturating_add(header.chars().count())
+                .saturating_add(page_text.chars().count());
+            if total_chars > MAX_JOB_TEXT_CHARS {
                 return Err(job_failed(
                     "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
                     "Text extraction çıktı limiti aşıldı",
                 ));
             }
+            output.push_str(&header);
+            output.push_str(&page_text);
         }
         Ok(output)
     })
@@ -2425,21 +2462,55 @@ fn prepare_print_pdf(
     })
 }
 
-fn checked_target_width(page_width: f32, scale: f32) -> Result<i32, JobFailure> {
+fn checked_ocr_render_width(
+    page_width: f32,
+    page_height: f32,
+    scale: f32,
+) -> Result<i32, JobFailure> {
+    use crate::pdf_engine::render_service::{checked_rgba_len, MAX_PIXEL_DIMENSION};
+
     if !scale.is_finite() || !(0.1..=8.0).contains(&scale) {
         return Err(job_failed(
             "SESSION_JOB_INVALID_RENDER_PARAMETERS",
             "Render scale sınır dışında",
         ));
     }
-    let width = page_width * scale;
-    if !width.is_finite() || !(1.0..=16_384.0).contains(&width) {
+    let page_width = f64::from(page_width);
+    let page_height = f64::from(page_height);
+    if !page_width.is_finite()
+        || !page_height.is_finite()
+        || page_width <= 0.0
+        || page_height <= 0.0
+    {
+        return Err(job_failed(
+            "SESSION_JOB_INVALID_RENDER_PARAMETERS",
+            "Sayfa boyutları geçersiz",
+        ));
+    }
+    let max_dim = f64::from(MAX_PIXEL_DIMENSION);
+    let scaled_width = page_width * f64::from(scale);
+    if !scaled_width.is_finite() || !(1.0..=max_dim).contains(&scaled_width) {
         return Err(job_failed(
             "SESSION_JOB_INVALID_RENDER_PARAMETERS",
             "Render genişliği sınır dışında",
         ));
     }
-    Ok(width.round() as i32)
+    let target_width = scaled_width.round() as u32;
+    let estimated_height = (f64::from(target_width) * page_height / page_width).ceil();
+    if !estimated_height.is_finite() || !(1.0..=max_dim).contains(&estimated_height) {
+        return Err(job_failed(
+            "SESSION_JOB_INVALID_RENDER_PARAMETERS",
+            "Render yüksekliği sınır dışında",
+        ));
+    }
+    let target_height = (estimated_height as u32).max(1);
+    checked_rgba_len(target_width, target_height).map_err(|_| {
+        job_failed(
+            "SESSION_JOB_INVALID_RENDER_PARAMETERS",
+            "Render piksel/bellek sınırı aşıldı",
+        )
+    })?;
+    Ok(target_width as i32)
 }
 
 fn checked_output_path(job_dir: &Path, name: &str) -> Result<PathBuf, JobFailure> {
@@ -3846,8 +3917,8 @@ mod tests {
         };
         let protect = SecurityOp::Protect {
             settings: ProtectionSettings {
-                user_password: "acma".into(),
-                owner_password: String::new(),
+                user_password: zeroize::Zeroizing::new("acma".to_string()),
+                owner_password: zeroize::Zeroizing::new(String::new()),
                 method: EncryptionMethod::Aes256,
                 permissions: PermissionSet {
                     print: PrintPermission::HighResolution,
@@ -3881,5 +3952,36 @@ mod tests {
             assert_eq!(path, directory.path().join("security-copy.pdf"));
             assert_eq!(report.signatures_invalidated, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn checked_ocr_render_width_enforces_height_and_rgba_limits() {
+        assert_eq!(checked_ocr_render_width(612.0, 792.0, 2.0).unwrap(), 1224);
+        // Tall narrow page whose width * scale <= 16_384 but height * scale >> 16_384.
+        let err = checked_ocr_render_width(2_000.0, 100_000.0, 2.0).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INVALID_RENDER_PARAMETERS");
+        // Both scaled dimensions <= 16_384, but total RGBA > 256 MiB.
+        let err = checked_ocr_render_width(6_000.0, 6_000.0, 2.0).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INVALID_RENDER_PARAMETERS");
+    }
+
+    #[test]
+    fn semantic_text_budget_enforces_cumulative_char_and_byte_caps() {
+        let mut chars = 0usize;
+        let mut bytes = 0usize;
+        accumulate_semantic_text_budget(&mut chars, &mut bytes, "merhaba", 10, 20).unwrap();
+        assert_eq!(chars, 7);
+        assert_eq!(bytes, 7);
+
+        let err =
+            accumulate_semantic_text_budget(&mut chars, &mut bytes, "dunya", 10, 100).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
+
+        let mut chars_mb = 0usize;
+        let mut bytes_mb = 0usize;
+        // 3 four-byte chars = 3 chars (under 10), 12 bytes (over 10 bytes cap).
+        let err = accumulate_semantic_text_budget(&mut chars_mb, &mut bytes_mb, "🎉🎉🎉", 10, 10)
+            .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
     }
 }

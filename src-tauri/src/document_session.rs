@@ -338,7 +338,7 @@ pub(crate) struct DocumentSession {
     baseline: BaselineFingerprint,
     working_digest: Option<String>,
     health_warning: Option<String>,
-    credential: Option<String>,
+    credential: Option<zeroize::Zeroizing<String>>,
     active_transition: Option<SessionTransition>,
     last_save_commit: Option<SaveCommitDiagnostic>,
     history: SessionHistory,
@@ -574,7 +574,7 @@ enum SessionJobCleanupStatus {
 struct SessionJobMutable {
     operation_status: SessionJobOperationStatus,
     cleanup_status: SessionJobCleanupStatus,
-    credential_context: Option<String>,
+    credential_context: Option<zeroize::Zeroizing<String>>,
     cancel_requested: bool,
     cancellation_reason: Option<SessionJobCancellationReason>,
     cleanup_attempts: u8,
@@ -2846,7 +2846,7 @@ impl MutationTransactionContext {
         session_id: String,
         start_content_generation: u64,
         exchange_dir: PathBuf,
-        credential: Option<String>,
+        credential: Option<zeroize::Zeroizing<String>>,
         cancellation_token: CancellationToken,
         child_processes: SessionJobChildProcessOwner,
     ) -> Self {
@@ -2916,15 +2916,15 @@ impl std::fmt::Display for SessionJobOperationError {
 }
 
 #[derive(Clone)]
-pub struct SessionJobCredential(String);
+pub struct SessionJobCredential(zeroize::Zeroizing<String>);
 
 impl SessionJobCredential {
     pub fn as_deref(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     pub fn into_inner(self) -> String {
-        self.0
+        (*self.0).clone()
     }
 }
 
@@ -3397,6 +3397,22 @@ impl SessionJobChildProcessOwner {
             std::thread::sleep(Duration::from_millis(50));
         };
         drop(child_guard);
+        // Hata/iptal/zaman aşımı/taşma yollarında süreç öldürülse bile pipe FD'lerini
+        // miras alan bir torun süreç `.join()` çağrısını süresiz bloklayabilir; bu
+        // nedenle okuyucu thread'ler yalnızca çocuk temiz biçimde çıktığında beklenir.
+        if stdout_overflow.load(Ordering::Acquire) {
+            drop(stdout_reader);
+            drop(stderr_reader);
+            return Err(child_output_too_large(limits.max_stdout_bytes));
+        }
+        let status = match status_result {
+            Ok(status) => status,
+            Err(error) => {
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(error);
+            }
+        };
         let stdout_bytes = join_child_output_reader(stdout_reader, "stdout");
         let stderr_bytes = join_child_output_reader(stderr_reader, "stderr");
         // Süreç kendi kendine çıkmış olsa bile taşma, okuma hatasından önce
@@ -3406,7 +3422,6 @@ impl SessionJobChildProcessOwner {
         }
         let stdout_bytes = stdout_bytes?;
         let stderr_bytes = stderr_bytes?;
-        let status = status_result?;
         Ok(Output {
             status,
             stdout: stdout_bytes,
@@ -3606,6 +3621,7 @@ pub struct VerifiedArtifactExportPaths {
     pub working_path: PathBuf,
     pub session_dir: PathBuf,
     pub jobs_root: PathBuf,
+    pub temp_root: PathBuf,
 }
 
 pub type SecureRedactionExportPaths = VerifiedArtifactExportPaths;
@@ -3621,7 +3637,8 @@ impl SessionJobContext {
             owner_session_id: owner.into(),
             captured_content_generation: 0,
             snapshot_path,
-            credential: credential.map(SessionJobCredential),
+            credential: credential
+                .map(|value| SessionJobCredential(zeroize::Zeroizing::new(value))),
             cancellation: SessionJobCancellationCheckpoint {
                 token: CancellationToken::new(),
                 reason: Arc::new(Mutex::new(None)),
@@ -4131,7 +4148,7 @@ pub struct DocumentSessionStore {
     job_registry: Arc<Mutex<SessionJobRegistry>>,
     job_reaper_started: AtomicBool,
     job_reaper_shutdown: CancellationToken,
-    password_cache: Arc<Mutex<HashMap<String, String>>>,
+    password_cache: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
     worker_broker: PdfiumWorkerBroker,
     search_cancellations: Mutex<HashMap<String, (u64, CancellationToken)>>,
     mutation_transaction_manager: Arc<MutationTransactionManager>,
@@ -4192,14 +4209,14 @@ impl DocumentSessionStore {
     }
 
     pub fn initialize_with_password_cache(
-        password_cache: Arc<Mutex<HashMap<String, String>>>,
+        password_cache: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
     ) -> Result<Self, DocumentSessionError> {
         Self::initialize_with_password_cache_and_broker(password_cache, PdfiumWorkerBroker::new())
     }
 
     #[doc(hidden)]
     pub fn initialize_with_password_cache_and_broker(
-        password_cache: Arc<Mutex<HashMap<String, String>>>,
+        password_cache: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
         worker_broker: PdfiumWorkerBroker,
     ) -> Result<Self, DocumentSessionError> {
         // Root kurulumu süreç içinde tek sıradadır: root henüz güvenli değilken iki store aynı anda
@@ -4391,6 +4408,11 @@ impl DocumentSessionStore {
         self.worker_broker.clone()
     }
 
+    pub fn configure_resource_dir(&self, resource_dir: PathBuf) {
+        crate::pdf_engine::configure_resource_dir(resource_dir.clone());
+        self.worker_broker.configure_resource_dir(resource_dir);
+    }
+
     pub(crate) async fn session_snapshot(
         &self,
         session_id: &str,
@@ -4446,7 +4468,13 @@ impl DocumentSessionStore {
         };
         let (_document_ref, page_count, _protected) = self
             .worker_broker
-            .ensure_document(&admission, key.clone(), path, credential, cancellation)
+            .ensure_document(
+                &admission,
+                key.clone(),
+                path,
+                credential.map(|secret| (*secret).clone()),
+                cancellation,
+            )
             .await
             .map_err(DocumentSessionError::from)?;
         Ok(WorkerReadContext {
@@ -4615,15 +4643,16 @@ impl DocumentSessionStore {
             .await
             .map_err(DocumentSessionError::from)?;
 
-        let result =
-            tauri::async_runtime::spawn_blocking(move || operation(working_path, credential))
-                .await
-                .map_err(|error| {
-                    DocumentSessionError::new(
-                        "DOCUMENT_SESSION_THREAD_ERROR",
-                        format!("Mutation worker tamamlanamadı: {error}"),
-                    )
-                })?;
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            operation(working_path, credential.map(|secret| (*secret).clone()))
+        })
+        .await
+        .map_err(|error| {
+            DocumentSessionError::new(
+                "DOCUMENT_SESSION_THREAD_ERROR",
+                format!("Mutation worker tamamlanamadı: {error}"),
+            )
+        })?;
 
         let mut state = entry.state.lock();
         match result {
@@ -5091,7 +5120,7 @@ impl DocumentSessionStore {
             session_id,
             working_path,
             target,
-            expectation,
+            baseline_digest,
             is_save_as,
             credential,
             content_generation,
@@ -5128,33 +5157,43 @@ impl DocumentSessionStore {
                 state.save_target_path.clone()
             };
             reject_private_target(&target, &self.temp_root)?;
-            let expectation = if is_save_as {
-                if target.exists() {
-                    Some(TargetExpectation::Digest(sha256_file(&target).map_err(
-                        |error| {
-                            DocumentSessionError::new(
-                                "SAVE_AS_TARGET_READ_FAILED",
-                                format!("Save As hedefi okunamadı: {error}"),
-                            )
-                        },
-                    )?))
-                } else {
-                    Some(TargetExpectation::Missing)
-                }
-            } else {
-                Some(TargetExpectation::Digest(state.baseline.digest.clone()))
-            };
             let publication_revision = checked_next_revision(state.state_revision)?;
             (
                 state.id.clone(),
                 state.working_path.clone(),
                 target,
-                expectation,
+                state.baseline.digest.clone(),
                 is_save_as,
                 state.credential.clone(),
                 state.content_generation,
                 publication_revision,
             )
+        };
+        let expectation = if is_save_as {
+            let target_for_hash = target.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if target_for_hash.exists() {
+                    sha256_file(&target_for_hash)
+                        .map(|digest| Some(TargetExpectation::Digest(digest)))
+                        .map_err(|error| {
+                            DocumentSessionError::new(
+                                "SAVE_AS_TARGET_READ_FAILED",
+                                format!("Save As hedefi okunamadı: {error}"),
+                            )
+                        })
+                } else {
+                    Ok(Some(TargetExpectation::Missing))
+                }
+            })
+            .await
+            .map_err(|error| {
+                DocumentSessionError::new(
+                    "SAVE_AS_TARGET_READ_FAILED",
+                    format!("Save As hedef hash görevi tamamlanamadı: {error}"),
+                )
+            })??
+        } else {
+            Some(TargetExpectation::Digest(baseline_digest))
         };
 
         #[cfg(test)]
@@ -5195,7 +5234,7 @@ impl DocumentSessionStore {
                 &source,
                 &target_for_worker,
                 expectation,
-                credential,
+                credential.map(|secret| (*secret).clone()),
                 Some(validation_temp_root.as_path()),
             )
         });
@@ -5461,7 +5500,7 @@ impl DocumentSessionStore {
         for (_session_id, (_search_id, cancellation)) in self.search_cancellations.lock().drain() {
             cancellation.cancel();
         }
-        for (_task_id, cancellation) in active_tasks.0.lock().drain() {
+        for (_task_id, (_instance_id, cancellation)) in active_tasks.0.lock().drain() {
             cancellation.cancel();
         }
         render_service.cancel_all();
@@ -6074,6 +6113,7 @@ impl DocumentSessionStore {
                 working_path: state.working_path.clone(),
                 session_dir: state.session_dir.clone(),
                 jobs_root: self.jobs_root(),
+                temp_root: self.temp_root.clone(),
             },
             _operation_lease: operation_lease,
         })
@@ -6139,6 +6179,7 @@ impl DocumentSessionStore {
             working_path: state.working_path.clone(),
             session_dir: state.session_dir.clone(),
             jobs_root: self.jobs_root(),
+            temp_root: self.temp_root.clone(),
         })
     }
 
@@ -7786,12 +7827,31 @@ async fn execute_mutation_transaction(
     );
 
     // Snapshot, işlem öncesi working PDF'in kopyasıdır; commit'ten sonra geçmişe taşınır.
-    let snapshot_digest = match copy_with_digest(&working_path, &tx_context.snapshot_path) {
-        Ok(digest) => Some(digest),
-        Err(err) => {
+    let working_for_copy = working_path.clone();
+    let snapshot_for_copy = tx_context.snapshot_path.clone();
+    let snapshot_digest = match tauri::async_runtime::spawn_blocking(move || {
+        copy_with_digest(&working_for_copy, &snapshot_for_copy)
+    })
+    .await
+    {
+        Ok(Ok(digest)) => Some(digest),
+        Ok(Err(err)) => {
             let ds_err = DocumentSessionError::new(
                 "MUTATION_WORKER_FAILED",
                 format!("Snapshot PDF kopyalanamadı: {}", err.message),
+            );
+            return MutationOwnerResult {
+                transaction_id,
+                session_id,
+                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                child_owner: ctx.child_processes,
+                recovery_ctx: ctx.recovery_ctx,
+            };
+        }
+        Err(join_err) => {
+            let ds_err = DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                format!("Snapshot kopyalama görevi tamamlanamadı: {join_err}"),
             );
             return MutationOwnerResult {
                 transaction_id,
@@ -7999,22 +8059,37 @@ async fn execute_mutation_transaction(
         }
     }
 
-    let validated_digest = match sha256_file(&output_path) {
-        Ok(digest) => digest,
-        Err(err) => {
-            let ds_err = DocumentSessionError::new(
-                "MUTATION_VALIDATION_FAILED",
-                format!("Doğrulanmış mutation çıktısı hash edilemedi: {err}"),
-            );
-            return MutationOwnerResult {
-                transaction_id,
-                session_id,
-                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
-                child_owner: ctx.child_processes,
-                recovery_ctx: ctx.recovery_ctx,
-            };
-        }
-    };
+    let output_for_hash = output_path.clone();
+    let validated_digest =
+        match tauri::async_runtime::spawn_blocking(move || sha256_file(&output_for_hash)).await {
+            Ok(Ok(digest)) => digest,
+            Ok(Err(err)) => {
+                let ds_err = DocumentSessionError::new(
+                    "MUTATION_VALIDATION_FAILED",
+                    format!("Doğrulanmış mutation çıktısı hash edilemedi: {err}"),
+                );
+                return MutationOwnerResult {
+                    transaction_id,
+                    session_id,
+                    classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                    child_owner: ctx.child_processes,
+                    recovery_ctx: ctx.recovery_ctx,
+                };
+            }
+            Err(join_err) => {
+                let ds_err = DocumentSessionError::new(
+                    "MUTATION_VALIDATION_FAILED",
+                    format!("Mutation çıktı hash görevi tamamlanamadı: {join_err}"),
+                );
+                return MutationOwnerResult {
+                    transaction_id,
+                    session_id,
+                    classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                    child_owner: ctx.child_processes,
+                    recovery_ctx: ctx.recovery_ctx,
+                };
+            }
+        };
 
     if let Some(restored) = &restore_entry {
         if restored.digest != validated_digest {
@@ -8593,6 +8668,7 @@ pub async fn authenticate_document_session(
     store: State<'_, DocumentSessionStore>,
     password_cache: State<'_, PasswordCache>,
 ) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+    let password = zeroize::Zeroizing::new(password);
     let admission = store
         .worker_broker
         .admit_exclusive(&session_id)
@@ -8615,7 +8691,7 @@ pub async fn authenticate_document_session(
             &admission,
             key.clone(),
             working_path.to_string_lossy().to_string(),
-            Some(password.clone()),
+            Some((*password).clone()),
             None,
         )
         .await
@@ -8799,7 +8875,18 @@ pub async fn recover_document_session(
             )
         })?;
     let recovery_snapshot = recovery_dir.path().join("snapshot.pdf");
-    copy_with_digest(&path, &recovery_snapshot)?;
+    let path_for_copy = path.clone();
+    let snapshot_for_copy = recovery_snapshot.clone();
+    let digest = tauri::async_runtime::spawn_blocking(move || {
+        copy_with_digest(&path_for_copy, &snapshot_for_copy)
+    })
+    .await
+    .map_err(|error| {
+        DocumentSessionError::new(
+            "DOCUMENT_SESSION_RECOVERY_SNAPSHOT_FAILED",
+            format!("Recovery snapshot kopyalama görevi tamamlanamadı: {error}"),
+        )
+    })??;
     let validation_context = SessionJobContext {
         job_id: Uuid::new_v4(),
         owner_session_id: session_id.clone(),
@@ -8841,12 +8928,6 @@ pub async fn recover_document_session(
             "Recovery validation worker beklenmeyen sonuç döndürdü",
         ));
     }
-    let digest = sha256_file(&path).map_err(|error| {
-        DocumentSessionError::new(
-            "DOCUMENT_SESSION_RECOVERY_HASH_FAILED",
-            format!("Recovery PDF hash edilemedi: {error}"),
-        )
-    })?;
     let snap = {
         let mut state = entry.state.lock();
         state.working_digest = Some(digest);
@@ -9992,6 +10073,82 @@ pub async fn get_session_page_form_fields(
     }
 }
 
+static NEXT_TEXT_LAYOUT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveTaskRegistrationGuard<'a> {
+    tasks: &'a Mutex<HashMap<String, (u64, CancellationToken)>>,
+    key: String,
+    instance_id: u64,
+}
+
+impl<'a> ActiveTaskRegistrationGuard<'a> {
+    fn register(
+        tasks: &'a Mutex<HashMap<String, (u64, CancellationToken)>>,
+        key: String,
+        instance_id: u64,
+        cancellation: CancellationToken,
+    ) -> (Self, Option<CancellationToken>) {
+        let previous = tasks
+            .lock()
+            .insert(key.clone(), (instance_id, cancellation))
+            .map(|(_prev_id, prev_token)| prev_token);
+        (
+            Self {
+                tasks,
+                key,
+                instance_id,
+            },
+            previous,
+        )
+    }
+}
+
+impl Drop for ActiveTaskRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.tasks.lock();
+        if guard
+            .get(&self.key)
+            .is_some_and(|(active_id, _)| *active_id == self.instance_id)
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+async fn verify_readable_session_generation(
+    store: &DocumentSessionStore,
+    session_id: &str,
+    expected_content_generation: u64,
+) -> Result<(), DocumentSessionError> {
+    let entry = store.entry(session_id)?;
+    let _lease = entry.operation.clone().read_owned().await;
+    let state = entry.state.lock();
+    session_read_path(&state, Some(expected_content_generation))?;
+    Ok(())
+}
+
+async fn lookup_verified_search_cache(
+    store: &DocumentSessionStore,
+    search_cache: &SearchCache,
+    session_id: &str,
+    expected_content_generation: u64,
+    cache_key: &str,
+) -> Result<Option<SearchResult>, DocumentSessionError> {
+    verify_readable_session_generation(store, session_id, expected_content_generation).await?;
+    Ok(search_cache.0.lock().get(cache_key).cloned())
+}
+
+async fn lookup_verified_text_layout_cache(
+    store: &DocumentSessionStore,
+    layout_cache: &TextLayoutCache,
+    session_id: &str,
+    expected_content_generation: u64,
+    cache_key: &str,
+) -> Result<Option<Vec<TextLayoutData>>, DocumentSessionError> {
+    verify_readable_session_generation(store, session_id, expected_content_generation).await?;
+    Ok(layout_cache.0.lock().get(cache_key).cloned())
+}
+
 #[tauri::command]
 pub async fn search_session_pdf_text(
     session_id: String,
@@ -10012,7 +10169,15 @@ pub async fn search_session_pdf_text(
     }
     let cache_namespace = format!("session:{session_id}:generation:{expected_content_generation}");
     let cache_key = format!("{cache_namespace}:{}", query.to_lowercase());
-    if let Some(cached) = search_cache.0.lock().get(&cache_key).cloned() {
+    if let Some(cached) = lookup_verified_search_cache(
+        store.inner(),
+        search_cache.inner(),
+        &session_id,
+        expected_content_generation,
+        &cache_key,
+    )
+    .await?
+    {
         return Ok(cached);
     }
     let search_id = active_search_id
@@ -10020,18 +10185,19 @@ pub async fn search_session_pdf_text(
         .fetch_add(1, Ordering::SeqCst)
         .saturating_add(1);
     let cancellation = CancellationToken::new();
-    {
-        let mut active = store.search_cancellations.lock();
-        if let Some((_previous_id, previous)) =
-            active.insert(session_id.clone(), (search_id, cancellation.clone()))
-        {
-            tracing::debug!(
-                target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
-                event = "search_cancel",
-                trigger = "search_superseded",
-            );
-            previous.cancel();
-        }
+    let (_search_guard, previous) = ActiveTaskRegistrationGuard::register(
+        &store.search_cancellations,
+        session_id.clone(),
+        search_id,
+        cancellation.clone(),
+    );
+    if let Some(previous) = previous {
+        tracing::debug!(
+            target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
+            event = "search_cancel",
+            trigger = "search_superseded",
+        );
+        previous.cancel();
     }
     let store_ref = store.inner();
     let result = store
@@ -10050,15 +10216,7 @@ pub async fn search_session_pdf_text(
             &cancellation,
         )
         .await;
-    {
-        let mut active = store.search_cancellations.lock();
-        if active
-            .get(&session_id)
-            .is_some_and(|(active_id, _)| *active_id == search_id)
-        {
-            active.remove(&session_id);
-        }
-    }
+    drop(_search_guard);
     let result = match result {
         Ok(result) => result,
         Err(error) if error.code == "PDFIUM_WORKER_CANCELLED" => SearchResult {
@@ -10087,22 +10245,34 @@ pub async fn get_session_page_text_layout(
     let _ = password_cache;
     let cache_key =
         format!("session:{session_id}:generation:{expected_content_generation}:{page_index}");
-    if let Some(cached) = layout_cache.0.lock().get(&cache_key).cloned() {
+    if let Some(cached) = lookup_verified_text_layout_cache(
+        store.inner(),
+        layout_cache.inner(),
+        &session_id,
+        expected_content_generation,
+        &cache_key,
+    )
+    .await?
+    {
         return Ok(cached);
     }
     let task_id =
         format!("text_layout_session:{session_id}:{expected_content_generation}:{page_index}");
+    let instance_id = NEXT_TEXT_LAYOUT_TASK_ID.fetch_add(1, Ordering::Relaxed);
     let cancellation = CancellationToken::new();
-    {
-        let mut tasks = active_tasks.0.lock();
-        if let Some(previous) = tasks.insert(task_id.clone(), cancellation.clone()) {
-            tracing::debug!(
-                target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
-                event = "text_layout_cancel",
-                trigger = "text_layout_superseded",
-            );
-            previous.cancel();
-        }
+    let (_task_guard, previous) = ActiveTaskRegistrationGuard::register(
+        &active_tasks.0,
+        task_id,
+        instance_id,
+        cancellation.clone(),
+    );
+    if let Some(previous) = previous {
+        tracing::debug!(
+            target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
+            event = "text_layout_cancel",
+            trigger = "text_layout_superseded",
+        );
+        previous.cancel();
     }
     let context = store
         .acquire_worker_read(
@@ -10129,7 +10299,7 @@ pub async fn get_session_page_text_layout(
             .map_err(DocumentSessionError::from),
         Err(error) => Err(error),
     };
-    active_tasks.0.lock().remove(&task_id);
+    drop(_task_guard);
     let layouts = match result? {
         WorkerResult::TextLayout(layouts) => layouts,
         _ => {
@@ -14237,7 +14407,8 @@ mod tests {
             .join(format!("encrypted-{}.pdf", Uuid::new_v4()));
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let session_id = open_test_session(store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         session_id
     }
 
@@ -14493,7 +14664,7 @@ mod tests {
         let layout = CancellationToken::new();
         let active_tasks = ActiveRenderTasks(Mutex::new(HashMap::from([(
             "layout-task".to_string(),
-            layout.clone(),
+            (1, layout.clone()),
         )])));
         let render_service = RenderService::new();
 
@@ -15416,7 +15587,8 @@ mod tests {
 
     #[test]
     fn session_job_credential_debug_output_is_redacted() {
-        let credential = SessionJobCredential("do-not-log-this".to_string());
+        let credential =
+            SessionJobCredential(zeroize::Zeroizing::new("do-not-log-this".to_string()));
         let debug = format!("{credential:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("do-not-log-this"));
@@ -15458,7 +15630,8 @@ mod tests {
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let store = DocumentSessionStore::initialize().unwrap();
         let session_id = open_test_session(&store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         let job_id = Uuid::new_v4();
         store.snapshot_worker_panic_jobs.lock().insert(job_id);
 
@@ -15525,7 +15698,8 @@ mod tests {
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let store = Arc::new(DocumentSessionStore::initialize().unwrap());
         let session_id = open_test_session(&store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         let job_id = Uuid::new_v4();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -16291,7 +16465,8 @@ mod tests {
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let store = DocumentSessionStore::initialize().unwrap();
         let session_id = open_test_session(&store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         let job_id = Uuid::new_v4().to_string();
 
         let result =
@@ -16404,8 +16579,8 @@ mod tests {
     async fn copy_commands_report_signature_loss_only_for_signed_documents() {
         let protect = crate::document_security::SecurityOp::Protect {
             settings: crate::document_security::ProtectionSettings {
-                user_password: "acma".into(),
-                owner_password: String::new(),
+                user_password: zeroize::Zeroizing::new("acma".to_string()),
+                owner_password: zeroize::Zeroizing::new(String::new()),
                 method: crate::document_security::EncryptionMethod::Aes256,
                 permissions: crate::document_security::PermissionSet {
                     print: crate::document_security::PrintPermission::HighResolution,
@@ -19093,13 +19268,13 @@ mod tests {
         let credential_path = {
             let mut state = entry.state.lock();
             state.lifecycle = SessionLifecycle::CandidateActivationPrepared;
-            state.credential = Some("secret".to_string());
+            state.credential = Some(zeroize::Zeroizing::new("secret".to_string()));
             state.working_path.to_string_lossy().to_string()
         };
-        store
-            .password_cache
-            .lock()
-            .insert(credential_path.clone(), "secret".to_string());
+        store.password_cache.lock().insert(
+            credential_path.clone(),
+            zeroize::Zeroizing::new("secret".to_string()),
+        );
         let activation_token = "expired-activation".to_string();
         store.activations_by_token.lock().insert(
             activation_token.clone(),
@@ -19122,7 +19297,10 @@ mod tests {
         {
             let state = entry.state.lock();
             assert_eq!(state.lifecycle, SessionLifecycle::CandidateReady);
-            assert_eq!(state.credential.as_deref(), Some("secret"));
+            assert_eq!(
+                state.credential.as_ref().map(|value| value.as_str()),
+                Some("secret")
+            );
         }
         assert!(store.activations_by_token.lock().is_empty());
         assert!(store.activation_token_by_candidate.lock().is_empty());
@@ -19131,7 +19309,7 @@ mod tests {
                 .password_cache
                 .lock()
                 .get(&credential_path)
-                .map(String::as_str),
+                .map(|value| value.as_str()),
             Some("secret")
         );
         let (search_cache, layout_cache, vector_store) = test_derived_caches();
@@ -19278,13 +19456,13 @@ mod tests {
             let entry = store.entry(&candidate_id).unwrap();
             let mut state = entry.state.lock();
             state.lifecycle = SessionLifecycle::CandidateReady;
-            state.credential = Some("candidate-password".to_string());
+            state.credential = Some(zeroize::Zeroizing::new("candidate-password".to_string()));
             state.working_path.to_string_lossy().to_string()
         };
-        store
-            .password_cache
-            .lock()
-            .insert(credential_path.clone(), "candidate-password".to_string());
+        store.password_cache.lock().insert(
+            credential_path.clone(),
+            zeroize::Zeroizing::new("candidate-password".to_string()),
+        );
         let (search_cache, layout_cache, vector_store) = test_derived_caches();
 
         discard_candidate_session_in_store(
@@ -19393,12 +19571,12 @@ mod tests {
         let candidate_credential_path = {
             let candidate = store.entry(&candidate_id).unwrap();
             let mut state = candidate.state.lock();
-            state.credential = Some("candidate-password".to_string());
+            state.credential = Some(zeroize::Zeroizing::new("candidate-password".to_string()));
             state.working_path.to_string_lossy().to_string()
         };
         store.password_cache.lock().insert(
             candidate_credential_path.clone(),
-            "candidate-password".to_string(),
+            zeroize::Zeroizing::new("candidate-password".to_string()),
         );
         let mutated = store
             .mutate(old_id.clone(), 1, |path, password| {
@@ -21965,5 +22143,144 @@ mod tests {
         assert_eq!(imported.summary.annotations, 1);
         assert_eq!(imported.summary.fields, 0);
         assert_eq!(imported.snapshot.content_generation, 2);
+    }
+
+    #[test]
+    fn active_task_registration_guard_preserves_superseding_token_and_cleans_self() {
+        let tasks: Mutex<HashMap<String, (u64, CancellationToken)>> = Mutex::new(HashMap::new());
+        let token_a = CancellationToken::new();
+        let (guard_a, prev_a) = ActiveTaskRegistrationGuard::register(
+            &tasks,
+            "layout:s1:1:0".to_string(),
+            1,
+            token_a.clone(),
+        );
+        assert!(prev_a.is_none());
+
+        // Request B supersedes request A for the same key.
+        let token_b = CancellationToken::new();
+        let (guard_b, prev_b) = ActiveTaskRegistrationGuard::register(
+            &tasks,
+            "layout:s1:1:0".to_string(),
+            2,
+            token_b.clone(),
+        );
+        prev_b.expect("should return previous token").cancel();
+        assert!(token_a.is_cancelled());
+        assert!(!token_b.is_cancelled());
+
+        // When superseded request A exits and drops its guard, B's token must stay registered.
+        drop(guard_a);
+        assert!(tasks
+            .lock()
+            .get("layout:s1:1:0")
+            .is_some_and(|(id, _)| *id == 2));
+
+        // When B finishes and drops its guard, the entry is cleaned up.
+        drop(guard_b);
+        assert!(tasks.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_and_text_layout_lru_lookups_verify_session_lifecycle_and_generation() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("lru-check.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+        let search_cache = SearchCache(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(8).unwrap(),
+        )));
+        let layout_cache = TextLayoutCache(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(8).unwrap(),
+        )));
+
+        let search_key = format!("session:{session_id}:generation:1:hello");
+        search_cache.0.lock().put(
+            search_key.clone(),
+            SearchResult {
+                matches: Vec::new(),
+                is_cancelled: false,
+                total_matches: 1,
+            },
+        );
+        let layout_key = format!("session:{session_id}:generation:1:0");
+        layout_cache.0.lock().put(layout_key.clone(), Vec::new());
+
+        // Matching open session and generation returns cached values.
+        assert!(
+            lookup_verified_search_cache(&store, &search_cache, &session_id, 1, &search_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(lookup_verified_text_layout_cache(
+            &store,
+            &layout_cache,
+            &session_id,
+            1,
+            &layout_key
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+        // After generation advances, stale generation cache entries must not be served.
+        store
+            .entry(&session_id)
+            .unwrap()
+            .state
+            .lock()
+            .content_generation = 2;
+        let search_err =
+            lookup_verified_search_cache(&store, &search_cache, &session_id, 1, &search_key)
+                .await
+                .unwrap_err();
+        assert_eq!(search_err.code, "STALE_GENERATION");
+        let layout_err =
+            lookup_verified_text_layout_cache(&store, &layout_cache, &session_id, 1, &layout_key)
+                .await
+                .unwrap_err();
+        assert_eq!(layout_err.code, "STALE_GENERATION");
+
+        // After closing/removing the session, cached entries must fail with DOCUMENT_SESSION_NOT_FOUND.
+        store.sessions.write().remove(&session_id);
+        let search_err =
+            lookup_verified_search_cache(&store, &search_cache, &session_id, 1, &search_key)
+                .await
+                .unwrap_err();
+        assert_eq!(search_err.code, "DOCUMENT_SESSION_NOT_FOUND");
+        let layout_err =
+            lookup_verified_text_layout_cache(&store, &layout_cache, &session_id, 1, &layout_key)
+                .await
+                .unwrap_err();
+        assert_eq!(layout_err.code, "DOCUMENT_SESSION_NOT_FOUND");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_output_timeout_does_not_hang_when_grandchild_inherits_pipes() {
+        let owner = SessionJobChildProcessOwner::default();
+        let (_, checkpoint) = test_cancellation_checkpoint();
+        let started = std::time::Instant::now();
+        // Child spawns a background grandchild inheriting stdout/stderr and then waits.
+        // Killing only the direct child on timeout leaves the pipe open in the grandchild;
+        // run_with_bounded_output_timeout must return promptly without blocking on `.join()`.
+        let result = owner.run_with_bounded_output_timeout(
+            &mut shell_command("sleep 3 & sleep 3"),
+            Duration::from_millis(150),
+            &checkpoint,
+            ChildOutputLimits {
+                max_stdout_bytes: 4096,
+                max_stderr_bytes: 4096,
+            },
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded timeout hung waiting on grandchild pipe reader: {:?}",
+            started.elapsed()
+        );
+        assert!(owner.children.lock().is_empty());
     }
 }

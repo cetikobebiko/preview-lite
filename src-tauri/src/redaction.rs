@@ -1093,7 +1093,7 @@ fn secure_redaction_target_preflight(
         }
     }
 
-    for private_root in [&paths.session_dir, &paths.jobs_root] {
+    for private_root in [&paths.temp_root, &paths.session_dir, &paths.jobs_root] {
         let canonical_root = private_root.canonicalize().map_err(|error| {
             crate::document_session::DocumentSessionError::new(
                 "REDACTION_TARGET_PREFLIGHT_FAILED",
@@ -2360,5 +2360,37 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == "SENSITIVE_SCAN_PAGE_GEOMETRY_UNRESOLVED"));
+    }
+
+    #[test]
+    fn preflight_secure_redaction_target_rejects_sibling_session_under_temp_root() {
+        let root = tempfile::tempdir().unwrap();
+        let temp_root = root.path().join("temp-root");
+        let active_session = temp_root.join("instance-a").join("sessions").join("s1");
+        let sibling_session = temp_root.join("instance-a").join("sessions").join("s2");
+        let jobs_root = temp_root.join("instance-a").join("jobs");
+        let user_dir = root.path().join("user");
+        std::fs::create_dir_all(&active_session).unwrap();
+        std::fs::create_dir_all(&sibling_session).unwrap();
+        std::fs::create_dir_all(&jobs_root).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let original_path = user_dir.join("orig.pdf");
+        let working_path = active_session.join("working.pdf");
+        std::fs::write(&original_path, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&working_path, b"%PDF-1.4\n").unwrap();
+
+        let paths = crate::document_session::SecureRedactionExportPaths {
+            original_path,
+            working_path,
+            session_dir: active_session,
+            jobs_root,
+            temp_root: temp_root.clone(),
+        };
+
+        let sibling_target = sibling_session.join("working.pdf");
+        let err = secure_redaction_target_preflight(sibling_target.to_str().unwrap(), &paths)
+            .unwrap_err();
+        assert_eq!(err.code, "REDACTION_TARGET_PRIVATE_PATH");
     }
 }

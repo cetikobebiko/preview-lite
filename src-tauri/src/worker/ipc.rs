@@ -15,11 +15,12 @@ pub const MAX_WORKER_SEARCH_CHUNK_PAGES: u32 = 4096;
 pub const MAX_WORKER_SEARCH_CHUNK_BUDGET_MS: u32 = 10_000;
 pub const MAX_WORKER_TEXT_ITEMS: usize = 250_000;
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkerCredential(String);
+#[derive(Clone, PartialEq)]
+pub struct WorkerCredential(zeroize::Zeroizing<String>);
 
 impl WorkerCredential {
     pub fn new(value: String) -> Result<Self, WorkerFailure> {
+        let value = zeroize::Zeroizing::new(value);
         if value.chars().count() > MAX_WORKER_PASSWORD_CHARS {
             return Err(WorkerFailure::new(
                 WorkerFailureKind::InvalidInput,
@@ -30,7 +31,25 @@ impl WorkerCredential {
     }
 
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.as_str()
+    }
+}
+
+impl Serialize for WorkerCredential {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerCredential {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(|value| Self(zeroize::Zeroizing::new(value)))
     }
 }
 
@@ -497,5 +516,35 @@ mod tests {
             decode_request(&[0xff, 0x01, 0x02]),
             Err(FrameError::Deserialize(_))
         ));
+    }
+
+    #[test]
+    fn zeroizing_worker_credential_preserves_bincode_wire_format_and_redacts_debug() {
+        let credential = WorkerCredential::new("top-secret-password".to_string()).unwrap();
+        assert_eq!(format!("{credential:?}"), "WorkerCredential([REDACTED])");
+        let request = WorkerRequest {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            request_id: 42,
+            command: WorkerCommand::OpenDocument {
+                path: "doc.pdf".to_string(),
+                credential: Some(credential.clone()),
+            },
+        };
+        let frame = encode_request(&request).unwrap();
+        let decoded = decode_request(&frame[4..]).unwrap();
+        assert_eq!(decoded, request);
+        match decoded.command {
+            WorkerCommand::OpenDocument {
+                credential: Some(roundtrip),
+                ..
+            } => assert_eq!(roundtrip.expose(), "top-secret-password"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // Verify bincode wire representation matches plain String exactly.
+        let cred_bytes = serialize_bounded(&credential, MAX_WORKER_REQUEST_BYTES).unwrap();
+        let plain_bytes =
+            serialize_bounded(&"top-secret-password".to_string(), MAX_WORKER_REQUEST_BYTES)
+                .unwrap();
+        assert_eq!(cred_bytes, plain_bytes);
     }
 }

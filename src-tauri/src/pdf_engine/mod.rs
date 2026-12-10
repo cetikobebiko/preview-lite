@@ -12,13 +12,51 @@ use render_service::{
     RenderTargetKey, MAX_CACHE_ENTRY_BYTES, MAX_PIXEL_DIMENSION, MAX_SCALE,
 };
 use serde::Serialize;
+use std::ffi::OsString;
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 static PDFIUM_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static CONFIGURED_RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn configure_resource_dir(resource_dir: PathBuf) {
+    let _ = CONFIGURED_RESOURCE_DIR.set(resource_dir);
+}
+
+pub(crate) fn configured_resource_dir() -> Option<PathBuf> {
+    CONFIGURED_RESOURCE_DIR.get().cloned()
+}
+
+pub(crate) fn effective_resource_dir() -> Option<PathBuf> {
+    configured_resource_dir().or_else(|| std::env::var_os("TAURI_RESOURCE_DIR").map(PathBuf::from))
+}
+
+pub(crate) fn worker_runtime_env_vars(
+    resource_dir_override: Option<&Path>,
+) -> Vec<(&'static str, OsString)> {
+    let effective_dir = resource_dir_override
+        .map(PathBuf::from)
+        .or_else(effective_resource_dir);
+    let mut vars = Vec::new();
+    if let Some(dir) = &effective_dir {
+        vars.push(("TAURI_RESOURCE_DIR", dir.as_os_str().to_os_string()));
+    }
+    if let Ok(resolved) = resolve_runtime_path_with_resource_dir(effective_dir.as_deref()) {
+        vars.push(("PDFIUM_RESOLVED_PATH", resolved.into_os_string()));
+    } else if let Some(path) = std::env::var_os("PDFIUM_PATH") {
+        vars.push(("PDFIUM_PATH", path));
+    }
+    vars
+}
+
+pub(crate) fn apply_worker_runtime_env(command: &mut std::process::Command) {
+    for (key, value) in worker_runtime_env_vars(None) {
+        command.env(key, value);
+    }
+}
 
 pub fn with_pdfium<T, E>(operation: impl FnOnce(&Pdfium) -> Result<T, E>) -> Result<T, E>
 where
@@ -30,6 +68,9 @@ where
 }
 
 pub fn get_pdfium() -> Result<Pdfium, String> {
+    if let Some(resolved) = std::env::var_os("PDFIUM_RESOLVED_PATH").map(PathBuf::from) {
+        return get_pdfium_with_resolved_path(Some(resolved));
+    }
     let runtime_path = resolve_runtime_path().map_err(|e| e.to_string())?;
     verify_runtime(&runtime_path).map_err(|e| e.to_string())?;
     let binding = Pdfium::bind_to_library(&runtime_path)
@@ -69,20 +110,28 @@ pub fn get_pdfium_with_resolved_path(resolved_path: Option<PathBuf>) -> Result<P
 }
 
 pub(crate) fn resolve_runtime_path() -> Result<PathBuf, AppError> {
+    let resource_dir = effective_resource_dir();
+    resolve_runtime_path_with_resource_dir(resource_dir.as_deref())
+}
+
+pub(crate) fn resolve_runtime_path_with_resource_dir(
+    resource_dir: Option<&Path>,
+) -> Result<PathBuf, AppError> {
     #[cfg(target_os = "linux")]
     {
-        resolve_linux_runtime_path()
+        resolve_linux_runtime_path(resource_dir)
     }
     #[cfg(target_os = "windows")]
     {
-        resolve_windows_runtime_path()
+        resolve_windows_runtime_path(resource_dir)
     }
     #[cfg(target_os = "macos")]
     {
-        resolve_macos_runtime_path()
+        resolve_macos_runtime_path(resource_dir)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
+        let _ = resource_dir;
         Err(AppError::RuntimeUnsupported(
             "Unsupported target OS for PDFium runtime".to_string(),
         ))
@@ -90,15 +139,15 @@ pub(crate) fn resolve_runtime_path() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
+fn resolve_linux_runtime_path(resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
     use crate::pdf_engine::runtime_metadata::{IS_DEV_BUILD, RUNTIME_FILENAME};
 
     // 1. Packaged runtime (release & dev layout test): TAURI_RESOURCE_DIR/lib/libpdfium.so
-    if let Ok(resource_dir) = std::env::var("TAURI_RESOURCE_DIR") {
-        let packaged_path = PathBuf::from(resource_dir)
-            .join("lib")
-            .join(RUNTIME_FILENAME);
-        if packaged_path.exists() && is_valid_runtime_file(&packaged_path) {
+    if let Some(resource_dir) = resource_dir {
+        let packaged_path = resource_dir.join("lib").join(RUNTIME_FILENAME);
+        if packaged_path.exists()
+            && is_valid_runtime_file_with_root(&packaged_path, Some(resource_dir))
+        {
             return packaged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Packaged path canonicalization failed: {e}"))
             });
@@ -123,7 +172,7 @@ fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
                     "PDFIUM_PATH points outside allowed development roots".to_string(),
                 ));
             }
-            if !is_valid_runtime_file(&canonical_dev) {
+            if !is_valid_runtime_file_with_root(&canonical_dev, resource_dir) {
                 return Err(AppError::RuntimeUnavailable(
                     "PDFIUM_PATH does not point to a valid runtime file".to_string(),
                 ));
@@ -134,7 +183,7 @@ fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
 
         // 2b. Staged development path: CARGO_MANIFEST_DIR/../src-tauri/lib/libpdfium.so
         let staged_path = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
-        if staged_path.exists() && is_valid_runtime_file(&staged_path) {
+        if staged_path.exists() && is_valid_runtime_file_with_root(&staged_path, resource_dir) {
             let canonical_staged = staged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Staged path canonicalization failed: {e}"))
             })?;
@@ -151,15 +200,15 @@ fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
+fn resolve_windows_runtime_path(resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
     use crate::pdf_engine::runtime_metadata::{IS_DEV_BUILD, RUNTIME_FILENAME};
 
     // 1. Packaged runtime (release): TAURI_RESOURCE_DIR/lib/pdfium.dll
-    if let Ok(resource_dir) = std::env::var("TAURI_RESOURCE_DIR") {
-        let packaged_path = PathBuf::from(resource_dir)
-            .join("lib")
-            .join(RUNTIME_FILENAME);
-        if packaged_path.exists() && is_valid_runtime_file(&packaged_path) {
+    if let Some(resource_dir) = resource_dir {
+        let packaged_path = resource_dir.join("lib").join(RUNTIME_FILENAME);
+        if packaged_path.exists()
+            && is_valid_runtime_file_with_root(&packaged_path, Some(resource_dir))
+        {
             return packaged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Packaged path canonicalization failed: {e}"))
             });
@@ -183,7 +232,7 @@ fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
                     "PDFIUM_PATH points outside allowed development roots".to_string(),
                 ));
             }
-            if !is_valid_runtime_file(&canonical_dev) {
+            if !is_valid_runtime_file_with_root(&canonical_dev, resource_dir) {
                 return Err(AppError::RuntimeUnavailable(
                     "PDFIUM_PATH does not point to a valid runtime file".to_string(),
                 ));
@@ -194,7 +243,7 @@ fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
 
         // 3. Staged development path: CARGO_MANIFEST_DIR/../src-tauri/lib/pdfium.dll
         let staged_path = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
-        if staged_path.exists() && is_valid_runtime_file(&staged_path) {
+        if staged_path.exists() && is_valid_runtime_file_with_root(&staged_path, resource_dir) {
             let canonical_staged = staged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Staged path canonicalization failed: {e}"))
             })?;
@@ -211,15 +260,15 @@ fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_macos_runtime_path() -> Result<PathBuf, AppError> {
+fn resolve_macos_runtime_path(resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
     use crate::pdf_engine::runtime_metadata::{IS_DEV_BUILD, RUNTIME_FILENAME};
 
     // 1. Packaged runtime (release): TAURI_RESOURCE_DIR/lib/libpdfium.dylib
-    if let Ok(resource_dir) = std::env::var("TAURI_RESOURCE_DIR") {
-        let packaged_path = PathBuf::from(resource_dir)
-            .join("lib")
-            .join(RUNTIME_FILENAME);
-        if packaged_path.exists() && is_valid_runtime_file(&packaged_path) {
+    if let Some(resource_dir) = resource_dir {
+        let packaged_path = resource_dir.join("lib").join(RUNTIME_FILENAME);
+        if packaged_path.exists()
+            && is_valid_runtime_file_with_root(&packaged_path, Some(resource_dir))
+        {
             return packaged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Packaged path canonicalization failed: {e}"))
             });
@@ -243,7 +292,7 @@ fn resolve_macos_runtime_path() -> Result<PathBuf, AppError> {
                     "PDFIUM_PATH points outside allowed development roots".to_string(),
                 ));
             }
-            if !is_valid_runtime_file(&canonical_dev) {
+            if !is_valid_runtime_file_with_root(&canonical_dev, resource_dir) {
                 return Err(AppError::RuntimeUnavailable(
                     "PDFIUM_PATH does not point to a valid runtime file".to_string(),
                 ));
@@ -254,7 +303,7 @@ fn resolve_macos_runtime_path() -> Result<PathBuf, AppError> {
 
         // 3. Staged development path
         let staged_path = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
-        if staged_path.exists() && is_valid_runtime_file(&staged_path) {
+        if staged_path.exists() && is_valid_runtime_file_with_root(&staged_path, resource_dir) {
             let canonical_staged = staged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Staged path canonicalization failed: {e}"))
             })?;
@@ -291,34 +340,45 @@ fn is_path_under_allowlist(path: &std::path::Path) -> bool {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_valid_runtime_file(path: &std::path::Path) -> bool {
+    let resource_dir = effective_resource_dir();
+    is_valid_runtime_file_with_root(path, resource_dir.as_deref())
+}
+
+fn is_valid_runtime_file_with_root(
+    path: &std::path::Path,
+    resource_dir: Option<&std::path::Path>,
+) -> bool {
     path.is_file()
         && path.file_name().and_then(|n| n.to_str())
             == Some(crate::pdf_engine::runtime_metadata::RUNTIME_FILENAME)
-        && !is_symlink_outside_root(path)
+        && !is_symlink_outside_root_with_root(path, resource_dir)
 }
 
-fn is_symlink_outside_root(path: &std::path::Path) -> bool {
+fn is_symlink_outside_root_with_root(
+    path: &std::path::Path,
+    resource_dir: Option<&std::path::Path>,
+) -> bool {
     use std::fs;
-    let resource_dir = std::env::var("TAURI_RESOURCE_DIR").ok().map(PathBuf::from);
-    let canonical_resource = resource_dir.as_ref().and_then(|d| d.canonicalize().ok());
+    let canonical_resource = resource_dir.and_then(|d| d.canonicalize().ok());
 
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(path) {
-                let target_path = if target.is_absolute() {
-                    target
-                } else {
-                    path.parent()
-                        .unwrap_or(PathBuf::from(".").as_path())
-                        .join(target)
-                };
-                if let (Ok(canonical_target), Some(canonical_root)) =
-                    (target_path.canonicalize(), canonical_resource)
-                {
-                    return !canonical_target.starts_with(canonical_root);
+            let Ok(target) = fs::read_link(path) else {
+                return true;
+            };
+            let target_path = if target.is_absolute() {
+                target
+            } else {
+                path.parent().unwrap_or(Path::new(".")).join(target)
+            };
+            return match (target_path.canonicalize(), canonical_resource) {
+                (Ok(canonical_target), Some(canonical_root)) => {
+                    !canonical_target.starts_with(canonical_root)
                 }
-            }
+                _ => true,
+            };
         }
     }
     false
@@ -787,7 +847,7 @@ fn compute_sha256(path: &std::path::Path) -> Result<[u8; 32], std::io::Error> {
 
 pub fn get_cached_password(path: &str, cache: &PasswordCache) -> Option<String> {
     let lock = cache.0.lock();
-    lock.get(path).cloned()
+    lock.get(path).map(|secret| secret.as_str().to_string())
 }
 
 pub fn open_pdfium_doc<'a>(
@@ -2345,5 +2405,23 @@ mod cross_platform_fast_local_tests {
         verify_runtime(&staged).expect(
             "staged libpdfium.dylib must pass SHA-256, byte-length, and Mach-O verification",
         );
+    }
+
+    #[test]
+    fn worker_runtime_env_vars_prefers_explicit_resource_dir_without_mutating_process_env() {
+        let temp = TempDir::new().unwrap();
+        let lib_dir = temp.path().join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let packaged_runtime = lib_dir.join(RUNTIME_FILENAME);
+        fs::write(&packaged_runtime, b"dummy").unwrap();
+        let expected_canonical = packaged_runtime.canonicalize().unwrap();
+
+        let vars = worker_runtime_env_vars(Some(temp.path()));
+        assert!(vars
+            .iter()
+            .any(|(key, value)| *key == "TAURI_RESOURCE_DIR" && Path::new(value) == temp.path()));
+        assert!(vars.iter().any(|(key, value)| {
+            *key == "PDFIUM_RESOLVED_PATH" && Path::new(value) == expected_canonical.as_path()
+        }));
     }
 }
