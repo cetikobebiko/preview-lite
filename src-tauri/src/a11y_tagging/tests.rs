@@ -33,20 +33,24 @@ fn tag(path: &Path, language: Option<&str>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Her sayfanın bitmap'i (annotation ve form dahil).
+/// Her sayfanın bitmap'i (annotation ve form dahil), 1.25 ölçekte; en uzun kenar en fazla 1500
+/// piksel, böylece 7200 pt'lik sayfa paralel testlerin yanında yüzlerce MB ayırmaz.
 fn renders(path: &Path) -> Vec<Vec<u8>> {
     crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
         let document = pdfium
             .load_pdf_from_file(path, None)
             .map_err(|e| e.to_string())?;
-        let config = PdfRenderConfig::new()
-            .scale_page_by_factor(1.25)
-            .render_annotations(true)
-            .render_form_data(true);
         Ok(document
             .pages()
             .iter()
-            .map(|page| page.render_with_config(&config).unwrap().as_raw_bytes())
+            .map(|page| {
+                let edge = page.width().value.max(page.height().value).max(1.0);
+                let config = PdfRenderConfig::new()
+                    .scale_page_by_factor((1500.0 / edge).min(1.25))
+                    .render_annotations(true)
+                    .render_form_data(true);
+                page.render_with_config(&config).unwrap().as_raw_bytes()
+            })
             .collect())
     })
     .unwrap()
