@@ -1641,6 +1641,7 @@ pub fn run() {
             redaction::execute_secure_redaction,
             sanitization::inspect_document_sanitization,
             signature_verification::inspect_session_signatures,
+            external_validation::session::run_session_verapdf_check,
             signature_signing::publication::inspect_pkcs12_signing_identity,
             signature_signing::publication::create_session_pades_signature,
             signature_signing::publication::list_keychain_signing_identities,

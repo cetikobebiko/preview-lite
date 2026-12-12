@@ -1021,9 +1021,9 @@
       "syntheticInputs": [],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 6,
+      "expectedTestCount": 9,
       "expectedTestPresence": "exact",
-      "notes": "11I-E5 external validation contract tests: fail-closed required vs optional diagnostic semantics, offline ToolUnavailableOffline classification, mock isolation, path safety, and evidence round-trip."
+      "notes": "11I-E5 external validation contract tests: fail-closed required vs optional diagnostic semantics, offline ToolUnavailableOffline classification, mock isolation, path safety, and evidence round-trip. Prompt 12 adds 3 tests that drive VerapdfHarness::validate through a fake veraPDF launcher (temp `verapdf` shell script; `verapdf.bat` on Windows): pass/fail need a consistent veraPDF MRR report and exit code, unparseable output and a missing flavour or old version never pass, and a timeout is a typed outcome. No real veraPDF or Java is needed."
     },
     {
       "id": "rust:form_fill_spike",

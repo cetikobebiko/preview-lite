@@ -143,3 +143,17 @@ describe("startSignatureInspectionAction (Prompt 11 G2)", () => {
     ).toThrow(FeatureUnavailableError);
   });
 });
+
+describe("startVerapdfCheckAction (Prompt 12)", () => {
+  it("is guarded by the pdf_ua_machine_validation feature", async () => {
+    const backendModule = await import("./backend/externalValidation.js");
+    const spy = vi.spyOn(backendModule, "startVerapdfCheck");
+    const { startVerapdfCheckAction } = await import("./actions.js");
+    expect(() =>
+      startVerapdfCheckAction("sid", 1, "ua1", { build: "production", platform: "unsupported_os" }),
+    ).toThrow(FeatureUnavailableError);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});
+

@@ -2979,6 +2979,10 @@ impl SessionJobCancellationCheckpoint {
 #[derive(Clone, Debug, Default)]
 pub struct SessionJobChildProcessOwner {
     children: Arc<Mutex<HashMap<u32, Arc<Mutex<Child>>>>>,
+    /// Children whose whole process tree is killed on cancel/timeout: on Unix they
+    /// lead their own process group, on Windows `taskkill /T` walks the tree (a `.bat`
+    /// launcher runs the real tool as a grandchild of `cmd.exe`).
+    tree_children: Arc<Mutex<HashSet<u32>>>,
     #[cfg(test)]
     test_hooks: Arc<SessionJobChildProcessTestHooks>,
 }
@@ -3002,17 +3006,26 @@ struct SessionJobChildRegistrationGuard {
     owner: SessionJobChildProcessOwner,
     child_id: u32,
     child: Arc<Mutex<Child>>,
+    kill_tree: bool,
 }
 
 impl SessionJobChildRegistrationGuard {
     fn register(owner: &SessionJobChildProcessOwner, child: Child) -> Self {
+        Self::register_with(owner, child, false)
+    }
+
+    fn register_with(owner: &SessionJobChildProcessOwner, child: Child, kill_tree: bool) -> Self {
         let child_id = child.id();
         let child = Arc::new(Mutex::new(child));
+        if kill_tree {
+            owner.tree_children.lock().insert(child_id);
+        }
         owner.children.lock().insert(child_id, Arc::clone(&child));
         Self {
             owner: owner.clone(),
             child_id,
             child,
+            kill_tree,
         }
     }
 
@@ -3084,19 +3097,77 @@ impl Drop for SessionJobChildRegistrationGuard {
         let mut child = self.child.lock();
         match child.try_wait() {
             Ok(Some(_)) => {
-                self.owner.children.lock().remove(&self.child_id);
+                self.owner.forget_child(self.child_id);
             }
             Ok(None) | Err(_) => {
+                if self.kill_tree {
+                    // Before the launcher dies, so the tree can still be found.
+                    kill_process_tree(self.child_id);
+                }
                 let _ = child.kill();
                 if child.wait().is_ok() {
-                    self.owner.children.lock().remove(&self.child_id);
+                    self.owner.forget_child(self.child_id);
                 }
             }
         }
     }
 }
 
+/// Kills every process of a tree started by `run_process_tree_with_bounded_output_timeout`.
+#[cfg(unix)]
+fn kill_process_tree(child_id: u32) {
+    // The child was spawned with `process_group(0)`, so its PID is the group ID.
+    let Ok(group) = libc::pid_t::try_from(child_id) else {
+        return;
+    };
+    if group > 1 {
+        // SAFETY: killpg only sends a signal; an unknown group yields ESRCH.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(child_id: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut command = Command::new(system_root.join("System32").join("taskkill.exe"));
+    command
+        .args(["/PID", &child_id.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(mut taskkill) = command.spawn() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match taskkill.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = taskkill.kill();
+                let _ = taskkill.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_process_tree(_child_id: u32) {}
+
 impl SessionJobChildProcessOwner {
+    fn forget_child(&self, child_id: u32) {
+        self.children.lock().remove(&child_id);
+        self.tree_children.lock().remove(&child_id);
+    }
+
     pub fn run_with_timeout(
         &self,
         command: &mut Command,
@@ -3330,10 +3401,41 @@ impl SessionJobChildProcessOwner {
         cancellation: &SessionJobCancellationCheckpoint,
         limits: ChildOutputLimits,
     ) -> Result<Output, SessionJobOperationError> {
+        self.run_bounded_output(command, timeout, cancellation, limits, false)
+    }
+
+    /// Like `run_with_bounded_output_timeout`, for an external tool whose launcher
+    /// starts further processes (a shell or `.bat` script starting a JVM): stdin is
+    /// closed, on cancel/timeout/overflow the whole process tree is killed, and a
+    /// timeout carries `CHILD_TIMEOUT_CODE`.
+    pub fn run_process_tree_with_bounded_output_timeout(
+        &self,
+        command: &mut Command,
+        timeout: Duration,
+        cancellation: &SessionJobCancellationCheckpoint,
+        limits: ChildOutputLimits,
+    ) -> Result<Output, SessionJobOperationError> {
+        command.stdin(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        self.run_bounded_output(command, timeout, cancellation, limits, true)
+    }
+
+    fn run_bounded_output(
+        &self,
+        command: &mut Command,
+        timeout: Duration,
+        cancellation: &SessionJobCancellationCheckpoint,
+        limits: ChildOutputLimits,
+        kill_tree: bool,
+    ) -> Result<Output, SessionJobOperationError> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         cancellation.check_cancelled()?;
         let child = command.spawn().map_err(child_spawn_error)?;
-        let child_guard = SessionJobChildRegistrationGuard::register(self, child);
+        let child_guard = SessionJobChildRegistrationGuard::register_with(self, child, kill_tree);
         let (stdout, stderr) = child_guard.take_output_pipes();
         #[cfg(test)]
         let fail_output_read = self
@@ -3390,9 +3492,14 @@ impl SessionJobChildProcessOwner {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                break Err(SessionJobOperationError::failed(
-                    "Platform süreci zaman aşımına uğradı",
-                ));
+                break Err(if kill_tree {
+                    SessionJobOperationError::failed_with_code(
+                        CHILD_TIMEOUT_CODE,
+                        "Platform süreci zaman aşımına uğradı",
+                    )
+                } else {
+                    SessionJobOperationError::failed("Platform süreci zaman aşımına uğradı")
+                });
             }
             std::thread::sleep(Duration::from_millis(50));
         };
@@ -3451,6 +3558,9 @@ impl SessionJobChildProcessOwner {
                     remove = true;
                 }
                 Ok(None) | Err(_) => {
+                    if self.tree_children.lock().contains(&child_id) {
+                        kill_process_tree(child_id);
+                    }
                     match child_guard.kill() {
                         Ok(_) => {
                             terminated += 1;
@@ -3471,7 +3581,7 @@ impl SessionJobChildProcessOwner {
                 }
             }
             if remove {
-                self.children.lock().remove(&child_id);
+                self.forget_child(child_id);
             }
         }
         MutationChildCleanupReport {
@@ -3514,6 +3624,10 @@ impl ChildOutputLimits {
 /// Program bulunamadığında ayrı bir kod döner; çağıran (ör. OCR) kullanıcıya
 /// "kurulu değil" mesajı gösterebilir. Mesaj metni değişmedi.
 pub(crate) const CHILD_PROGRAM_NOT_FOUND_CODE: &str = "SESSION_JOB_CHILD_PROGRAM_NOT_FOUND";
+/// Timeout code of `run_process_tree_with_bounded_output_timeout`.
+pub(crate) const CHILD_TIMEOUT_CODE: &str = "SESSION_JOB_CHILD_TIMEOUT";
+/// Output-overflow code of the bounded child runners.
+pub(crate) const CHILD_OUTPUT_TOO_LARGE_CODE: &str = "SESSION_JOB_CHILD_OUTPUT_TOO_LARGE";
 
 fn child_spawn_error(error: std::io::Error) -> SessionJobOperationError {
     let message = format!("Platform süreci başlatılamadı: {error}");
@@ -3526,7 +3640,7 @@ fn child_spawn_error(error: std::io::Error) -> SessionJobOperationError {
 
 fn child_output_too_large(max_bytes: usize) -> SessionJobOperationError {
     SessionJobOperationError::failed_with_code(
-        "SESSION_JOB_CHILD_OUTPUT_TOO_LARGE",
+        CHILD_OUTPUT_TOO_LARGE_CODE,
         format!("Child stdout çıktısı {max_bytes} bayt sınırını aşıyor"),
     )
 }

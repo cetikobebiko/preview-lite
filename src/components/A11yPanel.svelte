@@ -2,6 +2,7 @@
   import { auditSessionAccessibility, getSessionStructureTree } from "../services/backend/session.js";
   import FeatureNotice from "./FeatureNotice.svelte";
   import TagTreeExplorer from "./TagTreeExplorer.svelte";
+  import VerapdfCheckSection from "./VerapdfCheckSection.svelte";
 
   let { sessionId = "", contentGeneration = 0 } = $props();
   let activeTab = $state("summary");
@@ -65,6 +66,7 @@
     ["checks", "Checks"],
     ["structure", "Structure"],
     ["review", "Review"],
+    ["external", "veraPDF"],
     ["coverage", "Coverage"],
   ];
   let tabListRef = $state(null);
@@ -117,6 +119,10 @@
     id="a11y-tabpanel-{activeTab}"
     aria-labelledby="a11y-tab-{activeTab}"
   >
+    {#if activeTab === "external"}
+      <!-- Separate model and section: the external check never feeds the basic audit. -->
+      <VerapdfCheckSection {sessionId} {contentGeneration} referenceProfile={report?.referenceProfile ?? null} />
+    {:else}
     <FeatureNotice featureId="basic_accessibility_audit" />
     {#if isLoading}<div class="text-center text-muted-foreground py-4">Running bounded audit…</div>{/if}
     {#if errorMsg}<div class="bg-red-500/20 text-red-700 dark:text-red-300 p-3 rounded-md mb-4 text-sm border border-red-500/30">Audit could not be completed: {errorMsg}</div>{/if}
@@ -194,6 +200,7 @@
       {/if}
     {:else if !isLoading && !errorMsg}
       <div class="text-center text-muted-foreground mt-10">Open a PDF to run the basic audit.</div>
+    {/if}
     {/if}
   </div>
 </div>

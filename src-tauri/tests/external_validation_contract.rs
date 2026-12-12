@@ -275,3 +275,173 @@ fn contract_validate_artifact_output_with_real_fixture_offline() {
     assert_eq!(deserialized.output_sha256, evidence.output_sha256);
     assert_eq!(deserialized.overall_status, evidence.overall_status);
 }
+
+// --- Prompt 12: the real launcher path, driven by a fake veraPDF ---------------
+
+const FAKE_PROBE: &str = "veraPDF supported PDF/A and PDF/UA profiles:\n  2b - PDF/A-2B validation profile\n  ua1 - PDF/UA-1 validation profile\nveraPDF 1.30.4\nBuilt: 2025-09-01\n";
+
+/// A fake veraPDF launcher (`verapdf` shell script, `verapdf.bat` on Windows):
+/// `--list --version` prints the probe; validation prints `report.xml` and exits
+/// with `exit_code`, or hangs when `hang` is set.
+struct FakeLauncher {
+    dir: tempfile::TempDir,
+    input: tempfile::TempDir,
+}
+
+impl FakeLauncher {
+    fn new(probe: &str, report: &str, exit_code: i32, hang: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let input = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("probe.txt"), probe).unwrap();
+        std::fs::write(dir.path().join("report.xml"), report).unwrap();
+        std::fs::copy(
+            fixtures_dir().join("release-smoke.pdf"),
+            input.path().join("snapshot.pdf"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let wait = if hang { "exec sleep 30\n" } else { "" };
+            let script = format!(
+                "#!/bin/sh\nD=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nif [ \"$1\" = \"--list\" ]; then cat \"$D/probe.txt\"; exit 0; fi\n{wait}cat \"$D/report.xml\"\nexit {exit_code}\n"
+            );
+            let path = dir.path().join("verapdf");
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let wait = if hang {
+                "ping -n 30 127.0.0.1 >nul\r\n"
+            } else {
+                ""
+            };
+            let script = format!(
+                "@echo off\r\nif \"%~1\"==\"--list\" (\r\n  type \"%~dp0probe.txt\"\r\n  exit /b 0\r\n)\r\n{wait}type \"%~dp0report.xml\"\r\nexit /b {exit_code}\r\n"
+            );
+            std::fs::write(dir.path().join("verapdf.bat"), script).unwrap();
+        }
+        Self { dir, input }
+    }
+
+    fn harness(&self, timeout_secs: u64) -> VerapdfHarness {
+        let name = if cfg!(windows) {
+            "verapdf.bat"
+        } else {
+            "verapdf"
+        };
+        VerapdfHarness::with_config(VerapdfConfig {
+            executable: self.dir.path().join(name).to_string_lossy().to_string(),
+            jvm_args: vec![],
+            use_xml_output: true,
+            timeout_secs,
+            max_output_bytes: 1024 * 1024,
+        })
+    }
+
+    fn snapshot(&self) -> PathBuf {
+        self.input.path().join("snapshot.pdf")
+    }
+}
+
+#[test]
+fn contract_fake_launcher_pass_and_fail_need_consistent_mrr_and_exit_code() {
+    use preview_alternative_lib::external_validation::verapdf::test_reports;
+    use preview_alternative_lib::external_validation::{RuleFindingStatus, ValidatorVerdict};
+
+    let passed = FakeLauncher::new(
+        FAKE_PROBE,
+        &test_reports::passed("PDF/UA-1 validation profile"),
+        0,
+        false,
+    );
+    let outcome = passed
+        .harness(60)
+        .validate(&passed.snapshot(), "PDF/UA-1")
+        .unwrap();
+    assert_eq!(
+        outcome.status,
+        ToolAvailability::Pass,
+        "{:?}",
+        outcome.error
+    );
+    assert!(!outcome.is_mock);
+    let result = outcome.machine_result.unwrap();
+    assert_eq!(result.overall_status, ValidatorVerdict::Pass);
+    assert!(result.report_digest.unwrap().starts_with("sha256:"));
+    assert_eq!(outcome.tool_identity.unwrap().version, "1.30.4");
+
+    let failed = FakeLauncher::new(
+        FAKE_PROBE,
+        &test_reports::failed("PDF/UA-1 validation profile", 3),
+        1,
+        false,
+    );
+    let outcome = failed
+        .harness(60)
+        .validate(&failed.snapshot(), "PDF/UA-1")
+        .unwrap();
+    assert_eq!(
+        outcome.status,
+        ToolAvailability::Fail,
+        "{:?}",
+        outcome.error
+    );
+    let rules = outcome.machine_result.unwrap().rules;
+    assert_eq!(rules.len(), 3);
+    assert!(rules
+        .iter()
+        .all(|rule| rule.status == RuleFindingStatus::Fail));
+
+    // Exit 0 with a non-compliant report is not a pass.
+    let lying = FakeLauncher::new(
+        FAKE_PROBE,
+        &test_reports::failed("PDF/UA-1 validation profile", 1),
+        0,
+        false,
+    );
+    let outcome = lying
+        .harness(60)
+        .validate(&lying.snapshot(), "PDF/UA-1")
+        .unwrap();
+    assert_eq!(outcome.status, ToolAvailability::ExecutionFailed);
+}
+
+#[test]
+fn contract_fake_launcher_unparseable_and_missing_profile_never_pass() {
+    let garbage = FakeLauncher::new(FAKE_PROBE, "Validation result: PASSED", 0, false);
+    let outcome = garbage
+        .harness(60)
+        .validate(&garbage.snapshot(), "PDF/UA-1")
+        .unwrap();
+    assert_eq!(outcome.status, ToolAvailability::ExecutionFailed);
+    assert!(outcome.machine_result.is_none());
+
+    // UA-2 is not in the fake's flavour list.
+    let outcome = garbage
+        .harness(60)
+        .validate(&garbage.snapshot(), "PDF/UA-2")
+        .unwrap();
+    assert_eq!(outcome.status, ToolAvailability::ProfileUnavailable);
+
+    let old = FakeLauncher::new(&FAKE_PROBE.replace("1.30.4", "1.30.1"), "", 0, false);
+    let outcome = old
+        .harness(60)
+        .validate(&old.snapshot(), "PDF/UA-1")
+        .unwrap();
+    assert_eq!(outcome.status, ToolAvailability::VersionUnsupported);
+}
+
+#[test]
+fn contract_fake_launcher_timeout_is_a_typed_outcome() {
+    let hanging = FakeLauncher::new(FAKE_PROBE, "", 0, true);
+    let started = std::time::Instant::now();
+    let outcome = hanging
+        .harness(1)
+        .validate(&hanging.snapshot(), "PDF/UA-1")
+        .expect("a timeout is an outcome, not an error");
+    assert_eq!(outcome.status, ToolAvailability::Timeout);
+    assert!(!outcome.status.is_pass());
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
