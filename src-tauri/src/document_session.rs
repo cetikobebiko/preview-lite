@@ -13809,6 +13809,8 @@ fn now_ms() -> u64 {
 }
 
 pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError> {
+    // Only the Unix branch below sets a mode.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

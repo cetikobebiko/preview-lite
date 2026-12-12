@@ -576,24 +576,18 @@ pub async fn supervise_plugin_execution_with_launcher(
 
     // Send length-prefixed request
     let len_prefix = (req_bytes.len() as u32).to_be_bytes();
-    stdin.write_all(&len_prefix).await.map_err(|e| {
-        PluginError::new(
-            PluginErrorCode::PluginWorkerProtocolError,
-            format!("Worker stdin yazma hatası: {}", e),
-        )
-    })?;
-    stdin.write_all(&req_bytes).await.map_err(|e| {
-        PluginError::new(
-            PluginErrorCode::PluginWorkerProtocolError,
-            format!("Worker stdin yazma hatası: {}", e),
-        )
-    })?;
-    stdin.flush().await.map_err(|e| {
-        PluginError::new(
-            PluginErrorCode::PluginWorkerProtocolError,
-            format!("Worker stdin flush hatası: {}", e),
-        )
-    })?;
+    stdin
+        .write_all(&len_prefix)
+        .await
+        .map_err(|e| worker_stdin_error("yazma", e))?;
+    stdin
+        .write_all(&req_bytes)
+        .await
+        .map_err(|e| worker_stdin_error("yazma", e))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| worker_stdin_error("flush", e))?;
 
     let expected_req_id = request_id.clone();
     let expected_exec_id = execution_id.clone();
@@ -702,6 +696,20 @@ pub async fn supervise_plugin_execution_with_launcher(
     outcome
 }
 
+/// A worker that exits before reading its request closes the pipe, so the write
+/// fails with `BrokenPipe`/`ConnectionReset` (Linux sees this before the read side
+/// sees EOF): that is a crashed worker, the same as EOF on its response. Any other
+/// write failure stays a protocol error.
+fn worker_stdin_error(operation: &str, error: std::io::Error) -> PluginError {
+    let code = match error.kind() {
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset => {
+            PluginErrorCode::PluginWorkerCrashed
+        }
+        _ => PluginErrorCode::PluginWorkerProtocolError,
+    };
+    PluginError::new(code, format!("Worker stdin {operation} hatası: {error}"))
+}
+
 async fn read_supervisor_response<R: tokio::io::AsyncRead + Unpin>(
     stdout: &mut R,
     expected_req_id: &str,
@@ -803,6 +811,30 @@ async fn read_supervisor_response<R: tokio::io::AsyncRead + Unpin>(
                     "Başarısız yanıtta hata verisi eksik.",
                 )),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stdin_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_worker_pipe_is_a_crash_and_other_write_errors_stay_protocol_errors() {
+        for kind in [
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            let error = worker_stdin_error("yazma", std::io::Error::from(kind));
+            assert_eq!(error.code, PluginErrorCode::PluginWorkerCrashed, "{kind:?}");
+        }
+        for kind in [std::io::ErrorKind::InvalidData, std::io::ErrorKind::Other] {
+            let error = worker_stdin_error("flush", std::io::Error::from(kind));
+            assert_eq!(
+                error.code,
+                PluginErrorCode::PluginWorkerProtocolError,
+                "{kind:?}"
+            );
         }
     }
 }

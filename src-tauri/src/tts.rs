@@ -1238,6 +1238,8 @@ garbage
         );
     }
 
+    // `recording_controller` is Unix-only (like the macOS/Linux speech back ends).
+    #[cfg(unix)]
     #[test]
     fn resolve_voice_runs_voice_lister_outside_cache_lock() {
         let (controller, _events) = recording_controller();
