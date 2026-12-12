@@ -2749,3 +2749,125 @@ fn xfdf_import_worker_parses_staged_file_and_rejects_hostile_payloads_isolated()
     assert_eq!(mutated["summary"]["annotations"], 1, "{response2}");
     assert_eq!(mutated["summary"]["fields"], 0);
 }
+
+/// Prompt 13A: the real job worker tags an untagged snapshot in a `MutatePdf` job; a separate
+/// worker reopen-validates the output, which carries a structure tree, and every page renders
+/// exactly as before.
+#[test]
+fn auto_tag_worker_tags_an_untagged_snapshot_without_changing_its_appearance() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/a11y-untagged-mixed.pdf");
+    let original = fs::read(&snapshot).unwrap();
+    let response = run_worker(
+        directory.path(),
+        130,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": { "AutoTag": { "request": { "language": "en" } } },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let output = directory.path().join("mutation-output.pdf");
+    assert_eq!(
+        response["result"]["Ok"]["File"],
+        output.to_string_lossy().as_ref(),
+        "{response}"
+    );
+    assert_eq!(
+        fs::read(&snapshot).unwrap(),
+        original,
+        "the snapshot is immutable"
+    );
+    let tagged = fs::read(&output).unwrap();
+    assert!(tagged.starts_with(&original), "one incremental update");
+
+    let validation = run_worker(
+        directory.path(),
+        131,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ValidateMutationOutput": { "output_name": "mutation-output.pdf" } }
+        }),
+    );
+    assert_eq!(
+        validation["result"]["Ok"], "MutationValidated",
+        "{validation}"
+    );
+
+    let document = lopdf::Document::load(&output).unwrap();
+    let catalog = document.catalog().unwrap();
+    assert!(catalog.has(b"StructTreeRoot"));
+    assert_eq!(catalog.get(b"Lang").unwrap().as_str().unwrap(), b"en");
+    for page_id in document.get_pages().values() {
+        let page = document.get_dictionary(*page_id).unwrap();
+        assert!(page.has(b"StructParents"));
+        assert_eq!(page.get(b"Tabs").unwrap().as_name().unwrap(), b"S");
+    }
+
+    preview_alternative_lib::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+        let config = PdfRenderConfig::new()
+            .scale_page_by_factor(1.0)
+            .render_annotations(true)
+            .render_form_data(true);
+        let before = pdfium
+            .load_pdf_from_file(&snapshot, None)
+            .map_err(|e| e.to_string())?;
+        let after = pdfium
+            .load_pdf_from_file(&output, None)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(before.pages().len(), after.pages().len());
+        for (old, new) in before.pages().iter().zip(after.pages().iter()) {
+            assert_eq!(
+                old.render_with_config(&config).unwrap().as_raw_bytes(),
+                new.render_with_config(&config).unwrap().as_raw_bytes()
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Prompt 13A: an already tagged snapshot is refused with a clear message and nothing is written.
+#[test]
+fn auto_tag_worker_refuses_a_tagged_snapshot_and_writes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/a11y-tagged-simple.pdf");
+    let response = run_worker(
+        directory.path(),
+        132,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": { "AutoTag": { "request": {} } },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let error = &response["result"]["Err"];
+    assert_eq!(
+        error["code"], "SESSION_MUTATION_WORKER_FAILED",
+        "{response}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("zaten etiketli"),
+        "{response}"
+    );
+    let output = directory.path().join("mutation-output.pdf");
+    let unchanged = !output.exists() || fs::read(&output).unwrap() == fs::read(&snapshot).unwrap();
+    assert!(unchanged, "a refused job must not produce a tagged output");
+}

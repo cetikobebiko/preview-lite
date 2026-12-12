@@ -317,6 +317,16 @@ export async function setOutline(sessionId, generation, tree) {
   return await sessionBackend.setSessionOutline(sessionId, generation, tree);
 }
 
+/**
+ * Adds a structure tree to an untagged document. The result is heuristic: it needs human review
+ * and is never a conformance claim. `language` is optional and never guessed.
+ */
+export async function autoTagDocument(sessionId, generation, language) {
+  await ensureSignedIncrementalEditAccepted(sessionId, generation, "Otomatik etiketleme");
+  const trimmed = typeof language === "string" ? language.trim() : "";
+  return await sessionBackend.autoTagSession(sessionId, generation, trimmed ? { language: trimmed } : {});
+}
+
 /** Header/footer, watermark or background (`op`, see `page_marks::PageMarkOp`); `pages` empty = all. */
 export async function applyPageMarks(sessionId, generation, op, pages) {
   await ensureSignedIncrementalEditAccepted(sessionId, generation, "Sayfa işaretleri");

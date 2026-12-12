@@ -6,6 +6,7 @@ use std::path::Path;
 use tauri::Manager;
 
 pub mod a11y;
+pub mod a11y_tagging;
 pub mod ai;
 pub mod annotations;
 pub mod app_config;
@@ -1588,6 +1589,7 @@ pub fn run() {
             document_session::update_session_metadata,
             document_session::set_session_page_labels,
             document_session::set_session_outline,
+            document_session::auto_tag_session,
             document_session::apply_session_page_marks,
             document_session::get_session_page_labels,
             document_session::save_session_security_copy,

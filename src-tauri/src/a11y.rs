@@ -1281,7 +1281,7 @@ fn count_figure_states(root: Option<&AccessibilityStructureNode>) -> (usize, usi
     (figures, invalid)
 }
 
-fn valid_language_tag(value: Option<&str>) -> bool {
+pub(crate) fn valid_language_tag(value: Option<&str>) -> bool {
     let Some(value) = value else { return false };
     let mut parts = value.split('-');
     let Some(primary) = parts.next() else {

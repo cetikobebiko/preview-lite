@@ -481,6 +481,14 @@ export const setSessionOutline = (sessionId, expectedContentGeneration, tree) =>
     tree,
   });
 
+/** Adds a structure tree to an untagged document (one undoable mutation; needs human review). */
+export const autoTagSession = (sessionId, expectedContentGeneration, request) =>
+  callBackend("autoTagSession", {
+    sessionId,
+    expectedContentGeneration,
+    request,
+  });
+
 export const applySessionPageMarks = (sessionId, expectedContentGeneration, op, pages) =>
   callBackend("applySessionPageMarks", {
     sessionId,

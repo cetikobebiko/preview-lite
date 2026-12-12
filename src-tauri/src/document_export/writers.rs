@@ -290,7 +290,7 @@ pub(crate) fn paragraphs<'a>(blocks: &'a [Block], skip: &[bool]) -> Vec<Vec<Run<
 /// A paragraph's heading level: the lowest of its runs', so body text that runs on after a bold
 /// lead-in on the same line keeps the paragraph body text. A marker set smaller than the first run
 /// (a footnote number, "st" in "1st") does not count, so a heading keeps its footnote marker.
-fn para_level(runs: &[Run], body: f64) -> u8 {
+pub(crate) fn para_level(runs: &[Run], body: f64) -> u8 {
     let Some(first) = runs.first() else { return 0 };
     let marker =
         |r: &Run| r.block.size < first.block.size * 0.9 && r.block.text.trim().chars().count() <= 3;
@@ -310,6 +310,18 @@ fn is_cell_like(b: &Block) -> bool {
 /// several short blocks, rows are blocks whose vertical spans overlap. Returns the tables and,
 /// per block, whether a table consumed it (so `items` can drop it from the paragraph flow).
 pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
+    let (tables, consumed, _) = tables_with_sources(blocks);
+    (tables, consumed)
+}
+
+/// Source blocks of one table: per row, per emitted cell, the indices of the blocks the cell's
+/// text came from.
+pub(crate) type TableSources = Vec<Vec<Vec<usize>>>;
+
+/// [`tables`] with, per table, the blocks behind every emitted cell (see [`TableSources`]). The
+/// automatic tagger (`a11y_tagging`) uses it to build `Table`/`TR`/`TD` from the same detection.
+pub(crate) fn tables_with_sources(blocks: &[Block]) -> (Vec<Table>, Vec<bool>, Vec<TableSources>) {
+    let mut sources_out: Vec<TableSources> = Vec::new();
     let mut consumed = vec![false; blocks.len()];
     // Candidate columns: cluster the left edges of cell-like blocks.
     let mut xs: Vec<(f64, usize)> = blocks
@@ -331,7 +343,7 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     }
     let cols: Vec<(f64, Vec<usize>)> = cols.into_iter().filter(|(_, m)| m.len() >= 2).collect();
     if cols.len() < 2 {
-        return (Vec::new(), consumed);
+        return (Vec::new(), consumed, sources_out);
     }
     // Each block's column (an index into `cols`), so lookups stay linear on pages with many blocks.
     let mut col_of: Vec<Option<usize>> = vec![None; blocks.len()];
@@ -384,121 +396,130 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     }
     // Runs of consecutive rows that have two or more distinct columns are tables.
     let mut out = Vec::new();
-    let flush =
-        |run: &mut Vec<Vec<(usize, usize)>>, out: &mut Vec<Table>, consumed: &mut Vec<bool>| {
-            if run.len() < 2 {
-                run.clear();
-                return;
+    let flush = |run: &mut Vec<Vec<(usize, usize)>>,
+                 out: &mut Vec<Table>,
+                 consumed: &mut Vec<bool>,
+                 sources_out: &mut Vec<TableSources>| {
+        if run.len() < 2 {
+            run.clear();
+            return;
+        }
+        let mut used: Vec<usize> = run.iter().flatten().map(|(_, i)| *i).collect();
+        used.sort_unstable();
+        used.dedup();
+        let mut edges: Vec<f64> = used
+            .iter()
+            .filter_map(|&i| col_of.get(i).copied().flatten())
+            .filter_map(|ci| cols.get(ci))
+            .map(|c| c.0)
+            .collect();
+        edges.sort_by(f64::total_cmp);
+        edges.dedup_by(|a, b| (*a - *b).abs() <= COL_TOL);
+        let ncols = edges.len();
+        let ok = (ncols >= 3 || (ncols == 2 && run.len() >= 3)) && ncols <= MAX_COLS;
+        if !ok {
+            run.clear();
+            return;
+        }
+        let right = used
+            .iter()
+            .map(|&i| blocks[i].rect[2])
+            .fold(f64::MIN, f64::max)
+            + COL_TOL;
+        let mut rows_out = Vec::new();
+        let mut row_sources: TableSources = Vec::new();
+        let mut slots: Vec<Option<(Cell, Vec<usize>)>> = vec![None; ncols];
+        for row in run.drain(..) {
+            for slot in slots.iter_mut() {
+                *slot = None;
             }
-            let mut used: Vec<usize> = run.iter().flatten().map(|(_, i)| *i).collect();
-            used.sort_unstable();
-            used.dedup();
-            let mut edges: Vec<f64> = used
-                .iter()
-                .filter_map(|&i| col_of.get(i).copied().flatten())
-                .filter_map(|ci| cols.get(ci))
-                .map(|c| c.0)
-                .collect();
-            edges.sort_by(f64::total_cmp);
-            edges.dedup_by(|a, b| (*a - *b).abs() <= COL_TOL);
-            let ncols = edges.len();
-            let ok = (ncols >= 3 || (ncols == 2 && run.len() >= 3)) && ncols <= MAX_COLS;
-            if !ok {
-                run.clear();
-                return;
-            }
-            let right = used
-                .iter()
-                .map(|&i| blocks[i].rect[2])
-                .fold(f64::MIN, f64::max)
-                + COL_TOL;
-            let mut rows_out = Vec::new();
-            let mut slots: Vec<Option<(Cell, Vec<usize>)>> = vec![None; ncols];
-            for row in run.drain(..) {
-                for slot in slots.iter_mut() {
-                    *slot = None;
-                }
-                for (_ci, bi) in row {
-                    let b = &blocks[bi];
-                    let Some(slot) = edges.iter().position(|e| (*e - b.rect[0]).abs() <= COL_TOL)
-                    else {
-                        continue;
-                    };
-                    let span = edges[slot + 1..]
-                        .iter()
-                        .filter(|e| **e > b.rect[0] + COL_TOL && **e < b.rect[2] - COL_TOL)
-                        .count()
-                        + 1;
-                    let cell = Cell {
-                        text: b.text.trim().to_string(),
-                        size: b.size,
-                        bold: b.bold,
-                        italic: b.italic,
-                        color: b.color,
-                        span,
-                    };
-                    match slots.get_mut(slot) {
-                        Some(Some((c, sources))) => {
-                            c.text.push(' ');
-                            c.text.push_str(&cell.text);
-                            sources.push(bi);
-                        }
-                        Some(empty @ None) => *empty = Some((cell, vec![bi])),
-                        None => continue,
+            for (_ci, bi) in row {
+                let b = &blocks[bi];
+                let Some(slot) = edges.iter().position(|e| (*e - b.rect[0]).abs() <= COL_TOL)
+                else {
+                    continue;
+                };
+                let span = edges[slot + 1..]
+                    .iter()
+                    .filter(|e| **e > b.rect[0] + COL_TOL && **e < b.rect[2] - COL_TOL)
+                    .count()
+                    + 1;
+                let cell = Cell {
+                    text: b.text.trim().to_string(),
+                    size: b.size,
+                    bold: b.bold,
+                    italic: b.italic,
+                    color: b.color,
+                    span,
+                };
+                match slots.get_mut(slot) {
+                    Some(Some((c, sources))) => {
+                        c.text.push(' ');
+                        c.text.push_str(&cell.text);
+                        sources.push(bi);
                     }
+                    Some(empty @ None) => *empty = Some((cell, vec![bi])),
+                    None => continue,
                 }
-                let mut materialized = Vec::with_capacity(ncols);
-                let mut column = 0;
-                while column < ncols {
-                    match slots.get_mut(column).and_then(Option::take) {
-                        Some((mut cell, sources)) => {
-                            // A spanning cell can skip later slots. Only consume source blocks
-                            // when their text is emitted, leaving covered text in paragraph flow.
-                            for bi in sources {
-                                if let Some(taken) = consumed.get_mut(bi) {
-                                    *taken = true;
-                                }
+            }
+            let mut materialized = Vec::with_capacity(ncols);
+            let mut cell_sources: Vec<Vec<usize>> = Vec::with_capacity(ncols);
+            let mut column = 0;
+            while column < ncols {
+                match slots.get_mut(column).and_then(Option::take) {
+                    Some((mut cell, sources)) => {
+                        // A spanning cell can skip later slots. Only consume source blocks
+                        // when their text is emitted, leaving covered text in paragraph flow.
+                        for &bi in &sources {
+                            if let Some(taken) = consumed.get_mut(bi) {
+                                *taken = true;
                             }
-                            cell.span = cell.span.min(ncols - column).max(1);
-                            column += cell.span;
-                            materialized.push(cell);
                         }
-                        None => {
-                            column += 1;
-                            materialized.push(Cell {
-                                text: String::new(),
-                                size: 11.0,
-                                bold: false,
-                                italic: false,
-                                color: [0.0; 3],
-                                span: 1,
-                            });
-                        }
+                        cell_sources.push(sources);
+                        cell.span = cell.span.min(ncols - column).max(1);
+                        column += cell.span;
+                        materialized.push(cell);
+                    }
+                    None => {
+                        column += 1;
+                        cell_sources.push(Vec::new());
+                        materialized.push(Cell {
+                            text: String::new(),
+                            size: 11.0,
+                            bold: false,
+                            italic: false,
+                            color: [0.0; 3],
+                            span: 1,
+                        });
                     }
                 }
-                while materialized.last().is_some_and(|cell| cell.text.is_empty())
-                    && materialized.iter().any(|cell| cell.span > 1)
-                {
-                    materialized.pop();
-                }
-                rows_out.push(materialized);
             }
-            let rect = [
-                edges[0],
-                used.iter()
-                    .map(|&i| blocks[i].rect[1])
-                    .fold(f64::MAX, f64::min),
-                right,
-                used.iter()
-                    .map(|&i| blocks[i].rect[3])
-                    .fold(f64::MIN, f64::max),
-            ];
-            out.push(Table {
-                rect,
-                cols: edges,
-                rows: rows_out,
-            });
-        };
+            while materialized.last().is_some_and(|cell| cell.text.is_empty())
+                && materialized.iter().any(|cell| cell.span > 1)
+            {
+                materialized.pop();
+                cell_sources.pop();
+            }
+            rows_out.push(materialized);
+            row_sources.push(cell_sources);
+        }
+        let rect = [
+            edges[0],
+            used.iter()
+                .map(|&i| blocks[i].rect[1])
+                .fold(f64::MAX, f64::min),
+            right,
+            used.iter()
+                .map(|&i| blocks[i].rect[3])
+                .fold(f64::MIN, f64::max),
+        ];
+        out.push(Table {
+            rect,
+            cols: edges,
+            rows: rows_out,
+        });
+        sources_out.push(row_sources);
+    };
     // Runs of consecutive multi-column rows are tables. Rows on either side of a run that
     // hold a single cell wide enough to span two columns (a header band, a totals row) join
     // the table; other single-column rows (captions, following text) stay paragraphs.
@@ -570,9 +591,9 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
         {
             pieces.push(rows[end].clone());
         }
-        flush(&mut pieces, &mut out, &mut consumed);
+        flush(&mut pieces, &mut out, &mut consumed, &mut sources_out);
     }
-    (out, consumed)
+    (out, consumed, sources_out)
 }
 
 pub(crate) fn items(pages: &[Page]) -> Vec<Item<'_>> {

@@ -230,9 +230,9 @@ const RAW_FEATURES = [
   {
     id: "pdf_auto_tag",
     label: "PDF Auto-Tag",
-    status: "disabled",
-    enabled: false,
-    warning: "Otomatik etiketleme eylemi uygulanmamıştır.",
+    status: "experimental",
+    enabled: true,
+    warning: "Deneysel: Etiketsiz bir belgeye görünümü değiştirmeden yapı ağacı ekler. Roller sezgiseldir; sonuç insan incelemesi gerektirir ve uygunluk beyanı değildir. Görsellere alt metin yazılmaz.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#accessibility--pdf-ua",
   },

@@ -10,6 +10,7 @@
   import PageLabelsModal from "./PageLabelsModal.svelte";
   import OutlineEditorModal from "./OutlineEditorModal.svelte";
   import PageMarksModal from "./PageMarksModal.svelte";
+  import AutoTagModal from "./AutoTagModal.svelte";
   import SecurityModal from "./SecurityModal.svelte";
   import OptimizeModal from "./OptimizeModal.svelte";
   import XfdfModal from "./XfdfModal.svelte";
@@ -31,6 +32,7 @@
 <MetadataModal isOpen={ui.isModalOpen("metadata")} metadata={viewer.pdfMetadata} sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} {editable} onsaved={(snapshot, metadata) => { viewer.pdfMetadata = metadata; onToast("Meta veriler kaydedildi."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("metadata")} />
 {#if ui.isModalOpen("page_labels") && documentSession.activeSessionId}<PageLabelsModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} pageCount={viewer.pageOrder.length} {editable} onsaved={(snapshot) => { onToast("Sayfa etiketleri kaydedildi."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("page_labels")} />{/if}
 {#if ui.isModalOpen("page_marks") && documentSession.activeSessionId}<PageMarksModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} pageCount={viewer.pageOrder.length} pageOrder={viewer.pageOrder} {editable} onsaved={(snapshot) => { onToast("Sayfa işaretleri uygulandı."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("page_marks")} />{/if}
+{#if ui.isModalOpen("auto_tag") && documentSession.activeSessionId && featureUi("pdf_auto_tag").visible}<AutoTagModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} {editable} onsaved={(snapshot) => { onToast("Etiketlendi; insan incelemesi gerekli."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("auto_tag")} />{/if}
 {#if ui.isModalOpen("outline_editor") && documentSession.activeSessionId}<OutlineEditorModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} currentPageIndex={physicalPageIndex} pageCount={viewer.pageOrder.length} {editable} onsaved={(snapshot) => { onToast("Yer imleri kaydedildi."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("outline_editor")} />{/if}
 {#if ui.isModalOpen("security") && documentSession.activeSessionId}<SecurityModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} {fileName} onsaved={(message) => onToast(message)} onclose={() => ui.closeModal("security")} />{/if}
 {#if ui.isModalOpen("optimize") && documentSession.activeSessionId}<OptimizeModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} {fileName} pageCount={viewer.pageOrder.length} onsaved={(message) => onToast(message)} onclose={() => ui.closeModal("optimize")} />{/if}

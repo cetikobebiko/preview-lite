@@ -94,7 +94,7 @@
   {:else if id === "signatureVerification"}
     <SignatureVerificationPanel {isPdf} sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
   {:else if id === "a11y"}
-    <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
+    <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onrequestautotag={featureUi("pdf_auto_tag").visible && documentSession.active?.editable !== false ? () => ui.openModal("auto_tag") : null} />
   {:else if id === "prepress"}
     <PrepressPanel scale={viewer.scale} sessionId={documentSession.activeSessionId ?? ""} pageIndex={physicalPageIndex} contentGeneration={documentSession.contentGeneration} isDocumentReady={isLoadedPdfDocument} onprocessPreviewReady={(detail) => onProcessPreview({ detail })} oncoveragePreviewReady={(detail) => onCoveragePreview({ detail })} onchannelsChanged={(detail) => onChannels({ detail })} />
   {:else if id === "aiAssistant"}

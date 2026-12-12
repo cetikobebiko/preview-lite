@@ -195,3 +195,33 @@ describe("A11yPanel session reads", () => {
     expect(view.getByRole("tabpanel").id).toBe("a11y-tabpanel-coverage");
   });
 });
+
+describe("A11yPanel structure-tag action (Prompt 13A)", () => {
+  it("offers the action only for an untagged document and only when the host allows it", async () => {
+    auditSessionAccessibility.mockResolvedValue(report());
+    getSessionStructureTree.mockResolvedValue(structure());
+    const onrequestautotag = vi.fn();
+    const view = render(A11yPanel, { props: { sessionId: "s", contentGeneration: 1, onrequestautotag } });
+    await waitFor(() => expect(view.getByText("Add structure tags…")).toBeTruthy());
+    expect(view.getByTestId("a11y-untagged-action").textContent).toMatch(/needs human review and is not a conformance claim/);
+    await fireEvent.click(view.getByText("Add structure tags…"));
+    expect(onrequestautotag).toHaveBeenCalledTimes(1);
+    expect(view.queryByText(/Auto-Tag/i)).toBeNull();
+  });
+
+  it("hides the action for tagged documents and without a host callback", async () => {
+    const tagged = report();
+    tagged.documentFacts = { ...tagged.documentFacts, hasStructureTree: true, hasMarkInfo: true, hasMarkedEntry: true, marked: true };
+    auditSessionAccessibility.mockResolvedValue(tagged);
+    getSessionStructureTree.mockResolvedValue(structure());
+    const view = render(A11yPanel, { props: { sessionId: "s", contentGeneration: 1, onrequestautotag: vi.fn() } });
+    await waitFor(() => expect(view.getByText("Findings detected")).toBeTruthy());
+    expect(view.queryByText("Add structure tags…")).toBeNull();
+
+    cleanup();
+    auditSessionAccessibility.mockResolvedValue(report());
+    const readOnly = render(A11yPanel, { props: { sessionId: "s", contentGeneration: 1 } });
+    await waitFor(() => expect(readOnly.getByText("Findings detected")).toBeTruthy());
+    expect(readOnly.queryByText("Add structure tags…")).toBeNull();
+  });
+});

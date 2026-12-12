@@ -13,6 +13,7 @@ vi.mock("./services/backend/session.js", () => ({
   insertSessionBlankPage: vi.fn(async () => ({ contentGeneration: 2 })),
   addSessionAnnotation: vi.fn(async () => ({ contentGeneration: 2 })),
   deleteSessionAnnotation: vi.fn(async () => ({ contentGeneration: 2 })),
+  autoTagSession: vi.fn(async () => ({ contentGeneration: 2 })),
 }));
 
 afterEach(() => {
@@ -33,6 +34,7 @@ const incrementalCases = [
     (id) => pdfState.addAnnotation(id, 1, 0, "Highlight", { x: 0, y: 0, width: 0.1, height: 0.1 }, "#ffcc00", null, runnable),
   ],
   ["deleteAnnotation", "deleteSessionAnnotation", (id) => pdfState.deleteAnnotation(id, 1, 0, "0", runnable)],
+  ["autoTagDocument", "autoTagSession", (id) => pdfState.autoTagDocument(id, 1, " tr ")],
 ];
 
 function expectDeclinedBeforeBackend() {
@@ -82,5 +84,16 @@ describe("one notice per signed session", () => {
     await pdfState.deletePages("shared", 3, [0]);
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(confirm.mock.calls[0][0]).toContain("imzalı içerik korunur");
+  });
+});
+
+describe("autoTagDocument", () => {
+  it("names the operation in the signed notice and sends only a trimmed, optional language", async () => {
+    confirm.mockResolvedValueOnce(true);
+    await pdfState.autoTagDocument("auto-tag-language", 3, "  ");
+    expect(confirm.mock.calls[0][0]).toContain("Otomatik etiketleme");
+    expect(sessionBackend.autoTagSession).toHaveBeenCalledWith("auto-tag-language", 3, {});
+    await pdfState.autoTagDocument("auto-tag-language", 4, " en-US ");
+    expect(sessionBackend.autoTagSession).toHaveBeenLastCalledWith("auto-tag-language", 4, { language: "en-US" });
   });
 });
