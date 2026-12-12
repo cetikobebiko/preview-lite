@@ -34,7 +34,9 @@ describe("App render session lifecycle static checks", () => {
     expect(appSource).toMatch(
       /const asyncPrompt = createAsyncPromptCoordinator\(\);\s*setContext\(ASYNC_PROMPT_CONTEXT, asyncPrompt\);/,
     );
-    expect(appSource).toMatch(/setContext\(FORM_DRAFTS_CONTEXT, createFormDraftState\(\)\);/);
+    expect(appSource).toMatch(
+      /const formDrafts = createFormDraftState\(\);\s*setContext\(FORM_DRAFTS_CONTEXT, formDrafts\);/,
+    );
     expect(appSource.match(/\bcreateFormDraftState\s*\(/g)).toHaveLength(1);
     expect(appSource).toMatch(
       /const formDesign = createFormDesignState\(\);\s*setContext\(FORM_DESIGN_CONTEXT, formDesign\);/,

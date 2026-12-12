@@ -1,5 +1,5 @@
 <script>
-  import { getContext, onMount, onDestroy, tick } from "svelte";
+  import { getContext, onMount, onDestroy, tick, untrack } from "svelte";
   import {
     cancelRenderRequest,
     renderThumbnail as renderThumbnailBackend,
@@ -13,11 +13,15 @@
     isExpectedRenderCancellation,
     validateRenderResponse,
   } from "../utils/renderRequestCoordinator.js";
+  import { findScrollRoot } from "../utils/scrollRoot.js";
   import RotateCcwIcon from "@lucide/svelte/icons/rotate-ccw";
   import RotateCwIcon from "@lucide/svelte/icons/rotate-cw";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
   import CopyPlusIcon from "@lucide/svelte/icons/copy-plus";
   import FilePlusIcon from "@lucide/svelte/icons/file-plus";
+  import ChevronLeftIcon from "@lucide/svelte/icons/chevron-left";
+  import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
+  import XIcon from "@lucide/svelte/icons/x";
   import AppDialog from "./AppDialog.svelte";
   import { Button } from "$lib/components/ui/button";
   import { SvelteMap } from "svelte/reactivity";
@@ -37,6 +41,9 @@
   import { pageMappingAfterDelete, pageMappingAfterImport, pageMappingAfterReorder } from "../services/app/pageIndexMapping.js";
   import FeatureNotice from "./FeatureNotice.svelte";
 
+  const LOAD_MARGIN = "200px";
+  const RELEASE_MARGIN = "800px";
+
   let {
     sessionId = "",
     contentGeneration = 0,
@@ -46,7 +53,28 @@
     onorderSaved,
   } = $props();
 
-  let pages = $state([]); // { id, index, canvas, rotation, status, error }
+  // Local overrides allow standalone callers/tests that do not immediately re-pass updated props
+  // to stay in sync without mutating non-$bindable props directly.
+  let localGenerationOverride = $state(null);
+  let localPageCountOverride = $state(null);
+
+  const activeGeneration = $derived(
+    localGenerationOverride &&
+      localGenerationOverride.sessionId === sessionId &&
+      localGenerationOverride.baseGeneration === contentGeneration
+      ? localGenerationOverride.generation
+      : contentGeneration,
+  );
+  const activePageCount = $derived(
+    localPageCountOverride &&
+      localPageCountOverride.sessionId === sessionId &&
+      localPageCountOverride.baseGeneration === contentGeneration
+      ? localPageCountOverride.pageCount
+      : pageCount,
+  );
+
+  let pages = $state([]); // { id, index, canvas, rotation, status, error, visible }
+  let gridContainer = $state(null);
   // Copying pages works on physical positions, so it waits until a drag reorder is saved.
   const orderDirty = $derived(pages.some((page, position) => page.index !== position));
   // Blank-page buttons are only shown while the feature can actually run.
@@ -62,12 +90,35 @@
   let draggedIndex = $state(null);
   let isSaving = $state(false);
   let isMounted = $state(false);
-  let loadedIdentityKey = $state("");
+  let loadedIdentityKey = "";
   let loadGeneration = 0;
   let thumbnailGeneration = 0;
   const pageRequestIds = new SvelteMap();
   const pageCoordinators = new SvelteMap();
+  const cardToPage = new Map();
+  const pendingRenderQueue = [];
+  let isPumpingQueue = false;
+  let activePumpToken = 0;
+  let loadObserver = null;
+  let releaseObserver = null;
   const renderSession = getContext(RENDER_SESSION_CONTEXT);
+
+  function applyLocalSessionUpdate(sourceSessionId, baseGeneration, nextGeneration, nextPageCount) {
+    if (Number.isSafeInteger(nextGeneration)) {
+      localGenerationOverride = {
+        sessionId: sourceSessionId,
+        baseGeneration,
+        generation: nextGeneration,
+      };
+    }
+    if (Number.isSafeInteger(nextPageCount)) {
+      localPageCountOverride = {
+        sessionId: sourceSessionId,
+        baseGeneration,
+        pageCount: Math.max(0, nextPageCount),
+      };
+    }
+  }
 
   function coordinatorFor(pageIndex) {
     if (!pageCoordinators.has(pageIndex)) {
@@ -85,6 +136,135 @@
     return pageCoordinators.get(pageIndex);
   }
 
+  function destroyCoordinatorFor(pageIndex) {
+    const existing = pageCoordinators.get(pageIndex);
+    if (!existing) return;
+    existing.destroy();
+    pageCoordinators.delete(pageIndex);
+  }
+
+  function disconnectObservers() {
+    loadObserver?.disconnect();
+    loadObserver = null;
+    releaseObserver?.disconnect();
+    releaseObserver = null;
+  }
+
+  function removeFromRenderQueue(page) {
+    const idx = pendingRenderQueue.indexOf(page);
+    if (idx >= 0) pendingRenderQueue.splice(idx, 1);
+  }
+
+  function enqueuePageRender(page) {
+    if (!page || !pages.includes(page)) return;
+    if (page.status === "ready") return;
+    if (!pendingRenderQueue.includes(page)) {
+      pendingRenderQueue.push(page);
+    }
+    void pumpRenderQueue();
+  }
+
+  async function pumpRenderQueue() {
+    if (isPumpingQueue) return;
+    const token = activePumpToken;
+    isPumpingQueue = true;
+    try {
+      while (pendingRenderQueue.length > 0 && token === activePumpToken) {
+        const page = pendingRenderQueue.shift();
+        if (!isMounted || !page || !pages.includes(page)) continue;
+        if (typeof IntersectionObserver !== "undefined" && !page.visible) continue;
+        if (page.status === "ready") continue;
+        await renderThumbnail(page, sessionId, activeGeneration);
+      }
+    } finally {
+      if (token === activePumpToken) {
+        isPumpingQueue = false;
+        if (isMounted && pendingRenderQueue.length > 0) {
+          void pumpRenderQueue();
+        }
+      }
+    }
+  }
+
+  function latestEntriesByTarget(entries) {
+    const latest = new Map();
+    for (const entry of entries) {
+      if (entry?.target) latest.set(entry.target, entry);
+    }
+    return latest;
+  }
+
+  function setupObservers() {
+    disconnectObservers();
+    if (typeof IntersectionObserver === "undefined") {
+      for (const page of pages) {
+        page.visible = true;
+        enqueuePageRender(page);
+      }
+      return;
+    }
+
+    const root = findScrollRoot(gridContainer);
+    loadObserver = new IntersectionObserver((entries) => {
+      for (const [target, entry] of latestEntriesByTarget(entries)) {
+        const page = cardToPage.get(target);
+        if (!page || !pages.includes(page)) continue;
+        const intersecting = entry.isIntersecting === true;
+        page.visible = intersecting;
+        if (intersecting) {
+          if (page.status === "idle") {
+            enqueuePageRender(page);
+          }
+        } else {
+          removeFromRenderQueue(page);
+          if (page.status === "loading") {
+            pageCoordinators.get(page.index)?.cancelActive("viewport_exit");
+            updatePageStatus(page, "idle");
+          }
+        }
+      }
+    }, { root, rootMargin: LOAD_MARGIN });
+
+    releaseObserver = new IntersectionObserver((entries) => {
+      for (const [target, entry] of latestEntriesByTarget(entries)) {
+        if (entry.isIntersecting === true) continue;
+        const page = cardToPage.get(target);
+        if (!page || !pages.includes(page)) continue;
+        page.visible = false;
+        removeFromRenderQueue(page);
+        destroyCoordinatorFor(page.index);
+        pageRequestIds.delete(page.index);
+        releaseCanvasBackingStore(page.canvas);
+        if (page.status !== "idle") {
+          updatePageStatus(page, "idle");
+        }
+      }
+    }, { root, rootMargin: RELEASE_MARGIN });
+
+    for (const [element, page] of cardToPage) {
+      if (pages.includes(page)) {
+        loadObserver.observe(element);
+        releaseObserver.observe(element);
+      }
+    }
+  }
+
+  function observeCard(page) {
+    return (element) => {
+      cardToPage.set(element, page);
+      if (loadObserver && releaseObserver) {
+        loadObserver.observe(element);
+        releaseObserver.observe(element);
+      }
+      return () => {
+        cardToPage.delete(element);
+        removeFromRenderQueue(page);
+        loadObserver?.unobserve(element);
+        releaseObserver?.unobserve(element);
+      };
+    };
+  }
+
   // Release a thumbnail canvas when its element is removed. The canvases live
   // inside the dialog's snippet, which tears down before onDestroy runs, so
   // their bound references are already null by then.
@@ -99,7 +279,8 @@
   }
 
   function invalidatePageThumbnail(page) {
-    coordinatorFor(page.index).cancelActive("rerender");
+    removeFromRenderQueue(page);
+    pageCoordinators.get(page.index)?.cancelActive("rerender");
     const requestId = ++thumbnailGeneration;
     pageRequestIds.set(page.index, requestId);
     releaseCanvasBackingStore(page.canvas);
@@ -109,6 +290,10 @@
   function invalidateAllThumbnails() {
     loadGeneration += 1;
     thumbnailGeneration += 1;
+    activePumpToken += 1;
+    isPumpingQueue = false;
+    pendingRenderQueue.length = 0;
+    disconnectObservers();
     pageRequestIds.clear();
     pages.forEach((page) => releaseCanvasBackingStore(page.canvas));
     pageCoordinators.forEach((coordinator) => coordinator.destroy());
@@ -146,7 +331,7 @@
     return (
       isMounted &&
       sessionId === sourceSessionId &&
-      contentGeneration === sourceContentGeneration &&
+      activeGeneration === sourceContentGeneration &&
       pageRequestIds.get(page.index) === requestId &&
       pages.includes(page) &&
       page.canvas === canvas
@@ -163,7 +348,7 @@
   async function renderThumbnail(
     page,
     sourceSessionId = sessionId,
-    sourceContentGeneration = contentGeneration,
+    sourceContentGeneration = activeGeneration,
   ) {
     const requestId = ++thumbnailGeneration;
     pageRequestIds.set(page.index, requestId);
@@ -279,71 +464,68 @@
 
   onMount(() => {
     isMounted = true;
-    loadedIdentityKey = `${sessionId}:${contentGeneration}`;
+    loadedIdentityKey = `${sessionId}:${activeGeneration}`;
     void loadThumbnails();
   });
 
   onDestroy(() => {
     isMounted = false;
     invalidateAllThumbnails();
+    cardToPage.clear();
   });
 
   async function loadThumbnails() {
     invalidateAllThumbnails();
     const currentLoadGeneration = loadGeneration;
     const sourceSessionId = sessionId;
-    const sourceContentGeneration = contentGeneration;
-    const sourcePageCount = pageCount;
+    const sourceContentGeneration = activeGeneration;
+    const sourcePageCount = activePageCount;
     pages = Array.from({ length: sourcePageCount }, (_, index) => ({
       id: `${sourceSessionId}:${sourceContentGeneration}:${index}`,
       index,
       canvas: null,
       rotation: 0,
-      status: "loading",
+      status: "idle",
       error: "",
+      visible: false,
     }));
     await tick();
     if (
       !isMounted ||
       sessionId !== sourceSessionId ||
-      contentGeneration !== sourceContentGeneration ||
+      activeGeneration !== sourceContentGeneration ||
       currentLoadGeneration !== loadGeneration
     ) {
       return;
     }
 
-    for (const page of pages) {
-      if (
-        !isMounted ||
-        sessionId !== sourceSessionId ||
-        contentGeneration !== sourceContentGeneration ||
-        currentLoadGeneration !== loadGeneration
-      ) {
-        return;
-      }
-      await renderThumbnail(page, sourceSessionId, sourceContentGeneration);
-    }
+    setupObservers();
   }
 
   $effect(() => {
-    const identityKey = `${sessionId}:${contentGeneration}`;
-    if (isMounted && identityKey !== loadedIdentityKey) {
-      loadedIdentityKey = identityKey;
-      void loadThumbnails();
-    }
+    const identityKey = `${sessionId}:${activeGeneration}`;
+    untrack(() => {
+      if (isMounted && identityKey !== loadedIdentityKey) {
+        loadedIdentityKey = identityKey;
+        void loadThumbnails();
+      }
+    });
   });
 
   function handleDragStart(e, index) {
+    if (isSaving) return;
     draggedIndex = index;
     e.dataTransfer.effectAllowed = "move";
   }
 
   function handleDragOver(e, index) {
+    if (isSaving) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
   }
 
   function handleDrop(e, index) {
+    if (isSaving) return;
     e.preventDefault();
     if (draggedIndex !== null && draggedIndex !== index) {
       const newPages = [...pages];
@@ -354,12 +536,26 @@
     draggedIndex = null;
   }
 
+  function movePage(index, delta) {
+    if (isSaving) return;
+    const targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= pages.length) return;
+    importError = "";
+    const newPages = [...pages];
+    const [movedItem] = newPages.splice(index, 1);
+    newPages.splice(targetIndex, 0, movedItem);
+    pages = newPages;
+  }
+
   async function handleRotate(index, degrees) {
+    if (isSaving) return;
     const page = pages[index];
     if (!page) return;
 
     const sourceSessionId = sessionId;
-    const sourceContentGeneration = contentGeneration;
+    const sourceContentGeneration = activeGeneration;
+    const baseGeneration = contentGeneration;
+    importError = "";
     invalidatePageThumbnail(page);
     updatePageStatus(page, "loading");
     isSaving = true;
@@ -373,20 +569,23 @@
       if (
         !isMounted ||
         sessionId !== sourceSessionId ||
-        contentGeneration !== sourceContentGeneration ||
+        activeGeneration !== sourceContentGeneration ||
         !pages.includes(page)
       ) return;
 
       page.rotation = ((page.rotation + degrees) % 360 + 360) % 360;
-      if (Number.isSafeInteger(sessionSnapshot?.contentGeneration)) {
-        contentGeneration = sessionSnapshot.contentGeneration;
-      }
+      applyLocalSessionUpdate(
+        sourceSessionId,
+        baseGeneration,
+        sessionSnapshot?.contentGeneration,
+        null,
+      );
       onpageMutated?.({ snapshot: sessionSnapshot });
     } catch (e) {
       if (
         isMounted &&
         sessionId === sourceSessionId &&
-        contentGeneration === sourceContentGeneration &&
+        activeGeneration === sourceContentGeneration &&
         pages.includes(page)
       ) {
         if (isSignatureLossDeclined(e)) {
@@ -396,7 +595,7 @@
         }
         releaseCanvasBackingStore(page.canvas);
         updatePageStatus(page, "error", e?.message || String(e));
-        alert("Döndürme hatası: " + e);
+        importError = "Döndürme hatası: " + (e?.message ?? String(e));
       }
     } finally {
       if (isMounted) isSaving = false;
@@ -404,65 +603,136 @@
   }
 
   async function handleDelete(index) {
+    if (isSaving) return;
+    const page = pages[index];
+    if (!page) return;
+
+    const sourceSessionId = sessionId;
+    const sourceContentGeneration = activeGeneration;
+    const baseGeneration = contentGeneration;
+    const targetPageIndex = page.index;
+
     const confirmed = await confirmDialog(
       "Bu sayfayı silmek istediğinizden emin misiniz?",
       { title: "Sayfayı Sil", kind: "warning" },
     );
-    if (!confirmed) return;
+    if (
+      !confirmed ||
+      !isMounted ||
+      isSaving ||
+      sessionId !== sourceSessionId ||
+      activeGeneration !== sourceContentGeneration ||
+      !pages.includes(page)
+    ) return;
+
+    importError = "";
     isSaving = true;
+    invalidatePageThumbnail(page);
+    updatePageStatus(page, "loading");
     try {
-      const page = pages[index];
-      invalidatePageThumbnail(page);
       const sessionSnapshot = await deletePages(
-        sessionId,
-        contentGeneration,
-        [page.index],
+        sourceSessionId,
+        sourceContentGeneration,
+        [targetPageIndex],
       );
-      if (Number.isSafeInteger(sessionSnapshot?.contentGeneration)) {
-        contentGeneration = sessionSnapshot.contentGeneration;
-      }
+      if (
+        !isMounted ||
+        sessionId !== sourceSessionId ||
+        activeGeneration !== sourceContentGeneration
+      ) return;
+
+      const currentIdx = pages.indexOf(page);
       releaseCanvasBackingStore(page.canvas);
-      pages.splice(index, 1);
-      pages = [...pages];
-      pageCount -= 1;
-      onpageMutated?.({ snapshot: sessionSnapshot, mapPageIndex: pageMappingAfterDelete([page.index]) });
+      destroyCoordinatorFor(targetPageIndex);
+      if (currentIdx >= 0) {
+        pages.splice(currentIdx, 1);
+        pages = [...pages];
+      }
+      applyLocalSessionUpdate(
+        sourceSessionId,
+        baseGeneration,
+        sessionSnapshot?.contentGeneration,
+        activePageCount - 1,
+      );
+      onpageMutated?.({ snapshot: sessionSnapshot, mapPageIndex: pageMappingAfterDelete([targetPageIndex]) });
     } catch (e) {
-      if (!isSignatureLossDeclined(e)) alert("Silme hatası: " + e);
+      if (
+        isMounted &&
+        sessionId === sourceSessionId &&
+        activeGeneration === sourceContentGeneration &&
+        pages.includes(page)
+      ) {
+        if (isSignatureLossDeclined(e)) {
+          // Nothing changed; restore the thumbnail that was released before delete.
+          void renderThumbnail(page, sourceSessionId, sourceContentGeneration);
+          return;
+        }
+        void renderThumbnail(page, sourceSessionId, sourceContentGeneration);
+        importError = "Silme hatası: " + (e?.message ?? String(e));
+      }
+    } finally {
+      if (isMounted) isSaving = false;
     }
-    isSaving = false;
   }
 
   // Runs a page-adding mutation, then reloads the grid for the new page count.
   // `mappingFor(addedCount)` gives the old-to-new page index mapping.
   async function applyPageInsertion(mutate, mappingFor) {
+    if (isSaving) return false;
+    const sourceSessionId = sessionId;
+    const sourceContentGeneration = activeGeneration;
+    const baseGeneration = contentGeneration;
+    const oldCount = activePageCount;
     isSaving = true;
     try {
-      const oldCount = pageCount;
-      const sessionSnapshot = await mutate();
+      const sessionSnapshot = await mutate(sourceSessionId, sourceContentGeneration);
+      if (
+        !isMounted ||
+        sessionId !== sourceSessionId ||
+        activeGeneration !== sourceContentGeneration
+      ) return false;
+
       const newCount = await getSessionPageCount(sessionSnapshot.id, sessionSnapshot.contentGeneration);
-      pageCount = newCount;
-      contentGeneration = sessionSnapshot.contentGeneration;
+      if (
+        !isMounted ||
+        sessionId !== sourceSessionId ||
+        activeGeneration !== sourceContentGeneration
+      ) return false;
+
+      applyLocalSessionUpdate(
+        sourceSessionId,
+        baseGeneration,
+        sessionSnapshot.contentGeneration,
+        newCount,
+      );
       onpageMutated?.({ snapshot: sessionSnapshot, mapPageIndex: mappingFor(newCount - oldCount) });
       return true;
     } catch (e) {
-      if (!isSignatureLossDeclined(e)) importError = e?.message ?? String(e);
+      if (
+        isMounted &&
+        sessionId === sourceSessionId &&
+        activeGeneration === sourceContentGeneration &&
+        !isSignatureLossDeclined(e)
+      ) {
+        importError = e?.message ?? String(e);
+      }
       return false;
     } finally {
-      isSaving = false;
+      if (isMounted) isSaving = false;
     }
   }
 
   // Applies a page copy or another PDF's pages.
   function applyImport(request) {
     return applyPageInsertion(
-      () => importPages(sessionId, contentGeneration, request),
+      (sourceSessionId, sourceContentGeneration) => importPages(sourceSessionId, sourceContentGeneration, request),
       (added) => pageMappingAfterImport(request.atIndex, added + request.replaceCount, request.replaceCount),
     );
   }
 
   async function handleDuplicate(index) {
     const page = pages[index];
-    if (!page || orderDirty) return;
+    if (!page || orderDirty || isSaving) return;
     importError = "";
     await applyImport({ sourcePages: [page.index], atIndex: page.index + 1, replaceCount: 0 });
   }
@@ -472,16 +742,18 @@
     if (orderDirty || isSaving || !blankPagePresentation.runnable) return;
     importError = "";
     await applyPageInsertion(
-      async () => {
-        const { width, height } = await resolveBlankPageSize(sessionId, contentGeneration, neighborIndex);
-        return await insertBlankPage(sessionId, contentGeneration, atIndex, width, height);
+      async (sourceSessionId, sourceContentGeneration) => {
+        const { width, height } = await resolveBlankPageSize(sourceSessionId, sourceContentGeneration, neighborIndex);
+        return await insertBlankPage(sourceSessionId, sourceContentGeneration, atIndex, width, height);
       },
       () => pageMappingAfterImport(atIndex, 1, 0),
     );
   }
 
   async function chooseImportFile() {
+    if (isSaving) return;
     const selected = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
+    if (!isMounted) return;
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) return;
     importFile = path;
@@ -502,14 +774,14 @@
 
   function importTarget() {
     if (importMode === "start") return { ok: true, atIndex: 0, replaceCount: 0 };
-    if (importMode === "end") return { ok: true, atIndex: pageCount, replaceCount: 0 };
+    if (importMode === "end") return { ok: true, atIndex: activePageCount, replaceCount: 0 };
     if (importMode === "after") {
       const after = Number(importAfter);
-      return Number.isInteger(after) && after >= 1 && after <= pageCount
+      return Number.isInteger(after) && after >= 1 && after <= activePageCount
         ? { ok: true, atIndex: after, replaceCount: 0 }
-        : { ok: false, error: `Sayfa numarası 1-${pageCount} arasında olmalı.` };
+        : { ok: false, error: `Sayfa numarası 1-${activePageCount} arasında olmalı.` };
     }
-    const parsed = parsePageRanges(replaceText, pageCount, { mode: "ranges" });
+    const parsed = parsePageRanges(replaceText, activePageCount, { mode: "ranges" });
     if (!parsed.ok) return parsed;
     if (parsed.ranges.length !== 1) return { ok: false, error: "Değiştirilecek sayfaları tek bir aralık olarak yazın (ör. 2-4)." };
     const [[start, end]] = parsed.ranges;
@@ -517,7 +789,10 @@
   }
 
   async function runImport() {
+    if (isSaving) return;
     importError = "";
+    const sourceSessionId = sessionId;
+    const sourceContentGeneration = activeGeneration;
     const source = importSourcePages();
     const target = importTarget();
     const failure = [source, target].find((result) => !result.ok);
@@ -530,7 +805,13 @@
         `${target.atIndex + 1}-${target.atIndex + target.replaceCount}. sayfalar seçilen PDF'in sayfalarıyla değiştirilecek.`,
         { title: "Sayfaları Değiştir", kind: "warning" },
       );
-      if (!confirmed) return;
+      if (
+        !confirmed ||
+        !isMounted ||
+        isSaving ||
+        sessionId !== sourceSessionId ||
+        activeGeneration !== sourceContentGeneration
+      ) return;
     }
     const done = await applyImport({
       sourcePath: importFile,
@@ -538,7 +819,7 @@
       atIndex: target.atIndex,
       replaceCount: target.replaceCount,
     });
-    if (done) {
+    if (done && isMounted) {
       importFile = null;
       importPagesText = "";
       replaceText = "";
@@ -546,28 +827,50 @@
   }
 
   async function handleSaveOrder() {
+    if (isSaving) return;
+    const sourceSessionId = sessionId;
+    const sourceContentGeneration = activeGeneration;
+    const baseGeneration = contentGeneration;
+    const newOrder = pages.map(p => p.index);
+    importError = "";
     isSaving = true;
     try {
-      const newOrder = pages.map(p => p.index);
       const sessionSnapshot = await reorderPages(
-        sessionId,
-        contentGeneration,
+        sourceSessionId,
+        sourceContentGeneration,
         newOrder,
       );
-      if (Number.isSafeInteger(sessionSnapshot?.contentGeneration)) {
-        contentGeneration = sessionSnapshot.contentGeneration;
-      }
+      if (
+        !isMounted ||
+        sessionId !== sourceSessionId ||
+        activeGeneration !== sourceContentGeneration
+      ) return;
+
+      applyLocalSessionUpdate(
+        sourceSessionId,
+        baseGeneration,
+        sessionSnapshot?.contentGeneration,
+        null,
+      );
       onorderSaved?.({ snapshot: sessionSnapshot, mapPageIndex: pageMappingAfterReorder(newOrder) });
     } catch(e) {
-      if (!isSignatureLossDeclined(e)) alert("Sıralama kaydedilemedi: " + e);
+      if (
+        isMounted &&
+        sessionId === sourceSessionId &&
+        activeGeneration === sourceContentGeneration &&
+        !isSignatureLossDeclined(e)
+      ) {
+        importError = "Sıralama kaydedilemedi: " + (e?.message ?? String(e));
+      }
+    } finally {
+      if (isMounted) isSaving = false;
     }
-    isSaving = false;
   }
 </script>
 
 <AppDialog
   title="Sayfa Düzenleyici (Organizer)"
-  description="Sıralamak için sayfaları sürükleyin."
+  description="Sıralamak için sayfaları sürükleyin veya taşıma düğmelerini kullanın."
   size="xl"
   class="h-[85vh] sm:max-w-[min(1100px,92vw)]"
   bodyClass="pt-1"
@@ -603,7 +906,7 @@
           </select>
         </label>
         {#if importMode === "after"}
-          <Input class="h-8 w-20" type="number" min="1" max={pageCount} aria-label="Eklenecek konumdaki sayfa" bind:value={importAfter} disabled={isSaving} />
+          <Input class="h-8 w-20" type="number" min="1" max={activePageCount} aria-label="Eklenecek konumdaki sayfa" bind:value={importAfter} disabled={isSaving} />
         {:else if importMode === "replace"}
           <Input class="h-8 w-24" type="text" placeholder="ör. 2-4" aria-label="Değiştirilecek sayfalar" bind:value={replaceText} disabled={isSaving} />
         {/if}
@@ -612,16 +915,25 @@
       </div>
     {/if}
     {#if importError}
-      <p class="rounded-md bg-destructive/10 px-3 py-2 text-destructive" role="alert">{importError}</p>
+      <div class="flex items-start justify-between gap-2 rounded-md bg-destructive/10 px-3 py-2 text-destructive" role="alert">
+        <p class="min-w-0 flex-1">{importError}</p>
+        <button
+          type="button"
+          class="inline-flex size-5 shrink-0 items-center justify-center rounded text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+          aria-label="Hata bildirimini kapat"
+          onclick={() => (importError = "")}
+        ><XIcon class="size-3.5" /></button>
+      </div>
     {/if}
   </div>
 
-  <div class="grid-container" role="list">
+  <div class="grid-container" role="list" bind:this={gridContainer}>
     {#each pages as page, i (page.id)}
       <div
         class="page-card"
         role="listitem"
-        draggable="true"
+        {@attach observeCard(page)}
+        draggable={!isSaving}
         ondragstart={(e) => handleDragStart(e, i)}
         ondragover={(e) => handleDragOver(e, i)}
         ondrop={(e) => handleDrop(e, i)}
@@ -645,13 +957,15 @@
         <div class="card-footer">
           <span class="card-number">{i + 1}</span>
           <div class="card-actions">
-            <button type="button" class="icon-btn" onclick={() => handleRotate(i, -90)} title="Sola Döndür" aria-label="Sola Döndür"><RotateCcwIcon class="size-3.5" /></button>
-            <button type="button" class="icon-btn" onclick={() => handleRotate(i, 90)} title="Sağa Döndür" aria-label="Sağa Döndür"><RotateCwIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => movePage(i, -1)} disabled={isSaving || i === 0} title="Önceye Taşı" aria-label="Sayfa {i + 1} önceye taşı"><ChevronLeftIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => movePage(i, 1)} disabled={isSaving || i === pages.length - 1} title="Sonraya Taşı" aria-label="Sayfa {i + 1} sonraya taşı"><ChevronRightIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => handleRotate(i, -90)} disabled={isSaving} title="Sola Döndür" aria-label="Sola Döndür"><RotateCcwIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => handleRotate(i, 90)} disabled={isSaving} title="Sağa Döndür" aria-label="Sağa Döndür"><RotateCwIcon class="size-3.5" /></button>
             <button type="button" class="icon-btn" onclick={() => handleDuplicate(i)} disabled={isSaving || orderDirty} title="Sayfayı Çoğalt" aria-label="Sayfayı Çoğalt"><CopyPlusIcon class="size-3.5" /></button>
             {#if blankPagePresentation.runnable}
               <button type="button" class="icon-btn" onclick={() => handleInsertBlank(page.index + 1, page.index)} disabled={isSaving || orderDirty} title="Sonrasına boş sayfa ekle" aria-label="Sayfa {i + 1} sonrasına boş sayfa ekle"><FilePlusIcon class="size-3.5" /></button>
             {/if}
-            <button type="button" class="icon-btn delete-btn" onclick={() => handleDelete(i)} title="Sayfayı Sil" aria-label="Sayfayı Sil"><Trash2Icon class="size-3.5" /></button>
+            <button type="button" class="icon-btn delete-btn" onclick={() => handleDelete(i)} disabled={isSaving} title="Sayfayı Sil" aria-label="Sayfayı Sil"><Trash2Icon class="size-3.5" /></button>
           </div>
         </div>
       </div>
@@ -758,6 +1072,8 @@
 
   .card-actions {
     display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 2px;
     opacity: 0;
     transition: opacity 0.1s;
@@ -779,12 +1095,17 @@
     cursor: pointer;
   }
 
-  .icon-btn:hover {
+  .icon-btn:hover:not(:disabled) {
     background: var(--accent);
     color: var(--foreground);
   }
 
-  .delete-btn:hover {
+  .icon-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .delete-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--destructive) 12%, transparent);
     color: var(--destructive);
   }

@@ -28,6 +28,14 @@ pub const MAX_XFDF_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 10_000;
 /// Bir metnin (içerik, değer, ad) en fazla uzunluğu.
 const MAX_TEXT_CHARS: usize = 64 * 1024;
+/// `<field>` iç içelik sınırı.
+const MAX_FIELD_DEPTH: usize = 64;
+/// Genel XML öğe iç içelik sınırı.
+const MAX_XML_DEPTH: usize = 256;
+/// Birleştirilmiş tam nitelikli alan adının (`a.b.c`) en fazla bayt uzunluğu.
+const MAX_FIELD_NAME_BYTES: usize = 64 * 1024;
+/// Ayrıştırılan alan ve açıklama verilerinin kümülatif bayt bütçesi.
+const MAX_PARSED_BYTES: usize = 32 * 1024 * 1024;
 /// Bir alanın en fazla değeri (çok seçimli liste).
 const MAX_FIELD_VALUES: usize = 1_000;
 /// Koordinatların mutlak sınırı (pt).
@@ -206,37 +214,76 @@ fn numbers(values: &[f32]) -> String {
 struct FieldNode {
     name: String,
     values: Option<Vec<String>>,
-    children: Vec<FieldNode>,
+    children: Vec<usize>,
 }
 
-impl FieldNode {
-    fn insert(&mut self, path: &[&str], values: &[String]) {
-        let Some((first, rest)) = path.split_first() else {
-            self.values = Some(values.to_vec());
-            return;
-        };
-        let index = match self.children.iter().position(|child| child.name == *first) {
-            Some(index) => index,
-            None => {
-                self.children.push(FieldNode {
-                    name: (*first).to_string(),
-                    ..FieldNode::default()
-                });
-                self.children.len() - 1
-            }
-        };
-        self.children[index].insert(rest, values);
+/// Arena-backed field hierarchy tree: iterative insert, serialize, and drop avoid stack
+/// overflows even for deeply dotted field names (tens of thousands of `.`-separated segments).
+struct FieldTree {
+    nodes: Vec<FieldNode>,
+}
+
+impl FieldTree {
+    fn new() -> Self {
+        Self {
+            nodes: vec![FieldNode::default()],
+        }
     }
 
-    fn write(&self, out: &mut String) {
-        out.push_str(&format!("<field name=\"{}\">", escape(&self.name)));
-        for value in self.values.iter().flatten() {
-            out.push_str(&format!("<value>{}</value>", escape(value)));
+    fn insert<'a>(&mut self, path: impl Iterator<Item = &'a str>, values: &[String]) {
+        let mut current = 0usize;
+        for segment in path {
+            let existing = self.nodes[current]
+                .children
+                .iter()
+                .copied()
+                .find(|&child_idx| self.nodes[child_idx].name == segment);
+            current = match existing {
+                Some(child_idx) => child_idx,
+                None => {
+                    let child_idx = self.nodes.len();
+                    self.nodes.push(FieldNode {
+                        name: segment.to_string(),
+                        ..FieldNode::default()
+                    });
+                    self.nodes[current].children.push(child_idx);
+                    child_idx
+                }
+            };
         }
-        for child in &self.children {
-            child.write(out);
+        self.nodes[current].values = Some(values.to_vec());
+    }
+
+    fn write_children(&self, out: &mut String) {
+        enum Frame {
+            Enter(usize),
+            Exit,
         }
-        out.push_str("</field>\n");
+        let mut stack: Vec<Frame> = self.nodes[0]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .map(Frame::Enter)
+            .collect();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(idx) => {
+                    let node = &self.nodes[idx];
+                    out.push_str(&format!("<field name=\"{}\">", escape(&node.name)));
+                    for value in node.values.iter().flatten() {
+                        out.push_str(&format!("<value>{}</value>", escape(value)));
+                    }
+                    stack.push(Frame::Exit);
+                    for &child_idx in node.children.iter().rev() {
+                        stack.push(Frame::Enter(child_idx));
+                    }
+                }
+                Frame::Exit => {
+                    out.push_str("</field>\n");
+                }
+            }
+        }
     }
 }
 
@@ -247,15 +294,12 @@ pub fn write(data: &XfdfData, file_name: &str) -> String {
     );
     out.push_str(&format!("<f href=\"{}\"/>\n", escape(file_name)));
     if !data.fields.is_empty() {
-        let mut root = FieldNode::default();
+        let mut tree = FieldTree::new();
         for field in &data.fields {
-            let path: Vec<&str> = field.name.split('.').collect();
-            root.insert(&path, &field.values);
+            tree.insert(field.name.split('.'), &field.values);
         }
         out.push_str("<fields>\n");
-        for child in &root.children {
-            child.write(&mut out);
-        }
+        tree.write_children(&mut out);
         out.push_str("</fields>\n");
     }
     if !data.annotations.is_empty() {
@@ -330,7 +374,7 @@ fn parse_numbers(text: &str, what: &str) -> Result<Vec<f32>, String> {
 
 fn parse_color(text: &str) -> Option<[u8; 3]> {
     let hex = text.trim().strip_prefix('#')?;
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let channel = |index: usize| u8::from_str_radix(&hex[index..index + 2], 16).ok();
@@ -433,6 +477,68 @@ enum Context {
     Other,
 }
 
+fn charge_parsed_bytes(parsed_bytes: &mut usize, additional: usize) -> Result<(), String> {
+    *parsed_bytes = parsed_bytes.saturating_add(additional);
+    if *parsed_bytes > MAX_PARSED_BYTES {
+        return Err("XFDF ayrıştırılan veri sınırı aşıldı".into());
+    }
+    Ok(())
+}
+
+struct ParseState {
+    data: XfdfData,
+    field_path: Vec<String>,
+    field_path_bytes: usize,
+    // Tam nitelikli ada göre toplanan değerler, belgedeki sırayla.
+    field_values: Vec<(String, Vec<String>)>,
+    field_index: HashMap<String, usize>,
+    parsed_bytes: usize,
+    current: Option<XfdfAnnotation>,
+    buffer: String,
+}
+
+impl ParseState {
+    fn new() -> Self {
+        Self {
+            data: XfdfData::default(),
+            field_path: Vec::new(),
+            field_path_bytes: 0,
+            field_values: Vec::new(),
+            field_index: HashMap::new(),
+            parsed_bytes: 0,
+            current: None,
+            buffer: String::new(),
+        }
+    }
+
+    fn push_field_segment(&mut self, segment: String) -> Result<(), String> {
+        if self.field_path.len() >= MAX_FIELD_DEPTH {
+            return Err("XFDF alan iç içelik sınırı aşıldı".into());
+        }
+        let segment = bounded(segment, "alan adı")?;
+        let sep = usize::from(!self.field_path.is_empty());
+        let next_bytes = self
+            .field_path_bytes
+            .saturating_add(sep)
+            .saturating_add(segment.len());
+        if next_bytes > MAX_FIELD_NAME_BYTES {
+            return Err("XFDF alan yolu çok uzun".into());
+        }
+        self.field_path.push(segment);
+        self.field_path_bytes = next_bytes;
+        Ok(())
+    }
+
+    fn pop_field_segment(&mut self) {
+        if let Some(popped) = self.field_path.pop() {
+            let sep = usize::from(!self.field_path.is_empty());
+            self.field_path_bytes = self
+                .field_path_bytes
+                .saturating_sub(popped.len().saturating_add(sep));
+        }
+    }
+}
+
 /// XFDF metnini ayrıştırır.
 pub fn parse(text: &str) -> Result<XfdfData, String> {
     if text.len() > MAX_XFDF_BYTES {
@@ -440,13 +546,8 @@ pub fn parse(text: &str) -> Result<XfdfData, String> {
     }
     let mut reader = quick_xml::Reader::from_str(text);
     reader.config_mut().trim_text(false);
-    let mut data = XfdfData::default();
+    let mut state = ParseState::new();
     let mut stack: Vec<Context> = Vec::new();
-    let mut field_path: Vec<String> = Vec::new();
-    // Tam nitelikli ada göre toplanan değerler, belgedeki sırayla.
-    let mut field_values: Vec<(String, Vec<String>)> = Vec::new();
-    let mut current: Option<XfdfAnnotation> = None;
-    let mut buffer = String::new();
     let mut seen_root = false;
     loop {
         let event = reader
@@ -455,6 +556,9 @@ pub fn parse(text: &str) -> Result<XfdfData, String> {
         let is_empty = matches!(event, Event::Empty(_));
         match event {
             Event::Start(start) | Event::Empty(start) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err("XFDF iç içelik sınırı aşıldı".into());
+                }
                 let name = start.local_name();
                 let name = name.as_ref();
                 let parent = stack.last();
@@ -476,60 +580,46 @@ pub fn parse(text: &str) -> Result<XfdfData, String> {
                             })
                             .map(|value| value.into_owned())
                             .ok_or("XFDF <field> name taşımalı")?;
-                        field_path.push(bounded(field_name, "alan adı")?);
+                        state.push_field_segment(field_name)?;
                         Context::Field { in_value: false }
                     }
                     (Some(Context::Field { .. }), b"value") => {
-                        buffer.clear();
+                        state.buffer.clear();
                         Context::Field { in_value: true }
                     }
                     (Some(Context::Annots), _) => match AnnotKind::from_element(name) {
                         Some(kind) => {
-                            if data.annotations.len() >= MAX_ITEMS {
+                            if state.data.annotations.len() >= MAX_ITEMS {
                                 return Err("XFDF'te çok fazla açıklama var".into());
                             }
-                            current = Some(annotation_from(kind, &start)?);
+                            state.current = Some(annotation_from(kind, &start)?);
                             Context::Annotation
                         }
                         None => {
-                            data.skipped_annotations += 1;
+                            state.data.skipped_annotations += 1;
                             Context::Skip
                         }
                     },
                     (Some(Context::Annotation), b"contents") => {
-                        buffer.clear();
+                        state.buffer.clear();
                         Context::Contents
                     }
                     (Some(Context::Annotation), b"inklist") => Context::Other,
-                    (Some(Context::Other), b"gesture") if current.is_some() => {
-                        buffer.clear();
+                    (Some(Context::Other), b"gesture") if state.current.is_some() => {
+                        state.buffer.clear();
                         Context::Gesture
                     }
                     _ => Context::Skip,
                 };
                 if is_empty {
-                    close(
-                        context,
-                        &mut data,
-                        &mut field_path,
-                        &mut field_values,
-                        &mut current,
-                        &mut buffer,
-                    )?;
+                    close(context, &mut state)?;
                 } else {
                     stack.push(context);
                 }
             }
             Event::End(_) => {
                 let context = stack.pop().ok_or("XFDF öğeleri dengesiz")?;
-                close(
-                    context,
-                    &mut data,
-                    &mut field_path,
-                    &mut field_values,
-                    &mut current,
-                    &mut buffer,
-                )?;
+                close(context, &mut state)?;
             }
             Event::Text(text) => {
                 if matches!(
@@ -539,7 +629,7 @@ pub fn parse(text: &str) -> Result<XfdfData, String> {
                     let decoded = text
                         .xml_content(XmlVersion::Implicit1_0)
                         .map_err(|error| format!("XFDF metni çözülemedi: {error}"))?;
-                    buffer.push_str(&decoded);
+                    state.buffer.push_str(&decoded);
                 }
             }
             Event::GeneralRef(reference) => {
@@ -553,7 +643,7 @@ pub fn parse(text: &str) -> Result<XfdfData, String> {
                     let entity = format!("&{name};");
                     let resolved = quick_xml::escape::unescape(&entity)
                         .map_err(|error| format!("XFDF metni çözülemedi: {error}"))?;
-                    buffer.push_str(&resolved);
+                    state.buffer.push_str(&resolved);
                 }
             }
             Event::CData(cdata) => {
@@ -561,79 +651,109 @@ pub fn parse(text: &str) -> Result<XfdfData, String> {
                     stack.last(),
                     Some(Context::Field { in_value: true } | Context::Contents | Context::Gesture)
                 ) {
-                    buffer.push_str(&String::from_utf8_lossy(&cdata));
+                    state.buffer.push_str(&String::from_utf8_lossy(&cdata));
                 }
             }
             Event::Eof => break,
             _ => {}
         }
-        if buffer.len() > MAX_TEXT_CHARS * 4 {
+        if state.buffer.len() > MAX_TEXT_CHARS * 4 {
             return Err("XFDF metni çok uzun".into());
         }
     }
     if !seen_root {
         return Err("XFDF kök öğesi <xfdf> bulunamadı".into());
     }
-    data.fields = field_values
+    state.data.fields = state
+        .field_values
         .into_iter()
         .map(|(name, values)| XfdfField { name, values })
         .collect();
-    Ok(data)
+    Ok(state.data)
 }
 
-fn close(
-    context: Context,
-    data: &mut XfdfData,
-    field_path: &mut Vec<String>,
-    field_values: &mut Vec<(String, Vec<String>)>,
-    current: &mut Option<XfdfAnnotation>,
-    buffer: &mut String,
-) -> Result<(), String> {
+fn annotation_payload_bytes(annotation: &XfdfAnnotation) -> usize {
+    let text_bytes = annotation
+        .contents
+        .as_ref()
+        .map_or(0, String::len)
+        .saturating_add(annotation.title.as_ref().map_or(0, String::len))
+        .saturating_add(annotation.name.as_ref().map_or(0, String::len))
+        .saturating_add(annotation.date.as_ref().map_or(0, String::len));
+    let coords_bytes = annotation
+        .coords
+        .len()
+        .saturating_mul(std::mem::size_of::<f32>());
+    let ink_bytes = annotation.ink.iter().fold(0usize, |acc, stroke| {
+        acc.saturating_add(stroke.len().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+    });
+    text_bytes
+        .saturating_add(coords_bytes)
+        .saturating_add(ink_bytes)
+}
+
+fn close(context: Context, state: &mut ParseState) -> Result<(), String> {
     match context {
         Context::Field { in_value: true } => {
-            let name = field_path.join(".");
-            let value = bounded(std::mem::take(buffer), "alan değeri")?;
-            match field_values
-                .iter_mut()
-                .find(|(existing, _)| *existing == name)
-            {
-                Some((_, values)) if values.len() < MAX_FIELD_VALUES => values.push(value),
-                Some(_) => return Err(format!("XFDF alanı {name} için çok fazla değer")),
-                None => {
-                    if field_values.len() >= MAX_ITEMS {
-                        return Err("XFDF'te çok fazla alan var".into());
-                    }
-                    field_values.push((name, vec![value]));
+            let name = state.field_path.join(".");
+            if name.len() > MAX_FIELD_NAME_BYTES {
+                return Err("XFDF alan yolu çok uzun".into());
+            }
+            let value = bounded(std::mem::take(&mut state.buffer), "alan değeri")?;
+            if let Some(&index) = state.field_index.get(&name) {
+                let (_, values) = &mut state.field_values[index];
+                if values.len() >= MAX_FIELD_VALUES {
+                    return Err(format!("XFDF alanı {name} için çok fazla değer"));
                 }
+                charge_parsed_bytes(&mut state.parsed_bytes, value.len())?;
+                values.push(value);
+            } else {
+                if state.field_values.len() >= MAX_ITEMS {
+                    return Err("XFDF'te çok fazla alan var".into());
+                }
+                charge_parsed_bytes(
+                    &mut state.parsed_bytes,
+                    name.len().saturating_add(value.len()),
+                )?;
+                let index = state.field_values.len();
+                state.field_index.insert(name.clone(), index);
+                state.field_values.push((name, vec![value]));
             }
         }
         Context::Field { in_value: false } => {
-            field_path.pop();
+            state.pop_field_segment();
         }
         Context::Contents => {
-            if let Some(annotation) = current.as_mut() {
-                annotation.contents = Some(bounded(std::mem::take(buffer), "açıklama metni")?);
+            if let Some(annotation) = state.current.as_mut() {
+                annotation.contents = Some(bounded(
+                    std::mem::take(&mut state.buffer),
+                    "açıklama metni",
+                )?);
             }
         }
         Context::Gesture => {
-            if let Some(annotation) = current.as_mut() {
+            if let Some(annotation) = state.current.as_mut() {
                 if annotation.ink.len() >= crate::annotations::MAX_INK_STROKES {
                     return Err("XFDF mürekkep açıklamasında çok fazla çizgi var".into());
                 }
-                let stroke = parse_gesture(buffer)?;
+                let stroke = parse_gesture(&state.buffer)?;
                 if !stroke.is_empty() {
                     annotation.ink.push(stroke);
                 }
             }
-            buffer.clear();
+            state.buffer.clear();
         }
         Context::Annotation => {
-            if let Some(annotation) = current.take() {
+            if let Some(annotation) = state.current.take() {
                 // Çizgisiz mürekkep çizilemez.
                 if annotation.kind == AnnotKind::Ink && annotation.ink.is_empty() {
-                    data.skipped_annotations += 1;
+                    state.data.skipped_annotations += 1;
                 } else {
-                    data.annotations.push(annotation);
+                    charge_parsed_bytes(
+                        &mut state.parsed_bytes,
+                        annotation_payload_bytes(&annotation),
+                    )?;
+                    state.data.annotations.push(annotation);
                 }
             }
         }
@@ -983,12 +1103,19 @@ fn import_failure(stage: DocumentIoStage, detail: impl Into<String>) -> Document
 
 /// `xfdf`'i `file_path`'e uygular: önce alanlar doldurulur, sonra açıklamalar eklenir. İkisi de
 /// artımlıdır. Belgede uygulanacak hiçbir şey yoksa yazmadan hata döner.
-pub(crate) fn import_report(
+pub(crate) fn import_report_with_summary(
     file_path: String,
     xfdf: String,
     password: Option<String>,
-) -> Result<AtomicWriteReport, DocumentIoError> {
+) -> Result<(AtomicWriteReport, XfdfSummary), DocumentIoError> {
     let data = parse(&xfdf).map_err(|detail| import_failure(DocumentIoStage::Preflight, detail))?;
+    let summary = data.summary();
+    if summary.fields == 0 && summary.annotations == 0 {
+        return Err(import_failure(
+            DocumentIoStage::Preflight,
+            "XFDF'te içe aktarılabilecek açıklama ya da form alanı yok",
+        ));
+    }
     let path = std::path::PathBuf::from(&file_path);
     let (edits, annotations) = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
         let document = crate::pdf_engine::open_pdfium_doc(pdfium, &file_path, password.as_deref())?;
@@ -1034,7 +1161,16 @@ pub(crate) fn import_report(
             password,
         )?);
     }
-    Ok(report.expect("at least one write ran"))
+    Ok((report.expect("at least one write ran"), summary))
+}
+
+#[cfg(test)]
+pub(crate) fn import_report(
+    file_path: String,
+    xfdf: String,
+    password: Option<String>,
+) -> Result<AtomicWriteReport, DocumentIoError> {
+    import_report_with_summary(file_path, xfdf, password).map(|(report, _)| report)
 }
 
 #[cfg(test)]
@@ -1262,5 +1398,87 @@ mod tests {
             import_report(path.to_string_lossy().into_owned(), text.to_string(), None).unwrap_err();
         assert!(error.to_string().contains("uygulanabilecek"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn parse_color_rejects_non_ascii_six_byte_strings_without_panicking() {
+        assert_eq!(parse_color("#FF8040"), Some([255, 128, 64]));
+        assert_eq!(parse_color("  #00aa11 "), Some([0, 170, 17]));
+        assert_eq!(parse_color("#a€bc"), None);
+        assert_eq!(parse_color("#€€"), None);
+        assert_eq!(parse_color("#12345z"), None);
+        // Full XFDF parse with crafted 6-byte non-ASCII color attribute must not panic.
+        let crafted = r##"<xfdf><annots><square page="0" rect="0,0,10,10" color="#a€bc"/><text page="0" rect="0,0,10,10" color="#€€"/></annots></xfdf>"##;
+        let parsed = parse(crafted).unwrap();
+        assert_eq!(parsed.annotations.len(), 2);
+        assert_eq!(parsed.annotations[0].color, None);
+        assert_eq!(parsed.annotations[1].color, None);
+    }
+
+    #[test]
+    fn parse_rejects_deeply_nested_fields_and_amplification_payloads() {
+        // Exceeding MAX_FIELD_DEPTH (64) must be rejected immediately.
+        let mut deep = String::from("<xfdf><fields>");
+        for index in 0..=MAX_FIELD_DEPTH {
+            deep.push_str(&format!("<field name=\"f{index}\">"));
+        }
+        deep.push_str("<value>x</value>");
+        for _ in 0..=MAX_FIELD_DEPTH {
+            deep.push_str("</field>");
+        }
+        deep.push_str("</fields></xfdf>");
+        assert!(
+            parse(&deep).unwrap_err().contains("iç içelik"),
+            "deeply nested fields should fail"
+        );
+
+        // Joined field path exceeding MAX_FIELD_NAME_BYTES (64 KiB) across nested segments must fail.
+        let segment = "a".repeat(20_000);
+        let mut long_path = String::from("<xfdf><fields>");
+        for _ in 0..4 {
+            long_path.push_str(&format!("<field name=\"{segment}\">"));
+        }
+        long_path.push_str("<value>v</value></field></field></field></field></fields></xfdf>");
+        assert!(
+            parse(&long_path).unwrap_err().contains("alan yolu"),
+            "joined field path over 64 KiB should fail"
+        );
+
+        // Cumulative parsed-bytes amplification: 16 KiB prefix repeated across 2500 leaves (> 32 MiB)
+        // stays well under MAX_XFDF_BYTES (16 MiB) in XML text but must be rejected by MAX_PARSED_BYTES.
+        let prefix = "p".repeat(16_384);
+        let mut bomb = format!("<xfdf><fields><field name=\"{prefix}\">");
+        for index in 0..2_500 {
+            bomb.push_str(&format!(
+                "<field name=\"k{index}\"><value>v</value></field>"
+            ));
+        }
+        bomb.push_str("</field></fields></xfdf>");
+        assert!(bomb.len() < MAX_XFDF_BYTES);
+        assert!(
+            parse(&bomb).unwrap_err().contains("veri sınırı"),
+            "cumulative field byte amplification should be bounded"
+        );
+    }
+
+    #[test]
+    fn write_handles_deeply_dotted_field_names_iteratively_without_stack_overflow() {
+        // 16_000 dotted segments would overflow the default thread stack with recursive insert/write/drop.
+        let depth = 16_000usize;
+        let deep_name = std::iter::repeat_n("s", depth)
+            .collect::<Vec<_>>()
+            .join(".");
+        let data = XfdfData {
+            fields: vec![XfdfField {
+                name: deep_name,
+                values: vec!["leaf".to_string()],
+            }],
+            annotations: Vec::new(),
+            skipped_annotations: 0,
+        };
+        let xml = write(&data, "deep.pdf");
+        assert!(xml.contains("<value>leaf</value>"));
+        assert_eq!(xml.matches("<field name=\"s\">").count(), depth);
+        assert_eq!(xml.matches("</field>").count(), depth);
     }
 }

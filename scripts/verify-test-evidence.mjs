@@ -232,10 +232,9 @@ function run() {
   aggregateRisks++; // for cargo test --lib
   evidence.push({ id: "rust:lib-aggregate", taxonomy: "AGGREGATE_MIXING", status: "NOT_RUN", detail: "cargo test --lib mixes FAST+NATIVE — per-target evidence required, not aggregate Exit 0" });
 
-  // IGNORED_TEST: scan for describe.skip / #\[ignore\] — we do filesystem scan here offline
-  // Reuse repo knowledge: CommandPalette.component.test.js has one skip, no Rust #[ignore]
+  // IGNORED_TEST: scan for describe.skip and Rust #[ignore] offline
   const ignoredCandidates = [];
-  // Cheap filesystem check: look at src/components/CommandPalette.component.test.js
+  // 1. Check JS describe.skip in CommandPalette component test
   try {
     const cmdPath = resolve(repoRoot, "src/components/CommandPalette.component.test.js");
     if (existsSync(cmdPath)) {
@@ -250,9 +249,53 @@ function run() {
     warnings.push(`Failed to inspect CommandPalette component test: ${err.message}`);
   }
 
-  // Verify no Rust #[ignore] without classification
-  // We scan registry notes? Instead we trust registry has no ignored tests; if any ignored present it must be documented.
-  // For B5 we assert ignored test never counts as PASS — invariant.
+  // 2. Scan Rust source and integration test files for #[ignore] attributes
+  const rustIgnoreRe = /^\s*#\[ignore(?:\s*=\s*"([^"]*)")?\s*\]/gm;
+  function collectRustFiles(dirAbs, relPrefix) {
+    const out = [];
+    if (!existsSync(dirAbs)) return out;
+    for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+      const full = resolve(dirAbs, entry.name);
+      const rel = `${relPrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        out.push(...collectRustFiles(full, rel));
+      } else if (entry.isFile() && entry.name.endsWith(".rs")) {
+        out.push({ full, rel });
+      }
+    }
+    return out;
+  }
+
+  const registeredTargets = new Set((registry.targets || []).map((r) => r.target));
+  const rustFiles = [
+    ...collectRustFiles(resolve(repoRoot, "src-tauri/src"), "src-tauri/src"),
+    ...collectRustFiles(resolve(repoRoot, "src-tauri/tests"), "src-tauri/tests"),
+  ];
+  for (const { full, rel } of rustFiles) {
+    try {
+      const content = readFileSync(full, "utf-8");
+      const matches = [...content.matchAll(rustIgnoreRe)];
+      if (matches.length > 0) {
+        ignoredRisks += matches.length;
+        ignoredCandidates.push({
+          file: rel,
+          count: matches.length,
+          reasons: matches.map((m) => m[1] || "unlabeled #[ignore]"),
+        });
+        evidence.push({
+          id: `rust:${rel}`,
+          taxonomy: "IGNORED_TEST",
+          status: "NOT_APPLICABLE",
+          detail: `${matches.length} #[ignore] test(s) — never counted as PASS when not run`,
+        });
+        if (rel.startsWith("src-tauri/tests/") && !rel.startsWith("src-tauri/tests/signature_support/") && !registeredTargets.has(rel)) {
+          warnings.push(`IGNORED_TEST: unregistered Rust integration test '${rel}' contains ${matches.length} #[ignore] test(s)`);
+        }
+      }
+    } catch (err) {
+      warnings.push(`Failed to scan ${rel} for #[ignore]: ${err.message}`);
+    }
+  }
 
   // MOCK_REALITY_MISMATCH coverage cross-check ( §11 )
   if (coverage) {

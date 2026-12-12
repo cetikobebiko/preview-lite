@@ -221,9 +221,9 @@ const RAW_FEATURES = [
   {
     id: "pdf_ua_machine_validation",
     label: "PDF/UA machine validation",
-    status: "disabled",
-    enabled: false,
-    warning: "Tam profil doğrulaması ve harici validator entegrasyonu uygulanmamıştır.",
+    status: "experimental",
+    enabled: true,
+    warning: "Deneysel: Kurulu veraPDF ile belgenin kopyası üzerinde PDF/UA makine kontrolleri çalıştırır. Sonuç uygunluk beyanı değildir; insan kontrolleri gerekir. veraPDF ve Java uygulamayla gelmez.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/pdf-ua-validation-strategy.md",
   },

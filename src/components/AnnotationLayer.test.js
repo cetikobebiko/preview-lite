@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
-import { addAnnotation, getPageAnnotations } from "../pdfState.js";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
+import { addAnnotation, deleteAnnotation, getPageAnnotations } from "../pdfState.js";
+import { requireAsyncPromptCoordinator } from "../services/asyncPrompt.svelte.js";
 import AnnotationLayer from "./AnnotationLayer.svelte";
+
+const promptRequestMock = vi.hoisted(() => vi.fn());
 
 vi.mock("../pdfState.js", () => ({
   getPageAnnotations: vi.fn(),
   addAnnotation: vi.fn(),
+  addInkAnnotation: vi.fn(),
   deleteAnnotation: vi.fn(),
 }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -13,7 +18,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 }));
 vi.mock("../services/asyncPrompt.svelte.js", () => ({
   requireAsyncPromptCoordinator: vi.fn(() => ({
-    request: vi.fn(),
+    request: promptRequestMock,
   })),
 }));
 
@@ -177,5 +182,160 @@ describe("AnnotationLayer coordinates", () => {
     expect(item.style.top).toBe("50%");
     expect(item.style.width).toBe("12.5%");
     expect(item.style.height).toBe("6.25%");
+  });
+});
+
+describe("AnnotationLayer races, errors and pointercancel (M20)", () => {
+  it("aborts text annotation creation when session changes while asyncPrompt is open", async () => {
+    let resolvePrompt;
+    promptRequestMock.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolvePrompt = resolve;
+      }),
+    );
+    getPageAnnotations.mockResolvedValue([]);
+
+    const view = render(AnnotationLayer, {
+      props: {
+        sessionId: "doc-a",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 300,
+        pageHeight: 500,
+        activeTool: "text",
+      },
+    });
+    const layer = view.container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 300, height: 500, boundingRect: { left: 0, top: 0, width: 300, height: 500 } });
+
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 60, clientY: 100 });
+    await fireEvent.pointerUp(layer, { clientX: 60, clientY: 100 });
+    await waitFor(() => expect(promptRequestMock).toHaveBeenCalledTimes(1));
+
+    await view.rerender({ sessionId: "doc-b", contentGeneration: 1 });
+    resolvePrompt("Not metni");
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(addAnnotation).not.toHaveBeenCalled();
+  });
+
+  it("aborts annotation deletion when session changes while confirmDialog is open", async () => {
+    let resolveConfirm;
+    confirmDialog.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveConfirm = resolve;
+      }),
+    );
+    getPageAnnotations.mockResolvedValueOnce([
+      {
+        id: "ann-1",
+        annot_type: "Highlight",
+        color: "#ffcc00",
+        normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+        contents: null,
+      },
+    ]).mockResolvedValueOnce([]);
+
+    const view = render(AnnotationLayer, {
+      props: { sessionId: "doc-a", contentGeneration: 1, pageIndex: 0 },
+    });
+    const item = await view.findByTitle("Highlight");
+    await fireEvent.click(item);
+    await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
+
+    await view.rerender({ sessionId: "doc-b", contentGeneration: 1 });
+    resolveConfirm(true);
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(deleteAnnotation).not.toHaveBeenCalled();
+  });
+
+  it("clears annotations when sessionId changes or empties and catches loadAnnotations errors", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      getPageAnnotations
+        .mockResolvedValueOnce([
+          {
+            id: "ann-1",
+            annot_type: "Highlight",
+            color: "#ffcc00",
+            normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+            contents: null,
+          },
+        ])
+        .mockRejectedValueOnce(new Error("load failed"));
+
+      const view = render(AnnotationLayer, {
+        props: { sessionId: "doc-a", contentGeneration: 1, pageIndex: 0 },
+      });
+      expect(await view.findByTitle("Highlight")).toBeTruthy();
+
+      await view.rerender({ sessionId: "doc-b", contentGeneration: 1 });
+      expect(view.queryByTitle("Highlight")).toBeNull();
+      await waitFor(() => expect(errorSpy).toHaveBeenCalled());
+
+      await view.rerender({ sessionId: "", contentGeneration: 0 });
+      expect(view.queryByTitle("Highlight")).toBeNull();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("does not trigger duplicate getPageAnnotations calls after addAnnotation and delegates snapshot to parent", async () => {
+    getPageAnnotations.mockResolvedValue([]);
+    addAnnotation.mockResolvedValue({ id: "doc-a", contentGeneration: 2 });
+    const onsessionSnapshot = vi.fn();
+
+    const { container } = render(AnnotationLayer, {
+      props: {
+        sessionId: "doc-a",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 300,
+        pageHeight: 500,
+        activeTool: "highlight",
+        onsessionSnapshot,
+      },
+    });
+    await waitFor(() => expect(getPageAnnotations).toHaveBeenCalledTimes(1));
+    const layer = container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 300, height: 500, boundingRect: { left: 0, top: 0, width: 300, height: 500 } });
+
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 20, clientY: 20 });
+    await fireEvent.pointerMove(layer, { clientX: 120, clientY: 120 });
+    await fireEvent.pointerUp(layer, { clientX: 120, clientY: 120 });
+
+    await waitFor(() => expect(onsessionSnapshot).toHaveBeenCalledWith({ id: "doc-a", contentGeneration: 2 }));
+    // No duplicate local fetch before parent bumps contentGeneration.
+    expect(getPageAnnotations).toHaveBeenCalledTimes(1);
+    expect(requireAsyncPromptCoordinator).toHaveBeenCalled();
+  });
+
+  it("resets drawing state on pointercancel so subsequent pointerup does not add an annotation", async () => {
+    getPageAnnotations.mockResolvedValue([]);
+    const { container } = render(AnnotationLayer, {
+      props: {
+        sessionId: "doc-a",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 300,
+        pageHeight: 500,
+        activeTool: "highlight",
+      },
+    });
+    const layer = container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 300, height: 500, boundingRect: { left: 0, top: 0, width: 300, height: 500 } });
+
+    await fireEvent.pointerDown(layer, { button: 0, pointerId: 1, clientX: 20, clientY: 20 });
+    await fireEvent.pointerMove(layer, { pointerId: 1, clientX: 150, clientY: 150 });
+    expect(container.querySelector(".annot-preview")).not.toBeNull();
+
+    await fireEvent.pointerCancel(layer, { pointerId: 1 });
+    expect(container.querySelector(".annot-preview")).toBeNull();
+
+    await fireEvent.pointerUp(layer, { pointerId: 1, clientX: 150, clientY: 150 });
+    expect(addAnnotation).not.toHaveBeenCalled();
   });
 });

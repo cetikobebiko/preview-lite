@@ -15,6 +15,7 @@ export function createDocumentLifecycleController({
   addRecentFile = async () => {},
   onSaved = () => {},
   onError = () => {},
+  onClearError = () => {},
   onPasswordPrompt = () => {},
   onPasswordError = () => {},
   onPasswordDismiss = () => {},
@@ -27,35 +28,62 @@ export function createDocumentLifecycleController({
     return sessionId ? { sessionId, stateRevision: documentSession.stateRevision } : null;
   }
 
-  async function saveAs() {
+  function acquireSaveLock(sessionId) {
+    if (typeof documentSession?.startSave !== "function") return true;
+    return documentSession.startSave(sessionId);
+  }
+
+  function releaseSaveLock(sessionId) {
+    documentSession?.finishSave?.(sessionId);
+  }
+
+  async function runSaveAs({ lockAcquired = false } = {}) {
     const identity = activeIdentity();
     if (!identity || destroyed) return { status: "unavailable" };
-    const targetPath = await chooseSavePath({ defaultPath: getDefaultFileName() });
-    if (!targetPath || destroyed) return { status: "cancelled" };
+    if (!lockAcquired && !acquireSaveLock(identity.sessionId)) {
+      return { status: "busy" };
+    }
     try {
+      const targetPath = await chooseSavePath({ defaultPath: getDefaultFileName() });
+      if (!targetPath || destroyed) return { status: "cancelled" };
       const snapshot = await saveDocumentSessionAs(identity.sessionId, targetPath, identity.stateRevision);
       if (destroyed || !applySnapshot(snapshot)) return { status: "stale" };
       await addRecentFile(snapshot.displayPath);
+      onClearError();
       onSaved({ kind: "save_as", snapshot });
       return { status: "saved", snapshot };
     } catch (error) {
       onError({ kind: "save_as", error });
       return { status: "error", error };
+    } finally {
+      if (!lockAcquired) releaseSaveLock(identity.sessionId);
     }
+  }
+
+  function saveAs() {
+    return runSaveAs({ lockAcquired: false });
   }
 
   async function save() {
     const identity = activeIdentity();
     if (!identity || destroyed) return { status: "unavailable" };
+    if (!acquireSaveLock(identity.sessionId)) {
+      return { status: "busy" };
+    }
     try {
       const snapshot = await saveDocumentSession(identity.sessionId, identity.stateRevision);
       if (destroyed || !applySnapshot(snapshot)) return { status: "stale" };
+      onClearError();
       onSaved({ kind: "save", snapshot });
       return { status: "saved", snapshot };
     } catch (error) {
       onError({ kind: "save", error });
-      if (isSaveConflict(error) && await askSaveConflict(error)) return saveAs();
+      if (isSaveConflict(error) && await askSaveConflict(error)) {
+        return await runSaveAs({ lockAcquired: true });
+      }
       return { status: "error", error };
+    } finally {
+      releaseSaveLock(identity.sessionId);
     }
   }
 

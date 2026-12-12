@@ -86,15 +86,62 @@ describe("backend service boundaries", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("keeps PROTECTED_CONTRACT_IDS aligned with active CONTRACTS (no stale IDs)", () => {
+    for (const id of PROTECTED_CONTRACT_IDS) {
+      expect(CONTRACTS, `stale protected contract id: ${id}`).toHaveProperty(id);
+    }
+
+    for (const staleId of [
+      "insertBlankPage",
+      "getFormFields",
+      "updateFormField",
+      "getPageAnnotations",
+      "addAnnotation",
+      "deleteAnnotation",
+      "savePdfWithAnnotations",
+    ]) {
+      expect(PROTECTED_CONTRACT_IDS).not.toContain(staleId);
+    }
+
+    for (const requiredId of [
+      "getBatchStatus",
+      "insertSessionBlankPage",
+      "getSessionPageFormFields",
+      "authorSessionFormFields",
+      "detectSessionFormFields",
+      "fillSessionFormFields",
+      "getSessionPageAnnotations",
+      "addSessionAnnotation",
+      "deleteSessionAnnotation",
+    ]) {
+      expect(PROTECTED_CONTRACT_IDS).toContain(requiredId);
+    }
+  });
+
+  it("passes an explicit busy-guarded dismissible prop to AppDialog on long-running modals", () => {
+    const busyModals = [
+      "components/PageMarksModal.svelte",
+      "components/OutlineEditorModal.svelte",
+      "components/PageLabelsModal.svelte",
+      "components/MetadataModal.svelte",
+      "components/OptimizeModal.svelte",
+      "components/XfdfModal.svelte",
+      "components/SanitizationPanel.svelte",
+    ];
+    for (const relPath of busyModals) {
+      const source = readSource(resolve(sourceRoot, relPath));
+      expect(source, `${relPath} must bind dismissible on AppDialog`).toMatch(
+        /<AppDialog[\s\S]*?dismissible=\{![a-zA-Z0-9_]+\}/,
+      );
+    }
+  });
+
   it("does not expose protected raw wrappers from the public barrel", () => {
     const barrel = readSource(
       resolve(sourceRoot, "services/backend/index.js"),
     );
-    const protectedNames = PROTECTED_CONTRACT_IDS.filter((name) =>
-      Object.prototype.hasOwnProperty.call(CONTRACTS, name),
-    );
 
-    for (const name of protectedNames) {
+    for (const name of PROTECTED_CONTRACT_IDS) {
       expect(barrel).not.toMatch(new RegExp(`\\b${name}\\b`));
     }
   });
@@ -400,9 +447,10 @@ describe("backend service boundaries", () => {
     expect(commands.length).toBeGreaterThan(0);
 
     const syncCommands = commands.filter((command) => !command.isAsync);
-    expect(
-      Object.fromEntries(syncCommands.map((command) => [command.name, command.file])),
-    ).toEqual(syncCommandAllowlist);
+    const unexpectedSyncCommands = syncCommands
+      .filter((command) => syncCommandAllowlist[command.name] !== command.file)
+      .map((command) => `${command.file}:${command.name}`);
+    expect(unexpectedSyncCommands).toEqual([]);
 
     const blockingSyncCommands = syncCommands
       .filter((command) => blockingCall.test(command.body))

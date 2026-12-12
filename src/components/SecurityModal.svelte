@@ -17,6 +17,16 @@
   const validationError = $derived(securityFieldsError(fields));
   const canSave = $derived(Boolean(sessionId) && !saving && !validationError);
 
+  function clearSecrets() {
+    fields.userPassword = "";
+    fields.userConfirm = "";
+    fields.ownerPassword = "";
+    fields.ownerConfirm = "";
+  }
+
+  // Diyalog kapanınca (unmount) parola alanları bellekteki state'ten silinir.
+  $effect(() => () => clearSecrets());
+
   // Ön bilgi; okunamazsa not gösterilmez, backend raporu kayıttan sonra yine söyler.
   $effect(() => {
     const requestSession = sessionId;
@@ -37,19 +47,30 @@
   }
 
   async function run() {
+    if (!canSave) return;
     error = "";
     const protect = fields.mode === "protect";
-    const target = await save({
-      title: protect ? "Korunan kopyayı kaydet" : "Korumasız kopyayı kaydet",
-      defaultPath: defaultName(),
-      filters: [{ name: "PDF", extensions: ["pdf"] }],
-    });
-    if (!target) return;
+    const requestSessionId = sessionId;
+    const requestGeneration = contentGeneration;
+    const securityOp = securityOpFromFields($state.snapshot(fields));
     saving = true;
     try {
-      const report = await saveSessionSecurityCopy(sessionId, contentGeneration, securityOpFromFields($state.snapshot(fields)), target);
-      onsaved?.(withSignatureLoss(protect ? "Parola ile korunan kopya kaydedildi." : "Korumasız kopya kaydedildi.", report, "security"));
-      onclose?.();
+      const target = await save({
+        title: protect ? "Korunan kopyayı kaydet" : "Korumasız kopyayı kaydet",
+        defaultPath: defaultName(),
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+      if (!target) return;
+      if (requestSessionId !== sessionId || requestGeneration !== contentGeneration) return;
+      try {
+        const ipcPromise = saveSessionSecurityCopy(requestSessionId, requestGeneration, securityOp, target);
+        clearSecrets();
+        const report = await ipcPromise;
+        onsaved?.(withSignatureLoss(protect ? "Parola ile korunan kopya kaydedildi." : "Korumasız kopya kaydedildi.", report, "security"));
+        onclose?.();
+      } finally {
+        clearSecrets();
+      }
     } catch (e) {
       error = e?.message ?? String(e);
     } finally {
@@ -58,11 +79,13 @@
   }
 
   function close() {
-    if (!saving) onclose?.();
+    if (saving) return;
+    clearSecrets();
+    onclose?.();
   }
 </script>
 
-<AppDialog title="Belge Güvenliği" description="Belgenin parola ile korunan ya da korumasız bir kopyasını kaydedin. Açık belge değişmez." size="lg" onclose={close}>
+<AppDialog title="Belge Güvenliği" description="Belgenin parola ile korunan ya da korumasız bir kopyasını kaydedin. Açık belge değişmez." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-3">
     <SecuritySettingsFields
       bind:fields

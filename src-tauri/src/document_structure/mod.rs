@@ -17,12 +17,40 @@ use crate::incremental_save::{
     find_xref_inconsistency, read_appended_section, validate_appended_section, InputFingerprint,
 };
 use lopdf::{Dictionary, IncrementalDocument, Object, ObjectId};
+use std::io::Read as _;
 use std::path::Path;
 
 /// `lopdf` tüm dosyayı belleğe alır; bu boyutun üstündeki belgeler reddedilir.
 pub const MAX_STRUCTURE_INPUT_BYTES: usize = 256 * 1024 * 1024;
 /// Referans zincirlerinde en fazla adım.
 const MAX_REFERENCE_DEPTH: usize = 32;
+
+/// Reads a PDF file up to `max_bytes`, rejecting oversized files via `metadata().len()` before
+/// allocating and bounding the actual stream read via `File::take(max_bytes + 1)`.
+pub(crate) fn read_bounded_bytes(
+    source: &Path,
+    max_bytes: usize,
+    too_large: impl FnOnce() -> String,
+) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(source).map_err(|error| format!("PDF okunamadı: {error}"))?;
+    let meta_len = file
+        .metadata()
+        .map_err(|error| format!("PDF okunamadı: {error}"))?
+        .len();
+    let max_u64 = max_bytes as u64;
+    if meta_len > max_u64 {
+        return Err(too_large());
+    }
+    let capacity = usize::try_from(meta_len).unwrap_or(0).min(max_bytes);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("PDF okunamadı: {error}"))?;
+    if bytes.len() > max_bytes {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 /// Bir yapı düzenlemesinin artımlı yazıcısı: önceki revizyonu okur, değişen nesneleri yeni
 /// revizyona kopyalayıp düzenler ve [`StructureWriter::finish`] ile `temp`'e yazar.
@@ -34,13 +62,10 @@ pub(crate) struct StructureWriter {
 impl StructureWriter {
     /// `source`'u artımlı düzenleme için açar. `what` hata iletilerinde işlemin adıdır.
     pub(crate) fn load(source: &Path, what: &str) -> Result<Self, DocumentIoFailure> {
-        let bytes = std::fs::read(source)
-            .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?;
-        if bytes.len() > MAX_STRUCTURE_INPUT_BYTES {
-            return Err(DocumentIoFailure::preflight(format!(
-                "PDF {what} için çok büyük (256 MiB sınırı)"
-            )));
-        }
+        let bytes = read_bounded_bytes(source, MAX_STRUCTURE_INPUT_BYTES, || {
+            format!("PDF {what} için çok büyük (256 MiB sınırı)")
+        })
+        .map_err(DocumentIoFailure::preflight)?;
         if let Some(reason) = find_xref_inconsistency(&bytes) {
             return Err(DocumentIoFailure::preflight(format!(
                 "Belgenin xref zinciri onarım gerektiriyor: {reason}"
@@ -249,5 +274,19 @@ pub(crate) mod test_support {
         let path = dir.path().join("input.pdf");
         std::fs::write(&path, bytes).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn read_bounded_bytes_rejects_oversized_file_before_full_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.pdf");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(super::MAX_STRUCTURE_INPUT_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        let err = super::StructureWriter::load(&path, "yapı düzenleme")
+            .err()
+            .unwrap();
+        assert!(err.detail.contains("256 MiB"), "{}", err.detail);
     }
 }

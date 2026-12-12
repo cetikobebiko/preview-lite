@@ -81,13 +81,25 @@ Supported source-backed profiles:
 
 ### Invariants
 1. **Minimum Version**: `1.30.2` (pinned baseline from `pades-architecture-design.md`). Versions below `1.30.2` fail closed as `VersionUnsupported`.
-2. **Machine-Readable Reports**: Prefers `--format xml`. Parses `<validationResult status="passed|failed">` and individual `<rule>` findings.
+2. **Machine-Readable Reports**: Uses `--format mrr` and parses veraPDF's machine readable report as emitted by veraPDF (`veraPDF-library` `MrrHandler` and `processor.reports` types): `report/jobs/job/validationReport[@isCompliant, @profileName, @jobEndStatus]/details[@failedRules, @failedChecks]/rule[@specification, @clause, @testNumber, @status, @failedChecks]/description`, plus `batchSummary[@encrypted, @failedToParse, @outOfMemory, @veraExceptions]` and `taskException`. Exactly one job is accepted. A verdict needs the report to be internally consistent (`isCompliant`, `failedRules`, rule statuses), to name the requested profile in `profileName`, and to agree with the exit code. (Prompt 12 replaced an earlier parser for a `<validationResult status>` / `<rules>` schema that veraPDF does not emit.)
+   - Profiles are chosen with `--flavour <id>` (`ua1`, `ua2`, `1b`, `2b`…). `--profile` loads a profile *file* in veraPDF and is never used. PDF/X has no built-in flavour here and is `ProfileUnavailable`.
+   - Exit codes (`CliConstants.ExitCodes`): `0` all files conform, `1` validated but not conforming, `8` encrypted, `3` out of memory, `7` parse failure, others execution failures. Exit `0` with a non-compliant report, or `1` with a compliant one, is `ExecutionFailed` (unparseable), never `Pass`.
+   - Identity comes from one `--list --version` call: the `veraPDF <version>` line and the built-in flavour list. A requested flavour missing from the list is `ProfileUnavailable`.
 3. **Fail-Closed Text Parsing**: Text fallback strictly matches line-level `"Validation result: PASSED"` or `"FAILED"`. Brittle substring matching (such as matching "PASSED" inside file paths or debug messages) is prohibited and returns `Unparseable`.
 4. **Tool Identity Traceability**: Every outcome captures `ToolIdentity` (`name`, `version`, `profile_version`, `invocation_class`, `resolution_method`).
 5. **Process Safety**:
-   - Input path safety enforced via `validate_input_pdf_path`: file must exist, be a regular file, canonicalized, and free of null bytes or shell metacharacters.
-   - Bounded stdout/stderr capture (default 10 MB limit) prevents memory exhaustion.
-   - Bounded execution timeout (default 300s, configurable per requirement).
+   - Input path safety enforced via `validate_input_pdf_path`: file must exist, be a regular file, canonicalized, and free of NUL, CR and LF. The PDF is then passed by bare file name (`[A-Za-z0-9._-]`, `.pdf`) with its folder as the working directory, so no other path character reaches the command line (this also covers the second expansion of arguments inside veraPDF's `verapdf.bat`).
+   - stdout is bounded while it is read: past the limit the process is killed and the run fails closed (`OutputTooLarge` → `ExecutionFailed`); stderr is truncated. Nothing is parsed from a truncated report.
+   - Bounded execution timeout (default 300s); a timeout is a `Timeout` outcome, not an error. On timeout or cancellation the launcher's whole process tree is killed (Unix: own process group + `killpg`; Windows: `taskkill /T /F` before the launcher), so the JVM started by the `verapdf` script cannot outlive it.
+   - Environment: stdin closed; `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `JAVA_OPTS`, `CLASSPATH`, `CLASSPATH_PREFIX` removed; `JAVA_TOOL_OPTIONS` set to the configured heap (`-Xmx1g`) plus proxy settings pointing HTTP(S) at a closed local port. The only network path of the veraPDF CLI is the update check behind `--version --verbose`, which is never passed.
+
+### Production Path (Prompt 12)
+- Tauri command `run_session_verapdf_check` (`external_validation/session.rs`) runs inside `DocumentSessionStore::run_snapshot_job`: veraPDF sees only the job directory's `snapshot.pdf`; the job directory is removed on success, failure and cancellation. The Tauri process never opens the PDF.
+- Distribution model A1: the user's own installation. Lookup order: `externalValidation.verapdfPath` from `app_config.json` (exclusive; validated: absolute, named `verapdf`/`verapdf.bat` before and after resolving links, executable, not world-writable, not under app data or temp), then PATH, then `/opt/homebrew/bin`, `/usr/local/bin` (macOS) and the installer default `$USER_HOME/verapdf`. Nothing is downloaded or bundled.
+- macOS: unless the launcher is a Homebrew `verapdf` (which brings its own `openjdk`), `/usr/libexec/java_home` runs first; without a Java runtime the result is `java_unavailable` and veraPDF is never started, so the `/usr/bin/java` stub is never reached.
+- Password-protected sessions are refused before any process starts (`encrypted_unsupported`); `--password` is never used. veraPDF's own "encrypted" outcome maps to the same state.
+- The result is the separate `ExternalPdfUaValidationReport` (strategy document, "Separate result model") with states `machine_checks_passed`, `machine_checks_failed`, `tool_not_found`, `java_unavailable`, `version_unsupported`, `profile_unavailable`, `encrypted_unsupported`, `timeout`, `report_unparseable`, `output_too_large`, `execution_failed`. Only the first is passing, `humanChecksOutstanding` is always true, and the validator's own "compliant" statement is never shown.
+- Mock results (`is_mock: true`) have no production path: the session module uses `VerapdfHarness` only (architecture-tested).
 
 ---
 

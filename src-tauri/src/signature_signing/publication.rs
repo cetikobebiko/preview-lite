@@ -135,7 +135,7 @@ fn target_preflight(
             ));
         }
     }
-    for private_root in [&paths.session_dir, &paths.jobs_root] {
+    for private_root in [&paths.temp_root, &paths.session_dir, &paths.jobs_root] {
         let root = private_root
             .canonicalize()
             .map_err(|_| preflight("Oturum dizini çözümlenemedi"))?;
@@ -832,4 +832,48 @@ pub async fn create_session_pades_signature_with_source_and_test_support(
         Some(test_support),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_target_rejects_sibling_session_under_temp_root() {
+        let root = tempfile::tempdir().unwrap();
+        let temp_root = root.path().join("temp-root");
+        let active_session = temp_root.join("instance-a").join("sessions").join("s1");
+        let sibling_session = temp_root.join("instance-a").join("sessions").join("s2");
+        let jobs_root = temp_root.join("instance-a").join("jobs");
+        let user_dir = root.path().join("user");
+        std::fs::create_dir_all(&active_session).unwrap();
+        std::fs::create_dir_all(&sibling_session).unwrap();
+        std::fs::create_dir_all(&jobs_root).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let original_path = user_dir.join("orig.pdf");
+        let working_path = active_session.join("working.pdf");
+        std::fs::write(&original_path, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&working_path, b"%PDF-1.4\n").unwrap();
+
+        let paths = VerifiedArtifactExportPaths {
+            original_path,
+            working_path,
+            session_dir: active_session,
+            jobs_root,
+            temp_root: temp_root.clone(),
+        };
+
+        let sibling_target = sibling_session.join("working.pdf");
+        let err = target_preflight(sibling_target.to_str().unwrap(), &paths)
+            .err()
+            .expect("sibling session target must be rejected");
+        assert_eq!(err.code, SIGNATURE_TARGET_PROTECTED_PATH);
+
+        let manifest_target = temp_root.join("instance-a").join("manifest.json");
+        let err = target_preflight(manifest_target.to_str().unwrap(), &paths)
+            .err()
+            .expect("temp_root manifest target must be rejected");
+        assert_eq!(err.code, SIGNATURE_TARGET_PROTECTED_PATH);
+    }
 }

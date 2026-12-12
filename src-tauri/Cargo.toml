@@ -70,9 +70,9 @@ serde_bytes = "0.11"
 libc = "0.2"
 lru = "0.18.1"
 tempfile = "3"
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "system-proxy", "json", "stream"] }
 futures-util = "0.3"
-tokio = { version = "1.0", features = ["full"] }
+tokio = { version = "1.0", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 rhai = { version = "1.25.1", features = ["sync"] }
 uuid = { version = "1.24.0", features = ["v4"] }
 sha2 = "=0.11.1"
@@ -108,14 +108,14 @@ pbkdf2 = { version = "=0.13.0", default-features = false, features = ["hmac"] }
 
 regex = "1.10"
 
-base64 = "0.21"
+base64 = "0.22"
 thiserror = "2.0.19"
 parking_lot = "0.12"
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
-tracy-client = { version = "0.17", optional = true }
+tracy-client = { version = "0.18", optional = true }
 tracing-tracy = { version = "0.11", optional = true }
 unicode-normalization = "0.1.25"
 
@@ -140,13 +140,6 @@ tauri = { version = "2.0.0", features = ["test"] }
 # Self-reference: turns on test-only features for test/bench/example builds.
 preview-alternative = { path = ".", features = ["worker-test-support", "signing-test-support"] }
 chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.11"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-# TEST ONLY signature fixtures: ECDSA RFC 6979 signing needs the curve's digest. Dev-only;
-# resolver 2 keeps these features out of the production build (Prompt 11 G2, Gate 1 §B.2).
-p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core", "sha256"] }
-p384 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core", "sha384"] }
 
 # `tauri dev` and `cargo test` build unoptimized, but the heavy work on large PDFs (hashing,
 # lopdf parsing, decompression) happens in these crates. Unoptimized, rotating a page of a
@@ -166,7 +159,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.release]
-debug = "line-tables-only"
 opt-level = "z"
 lto = true
 codegen-units = 1

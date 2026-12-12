@@ -4,6 +4,7 @@ import {
   installedPlugins,
   inspectionCandidate,
   activeExecutions,
+  MAX_TERMINAL_ACTIVE_EXECUTIONS,
   pluginBackendGate,
   checkPluginBackendGate,
   refreshInstalledPlugins,
@@ -202,6 +203,36 @@ describe('pluginStore & frontend actions', () => {
       expect(firstExec.plugin_id).toBe('test-plugin');
       expect(firstExec.hook_name).toBe('on_custom_command');
       expect(firstExec.state).toBe('RUNNING');
+    });
+
+    it('prunes oldest terminal records in activeExecutions while keeping running entries intact', async () => {
+      const seed = {
+        'running-1': { execution_id: 'running-1', state: 'RUNNING' },
+      };
+      for (let i = 0; i < MAX_TERMINAL_ACTIVE_EXECUTIONS + 5; i += 1) {
+        seed[`term-${i}`] = {
+          execution_id: `term-${i}`,
+          state: i % 2 === 0 ? 'COMPLETED' : 'FAILED',
+        };
+      }
+      activeExecutions.set(seed);
+
+      pluginBackend.getPluginExecutionStatus.mockResolvedValue({
+        execution_id: 'term-newest',
+        state: 'COMPLETED',
+      });
+
+      await pollExecutionStatus('term-newest');
+
+      const executions = get(activeExecutions);
+      expect(executions['running-1']).toEqual({ execution_id: 'running-1', state: 'RUNNING' });
+      expect(executions['term-newest']).toEqual({ execution_id: 'term-newest', state: 'COMPLETED' });
+      expect(executions['term-0']).toBeUndefined();
+      expect(executions['term-5']).toBeUndefined();
+      expect(executions['term-6']).toBeDefined();
+
+      const terminalEntries = Object.values(executions).filter((entry) => entry.state !== 'RUNNING');
+      expect(terminalEntries).toHaveLength(MAX_TERMINAL_ACTIVE_EXECUTIONS);
     });
   });
 });

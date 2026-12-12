@@ -54,4 +54,23 @@ describe('SearchBar Component', () => {
     await rerender({ isOpen: true, query: 'rapor', totalMatches: 0 });
     expect(getByRole('status').textContent.trim()).toBe('Eşleşme yok');
   });
+
+  it('M17: hides semantic toggle when semanticEnabled is false and invokes onsemanticSearch when enabled', async () => {
+    const disabledView = render(SearchBar, { props: { isOpen: true, query: 'test', semanticEnabled: false } });
+    expect(disabledView.queryByTitle('Arama Modunu Değiştir')).toBeNull();
+    disabledView.unmount();
+
+    const onsearch = vi.fn();
+    const onsemanticSearch = vi.fn();
+    const { getByTitle, getByPlaceholderText } = render(SearchBar, {
+      props: { isOpen: true, query: 'anlamsal sorgu', semanticEnabled: true, onsearch, onsemanticSearch },
+    });
+
+    await fireEvent.click(getByTitle('Arama Modunu Değiştir'));
+    expect(onsearch).toHaveBeenCalledWith({ detail: { query: 'anlamsal sorgu', isSemanticMode: true } });
+
+    const input = getByPlaceholderText('Yapay zeka ile anlamsal arama...');
+    await fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onsemanticSearch).toHaveBeenCalledWith({ detail: 'anlamsal sorgu' });
+  });
 });

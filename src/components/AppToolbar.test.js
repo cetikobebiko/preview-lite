@@ -90,6 +90,7 @@ describe("AppToolbar", () => {
     expect(view.getByText("PNG görseli")).toBeTruthy();
     expect(view.getByRole("button", { name: "Sola döndür" })).toBeTruthy();
     expect(view.getByRole("button", { name: "Görseli dönüştür" })).toBeTruthy();
+    expect(view.queryByRole("button", { name: "Dışa aktar" })).toBeNull();
     expect(view.queryByRole("button", { name: "Kenar çubuğu" })).toBeNull();
     expect(view.queryByRole("button", { name: "Sonraki sayfa" })).toBeNull();
   });
@@ -126,5 +127,23 @@ describe("MarkupToolbar", () => {
     expect(view.getByRole("radio", { name: "Vurgula" }).disabled).toBe(true);
     expect(view.getByRole("radio", { name: "Seçim" }).disabled).toBe(false);
     expect(view.getByText("Deneysel")).toBeTruthy();
+  });
+
+  it("hides PDF-only markup tools when isPdf is false", () => {
+    const annotation = { activeTool: "pointer", activeColor: "#ffcc00", strokeColor: "#ffffff", strokeSize: 2 };
+    const view = render(MarkupToolbar, {
+      props: { isPdf: false, annotation, ui: createUiState(), featureUi: feature(["annotation", "form_authoring"]), colorPalette: ["#ffffff"], formDesign: { busy: false } },
+    });
+
+    expect(view.getByRole("radio", { name: "Seçim" })).toBeTruthy();
+    expect(view.getByRole("radio", { name: "Vurgula" })).toBeTruthy();
+    expect(view.getByRole("radio", { name: "Dikdörtgen" })).toBeTruthy();
+    expect(view.getByRole("radio", { name: "Serbest çizim" })).toBeTruthy();
+    expect(view.getByRole("radio", { name: "Metin notu" })).toBeTruthy();
+    expect(view.queryByRole("radio", { name: "Altını çiz" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Üstünü çiz" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Dalgalı altı çizili" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Elips" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Metin alanı ekle" })).toBeNull();
   });
 });

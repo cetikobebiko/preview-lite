@@ -99,6 +99,25 @@ describe("batch tracker", () => {
     expect(harness.tracker.current().lastSequence).toBe(2);
     expect(harness.tracker.current().files[0].state).toBe("completed");
   });
+
+  it("coalesces concurrent attach() calls into a single event listener subscription", async () => {
+    let resolveListen;
+    const unlisten = vi.fn();
+    const listen = vi.fn(() => new Promise((resolve) => { resolveListen = resolve; }));
+    const getBatchStatus = vi.fn(async () => status());
+    const tracker = createBatchTracker({ listen, getBatchStatus, onChange: vi.fn() });
+
+    const first = tracker.attach("b1");
+    const second = tracker.attach("b1");
+    expect(listen).toHaveBeenCalledTimes(1);
+
+    resolveListen(unlisten);
+    await Promise.all([first, second]);
+    expect(listen).toHaveBeenCalledTimes(1);
+
+    tracker.dispose();
+    expect(unlisten).toHaveBeenCalledOnce();
+  });
 });
 
 describe("closing with a running batch", () => {

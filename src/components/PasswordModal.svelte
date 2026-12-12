@@ -9,9 +9,20 @@
   let inputRef = $state();
 
   $effect(() => {
-    if (isOpen && inputRef) {
-      setTimeout(() => inputRef?.focus(), 50);
+    if (!isOpen) {
+      password = "";
+      return;
     }
+    if (!inputRef) return;
+    const focusTimer = setTimeout(() => inputRef?.focus(), 50);
+    return () => {
+      clearTimeout(focusTimer);
+    };
+  });
+
+  // Bileşen açıkken unmount olursa da parolayı temizle.
+  $effect(() => () => {
+    password = "";
   });
 
   function handleSubmit() {

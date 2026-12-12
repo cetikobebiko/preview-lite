@@ -142,7 +142,7 @@
   }
 </script>
 
-<AppDialog title="Sayfa İşaretleri" description="Üstbilgi, altbilgi, Bates numarası, filigran ve arka plan; belgeye artımlı olarak yazılır." size="lg" onclose={close}>
+<AppDialog title="Sayfa İşaretleri" description="Üstbilgi, altbilgi, Bates numarası, filigran ve arka plan; belgeye artımlı olarak yazılır." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-4">
     {#if !editable}
       <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; sayfa işaretleri eklenemez.</p>

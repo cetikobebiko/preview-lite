@@ -43,6 +43,7 @@ import { createDocumentTransformController } from "./documentTransformController
 import { createOcrActionController } from "./ocrActionController.js";
 import { createReadingPresentationController } from "./readingPresentationController.js";
 import { createSearchController } from "./searchController.js";
+import { aiController } from "./aiController.js";
 import { createSensitiveDataScanController } from "./sensitiveDataScanController.js";
 import { createSecureRedactionController } from "./secureRedactionController.js";
 import { createSanitizationController } from "./sanitizationController.js";
@@ -114,6 +115,8 @@ export function createFeatureRuntime({
   const searchController = createSearch({
     state: searchState,
     search: searchSessionPdfText,
+    semanticSearch: (sessionId, contentGeneration, query) =>
+      aiController.semanticSearch(sessionId, contentGeneration, query),
     getContext: () => ({
       mounted: callbacks.isMounted(),
       isPdf: documentRuntime.isPdf,
@@ -218,7 +221,14 @@ export function createFeatureRuntime({
     featureContext,
     reportUnavailable,
     onToast,
-    present: (displayPageIndex, text) => globalThis.alert?.(`Sayfa ${displayPageIndex + 1} OCR Sonucu:\n\n${text}`),
+    present: (displayPageIndex, text) => {
+      const normalized = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+      const message = normalized
+        ? `Sayfa ${displayPageIndex + 1} OCR sonucu: ${normalized.length > 140 ? `${normalized.slice(0, 140)}…` : normalized}`
+        : `Sayfa ${displayPageIndex + 1} OCR tamamlandı: metin bulunamadı.`;
+      if (typeof onToast === "function") onToast(message);
+      else ui?.showToast?.(message);
+    },
   });
   const share = createShareActionController({
     getContext: featureRequestContext,
@@ -384,11 +394,10 @@ export function createFeatureRuntime({
       "speak-page": tts.speakCurrentPage,
       "stop-speak": tts.stopSpeaking,
       "share-macos": share.share,
-      "open-ai-assistant": () => ui.openModal("ai_assistant"),
+      "open-ai-assistant": () => ui.setPanel("aiAssistant", true),
       "run-ocr-page": ocr.run,
       "toggle-dark-mode": toggleDarkMode,
       "toggle-book-mode": viewerRuntime.navigation.toggleBookMode,
-      "toggle-split-view": () => { viewer.isSplitView = !viewer.isSplitView; viewerRuntime.render(); onToast(viewer.isSplitView ? "Çift Görünüm (Split View) Aktif" : "Tek Görünüm"); },
       "toggle-sidebar": () => ui.togglePanel("sidebar"),
       "open-search": () => ui.setPanel("search", true),
       "export-notes-md": exportNotesMarkdown,
@@ -405,7 +414,14 @@ export function createFeatureRuntime({
   // so a failure is shown as a toast (automatic hooks only log to the Plugin Manager).
   async function dispatchCommand(commandId) {
     const pluginId = pluginIdFromCommandId(commandId);
-    if (!pluginId) return await baseCommandRouter.dispatch(commandId);
+    if (!pluginId) {
+      const command = getCommandById(commandId);
+      if (command?.requiresPdf && (!documentRuntime.isPdf || !documentSession.activeSessionId)) {
+        onToast("Bu işlem için açık bir PDF belgesi gerekir.");
+        return { status: "unavailable" };
+      }
+      return await baseCommandRouter.dispatch(commandId);
+    }
     try {
       await guardFeatureAction("plugin_system", featureContext, () => {
         pluginHooks.runCustomCommand(pluginId, {
@@ -431,7 +447,15 @@ export function createFeatureRuntime({
     cancelPlanning: secureRedactionController.cancelPlanning,
     cancelExecution: secureRedactionController.cancelExecution,
     addManualRegion: (detail) => runUiAction("redaction", () => secureRedactionController.addManualRegion(detail)),
-    promoteSensitiveScanItem: (item) => runUiAction("redaction", () => secureRedactionController.promoteSensitiveScanItem(item)),
+    promoteSensitiveScanItem: (item) =>
+      guardFeatureAction("redaction", featureContext, () => {
+        ui.setPanel("secureRedaction", true);
+        return secureRedactionController.promoteSensitiveScanItem(item);
+      }).catch((error) => {
+        if (reportUnavailable(error)) return [];
+        onToast(error?.message || String(error));
+        return [];
+      }),
     removeRegion: (id) => runUiAction("redaction", () => secureRedactionController.removeRegion(id)),
     clearRegions: () => runUiAction("redaction", secureRedactionController.clearRegions),
     updatePolicy: (patch) => runUiAction("redaction", () => secureRedactionController.updatePolicy(patch)),
@@ -472,6 +496,7 @@ export function createFeatureRuntime({
       ),
     invalidateSearch: searchController.invalidate,
     handleSearchQuery: (event) => runUiAction("search", () => searchController.handleQueryEvent(event)),
+    handleSemanticSearch: (event) => runUiAction("local_ai", () => searchController.runSemanticSearch(event)),
     handleSearchHighlight: (event) => searchController.handleHighlight(event?.detail || {}),
     searchNext: searchController.next,
     searchPrevious: searchController.previous,

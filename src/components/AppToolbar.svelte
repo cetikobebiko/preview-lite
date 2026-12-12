@@ -106,7 +106,7 @@
     {#if isPdf && featureUi("search").visible}
       <ToolbarButton label="Ara" hint={featureUi("search").warning || "Belgede ara (⌘F)"} pressed={ui.panels.search} disabled={!featureUi("search").runnable} onclick={() => onFeatureAction("search", () => ui.togglePanel("search"))}><SearchIcon /></ToolbarButton>
     {/if}
-    {#if hasDocument}
+    {#if isPdf}
       <ToolbarButton label="Dışa aktar" pressed={ui.isModalOpen("export")} onclick={() => ui.openModal("export")}><ShareIcon /></ToolbarButton>
     {/if}
     {#if hasDocument && !isPdf}

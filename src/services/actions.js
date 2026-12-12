@@ -5,6 +5,7 @@ import {
 import { getRuntimeFeatureContext } from "../featureRegistry.js";
 import { startSensitiveDataScan } from "./backend/redaction.js";
 import { startSignatureInspection } from "./backend/signatures.js";
+import { startVerapdfCheck } from "./backend/externalValidation.js";
 import {
   inspectSigningIdentity,
   listKeychainIdentities,
@@ -44,6 +45,18 @@ export const startSignatureInspectionAction = (
 ) => {
   assertFeatureRunnable("signature_verification", runtimeContext(context));
   return startSignatureInspection(sessionId, expectedContentGeneration);
+};
+
+// External PDF/UA machine check with the user's veraPDF (Prompt 12, experimental).
+// The result never claims conformance; human checks stay outstanding.
+export const startVerapdfCheckAction = (
+  sessionId,
+  expectedContentGeneration,
+  profile,
+  context,
+) => {
+  assertFeatureRunnable("pdf_ua_machine_validation", runtimeContext(context));
+  return startVerapdfCheck(sessionId, expectedContentGeneration, profile);
 };
 
 // PAdES B-B invisible approval signing (Prompt 11 G3). No trust, timestamp or LTV claim.

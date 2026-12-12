@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { insertBlankPage, rotatePage } from "../pdfState.js";
+import { insertBlankPage, rotatePage, deletePages, reorderPages } from "../pdfState.js";
+import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { getPageSizes, renderThumbnail } from "../services/backend/viewer.js";
 import { getSessionPageCount } from "../services/backend/session.js";
 import { paintBufferToCanvas } from "../utils/canvasUtils.js";
@@ -48,6 +49,11 @@ vi.mock("../pdfState.js", () => ({
   reorderPages: vi.fn(async () => undefined),
   importPages: vi.fn(async () => undefined),
   insertBlankPage: vi.fn(async () => undefined),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  confirm: vi.fn(async () => true),
+  open: vi.fn(async () => null),
 }));
 
 // Lets a test turn `page_insert_blank` into a visible-but-not-runnable feature, which is
@@ -489,5 +495,129 @@ describe("PageOrganizer blank page insert", () => {
     await waitFor(() => expect(getByRole("alert").textContent).toContain("Ekleme indeksi aralık dışında"));
     expect(onpageMutated).not.toHaveBeenCalled();
     expect(globalThis.alert).not.toHaveBeenCalled();
+  });
+});
+
+describe("PageOrganizer lazy rendering & concurrent mutation guards (M23)", () => {
+  const originalIO = globalThis.IntersectionObserver;
+
+  afterEach(() => {
+    globalThis.IntersectionObserver = originalIO;
+  });
+
+  it("lazy-renders only intersecting cards and releases offscreen canvases", async () => {
+    const observers = [];
+    globalThis.IntersectionObserver = class IntersectionObserverMock {
+      constructor(callback, options = {}) {
+        this.callback = callback;
+        this.options = options;
+        this.elements = new Set();
+        observers.push(this);
+      }
+      observe(element) {
+        this.elements.add(element);
+      }
+      unobserve(element) {
+        this.elements.delete(element);
+      }
+      disconnect() {
+        this.elements.clear();
+      }
+    };
+
+    const { getByLabelText } = renderOrganizer({
+      props: { sessionId: "large-doc", contentGeneration: 1, pageCount: 10 },
+    });
+    await flushAsyncWork();
+    expect(renderThumbnail).not.toHaveBeenCalled();
+
+    const loadObs = observers.find((o) => o.options.rootMargin === "200px");
+    const releaseObs = observers.find((o) => o.options.rootMargin === "800px");
+    const cards = Array.from(document.querySelectorAll(".page-card"));
+    expect(cards).toHaveLength(10);
+
+    // Only pages 0 and 1 intersect.
+    loadObs.callback([
+      { target: cards[0], isIntersecting: true },
+      { target: cards[1], isIntersecting: true },
+    ]);
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(2));
+    expect(renderThumbnail.mock.calls.map(([req]) => req.pageIndex)).toEqual([0, 1]);
+
+    const firstCanvas = getByLabelText("Sayfa 1 minyatürü");
+    expect(firstCanvas.width).toBe(2);
+
+    // Page 0 leaves release zone -> backing store released.
+    loadObs.callback([{ target: cards[0], isIntersecting: false }]);
+    releaseObs.callback([{ target: cards[0], isIntersecting: false }]);
+    await flushAsyncWork();
+    expect(firstCanvas.width).toBe(0);
+    expect(firstCanvas.height).toBe(0);
+
+    // Scrolling back re-renders page 0.
+    releaseObs.callback([{ target: cards[0], isIntersecting: true }]);
+    loadObs.callback([{ target: cards[0], isIntersecting: true }]);
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(3));
+    expect(renderThumbnail.mock.calls[2][0].pageIndex).toBe(0);
+  });
+
+  it("disables rotate and delete buttons while isSaving and restores thumbnail when delete signature warning is declined", async () => {
+    const pendingRotate = createDeferred();
+    rotatePage.mockReturnValueOnce(pendingRotate.promise);
+
+    const { getByTitle } = renderOrganizer({
+      props: { sessionId: "busy-doc", contentGeneration: 1, pageCount: 1 },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(1));
+
+    const rotateLeft = getByTitle("Sola Döndür");
+    const rotateRight = getByTitle("Sağa Döndür");
+    const deleteBtn = getByTitle("Sayfayı Sil");
+
+    await fireEvent.click(rotateRight);
+    await waitFor(() => expect(rotateRight.disabled).toBe(true));
+    expect(rotateLeft.disabled).toBe(true);
+    expect(deleteBtn.disabled).toBe(true);
+
+    pendingRotate.resolve({ contentGeneration: 2 });
+    renderSessionMock.current = { sessionId: "busy-doc", contentGeneration: 2 };
+    await waitFor(() => expect(getByTitle("Sağa Döndür").disabled).toBe(false));
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(2));
+
+    confirmDialog.mockResolvedValueOnce(true);
+    deletePages.mockRejectedValueOnce(new SignatureLossDeclinedError());
+    await fireEvent.click(getByTitle("Sayfayı Sil"));
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(3));
+    expect(globalThis.alert).not.toHaveBeenCalled();
+  });
+
+  it("supports accessible keyboard reorder controls, disables them while saving, and allows dismissing error banners", async () => {
+    const pendingSave = createDeferred();
+    reorderPages.mockReturnValueOnce(pendingSave.promise);
+    const onorderSaved = vi.fn();
+
+    const { getByLabelText, getByRole, queryByRole } = renderOrganizer({
+      props: { sessionId: "reorder-doc", contentGeneration: 1, pageCount: 3, onorderSaved },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(3));
+
+    const firstEarlier = getByLabelText("Sayfa 1 önceye taşı");
+    const lastLater = getByLabelText("Sayfa 3 sonraya taşı");
+    expect(firstEarlier.disabled).toBe(true);
+    expect(lastLater.disabled).toBe(true);
+
+    await fireEvent.click(getByLabelText("Sayfa 2 önceye taşı"));
+    await fireEvent.click(getByRole("button", { name: "Sıralamayı Kaydet" }));
+
+    expect(reorderPages).toHaveBeenCalledWith("reorder-doc", 1, [1, 0, 2]);
+    await waitFor(() => expect(getByLabelText("Sayfa 2 önceye taşı").disabled).toBe(true));
+    expect(getByLabelText("Sayfa 1 sonraya taşı").disabled).toBe(true);
+
+    pendingSave.reject(new Error("Sıralama hatası"));
+    await waitFor(() => expect(getByRole("alert").textContent).toContain("Sıralama hatası"));
+    expect(globalThis.alert).not.toHaveBeenCalled();
+
+    await fireEvent.click(getByLabelText("Hata bildirimini kapat"));
+    expect(queryByRole("alert")).toBeNull();
   });
 });

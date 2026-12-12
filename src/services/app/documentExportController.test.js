@@ -34,12 +34,54 @@ describe("documentExportController", () => {
   it("exports the physical page while labelling it with its displayed number", async () => {
     const exportPage = vi.fn(async () => undefined);
     const saveFile = vi.fn(async () => "/tmp/page.png");
-    const { controller, context } = setup({ exportPage, saveFile });
+    const onToast = vi.fn();
+    const { controller, context } = setup({ exportPage, saveFile, onToast });
     context.pageIndex = 2;
     context.displayPageIndex = 0;
     await controller.exportCurrentPageImage();
-    expect(saveFile).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: "report_sayfa_1.svg" }));
+    expect(saveFile).toHaveBeenCalledWith(expect.objectContaining({
+      defaultPath: "report_sayfa_1.png",
+      filters: [
+        { name: "PNG Görsel (*.png)", extensions: ["png"] },
+        { name: "JPEG Görsel (*.jpg, *.jpeg)", extensions: ["jpg", "jpeg"] },
+      ],
+    }));
     expect(exportPage).toHaveBeenCalledWith("session-a", 5, 2, "/tmp/page.png", "png");
+    expect(onToast).toHaveBeenCalledWith("Sayfa 1 PNG olarak aktarıldı!");
+  });
+
+  it("normalizes .jpg and .jpeg extensions to jpeg before invoking exportPage", async () => {
+    const exportPage = vi.fn(async () => undefined);
+    const onToast = vi.fn();
+    const onExportComplete = vi.fn();
+    const saveFile = vi
+      .fn()
+      .mockResolvedValueOnce("/tmp/page.jpg")
+      .mockResolvedValueOnce("/tmp/page.JPEG");
+    const { controller } = setup({ exportPage, saveFile, onToast, onExportComplete });
+
+    await controller.exportCurrentPageImage();
+    expect(exportPage).toHaveBeenNthCalledWith(1, "session-a", 5, 1, "/tmp/page.jpg", "jpeg");
+    expect(onExportComplete).toHaveBeenNthCalledWith(1, "jpeg", 1);
+    expect(onToast).toHaveBeenNthCalledWith(1, "Sayfa 2 JPEG olarak aktarıldı!");
+
+    await controller.exportCurrentPageImage();
+    expect(exportPage).toHaveBeenNthCalledWith(2, "session-a", 5, 1, "/tmp/page.JPEG", "jpeg");
+    expect(onExportComplete).toHaveBeenNthCalledWith(2, "jpeg", 1);
+    expect(onToast).toHaveBeenNthCalledWith(2, "Sayfa 2 JPEG olarak aktarıldı!");
+  });
+
+  it.each(["/tmp/page.svg", "/tmp/page.webp"])("rejects unsupported page image format %s without invoking backend", async (savePath) => {
+    const exportPage = vi.fn(async () => undefined);
+    const onToast = vi.fn();
+    const onExportComplete = vi.fn();
+    const saveFile = vi.fn(async () => savePath);
+    const { controller } = setup({ exportPage, saveFile, onToast, onExportComplete });
+
+    await controller.exportCurrentPageImage();
+    expect(exportPage).not.toHaveBeenCalled();
+    expect(onExportComplete).not.toHaveBeenCalled();
+    expect(onToast).toHaveBeenCalledWith(expect.stringContaining("Desteklenmeyen görsel formatı"));
   });
 
   it("maps typed (displayed) page numbers to physical pages when splitting", async () => {
@@ -83,7 +125,7 @@ describe("documentExportController plugin on_export_complete", () => {
     const saveFile = vi.fn(async () => "/tmp/page.jpg");
     const { controller } = setup({ onExportComplete, saveFile });
     await controller.exportCurrentPageImage();
-    expect(onExportComplete).toHaveBeenLastCalledWith("jpg", 1);
+    expect(onExportComplete).toHaveBeenLastCalledWith("jpeg", 1);
     saveFile.mockResolvedValue("/tmp/out.pdf");
     await controller.exportPdfStructure();
     expect(onExportComplete).toHaveBeenLastCalledWith("pdf", 3);

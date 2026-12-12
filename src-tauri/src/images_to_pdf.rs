@@ -9,7 +9,7 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::Path;
 
 /// Bir seferde en fazla görsel.
@@ -111,7 +111,34 @@ pub(crate) fn build_pdf_fitted(
     build_pdf_on(paths, Paper::Fixed(width, height), 0.0)
 }
 
+/// `paths`'teki görsellerden oluşan PDF'i bellekte tam bir `Vec<u8>` kopyası biriktirmeden
+/// doğrudan `writer`'a (tamponlu olarak) yazar.
+pub fn write_pdf_to_writer<W: Write>(
+    paths: &[String],
+    options: &ImagesToPdfOptions,
+    writer: W,
+) -> Result<(), String> {
+    validate_request(paths, options)?;
+    let mut document = build_document(paths, options.paper(), options.margin)?;
+    let mut buffered = BufWriter::new(writer);
+    document
+        .save_to(&mut buffered)
+        .map_err(|error| format!("PDF yazılamadı: {error}"))?;
+    buffered
+        .flush()
+        .map_err(|error| format!("PDF yazılamadı: {error}"))
+}
+
 fn build_pdf_on(paths: &[String], paper: Paper, margin: f32) -> Result<Vec<u8>, String> {
+    let mut document = build_document(paths, paper, margin)?;
+    let mut bytes = Vec::new();
+    document
+        .save_to(&mut bytes)
+        .map_err(|error| format!("PDF yazılamadı: {error}"))?;
+    Ok(bytes)
+}
+
+fn build_document(paths: &[String], paper: Paper, margin: f32) -> Result<Document, String> {
     let mut document = Document::with_version("1.5");
     let pages_id = document.new_object_id();
     let mut kids = Vec::with_capacity(paths.len());
@@ -141,18 +168,31 @@ fn build_pdf_on(paths: &[String], paper: Paper, margin: f32) -> Result<Vec<u8>, 
     );
     let catalog_id = document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     document.trailer.set("Root", catalog_id);
-    let mut bytes = Vec::new();
-    document
-        .save_to(&mut bytes)
-        .map_err(|error| format!("PDF yazılamadı: {error}"))?;
+    Ok(document)
+}
+
+fn read_bounded_image_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("okunamadı: {error}"))?;
+    let meta_len = file
+        .metadata()
+        .map_err(|error| format!("okunamadı: {error}"))?
+        .len();
+    if meta_len > max_bytes {
+        return Err(crate::image_too_large_error());
+    }
+    let capacity = usize::try_from(meta_len.min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("okunamadı: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(crate::image_too_large_error());
+    }
     Ok(bytes)
 }
 
 fn load_image(path: &Path) -> Result<EmbeddedImage, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("okunamadı: {error}"))?;
-    if bytes.len() as u64 > crate::MAX_IMAGE_BYTES {
-        return Err(crate::image_too_large_error());
-    }
+    let bytes = read_bounded_image_bytes(path, crate::MAX_IMAGE_BYTES)?;
     let mut decoder = bounded_reader(&bytes)?
         .into_decoder()
         .map_err(|error| decode_error(&error))?;
@@ -525,5 +565,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.starts_with("bozuk.png:"), "{error}");
+    }
+
+    #[test]
+    fn oversized_image_is_rejected_before_full_read_and_writer_streams_pdf() {
+        let directory = tempfile::tempdir().unwrap();
+        let oversized = directory.path().join("huge.png");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(crate::MAX_IMAGE_BYTES + 1).unwrap();
+        drop(file);
+        let err = load_image(&oversized).err().unwrap();
+        assert_eq!(err, crate::image_too_large_error());
+
+        // Also test write_pdf_to_writer produces a valid PDF directly to a File.
+        let sample = directory.path().join("tiny.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]));
+        img.save(&sample).unwrap();
+        let out_pdf = directory.path().join("streamed.pdf");
+        let out_file = std::fs::File::create(&out_pdf).unwrap();
+        write_pdf_to_writer(
+            &[sample.to_string_lossy().into_owned()],
+            &options(PageSizing::Image),
+            out_file,
+        )
+        .unwrap();
+        let loaded = Document::load(&out_pdf).unwrap();
+        assert_eq!(loaded.get_pages().len(), 1);
     }
 }

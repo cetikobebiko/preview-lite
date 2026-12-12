@@ -21,6 +21,7 @@ const MAX_PDF_OBJECTS: usize = 100_000;
 const MAX_ROLE_MAP_ENTRIES: usize = 4_096;
 const MAX_PARENT_TREE_ENTRIES: usize = 50_000;
 const MAX_NUMBER_TREE_DEPTH: usize = 64;
+const MAX_REFERENCE_HOPS: usize = 32;
 const COOPERATIVE_DEADLINE: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -353,15 +354,22 @@ fn resolve_object(doc: &Document, object: &Object) -> Result<(Object, Option<Obj
 }
 
 fn direct_dictionary<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
-    match object {
-        Object::Dictionary(dictionary) => Some(dictionary),
-        Object::Stream(stream) => Some(&stream.dict),
-        Object::Reference(id) => doc
-            .get_object(*id)
-            .ok()
-            .and_then(|value| direct_dictionary(doc, value)),
-        _ => None,
+    let mut current = object;
+    let mut visited = HashSet::new();
+    for _ in 0..=MAX_REFERENCE_HOPS {
+        match current {
+            Object::Dictionary(dictionary) => return Some(dictionary),
+            Object::Stream(stream) => return Some(&stream.dict),
+            Object::Reference(id) => {
+                if !visited.insert(*id) {
+                    return None;
+                }
+                current = doc.objects.get(id)?;
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 fn empty_node(
@@ -1070,7 +1078,7 @@ fn xmp_facts(doc: &Document, catalog: &Dictionary) -> XmpFacts {
         };
     }
     let decoded = if stream.dict.has(b"Filter") {
-        stream.decompressed_content()
+        stream.decompressed_content_with_limit(MAX_XMP_BYTES)
     } else {
         Ok(stream.content.clone())
     };
@@ -1083,12 +1091,17 @@ fn xmp_facts(doc: &Document, catalog: &Dictionary) -> XmpFacts {
                 ..XmpFacts::default()
             }
         }
-        Err(_) => {
+        Err(error) => {
+            let warning = if error.to_string().to_ascii_lowercase().contains("limit") {
+                "Decoded XMP exceeds the audit limit"
+            } else {
+                "XMP stream could not be decoded"
+            };
             return XmpFacts {
                 state: AccessibilityTextState::Invalid,
-                warning: Some("XMP stream could not be decoded".to_string()),
+                warning: Some(warning.to_string()),
                 ..XmpFacts::default()
-            }
+            };
         }
     };
     let Ok(xml) = std::str::from_utf8(&bytes) else {
@@ -2752,5 +2765,111 @@ mod tests {
             .categories
             .iter()
             .any(|category| category.category == "encryption" && category.status == "not_checked"));
+    }
+
+    #[test]
+    fn direct_dictionary_stops_on_self_referential_cycles_and_deep_chains() {
+        let mut doc = Document::with_version("1.7");
+        // Self-referential indirect object: N 0 obj N 0 R endobj
+        let self_id = doc.new_object_id();
+        doc.objects.insert(self_id, Object::Reference(self_id));
+        assert!(direct_dictionary(&doc, &Object::Reference(self_id)).is_none());
+
+        // Mutual reference cycle: A -> B -> A
+        let cycle_a = doc.new_object_id();
+        let cycle_b = doc.new_object_id();
+        doc.objects.insert(cycle_a, Object::Reference(cycle_b));
+        doc.objects.insert(cycle_b, Object::Reference(cycle_a));
+        assert!(direct_dictionary(&doc, &Object::Reference(cycle_a)).is_none());
+
+        // Reference chain exceeding MAX_REFERENCE_HOPS
+        let leaf = doc.add_object(dictionary! { "Type" => "Catalog" });
+        let mut head = leaf;
+        for _ in 0..=MAX_REFERENCE_HOPS {
+            let next = doc.new_object_id();
+            doc.objects.insert(next, Object::Reference(head));
+            head = next;
+        }
+        assert!(direct_dictionary(&doc, &Object::Reference(head)).is_none());
+
+        // Short valid reference chain resolves cleanly
+        let short_mid = doc.new_object_id();
+        doc.objects.insert(short_mid, Object::Reference(leaf));
+        let short_head = doc.new_object_id();
+        doc.objects.insert(short_head, Object::Reference(short_mid));
+        assert!(direct_dictionary(&doc, &Object::Reference(short_head)).is_some());
+
+        // Full audit on a document with self-referential /Info and /RoleMap terminates cleanly
+        let struct_root = doc.add_object(dictionary! {
+            "Type" => "StructTreeRoot",
+            "RoleMap" => Object::Reference(self_id),
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "StructTreeRoot" => struct_root,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Info", Object::Reference(self_id));
+        let report = audit_accessibility_document(&doc);
+        assert_eq!(
+            report.document_facts.info_title,
+            AccessibilityTextState::Missing
+        );
+
+        // Self-referential /Root catalog also terminates cleanly
+        doc.trailer.set("Root", Object::Reference(self_id));
+        assert!(inspect_structure_tree_from_document(&doc).is_err());
+        let report = audit_accessibility_document(&doc);
+        assert!(!report.document_facts.has_structure_tree);
+    }
+
+    #[test]
+    fn xmp_facts_rejects_flatedecode_decompression_bomb_before_unbounded_allocation() {
+        let mut doc = full_implemented_checks_document();
+        // 16 MiB of repeated ASCII spaces compresses to ~16 KiB (well under MAX_XMP_BYTES),
+        // but expands to 16x MAX_XMP_BYTES.
+        let bomb_plain = vec![b' '; MAX_XMP_BYTES * 16];
+        let bomb_compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bomb_plain, 6);
+        assert!(
+            bomb_compressed.len() < MAX_XMP_BYTES,
+            "compressed bomb should stay below compressed size gate"
+        );
+
+        let stream = metadata_stream_mut(&mut doc);
+        stream
+            .dict
+            .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        stream.set_content(bomb_compressed);
+
+        let report = audit_accessibility_document(&doc);
+        assert_eq!(
+            report.document_facts.xmp_title,
+            AccessibilityTextState::Invalid
+        );
+        assert_eq!(
+            report.document_facts.pdfua_declaration.state,
+            AccessibilityTextState::Invalid
+        );
+        assert_eq!(
+            result_for(&report, "document.pdfua-declaration").result,
+            AccessibilityCheckResult::Indeterminate
+        );
+        assert_eq!(
+            result_for(&report, "metadata.document-title").result,
+            AccessibilityCheckResult::Indeterminate
+        );
+        assert_eq!(
+            report.summary_status,
+            AccessibilitySummaryStatus::AuditIncomplete
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("exceeds the audit limit")
+                    || warning.contains("could not be decoded")),
+            "expected XMP rejection warning, got: {:?}",
+            report.warnings
+        );
     }
 }

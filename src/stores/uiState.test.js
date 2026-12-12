@@ -4,10 +4,20 @@ import { createUiState } from "./uiState.svelte.js";
 describe("ui state", () => {
   it("replaces, rather than stacks, blocking modals", () => {
     const state = createUiState();
-    state.openModal("ai_assistant");
+    state.openModal("export");
     state.openModal("ai_settings");
-    expect(state.isModalOpen("ai_assistant")).toBe(false);
+    expect(state.isModalOpen("export")).toBe(false);
     expect(state.isModalOpen("ai_settings")).toBe(true);
+  });
+
+  it("keeps the aiAssistant panel open when opening or closing blocking modals", () => {
+    const state = createUiState();
+    state.setPanel("aiAssistant", true);
+    state.openModal("ai_settings");
+    expect(state.panels.aiAssistant).toBe(true);
+    expect(state.isModalOpen("ai_settings")).toBe(true);
+    state.closeModal("ai_settings");
+    expect(state.panels.aiAssistant).toBe(true);
   });
 
   it("keeps docked panels independent from the blocking modal", () => {

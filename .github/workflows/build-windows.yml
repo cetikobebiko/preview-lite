@@ -6,9 +6,17 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -43,6 +51,12 @@ jobs:
       - name: Check Svelte and TypeScript
         run: npx --no-install svelte-check --tsconfig ./jsconfig.json
 
+      - name: Validate Windows packaging contract
+        run: node scripts/validate-windows-packaging-contract.mjs
+
+      - name: Run Windows smoke harness self-tests
+        run: node scripts/test-windows-smoke-harness.mjs
+
       - name: Verify Rust formatting
         run: cargo fmt --all -- --check
         working-directory: src-tauri
@@ -57,6 +71,10 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --locked
+        working-directory: src-tauri
+
+      - name: Run plugin worker supervisor adversarial tests
+        run: cargo test --locked --features plugin-test-support --test plugin_worker_supervisor
         working-directory: src-tauri
 
       - name: Enforce strict Rust lint gate

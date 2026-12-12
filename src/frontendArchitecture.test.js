@@ -58,6 +58,8 @@ describe("frontend architecture acceptance gates", () => {
     for (const prefix of ["fs:", "shell:"]) {
       expect(capability.permissions.filter((permission) => permission.startsWith(prefix))).toEqual([]);
     }
+    expect(capability.permissions).toContain("core:window:allow-close");
+    expect(capability.permissions).toContain("core:window:allow-destroy");
     expect(Object.keys(pkg.dependencies)).not.toContain("@tauri-apps/plugin-fs");
     expect(Object.keys(pkg.dependencies)).not.toContain("@tauri-apps/plugin-shell");
     expect(lib).not.toMatch(/tauri_plugin_(fs|shell)::init/);

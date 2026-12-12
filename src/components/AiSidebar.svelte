@@ -1,5 +1,5 @@
 <script>
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import ArrowUpIcon from "@lucide/svelte/icons/arrow-up";
   import SparklesIcon from "@lucide/svelte/icons/sparkles";
   import { Button } from "$lib/components/ui/button";
@@ -16,28 +16,64 @@
 
   let messages = $state([]);
   let inputMessage = $state("");
+  let errorMessage = $state("");
   let chatContainer = $state(null);
   let activeHandle = null;
+  let scrollTimer = null;
+  let lastSessionId = null;
 
-  onDestroy(() => {
+  function formatError(error) {
+    return error?.message || (typeof error === "string" ? error : String(error));
+  }
+
+  function clearScrollTimer() {
+    if (scrollTimer !== null) {
+      clearTimeout(scrollTimer);
+      scrollTimer = null;
+    }
+  }
+
+  function cancelActive() {
     if (activeHandle) {
       void activeHandle.cancel();
       activeHandle = null;
     }
+  }
+
+  $effect(() => {
+    const currentSessionId = sessionId;
+    if (lastSessionId !== null && lastSessionId !== currentSessionId) {
+      untrack(() => {
+        cancelActive();
+        clearScrollTimer();
+        messages = [];
+        inputMessage = "";
+        errorMessage = "";
+      });
+    }
+    lastSessionId = currentSessionId;
+  });
+
+  onDestroy(() => {
+    clearScrollTimer();
+    cancelActive();
   });
 
   function scrollToBottom() {
-    setTimeout(() => {
+    if (scrollTimer !== null) return;
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null;
       if (chatContainer) chatContainer.scrollTop = chatContainer.scrollHeight;
     }, 50);
   }
 
   async function handleIndexDocument() {
+    errorMessage = "";
     try {
       return await guardFeatureAction("local_ai", featureContext, performIndexDocument);
     } catch (error) {
       if (error instanceof FeatureUnavailableError) {
-        alert(error.presentation?.warning || error.message);
+        errorMessage = error.presentation?.warning || error.message;
         return;
       }
       throw error;
@@ -45,8 +81,10 @@
   }
 
   async function performIndexDocument() {
+    const targetSessionId = sessionId;
     try {
-      await aiController.buildSemanticIndex(sessionId, contentGeneration);
+      await aiController.buildSemanticIndex(targetSessionId, contentGeneration);
+      if (sessionId !== targetSessionId) return;
       messages = [
         ...messages,
         {
@@ -55,16 +93,18 @@
         },
       ];
     } catch (e) {
-      alert("İndeksleme başarısız oldu: " + e + "\n\nAI endpoint yapılandırmanızı veya Ollama servisini kontrol edin.");
+      if (sessionId !== targetSessionId) return;
+      errorMessage = `İndeksleme başarısız oldu: ${formatError(e)}. AI endpoint yapılandırmanızı veya Ollama servisini kontrol edin.`;
     }
   }
 
   async function handleSend() {
+    errorMessage = "";
     try {
       return await guardFeatureAction("local_ai", featureContext, performSend);
     } catch (error) {
       if (error instanceof FeatureUnavailableError) {
-        alert(error.presentation?.warning || error.message);
+        errorMessage = error.presentation?.warning || error.message;
         return;
       }
       throw error;
@@ -74,22 +114,27 @@
   async function performSend() {
     if (!inputMessage.trim() || aiState.isStreaming) return;
 
+    const targetSessionId = sessionId;
     const userMsg = inputMessage;
+    const history = messages
+      .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim().length > 0)
+      .map((m) => ({ role: m.role, content: m.content }));
     inputMessage = "";
     messages = [...messages, { role: "user", content: userMsg }];
     scrollToBottom();
 
-    let assistantMsgIndex = messages.length;
+    const assistantMsgIndex = messages.length;
     messages = [...messages, { role: "assistant", content: "" }];
 
+    let handle = null;
     try {
-      const history = messages.slice(0, -1).filter((m) => m.role === "user");
-      const handle = aiController.startQueryDocumentRag(
-        sessionId,
+      handle = aiController.startQueryDocumentRag(
+        targetSessionId,
         contentGeneration,
         userMsg,
         history,
         (token) => {
+          if (sessionId !== targetSessionId || !messages[assistantMsgIndex]) return;
           messages[assistantMsgIndex].content += token;
           messages = [...messages];
           scrollToBottom();
@@ -98,27 +143,34 @@
       activeHandle = handle;
       await handle.done;
     } catch (e) {
+      if (sessionId !== targetSessionId || !messages[assistantMsgIndex]) return;
       if (e?.code === "AI_REQUEST_CANCELLED") {
         messages[assistantMsgIndex].content += " [İptal Edildi]";
       } else {
-        messages[assistantMsgIndex].content = "Hata oluştu: " + (e?.message || e);
+        messages[assistantMsgIndex].content = "Hata oluştu: " + formatError(e);
       }
     } finally {
-      activeHandle = null;
+      if (activeHandle === handle) {
+        activeHandle = null;
+      }
     }
   }
 
   function handleCancelRequest() {
-    if (activeHandle) {
-      void activeHandle.cancel();
-      activeHandle = null;
-    }
+    cancelActive();
   }
 </script>
 
 <div class="ai-sidebar">
   <div class="chat-container" bind:this={chatContainer}>
     <FeatureNotice featureId="local_ai" />
+    {#if errorMessage}
+      <div class="error-banner" role="alert">
+        <span>{errorMessage}</span>
+        <button type="button" class="dismiss-error" aria-label="Hatayı kapat" onclick={() => (errorMessage = "")}>×</button>
+      </div>
+    {/if}
+
     {#if messages.length === 0}
       <p class="privacy-warning">
         {aiState.modeLabel}: Belgeden çıkarılan metin parçaları ve embedding model adı ({aiState.embedModel}) yapılandırılan endpoint'e iletilir.
@@ -127,6 +179,13 @@
       <p class="privacy-warning">
         {aiState.modeLabel}: Kullanıcı sorusu, getirilen belge bağlam parçaları, sınırlandırılmış sohbet geçmişi ve LLM model adı ({aiState.llmModel}) yapılandırılan endpoint'e iletilir; semantik erişim sırasında embedding modeli ({aiState.embedModel}) ile iletişim kurulabilir.
       </p>
+    {/if}
+
+    {#if errorMessage}
+      <div class="error-banner" role="alert">
+        <span>{errorMessage}</span>
+        <button type="button" class="dismiss-error" aria-label="Hatayı kapat" onclick={() => (errorMessage = "")}>×</button>
+      </div>
     {/if}
 
     {#if messages.length === 0}
@@ -190,6 +249,30 @@
     color: var(--warning-foreground);
     font-size: 11px;
     line-height: 1.4;
+  }
+
+  .error-banner {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    border: 1px solid color-mix(in srgb, var(--destructive) 35%, transparent);
+    background: color-mix(in srgb, var(--destructive) 10%, transparent);
+    color: var(--destructive);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .dismiss-error {
+    background: none;
+    border: none;
+    color: inherit;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    padding: 0 2px;
   }
 
   .chat-container {

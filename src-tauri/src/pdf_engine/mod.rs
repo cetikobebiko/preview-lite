@@ -12,13 +12,56 @@ use render_service::{
     RenderTargetKey, MAX_CACHE_ENTRY_BYTES, MAX_PIXEL_DIMENSION, MAX_SCALE,
 };
 use serde::Serialize;
+use std::ffi::OsString;
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 static PDFIUM_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static CONFIGURED_RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn configure_resource_dir(resource_dir: PathBuf) {
+    let _ = CONFIGURED_RESOURCE_DIR.set(resource_dir);
+}
+
+pub(crate) fn configured_resource_dir() -> Option<PathBuf> {
+    CONFIGURED_RESOURCE_DIR.get().cloned()
+}
+
+pub(crate) fn effective_resource_dir() -> Option<PathBuf> {
+    configured_resource_dir().or_else(|| {
+        std::env::var("TAURI_RESOURCE_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+pub(crate) fn worker_runtime_env_vars(
+    resource_dir_override: Option<&Path>,
+) -> Vec<(&'static str, OsString)> {
+    let effective_dir = resource_dir_override
+        .map(PathBuf::from)
+        .or_else(effective_resource_dir);
+    let mut vars = Vec::new();
+    if let Some(dir) = &effective_dir {
+        vars.push(("TAURI_RESOURCE_DIR", dir.as_os_str().to_os_string()));
+    }
+    if let Ok(resolved) = resolve_runtime_path_with_resource_dir(effective_dir.as_deref()) {
+        vars.push(("PDFIUM_RESOLVED_PATH", resolved.into_os_string()));
+    } else if let Some(path) = std::env::var_os("PDFIUM_PATH") {
+        vars.push(("PDFIUM_PATH", path));
+    }
+    vars
+}
+
+pub(crate) fn apply_worker_runtime_env(command: &mut std::process::Command) {
+    for (key, value) in worker_runtime_env_vars(None) {
+        command.env(key, value);
+    }
+}
 
 pub fn with_pdfium<T, E>(operation: impl FnOnce(&Pdfium) -> Result<T, E>) -> Result<T, E>
 where
@@ -30,6 +73,9 @@ where
 }
 
 pub fn get_pdfium() -> Result<Pdfium, String> {
+    if let Some(resolved) = std::env::var_os("PDFIUM_RESOLVED_PATH").map(PathBuf::from) {
+        return get_pdfium_with_resolved_path(Some(resolved));
+    }
     let runtime_path = resolve_runtime_path().map_err(|e| e.to_string())?;
     verify_runtime(&runtime_path).map_err(|e| e.to_string())?;
     let binding = Pdfium::bind_to_library(&runtime_path)
@@ -69,20 +115,28 @@ pub fn get_pdfium_with_resolved_path(resolved_path: Option<PathBuf>) -> Result<P
 }
 
 pub(crate) fn resolve_runtime_path() -> Result<PathBuf, AppError> {
+    let resource_dir = effective_resource_dir();
+    resolve_runtime_path_with_resource_dir(resource_dir.as_deref())
+}
+
+pub(crate) fn resolve_runtime_path_with_resource_dir(
+    resource_dir: Option<&Path>,
+) -> Result<PathBuf, AppError> {
     #[cfg(target_os = "linux")]
     {
-        resolve_linux_runtime_path()
+        resolve_linux_runtime_path(resource_dir)
     }
     #[cfg(target_os = "windows")]
     {
-        resolve_windows_runtime_path()
+        resolve_windows_runtime_path(resource_dir)
     }
     #[cfg(target_os = "macos")]
     {
-        resolve_macos_runtime_path()
+        resolve_macos_runtime_path(resource_dir)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
+        let _ = resource_dir;
         Err(AppError::RuntimeUnsupported(
             "Unsupported target OS for PDFium runtime".to_string(),
         ))
@@ -90,15 +144,15 @@ pub(crate) fn resolve_runtime_path() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
+fn resolve_linux_runtime_path(resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
     use crate::pdf_engine::runtime_metadata::{IS_DEV_BUILD, RUNTIME_FILENAME};
 
     // 1. Packaged runtime (release & dev layout test): TAURI_RESOURCE_DIR/lib/libpdfium.so
-    if let Ok(resource_dir) = std::env::var("TAURI_RESOURCE_DIR") {
-        let packaged_path = PathBuf::from(resource_dir)
-            .join("lib")
-            .join(RUNTIME_FILENAME);
-        if packaged_path.exists() && is_valid_runtime_file(&packaged_path) {
+    if let Some(resource_dir) = resource_dir {
+        let packaged_path = resource_dir.join("lib").join(RUNTIME_FILENAME);
+        if packaged_path.exists()
+            && is_valid_runtime_file_with_root(&packaged_path, Some(resource_dir))
+        {
             return packaged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Packaged path canonicalization failed: {e}"))
             });
@@ -123,7 +177,7 @@ fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
                     "PDFIUM_PATH points outside allowed development roots".to_string(),
                 ));
             }
-            if !is_valid_runtime_file(&canonical_dev) {
+            if !is_valid_runtime_file_with_root(&canonical_dev, resource_dir) {
                 return Err(AppError::RuntimeUnavailable(
                     "PDFIUM_PATH does not point to a valid runtime file".to_string(),
                 ));
@@ -134,7 +188,7 @@ fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
 
         // 2b. Staged development path: CARGO_MANIFEST_DIR/../src-tauri/lib/libpdfium.so
         let staged_path = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
-        if staged_path.exists() && is_valid_runtime_file(&staged_path) {
+        if staged_path.exists() && is_valid_runtime_file_with_root(&staged_path, resource_dir) {
             let canonical_staged = staged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Staged path canonicalization failed: {e}"))
             })?;
@@ -151,15 +205,15 @@ fn resolve_linux_runtime_path() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
+fn resolve_windows_runtime_path(resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
     use crate::pdf_engine::runtime_metadata::{IS_DEV_BUILD, RUNTIME_FILENAME};
 
     // 1. Packaged runtime (release): TAURI_RESOURCE_DIR/lib/pdfium.dll
-    if let Ok(resource_dir) = std::env::var("TAURI_RESOURCE_DIR") {
-        let packaged_path = PathBuf::from(resource_dir)
-            .join("lib")
-            .join(RUNTIME_FILENAME);
-        if packaged_path.exists() && is_valid_runtime_file(&packaged_path) {
+    if let Some(resource_dir) = resource_dir {
+        let packaged_path = resource_dir.join("lib").join(RUNTIME_FILENAME);
+        if packaged_path.exists()
+            && is_valid_runtime_file_with_root(&packaged_path, Some(resource_dir))
+        {
             return packaged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Packaged path canonicalization failed: {e}"))
             });
@@ -183,7 +237,7 @@ fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
                     "PDFIUM_PATH points outside allowed development roots".to_string(),
                 ));
             }
-            if !is_valid_runtime_file(&canonical_dev) {
+            if !is_valid_runtime_file_with_root(&canonical_dev, resource_dir) {
                 return Err(AppError::RuntimeUnavailable(
                     "PDFIUM_PATH does not point to a valid runtime file".to_string(),
                 ));
@@ -194,7 +248,7 @@ fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
 
         // 3. Staged development path: CARGO_MANIFEST_DIR/../src-tauri/lib/pdfium.dll
         let staged_path = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
-        if staged_path.exists() && is_valid_runtime_file(&staged_path) {
+        if staged_path.exists() && is_valid_runtime_file_with_root(&staged_path, resource_dir) {
             let canonical_staged = staged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Staged path canonicalization failed: {e}"))
             })?;
@@ -211,15 +265,15 @@ fn resolve_windows_runtime_path() -> Result<PathBuf, AppError> {
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_macos_runtime_path() -> Result<PathBuf, AppError> {
+fn resolve_macos_runtime_path(resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
     use crate::pdf_engine::runtime_metadata::{IS_DEV_BUILD, RUNTIME_FILENAME};
 
     // 1. Packaged runtime (release): TAURI_RESOURCE_DIR/lib/libpdfium.dylib
-    if let Ok(resource_dir) = std::env::var("TAURI_RESOURCE_DIR") {
-        let packaged_path = PathBuf::from(resource_dir)
-            .join("lib")
-            .join(RUNTIME_FILENAME);
-        if packaged_path.exists() && is_valid_runtime_file(&packaged_path) {
+    if let Some(resource_dir) = resource_dir {
+        let packaged_path = resource_dir.join("lib").join(RUNTIME_FILENAME);
+        if packaged_path.exists()
+            && is_valid_runtime_file_with_root(&packaged_path, Some(resource_dir))
+        {
             return packaged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Packaged path canonicalization failed: {e}"))
             });
@@ -243,7 +297,7 @@ fn resolve_macos_runtime_path() -> Result<PathBuf, AppError> {
                     "PDFIUM_PATH points outside allowed development roots".to_string(),
                 ));
             }
-            if !is_valid_runtime_file(&canonical_dev) {
+            if !is_valid_runtime_file_with_root(&canonical_dev, resource_dir) {
                 return Err(AppError::RuntimeUnavailable(
                     "PDFIUM_PATH does not point to a valid runtime file".to_string(),
                 ));
@@ -254,7 +308,7 @@ fn resolve_macos_runtime_path() -> Result<PathBuf, AppError> {
 
         // 3. Staged development path
         let staged_path = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
-        if staged_path.exists() && is_valid_runtime_file(&staged_path) {
+        if staged_path.exists() && is_valid_runtime_file_with_root(&staged_path, resource_dir) {
             let canonical_staged = staged_path.canonicalize().map_err(|e| {
                 AppError::RuntimeUnavailable(format!("Staged path canonicalization failed: {e}"))
             })?;
@@ -291,41 +345,52 @@ fn is_path_under_allowlist(path: &std::path::Path) -> bool {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_valid_runtime_file(path: &std::path::Path) -> bool {
+    let resource_dir = effective_resource_dir();
+    is_valid_runtime_file_with_root(path, resource_dir.as_deref())
+}
+
+fn is_valid_runtime_file_with_root(
+    path: &std::path::Path,
+    resource_dir: Option<&std::path::Path>,
+) -> bool {
     path.is_file()
         && path.file_name().and_then(|n| n.to_str())
             == Some(crate::pdf_engine::runtime_metadata::RUNTIME_FILENAME)
-        && !is_symlink_outside_root(path)
+        && !is_symlink_outside_root_with_root(path, resource_dir)
 }
 
-fn is_symlink_outside_root(path: &std::path::Path) -> bool {
+fn is_symlink_outside_root_with_root(
+    path: &std::path::Path,
+    resource_dir: Option<&std::path::Path>,
+) -> bool {
     use std::fs;
-    let resource_dir = std::env::var("TAURI_RESOURCE_DIR").ok().map(PathBuf::from);
-    let canonical_resource = resource_dir.as_ref().and_then(|d| d.canonicalize().ok());
+    let canonical_resource = resource_dir.and_then(|d| d.canonicalize().ok());
 
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(path) {
-                let target_path = if target.is_absolute() {
-                    target
-                } else {
-                    path.parent()
-                        .unwrap_or(PathBuf::from(".").as_path())
-                        .join(target)
-                };
-                if let (Ok(canonical_target), Some(canonical_root)) =
-                    (target_path.canonicalize(), canonical_resource)
-                {
-                    return !canonical_target.starts_with(canonical_root);
+            let Ok(target) = fs::read_link(path) else {
+                return true;
+            };
+            let target_path = if target.is_absolute() {
+                target
+            } else {
+                path.parent().unwrap_or(Path::new(".")).join(target)
+            };
+            return match (target_path.canonicalize(), canonical_resource) {
+                (Ok(canonical_target), Some(canonical_root)) => {
+                    !canonical_target.starts_with(canonical_root)
                 }
-            }
+                _ => true,
+            };
         }
     }
     false
 }
 
 fn verify_runtime(path: &std::path::Path) -> Result<(), AppError> {
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     use crate::pdf_engine::runtime_metadata::IS_DEV_BUILD;
     use crate::pdf_engine::runtime_metadata::{EXPECTED_BYTE_LENGTH, EXPECTED_SHA256};
 
@@ -364,6 +429,17 @@ fn verify_runtime(path: &std::path::Path) -> Result<(), AppError> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        // In release builds (!IS_DEV_BUILD), packaged macOS runtime requires complete SHA-256 verification
+        if !IS_DEV_BUILD && EXPECTED_SHA256.is_none() {
+            return Err(AppError::RuntimeIntegrityMismatch(
+                "Packaged macOS PDFium runtime metadata incomplete: missing expected SHA-256 hash"
+                    .to_string(),
+            ));
+        }
+    }
+
     if let Some(expected_sha256) = EXPECTED_SHA256 {
         let actual_sha256 = compute_sha256(path)
             .map_err(|e| AppError::RuntimeLoadFailed(format!("Failed to compute SHA-256: {e}")))?;
@@ -390,7 +466,145 @@ fn verify_runtime(path: &std::path::Path) -> Result<(), AppError> {
         verify_windows_architecture(path)?;
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        verify_macos_architecture(path)?;
+    }
+
     Ok(())
+}
+
+// Production only parses Mach-O on macOS; the byte parser is unit-tested on every host.
+#[cfg(any(target_os = "macos", test))]
+fn verify_macho_header_bytes(bytes: &[u8], expected_arch: &str) -> Result<(), AppError> {
+    if bytes.len() < 8 {
+        return Err(AppError::RuntimeLoadFailed(
+            "Mach-O header too short".to_string(),
+        ));
+    }
+
+    const MH_MAGIC: u32 = 0xfeed_face;
+    const MH_CIGAM: u32 = 0xcefa_edfe;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_CIGAM_64: u32 = 0xcffa_edfe;
+    const FAT_MAGIC: u32 = 0xca_fe_ba_be;
+    const FAT_MAGIC_64: u32 = 0xca_fe_ba_bf;
+
+    const CPU_TYPE_I386: u32 = 0x0000_0007;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM: u32 = 0x0000_000c;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+    let expected_cpu_type = match expected_arch {
+        "arm64" | "aarch64" => CPU_TYPE_ARM64,
+        "x86_64" | "amd64" => CPU_TYPE_X86_64,
+        _ => {
+            return Err(AppError::RuntimeArchitectureMismatch {
+                expected: expected_arch.to_string(),
+                found: "unsupported expected architecture".to_string(),
+            });
+        }
+    };
+
+    let arch_name = |cpu_type: u32| -> &'static str {
+        match cpu_type {
+            CPU_TYPE_ARM64 => "arm64",
+            CPU_TYPE_X86_64 => "x86_64",
+            CPU_TYPE_I386 => "i386",
+            CPU_TYPE_ARM => "arm",
+            _ => "unknown",
+        }
+    };
+
+    let magic_le = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let magic_be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+
+    if magic_le == MH_MAGIC_64 {
+        if bytes.len() < 32 {
+            return Err(AppError::RuntimeLoadFailed(
+                "Mach-O 64-bit header too short".to_string(),
+            ));
+        }
+        let cpu_type = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if cpu_type != expected_cpu_type {
+            return Err(AppError::RuntimeArchitectureMismatch {
+                expected: expected_arch.to_string(),
+                found: arch_name(cpu_type).to_string(),
+            });
+        }
+        return Ok(());
+    }
+
+    if magic_le == MH_MAGIC {
+        return Err(AppError::RuntimeArchitectureMismatch {
+            expected: expected_arch.to_string(),
+            found: "Mach-O 32-bit".to_string(),
+        });
+    }
+
+    if magic_le == MH_CIGAM || magic_le == MH_CIGAM_64 {
+        return Err(AppError::RuntimeArchitectureMismatch {
+            expected: expected_arch.to_string(),
+            found: "big-endian Mach-O".to_string(),
+        });
+    }
+
+    if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let entry_size: usize = if magic_be == FAT_MAGIC_64 { 32 } else { 20 };
+        let nfat_arch = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        const MAX_FAT_ARCHS: usize = 16;
+        if nfat_arch == 0 || nfat_arch > MAX_FAT_ARCHS {
+            return Err(AppError::RuntimeLoadFailed(format!(
+                "Invalid Mach-O universal binary slice count: {nfat_arch}"
+            )));
+        }
+        let required_len = 8usize.saturating_add(nfat_arch.saturating_mul(entry_size));
+        if bytes.len() < required_len {
+            return Err(AppError::RuntimeLoadFailed(
+                "Mach-O universal header too short".to_string(),
+            ));
+        }
+        let mut found_archs = Vec::with_capacity(nfat_arch);
+        for index in 0..nfat_arch {
+            let offset = 8 + index * entry_size;
+            let cpu_type = u32::from_be_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]);
+            if cpu_type == expected_cpu_type {
+                return Ok(());
+            }
+            found_archs.push(arch_name(cpu_type));
+        }
+        return Err(AppError::RuntimeArchitectureMismatch {
+            expected: expected_arch.to_string(),
+            found: format!("universal({})", found_archs.join(",")),
+        });
+    }
+
+    Err(AppError::RuntimeLoadFailed(
+        "Not a valid Mach-O file (unrecognized magic)".to_string(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_architecture(path: &std::path::Path) -> Result<(), AppError> {
+    use crate::pdf_engine::runtime_metadata::EXPECTED_ARCH;
+    use std::fs::File;
+    use std::io::Read;
+
+    let file = File::open(path).map_err(|e| {
+        AppError::RuntimeLoadFailed(format!("Failed to open runtime for arch check: {e}"))
+    })?;
+
+    let mut header = Vec::with_capacity(520);
+    file.take(520)
+        .read_to_end(&mut header)
+        .map_err(|e| AppError::RuntimeLoadFailed(format!("Failed to read Mach-O header: {e}")))?;
+
+    verify_macho_header_bytes(&header, EXPECTED_ARCH)
 }
 
 // Production only parses ELF on Linux; the byte parser is unit-tested on every host.
@@ -638,7 +852,7 @@ fn compute_sha256(path: &std::path::Path) -> Result<[u8; 32], std::io::Error> {
 
 pub fn get_cached_password(path: &str, cache: &PasswordCache) -> Option<String> {
     let lock = cache.0.lock();
-    lock.get(path).cloned()
+    lock.get(path).map(|secret| secret.as_str().to_string())
 }
 
 pub fn open_pdfium_doc<'a>(
@@ -678,7 +892,6 @@ pub struct RenderCancellationResult {
     pub(crate) cancelled: bool,
 }
 
-#[tauri::command]
 pub fn set_active_render_document(
     document_id: Option<String>,
     path: Option<String>,
@@ -699,7 +912,6 @@ pub fn set_active_render_document(
     Ok(RenderDocumentChange { changed })
 }
 
-#[tauri::command]
 pub fn cancel_render_request(
     path: String,
     document_id: String,
@@ -1234,16 +1446,6 @@ fn pdf_rotation(rotation: i32) -> Result<PdfPageRenderRotation, String> {
     }
 }
 
-#[tauri::command]
-pub fn clear_search_cache(
-    _path: Option<String>,
-    search_cache: State<'_, crate::SearchCache>,
-) -> Result<(), String> {
-    let mut cache = search_cache.0.lock();
-    cache.clear();
-    Ok(())
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod linux_runtime_resolution_tests {
     use super::*;
@@ -1730,8 +1932,8 @@ mod cross_platform_fast_local_tests {
         let dummy = temp.path().join(RUNTIME_FILENAME);
         fs::write(&dummy, b"dummy").unwrap();
 
-        // On Linux/Windows the dummy fails the pinned byte-length check, on macOS it
-        // fails to bind; either way the provided path was used rather than resolved again.
+        // On all platforms the dummy fails the pinned byte-length check rather than being
+        // resolved again; either way the provided path was used directly.
         let Err(err) = get_pdfium_with_resolved_path(Some(dummy.clone())) else {
             panic!("dummy runtime must not bind");
         };
@@ -2081,5 +2283,138 @@ mod cross_platform_fast_local_tests {
             !relative.is_absolute(),
             "Relative PDFIUM_PATH must be rejected before canonicalization"
         );
+    }
+
+    #[test]
+    fn macho_header_parser_accepts_valid_arm64() {
+        let mut header = [0u8; 32];
+        header[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        header[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+
+        let result = verify_macho_header_bytes(&header, "arm64");
+        assert!(
+            result.is_ok(),
+            "Valid arm64 Mach-O header should be accepted: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn macho_header_parser_accepts_universal_binary_containing_arm64() {
+        let mut header = vec![0u8; 8 + 2 * 20];
+        header[0..4].copy_from_slice(&0xca_fe_ba_beu32.to_be_bytes()); // FAT_MAGIC
+        header[4..8].copy_from_slice(&2u32.to_be_bytes()); // nfat_arch = 2
+        header[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes()); // slice 0: x86_64
+        header[28..32].copy_from_slice(&0x0100_000cu32.to_be_bytes()); // slice 1: arm64
+
+        assert!(verify_macho_header_bytes(&header, "arm64").is_ok());
+    }
+
+    #[test]
+    fn macho_header_parser_rejects_x86_64_thin_and_universal() {
+        let mut thin = [0u8; 32];
+        thin[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        thin[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+
+        match verify_macho_header_bytes(&thin, "arm64").unwrap_err() {
+            AppError::RuntimeArchitectureMismatch { expected, found } => {
+                assert_eq!(expected, "arm64");
+                assert_eq!(found, "x86_64");
+            }
+            other => panic!("Expected RuntimeArchitectureMismatch, got {:?}", other),
+        }
+
+        let mut fat = vec![0u8; 8 + 20];
+        fat[0..4].copy_from_slice(&0xca_fe_ba_beu32.to_be_bytes()); // FAT_MAGIC
+        fat[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes()); // x86_64 only
+
+        match verify_macho_header_bytes(&fat, "arm64").unwrap_err() {
+            AppError::RuntimeArchitectureMismatch { expected, found } => {
+                assert_eq!(expected, "arm64");
+                assert_eq!(found, "universal(x86_64)");
+            }
+            other => panic!("Expected RuntimeArchitectureMismatch, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn macho_header_parser_rejects_32bit_truncated_and_non_macho() {
+        let mut macho32 = [0u8; 32];
+        macho32[0..4].copy_from_slice(&0xfeed_faceu32.to_le_bytes()); // MH_MAGIC (32-bit)
+        match verify_macho_header_bytes(&macho32, "arm64").unwrap_err() {
+            AppError::RuntimeArchitectureMismatch { expected, found } => {
+                assert_eq!(expected, "arm64");
+                assert!(found.contains("32-bit"));
+            }
+            other => panic!("Expected RuntimeArchitectureMismatch, got {:?}", other),
+        }
+
+        let short = [0u8; 4];
+        match verify_macho_header_bytes(&short, "arm64").unwrap_err() {
+            AppError::RuntimeLoadFailed(msg) => assert!(msg.contains("too short")),
+            other => panic!("Expected RuntimeLoadFailed, got {:?}", other),
+        }
+
+        let mut truncated64 = [0u8; 16];
+        truncated64[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        truncated64[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        match verify_macho_header_bytes(&truncated64, "arm64").unwrap_err() {
+            AppError::RuntimeLoadFailed(msg) => assert!(msg.contains("too short")),
+            other => panic!("Expected RuntimeLoadFailed, got {:?}", other),
+        }
+
+        let non_macho = [0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0];
+        match verify_macho_header_bytes(&non_macho, "arm64").unwrap_err() {
+            AppError::RuntimeLoadFailed(msg) => assert!(msg.contains("Not a valid Mach-O file")),
+            other => panic!("Expected RuntimeLoadFailed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn macos_runtime_metadata_constants() {
+        use crate::pdf_engine::runtime_metadata::{
+            MACOS_EXPECTED_ARCH, MACOS_EXPECTED_BYTE_LENGTH, MACOS_EXPECTED_PACKAGED_LOCATION,
+            MACOS_EXPECTED_SHA256, MACOS_EXPECTED_STAGED_PATH, MACOS_RUNTIME_FILENAME,
+            MACOS_SUPPLY_CHAIN_STATUS,
+        };
+
+        assert_eq!(MACOS_EXPECTED_ARCH, "arm64");
+        assert_eq!(MACOS_RUNTIME_FILENAME, "libpdfium.dylib");
+        assert!(MACOS_EXPECTED_SHA256.is_some());
+        assert!(MACOS_EXPECTED_BYTE_LENGTH.is_some());
+        assert_eq!(MACOS_EXPECTED_STAGED_PATH, "src-tauri/lib/libpdfium.dylib");
+        assert_eq!(
+            MACOS_EXPECTED_PACKAGED_LOCATION,
+            "resourceDir/lib/libpdfium.dylib"
+        );
+        assert!(matches!(MACOS_SUPPLY_CHAIN_STATUS, "COMPLETE" | "PARTIAL"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_macos_runtime_passes_verify_runtime() {
+        let staged = crate::pdf_engine::runtime_metadata::get_expected_staged_path();
+        verify_runtime(&staged).expect(
+            "staged libpdfium.dylib must pass SHA-256, byte-length, and Mach-O verification",
+        );
+    }
+
+    #[test]
+    fn worker_runtime_env_vars_prefers_explicit_resource_dir_without_mutating_process_env() {
+        let temp = TempDir::new().unwrap();
+        let lib_dir = temp.path().join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        let packaged_runtime = lib_dir.join(RUNTIME_FILENAME);
+        fs::write(&packaged_runtime, b"dummy").unwrap();
+        let expected_canonical = packaged_runtime.canonicalize().unwrap();
+
+        let vars = worker_runtime_env_vars(Some(temp.path()));
+        assert!(vars
+            .iter()
+            .any(|(key, value)| *key == "TAURI_RESOURCE_DIR" && Path::new(value) == temp.path()));
+        assert!(vars.iter().any(|(key, value)| {
+            *key == "PDFIUM_RESOLVED_PATH" && Path::new(value) == expected_canonical.as_path()
+        }));
     }
 }

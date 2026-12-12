@@ -169,4 +169,29 @@ describe("A11yPanel session reads", () => {
     expect(view.getByText(/Read-only structural inspection/)).toBeTruthy();
     expect(view.getByText(/not a screen-reader preview or reading-order verification/)).toBeTruthy();
   });
+
+  it("exposes accessible tablist/tab/tabpanel semantics and keyboard arrow navigation", async () => {
+    auditSessionAccessibility.mockResolvedValue(report());
+    getSessionStructureTree.mockResolvedValue(structure());
+    const view = render(A11yPanel, { props: { sessionId: "tabs", contentGeneration: 1 } });
+    await waitFor(() => expect(view.getByText("Findings detected")).toBeTruthy());
+
+    expect(view.getByRole("tablist")).toBeTruthy();
+    const summaryTab = view.getByRole("tab", { name: "Summary" });
+    expect(summaryTab.getAttribute("type")).toBe("button");
+    expect(summaryTab.getAttribute("aria-selected")).toBe("true");
+    expect(summaryTab.getAttribute("aria-controls")).toBe("a11y-tabpanel-summary");
+
+    const panel = view.getByRole("tabpanel");
+    expect(panel.id).toBe("a11y-tabpanel-summary");
+    expect(panel.getAttribute("aria-labelledby")).toBe("a11y-tab-summary");
+
+    await fireEvent.keyDown(summaryTab, { key: "ArrowRight" });
+    expect(view.getByRole("tab", { name: "Checks" }).getAttribute("aria-selected")).toBe("true");
+    expect(view.getByRole("tabpanel").id).toBe("a11y-tabpanel-checks");
+
+    await fireEvent.keyDown(view.getByRole("tab", { name: "Checks" }), { key: "End" });
+    expect(view.getByRole("tab", { name: "Coverage" }).getAttribute("aria-selected")).toBe("true");
+    expect(view.getByRole("tabpanel").id).toBe("a11y-tabpanel-coverage");
+  });
 });

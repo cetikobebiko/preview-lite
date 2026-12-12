@@ -215,7 +215,7 @@ fn open_pdfium_doc<'a>(
 
 fn hex_to_rgb(hex: &str) -> (u8, u8, u8) {
     let hex = hex.trim_start_matches('#');
-    if hex.len() == 6 {
+    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
         let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
         let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
@@ -600,15 +600,25 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// dosyaya kalıcı olarak yazılırdı. Bayrakları sonra geri yüklenir (`/F` hiç yoksa anlamca
 /// eşdeğer `/F 0` olarak yazılır).
 fn generate_last_annotation_appearance(page: &RawPage<'_>) -> Result<(), DocumentIoFailure> {
-    let bindings = page.bindings;
-    let target = bindings.FPDFPage_GetAnnotCount(page.handle) - 1;
+    let target = page.bindings.FPDFPage_GetAnnotCount(page.handle) - 1;
     if target < 0 {
         return Err(DocumentIoFailure::invariant(
             "Görünüm akışı üretilecek annotation bulunamadı",
         ));
     }
+    generate_annotation_appearances_batch(page, 0..target)
+}
+
+/// Sayfadaki yeni annotation'lar için normal görünüm akışlarını (`/AP /N`) tek bir render
+/// geçişinde PDFium'a ürettirir. `hide_indices` içindeki annotation'lar (ör. önceden var olanlar
+/// veya `Text` notları) render süresince gizlenir ve ardından görünürlük bayrakları geri yüklenir.
+fn generate_annotation_appearances_batch(
+    page: &RawPage<'_>,
+    hide_indices: impl IntoIterator<Item = c_int>,
+) -> Result<(), DocumentIoFailure> {
+    let bindings = page.bindings;
     let mut hidden_for_render = Vec::new();
-    for index in 0..target {
+    for index in hide_indices {
         let annotation = RawAnnotation::get(page, index)?;
         let flags = bindings.FPDFAnnot_GetFlags(annotation.handle);
         if flags & FPDF_ANNOT_FLAG_HIDDEN == 0 {
@@ -1037,7 +1047,8 @@ pub(crate) fn import_annotations_report(
             let bindings = pdfium.bindings();
             let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
             let page_count = u32::from(document.page_count()?);
-            let mut added: std::collections::BTreeMap<u32, (usize, usize)> = Default::default();
+            let mut by_page: std::collections::BTreeMap<u32, Vec<&crate::xfdf::XfdfAnnotation>> =
+                Default::default();
             for annotation in &annotations {
                 if annotation.page >= page_count {
                     return Err(DocumentIoFailure::preflight(format!(
@@ -1045,87 +1056,104 @@ pub(crate) fn import_annotations_report(
                         annotation.page + 1
                     )));
                 }
-                let page = RawPage::load(&document, annotation.page)?;
-                let before = bindings.FPDFPage_GetAnnotCount(page.handle);
-                let entry = added
-                    .entry(annotation.page)
-                    .or_insert((before.max(0) as usize, 0));
-                entry.1 += 1;
-                let kind = annotation.kind;
-                let [left, bottom, right, top] = annotation.rect;
-                let bounds = PdfRect::new_from_values(bottom, left, top, right);
-                {
-                    let created =
-                        RawAnnotation::create(&page, kind.pdfium_subtype(), kind.subtype())?;
-                    let now = pdf_date_utc(SystemTime::now());
-                    created.set_string("CreationDate", &now)?;
-                    let color = annotation
-                        .color
-                        .map(|[r, g, b]| (r, g, b))
-                        .unwrap_or((255, 204, 0));
-                    let color_type = if kind == AnnotKind::Text {
-                        COLORTYPE_INTERIOR_COLOR
+                by_page.entry(annotation.page).or_default().push(annotation);
+            }
+
+            let mut added: std::collections::BTreeMap<u32, (usize, usize)> = Default::default();
+            for (page_index, page_annotations) in by_page {
+                let page = RawPage::load(&document, page_index)?;
+                let before = bindings.FPDFPage_GetAnnotCount(page.handle).max(0);
+                added.insert(page_index, (before as usize, page_annotations.len()));
+                let mut has_appearance_target = false;
+                let mut text_indices = Vec::new();
+
+                for (offset, annotation) in page_annotations.into_iter().enumerate() {
+                    let kind = annotation.kind;
+                    let [left, bottom, right, top] = annotation.rect;
+                    let bounds = PdfRect::new_from_values(bottom, left, top, right);
+                    {
+                        let created =
+                            RawAnnotation::create(&page, kind.pdfium_subtype(), kind.subtype())?;
+                        let now = pdf_date_utc(SystemTime::now());
+                        created.set_string("CreationDate", &now)?;
+                        let color = annotation
+                            .color
+                            .map(|[r, g, b]| (r, g, b))
+                            .unwrap_or((255, 204, 0));
+                        let color_type = if kind == AnnotKind::Text {
+                            COLORTYPE_INTERIOR_COLOR
+                        } else {
+                            COLORTYPE_COLOR
+                        };
+                        created.set_color(color_type, color)?;
+                        let width = annotation.width.unwrap_or(SHAPE_BORDER_WIDTH);
+                        match kind {
+                            AnnotKind::Text => {
+                                created.set_rect(&bounds)?;
+                                created.set_string("Contents", "")?;
+                            }
+                            AnnotKind::Square | AnnotKind::Circle => {
+                                created.set_rect(&bounds)?;
+                                created.set_border_width(width)?;
+                            }
+                            AnnotKind::Ink => {
+                                let strokes: Vec<Vec<FS_POINTF>> = annotation
+                                    .ink
+                                    .iter()
+                                    .map(|stroke| {
+                                        stroke
+                                            .iter()
+                                            .map(|[x, y]| FS_POINTF { x: *x, y: *y })
+                                            .collect()
+                                    })
+                                    .collect();
+                                created.set_rect(&ink_bounds(&strokes, width))?;
+                                created.set_border_width(width)?;
+                                for stroke in &strokes {
+                                    created.add_ink_stroke(stroke)?;
+                                }
+                            }
+                            AnnotKind::Highlight
+                            | AnnotKind::Underline
+                            | AnnotKind::StrikeOut
+                            | AnnotKind::Squiggly => {
+                                created.set_rect(&bounds)?;
+                                if annotation.coords.is_empty() {
+                                    created
+                                        .append_quad_points(&text_markup_quad_points(&bounds))?;
+                                }
+                                for [x1, y1, x2, y2, x3, y3, x4, y4] in
+                                    annotation.coords.as_chunks::<8>().0
+                                {
+                                    created.append_quad_points(&PdfQuadPoints::new_from_values(
+                                        *x1, *y1, *x2, *y2, *x3, *y3, *x4, *y4,
+                                    ))?;
+                                }
+                            }
+                        }
+                        if let Some(contents) = annotation.contents.as_deref() {
+                            created.set_string("Contents", contents)?;
+                        }
+                        if let Some(title) = annotation.title.as_deref() {
+                            created.set_string("T", title)?;
+                        }
+                        if let Some(name) = annotation.name.as_deref() {
+                            created.set_string("NM", name)?;
+                        }
+                        created.set_string("M", annotation.date.as_deref().unwrap_or(&now))?;
+                    }
+                    if kind == AnnotKind::Text {
+                        if let Ok(offset_i32) = c_int::try_from(offset) {
+                            if let Some(idx) = before.checked_add(offset_i32) {
+                                text_indices.push(idx);
+                            }
+                        }
                     } else {
-                        COLORTYPE_COLOR
-                    };
-                    created.set_color(color_type, color)?;
-                    let width = annotation.width.unwrap_or(SHAPE_BORDER_WIDTH);
-                    match kind {
-                        AnnotKind::Text => {
-                            created.set_rect(&bounds)?;
-                            created.set_string("Contents", "")?;
-                        }
-                        AnnotKind::Square | AnnotKind::Circle => {
-                            created.set_rect(&bounds)?;
-                            created.set_border_width(width)?;
-                        }
-                        AnnotKind::Ink => {
-                            let strokes: Vec<Vec<FS_POINTF>> = annotation
-                                .ink
-                                .iter()
-                                .map(|stroke| {
-                                    stroke
-                                        .iter()
-                                        .map(|[x, y]| FS_POINTF { x: *x, y: *y })
-                                        .collect()
-                                })
-                                .collect();
-                            created.set_rect(&ink_bounds(&strokes, width))?;
-                            created.set_border_width(width)?;
-                            for stroke in &strokes {
-                                created.add_ink_stroke(stroke)?;
-                            }
-                        }
-                        AnnotKind::Highlight
-                        | AnnotKind::Underline
-                        | AnnotKind::StrikeOut
-                        | AnnotKind::Squiggly => {
-                            created.set_rect(&bounds)?;
-                            if annotation.coords.is_empty() {
-                                created.append_quad_points(&text_markup_quad_points(&bounds))?;
-                            }
-                            for [x1, y1, x2, y2, x3, y3, x4, y4] in
-                                annotation.coords.as_chunks::<8>().0
-                            {
-                                created.append_quad_points(&PdfQuadPoints::new_from_values(
-                                    *x1, *y1, *x2, *y2, *x3, *y3, *x4, *y4,
-                                ))?;
-                            }
-                        }
+                        has_appearance_target = true;
                     }
-                    if let Some(contents) = annotation.contents.as_deref() {
-                        created.set_string("Contents", contents)?;
-                    }
-                    if let Some(title) = annotation.title.as_deref() {
-                        created.set_string("T", title)?;
-                    }
-                    if let Some(name) = annotation.name.as_deref() {
-                        created.set_string("NM", name)?;
-                    }
-                    created.set_string("M", annotation.date.as_deref().unwrap_or(&now))?;
                 }
-                if kind != AnnotKind::Text {
-                    generate_last_annotation_appearance(&page)?;
+                if has_appearance_target {
+                    generate_annotation_appearances_batch(&page, (0..before).chain(text_indices))?;
                 }
             }
             let mode = save_mutation(&document, &source, temp)?;
@@ -2380,5 +2408,100 @@ mod tests {
             "D:20000229235959Z00'00'"
         );
         assert_eq!(pdf_date_utc(at(0)), "D:19700101000000Z00'00'");
+    }
+
+    #[test]
+    fn hex_to_rgb_rejects_non_ascii_six_byte_strings_without_panicking() {
+        assert_eq!(hex_to_rgb("#FF8040"), (255, 128, 64));
+        assert_eq!(hex_to_rgb("00ffaa"), (0, 255, 170));
+        // 6 UTF-8 bytes with multi-byte '€' (3 bytes each) would slice mid-codepoint if unchecked.
+        assert_eq!("#a€bc".trim_start_matches('#').len(), 6);
+        assert_eq!("#€€".trim_start_matches('#').len(), 6);
+        assert_eq!(hex_to_rgb("#a€bc"), (0, 0, 0));
+        assert_eq!(hex_to_rgb("#€€"), (0, 0, 0));
+        assert_eq!(hex_to_rgb("#zzzzzz"), (0, 0, 0));
+        assert_eq!(hex_to_rgb("#12345"), (0, 0, 0));
+    }
+
+    #[test]
+    fn import_annotations_batches_appearances_per_page_preserving_existing_and_text() {
+        use crate::xfdf::{AnnotKind, XfdfAnnotation};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("batch-import.pdf");
+        fs::copy(fixture(), &path).unwrap();
+        // Seed one pre-existing annotation on page 0 (on top of any already in the fixture).
+        add_highlight(&path);
+        let before_count = {
+            let doc = lopdf::Document::load(&path).unwrap();
+            let p = *doc.get_pages().get(&1).unwrap();
+            doc.get_dictionary(p)
+                .unwrap()
+                .get(b"Annots")
+                .and_then(|annots| doc.dereference(annots))
+                .and_then(|(_, annots)| annots.as_array())
+                .unwrap()
+                .len()
+        };
+
+        let mut batch = Vec::new();
+        for idx in 0..8 {
+            let y = 100.0 + (idx as f32) * 20.0;
+            batch.push(XfdfAnnotation {
+                kind: if idx % 3 == 0 {
+                    AnnotKind::Text
+                } else if idx % 3 == 1 {
+                    AnnotKind::Highlight
+                } else {
+                    AnnotKind::Square
+                },
+                page: 0,
+                rect: [50.0, y, 150.0, y + 12.0],
+                color: Some([255, 180, 0]),
+                contents: Some(format!("item-{idx}")),
+                title: Some("Tester".to_string()),
+                name: Some(format!("nm-{idx}")),
+                date: None,
+                width: Some(1.5),
+                coords: Vec::new(),
+                ink: Vec::new(),
+            });
+        }
+
+        import_annotations_report(path.to_string_lossy().into_owned(), batch, None).unwrap();
+
+        let document = lopdf::Document::load(&path).unwrap();
+        let page = *document.get_pages().get(&1).unwrap();
+        let annots = document
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Annots")
+            .and_then(|annots| document.dereference(annots))
+            .and_then(|(_, annots)| annots.as_array())
+            .unwrap()
+            .clone();
+        assert_eq!(annots.len(), before_count + 8);
+        for (i, annot_ref) in annots.iter().enumerate() {
+            let dict = document
+                .get_dictionary(annot_ref.as_reference().unwrap())
+                .unwrap();
+            // No annotation should be left hidden after batch appearance generation.
+            let flags = dict.get(b"F").and_then(lopdf::Object::as_i64).unwrap_or(0);
+            assert_eq!(
+                flags & i64::from(FPDF_ANNOT_FLAG_HIDDEN),
+                0,
+                "annotation {i} left hidden"
+            );
+            let subtype = dict
+                .get(b"Subtype")
+                .and_then(lopdf::Object::as_name)
+                .unwrap();
+            if i >= before_count && subtype != b"Text" {
+                assert!(
+                    dict.get(b"AP").is_ok(),
+                    "imported non-Text annotation {i} missing /AP"
+                );
+            }
+        }
     }
 }

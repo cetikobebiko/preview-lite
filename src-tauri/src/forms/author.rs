@@ -497,7 +497,26 @@ fn author_and_save(
 }
 
 fn read_input(source: &Path) -> Result<Vec<u8>, DocumentIoFailure> {
-    let bytes = std::fs::read(source)
+    use std::io::Read as _;
+    let file = std::fs::File::open(source)
+        .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?;
+    let meta_len = file
+        .metadata()
+        .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?
+        .len();
+    let max_u64 = MAX_AUTHOR_INPUT_BYTES as u64;
+    if meta_len > max_u64 {
+        return Err(DocumentIoFailure::preflight(
+            "PDF form tasarımı için çok büyük (256 MiB sınırı)",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(meta_len)
+            .unwrap_or(0)
+            .min(MAX_AUTHOR_INPUT_BYTES),
+    );
+    file.take(max_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?;
     if bytes.len() > MAX_AUTHOR_INPUT_BYTES {
         return Err(DocumentIoFailure::preflight(

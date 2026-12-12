@@ -1,5 +1,5 @@
 <script>
-  import { getContext, onMount } from "svelte";
+  import { getContext, onMount, untrack } from "svelte";
   import {
     cancelRenderRequest,
     renderThumbnail,
@@ -55,8 +55,9 @@
   let isVisible = $state(false);
   let loading = $state(false);
   let loadedKey = $state("");
-  let observedSourceKey = $state("");
+  let observedSourceKey = "";
   let mounted = $state(false);
+  let activeLoadToken = 0;
   // A worker-safety failure keeps the page from being requested again until
   // a retry in the viewer clears it or the generation changes.
   const failureCode = $derived(($pageFailureRegistry, pageFailureRegistry.failure({
@@ -68,8 +69,12 @@
   let wasBlocked = false;
   $effect(() => {
     const blocked = Boolean(failureCode);
-    if (wasBlocked && !blocked && mounted && isVisible && !loading) {
-      visibilityDwell.enter();
+    if (wasBlocked && !blocked) {
+      untrack(() => {
+        if (mounted && isVisible && !loading) {
+          visibilityDwell.enter();
+        }
+      });
     }
     wasBlocked = blocked;
   });
@@ -104,7 +109,9 @@
     observedSourceKey = `${sessionId}:${contentGeneration}:${pageIndex}`;
     mounted = true;
     const observer = new IntersectionObserver((entries) => {
-      isVisible = entries[0]?.isIntersecting === true;
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      isVisible = entry.isIntersecting === true;
       if (
         isVisible &&
         !loading &&
@@ -120,7 +127,8 @@
     // scrolling back a little does not render it again. The margin needs the
     // list's scroll container as root; the viewport root would clip it away.
     const releaseObserver = new IntersectionObserver((entries) => {
-      if (entries[0]?.isIntersecting === true) return;
+      const entry = entries[entries.length - 1];
+      if (!entry || entry.isIntersecting === true) return;
       loadedKey = "";
       releaseCanvas();
     }, { root: findScrollRoot(container), rootMargin: RELEASE_MARGIN });
@@ -147,6 +155,8 @@
     }
     return () => {
       mounted = false;
+      activeLoadToken += 1;
+      loading = false;
       clearTimeout(resizeTimer);
       visibilityDwell.destroy();
       observer.disconnect();
@@ -174,6 +184,7 @@
     if (!mounted || !isVisible || !canvas || targetWidth <= 0) return;
     const source = { sessionId, contentGeneration, pageIndex, surface: "thumbnail" };
     if (pageFailureRegistry.failure(source)) return;
+    const loadToken = ++activeLoadToken;
     loading = true;
     let requestSnapshot;
     try {
@@ -211,8 +222,11 @@
         console.error("Thumbnail load error", err);
       }
     } finally {
+      const isCurrentRequest = requestSnapshot
+        ? coordinator.isCurrent(requestSnapshot) && loadToken === activeLoadToken
+        : loadToken === activeLoadToken;
       if (requestSnapshot) coordinator.settle(requestSnapshot);
-      loading = false;
+      if (isCurrentRequest) loading = false;
     }
   }
 </script>
@@ -222,7 +236,10 @@
   class="thumbnail-container {isActive ? 'active' : ''}"
   onclick={onSelect}
   onkeydown={(event) => {
-    if (event.key === "Enter" || event.key === " ") onSelect();
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onSelect();
+    }
   }}
   role="button"
   tabindex="0"

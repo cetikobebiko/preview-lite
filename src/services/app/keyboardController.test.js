@@ -132,3 +132,31 @@ describe("document undo and redo shortcuts", () => {
     expect(actions.undo).not.toHaveBeenCalled();
   });
 });
+
+describe("H12: modal and defaultPrevented protection", () => {
+  it.each([
+    ["Cmd+K", { metaKey: true, key: "k" }],
+    ["Cmd+P", { metaKey: true, key: "p" }],
+    ["Cmd+S", { metaKey: true, key: "s" }],
+    ["?", { key: "?" }],
+    ["ArrowRight", { key: "ArrowRight" }],
+  ])("short-circuits %s when a modal or prompt is open", async (_label, keys) => {
+    const { controller, actions } = createController({ isModalOpen: () => true });
+    const event = keyboardEvent(keys);
+
+    await expect(controller.handleKeyDown(event)).resolves.toBe(false);
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    for (const name of actionNames) {
+      expect(actions[name]).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ignores already defaultPrevented events", async () => {
+    const { controller, actions } = createController();
+    const event = keyboardEvent({ key: "ArrowDown", defaultPrevented: true });
+
+    await expect(controller.handleKeyDown(event)).resolves.toBe(false);
+    expect(actions.nextPage).not.toHaveBeenCalled();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+  });
+});

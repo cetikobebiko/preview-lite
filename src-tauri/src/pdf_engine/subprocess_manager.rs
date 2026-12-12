@@ -65,6 +65,7 @@ struct RegisteredDocument {
     // Fixed for a worker document: the worker opens it read-only and every
     // mutation commits a new content generation, which is a new key.
     page_count: u32,
+    protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,6 +136,7 @@ impl std::error::Error for BrokerError {}
 pub struct WorkerLauncher {
     executable: PathBuf,
     arguments: Vec<OsString>,
+    resource_dir: Option<PathBuf>,
     pdfium_path: Option<OsString>,
     resolved_runtime_path: Option<PathBuf>,
     memory_limit_bytes: u64,
@@ -148,15 +150,25 @@ impl WorkerLauncher {
                 format!("Worker executable could not be resolved: {error}"),
             )
         })?;
+        let resource_dir = crate::pdf_engine::effective_resource_dir();
         // Resolve the runtime path in the parent process to ensure main/worker parity
-        let resolved_runtime_path = crate::pdf_engine::resolve_runtime_path().ok();
+        let resolved_runtime_path =
+            crate::pdf_engine::resolve_runtime_path_with_resource_dir(resource_dir.as_deref()).ok();
         Ok(Self {
             executable,
             arguments: vec![OsString::from("--run-worker")],
+            resource_dir,
             pdfium_path: std::env::var_os("PDFIUM_PATH"),
             resolved_runtime_path,
             memory_limit_bytes: memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES,
         })
+    }
+
+    pub fn with_resource_dir(mut self, resource_dir: PathBuf) -> Self {
+        self.resolved_runtime_path =
+            crate::pdf_engine::resolve_runtime_path_with_resource_dir(Some(&resource_dir)).ok();
+        self.resource_dir = Some(resource_dir);
+        self
     }
 
     #[doc(hidden)]
@@ -164,6 +176,7 @@ impl WorkerLauncher {
         Self {
             executable,
             arguments,
+            resource_dir: None,
             pdfium_path: None,
             resolved_runtime_path: None,
             memory_limit_bytes: memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES,
@@ -177,13 +190,23 @@ impl WorkerLauncher {
         self.memory_limit_bytes = bytes;
         self
     }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_runtime_path(&self) -> Option<&PathBuf> {
+        self.resolved_runtime_path.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resource_dir(&self) -> Option<&PathBuf> {
+        self.resource_dir.as_ref()
+    }
 }
 
 #[derive(Clone)]
 pub struct PdfiumWorkerBroker {
     state: Arc<Mutex<BrokerState>>,
     admission: Arc<AdmissionController>,
-    launcher: Result<WorkerLauncher, BrokerError>,
+    launcher: Arc<SyncMutex<Result<WorkerLauncher, BrokerError>>>,
     shutting_down: Arc<AtomicBool>,
     shutdown_complete: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -687,13 +710,24 @@ impl PdfiumWorkerBroker {
                 last_worker_stderr: Vec::new(),
             })),
             admission: Arc::new(AdmissionController::default()),
-            launcher,
+            launcher: Arc::new(SyncMutex::new(launcher)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_complete: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             shutdown_error: Arc::new(SyncMutex::new(None)),
             shutdown_cancellation: CancellationToken::new(),
             pending_reservation_cleanup: Arc::new(SyncMutex::new(Vec::new())),
+        }
+    }
+
+    /// Updates the packaged resource directory after Tauri `.setup()` resolves it,
+    /// avoiding post-startup `std::env::set_var` while keeping `PDFIUM_RESOLVED_PATH`
+    /// parity across both `DocumentSessionStore` and managed `PdfiumWorkerBroker` clones.
+    pub fn configure_resource_dir(&self, resource_dir: PathBuf) {
+        let mut guard = self.launcher.lock();
+        if let Ok(launcher) = guard.as_mut() {
+            let updated = launcher.clone().with_resource_dir(resource_dir);
+            *launcher = updated;
         }
     }
 
@@ -747,9 +781,13 @@ impl PdfiumWorkerBroker {
             .ok_or_else(|| BrokerError::unavailable("PDF worker is not running"))?;
         if let Some(registered) = state.documents.get(&key).copied() {
             if registered.reference.worker_epoch == current_epoch {
-                // The page count recorded at OpenDocument stays valid for this
-                // key, so a reused document costs no worker round-trip.
-                return Ok((registered.reference, registered.page_count, false));
+                // The page count and protection flag recorded at OpenDocument stay
+                // valid for this key, so a reused document costs no worker round-trip.
+                return Ok((
+                    registered.reference,
+                    registered.page_count,
+                    registered.protected,
+                ));
             }
             state.documents.remove(&key);
         }
@@ -791,6 +829,7 @@ impl PdfiumWorkerBroker {
             RegisteredDocument {
                 reference,
                 page_count,
+                protected,
             },
         );
         Ok((reference, page_count, protected))
@@ -1198,7 +1237,7 @@ impl PdfiumWorkerBroker {
         } else {
             false
         };
-        let launcher = self.launcher.clone()?;
+        let launcher = self.launcher.lock().clone()?;
 
         let mut command = Command::new(&launcher.executable);
         command
@@ -1207,6 +1246,9 @@ impl PdfiumWorkerBroker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(resource_dir) = &launcher.resource_dir {
+            command.env("TAURI_RESOURCE_DIR", resource_dir);
+        }
         // Pass the pre-resolved absolute runtime path to the worker for main/worker parity.
         // This avoids CWD/PATH divergence and ensures both processes load the exact same DLL.
         if let Some(resolved_path) = &launcher.resolved_runtime_path {
@@ -2702,5 +2744,42 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn broker_configure_resource_dir_updates_shared_launcher_clones_without_env_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let lib_dir = temp.path().join("lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let packaged_runtime = lib_dir.join(crate::pdf_engine::runtime_metadata::RUNTIME_FILENAME);
+        std::fs::write(&packaged_runtime, b"dummy").unwrap();
+        let expected_canonical = packaged_runtime.canonicalize().unwrap();
+
+        let broker = PdfiumWorkerBroker::with_launcher(Ok(WorkerLauncher::for_test(
+            PathBuf::from("worker-bin"),
+            vec![OsString::from("--run-worker")],
+        )));
+        let cloned = broker.clone();
+
+        broker.configure_resource_dir(temp.path().to_path_buf());
+
+        let guard = cloned.launcher.lock();
+        let launcher = guard.as_ref().expect("launcher should remain Ok");
+        assert_eq!(launcher.resource_dir(), Some(&temp.path().to_path_buf()));
+        assert_eq!(launcher.resolved_runtime_path(), Some(&expected_canonical));
+    }
+
+    #[test]
+    fn registered_document_preserves_protected_flag() {
+        let entry = RegisteredDocument {
+            reference: WorkerDocumentRef {
+                worker_epoch: 1,
+                worker_document_id: 7,
+            },
+            page_count: 3,
+            protected: true,
+        };
+        assert!(entry.protected);
+        assert_eq!(entry.page_count, 3);
     }
 }

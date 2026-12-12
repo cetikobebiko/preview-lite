@@ -23,6 +23,7 @@ const PREPRESS_CANCELLATION_MARKER: &str = "prepress-cancel.requested";
 const MAX_JOB_REQUEST_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_JOB_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_JOB_TEXT_CHARS: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_JOB_TEXT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOB_PAGES: usize = 10_000;
 #[cfg(not(test))]
 static NEXT_JOB_WORKER_EXCHANGE_ID: AtomicU64 = AtomicU64::new(1);
@@ -97,9 +98,18 @@ pub enum MutationRecipe {
         at_index: u32,
         replace_count: u32,
     },
-    /// XFDF'teki alan değerlerini doldurur ve açıklamaları ekler; bkz. `xfdf::import_report`.
+    /// XFDF'teki alan değerlerini doldurur ve açıklamaları ekler; bkz. `xfdf::import_report_with_summary`.
     ImportXfdf {
-        xfdf: String,
+        /// Kaynak XFDF dosyasının yolu. Hiçbir zaman worker'a gönderilmez: komut tarafında
+        /// kullanıcının seçtiği dosyadır ve motor onu iş dizinine kopyalayıp `input_name`'i
+        /// doldurur; worker tarafında `input_name`'in iş dizinindeki yoludur.
+        #[serde(skip)]
+        source_path: Option<PathBuf>,
+        #[serde(default)]
+        input_name: Option<String>,
+        /// Testler için doğrudan XFDF metni; üretim akışı `input_name` kullanır.
+        #[serde(default)]
+        xfdf: Option<String>,
     },
     /// `/Info` (ve varsa XMP) meta verisini yazar; bkz. `document_structure::metadata`.
     SetMetadata {
@@ -410,6 +420,10 @@ pub enum JobResult {
         protected: bool,
     },
     MutationValidated,
+    MutatedXfdf {
+        path: PathBuf,
+        summary: crate::xfdf::XfdfSummary,
+    },
     ScannedPages(Vec<bool>),
     File(PathBuf),
     Files(Vec<PathBuf>),
@@ -559,7 +573,6 @@ pub fn run_job(
                 | JobCommand::ExportNotesMarkdown { .. }
         );
         let exchange_id = NEXT_JOB_WORKER_EXCHANGE_ID.fetch_add(1, Ordering::Relaxed);
-        let request_path = job_dir.join(format!("worker-request-{exchange_id}.json"));
         let response_path = job_dir.join(format!("worker-response-{exchange_id}.json"));
         let request = JobRequest {
             protocol_version: JOB_WORKER_PROTOCOL_VERSION,
@@ -572,31 +585,33 @@ pub fn run_job(
             authoritative_session_id: context.owner_session_id.clone(),
             command,
         };
-        write_json_create_new(&request_path, &request, MAX_JOB_REQUEST_BYTES)?;
+        let request_payload = encode_request_payload(&request, MAX_JOB_REQUEST_BYTES)?;
 
         let executable = job_worker_executable()?;
         let mut child = Command::new(executable);
+        crate::pdf_engine::apply_worker_runtime_env(&mut child);
         child
             .arg("--run-job-worker")
-            .arg("--job-request")
-            .arg(&request_path)
+            .arg("--job-request-stdin")
             .arg("--job-response")
             .arg(&response_path)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let status = if cooperative_prepress {
             let marker = job_dir.join(PREPRESS_CANCELLATION_MARKER);
-            context.child_processes.run_with_timeout_cooperative(
+            context.child_processes.run_with_timeout_cooperative_stdin(
                 &mut child,
+                request_payload,
                 _timeout,
                 &context.cancellation,
                 Duration::from_millis(500),
                 || create_cancellation_marker(&marker),
             )?
         } else {
-            context.child_processes.run_job_worker_with_timeout(
+            context.child_processes.run_job_worker_with_timeout_stdin(
                 &mut child,
+                request_payload,
                 _timeout,
                 &context.cancellation,
             )?
@@ -674,21 +689,31 @@ pub fn validate_output_file(
     Ok(canonical_source)
 }
 
+fn create_validation_exchange_dir(
+    temp_root: Option<&Path>,
+) -> Result<tempfile::TempDir, SessionJobOperationError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("antigravity-pdf-validation-");
+    let created = match temp_root {
+        Some(root) => builder.tempdir_in(root),
+        None => builder.tempdir(),
+    };
+    created.map_err(|error| {
+        SessionJobOperationError::failed_with_code(
+            "SESSION_JOB_VALIDATION_TEMP_FAILED",
+            format!("Validation worker temp dizini oluşturulamadı: {error}"),
+        )
+    })
+}
+
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn validate_pdf_file_isolated(
     source: &Path,
     credential: Option<String>,
     timeout: Duration,
+    temp_root: Option<&Path>,
 ) -> Result<(), SessionJobOperationError> {
-    let exchange_dir = tempfile::Builder::new()
-        .prefix("antigravity-pdf-validation-")
-        .tempdir()
-        .map_err(|error| {
-            SessionJobOperationError::failed_with_code(
-                "SESSION_JOB_VALIDATION_TEMP_FAILED",
-                format!("Validation worker temp dizini oluşturulamadı: {error}"),
-            )
-        })?;
+    let exchange_dir = create_validation_exchange_dir(temp_root)?;
     let snapshot_path = exchange_dir.path().join("snapshot.pdf");
     fs::copy(source, &snapshot_path).map_err(|error| {
         SessionJobOperationError::failed_with_code(
@@ -731,15 +756,21 @@ pub fn run_job_worker() {
 
 fn execute_worker_request() -> JobResponse {
     let result = (|| {
-        let request_path = argument_path("--job-request")?;
         let response_path = argument_path("--job-response")?;
-        validate_protocol_paths(&request_path, &response_path)?;
-        let request: JobRequest = read_json_bounded_worker(&request_path, MAX_JOB_REQUEST_BYTES)?;
+        validate_response_protocol_path(&response_path)?;
+        if !has_flag("--job-request-stdin") {
+            return Err(job_failed(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Job worker yalnız stdin request protokolünü kabul eder",
+            ));
+        }
+        let request: JobRequest =
+            read_json_bounded_reader(std::io::stdin().lock(), MAX_JOB_REQUEST_BYTES)?;
         validate_request_protocol_version(request.protocol_version)?;
-        let job_dir = request_path.parent().ok_or_else(|| {
+        let job_dir = response_path.parent().ok_or_else(|| {
             JobFailure::new(
                 "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-                "Job worker request dizini çözümlenemedi",
+                "Job worker response dizini çözümlenemedi",
             )
         })?;
         if request.snapshot_path.parent() != Some(job_dir)
@@ -901,6 +932,30 @@ fn execute_command(
             output_name,
         } => {
             let output_path = checked_output_path(job_dir, &output_name)?;
+            if let MutationRecipe::ImportXfdf {
+                input_name, xfdf, ..
+            } = recipe
+            {
+                let xfdf_text = load_xfdf_input(job_dir, input_name.as_deref(), xfdf)?;
+                copy_mutation_input(snapshot_path, &output_path)?;
+                let (_, summary) = crate::xfdf::import_report_with_summary(
+                    output_path.to_string_lossy().to_string(),
+                    xfdf_text,
+                    credential.map(str::to_string),
+                )
+                .map_err(|error| {
+                    let code = if error.stage == crate::document_io::DocumentIoStage::Preflight {
+                        "SESSION_XFDF_INVALID"
+                    } else {
+                        "SESSION_MUTATION_WORKER_FAILED"
+                    };
+                    JobFailure::new(code, error.detail)
+                })?;
+                return Ok(JobResult::MutatedXfdf {
+                    path: output_path,
+                    summary,
+                });
+            }
             let recipe = match recipe {
                 MutationRecipe::ImportPages {
                     input_name: Some(name),
@@ -1211,7 +1266,8 @@ fn execute_command(
             let output_path = checked_output_path(job_dir, &output_name)?;
             with_document(snapshot_path, credential, |document| {
                 let page = get_page(document, page_index)?;
-                let target_width = checked_target_width(page.width().value, scale)?;
+                let target_width =
+                    checked_ocr_render_width(page.width().value, page.height().value, scale)?;
                 let bitmap = page
                     .render_with_config(&PdfRenderConfig::new().set_target_width(target_width))
                     .map_err(|_| {
@@ -1235,6 +1291,8 @@ fn execute_command(
         }
         JobCommand::ExtractSemanticText => with_document(snapshot_path, credential, |document| {
             let mut page_texts = Vec::new();
+            let mut total_chars = 0usize;
+            let mut total_bytes = 0usize;
             for (page_index, page) in document.pages().iter().enumerate() {
                 if page_texts.len() >= MAX_JOB_PAGES {
                     return Err(job_failed(
@@ -1246,6 +1304,13 @@ fn execute_command(
                     .text()
                     .map(|text| crate::worker::pdfium::full_page_text(&text))
                     .unwrap_or_default();
+                accumulate_semantic_text_budget(
+                    &mut total_chars,
+                    &mut total_bytes,
+                    &text,
+                    MAX_JOB_TEXT_CHARS,
+                    MAX_JOB_TEXT_BYTES,
+                )?;
                 page_texts.push(JobPageText {
                     page_index: page_index as u32,
                     text,
@@ -2059,9 +2124,12 @@ fn execute_mutation(
                 password,
             )
         }
-        MutationRecipe::ImportXfdf { xfdf } => {
+        MutationRecipe::ImportXfdf { xfdf, .. } => {
+            let xfdf =
+                xfdf.ok_or_else(|| job_failed("SESSION_XFDF_INVALID", "XFDF girdisi bulunamadı"))?;
             copy_mutation_input(snapshot_path, output_path)?;
-            crate::xfdf::import_report(output, xfdf, password)
+            crate::xfdf::import_report_with_summary(output, xfdf, password)
+                .map(|(report, _)| report)
         }
         MutationRecipe::SetMetadata { metadata } => {
             copy_mutation_input(snapshot_path, output_path)?;
@@ -2276,6 +2344,26 @@ fn get_page<'a>(document: &'a PdfDocument<'_>, page_index: u32) -> Result<PdfPag
         .map_err(|_| job_failed("SESSION_JOB_INVALID_PAGE", "Sayfa bulunamadı"))
 }
 
+fn accumulate_semantic_text_budget(
+    total_chars: &mut usize,
+    total_bytes: &mut usize,
+    page_text: &str,
+    max_chars: usize,
+    max_bytes: usize,
+) -> Result<(), JobFailure> {
+    let next_chars = total_chars.saturating_add(page_text.chars().count());
+    let next_bytes = total_bytes.saturating_add(page_text.len());
+    if next_chars > max_chars || next_bytes > max_bytes {
+        return Err(job_failed(
+            "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
+            "Semantic extraction metin limiti aşıldı",
+        ));
+    }
+    *total_chars = next_chars;
+    *total_bytes = next_bytes;
+    Ok(())
+}
+
 fn extract_text(
     snapshot_path: &Path,
     credential: Option<&str>,
@@ -2294,24 +2382,29 @@ fn extract_text(
         }
         let markdown = format.eq_ignore_ascii_case("markdown");
         let mut output = String::new();
+        let mut total_chars = 0usize;
         for page_index in pages {
             let page = get_page(document, page_index)?;
             let page_text = page
                 .text()
                 .map(|text| crate::worker::pdfium::full_page_text(&text))
                 .unwrap_or_default();
-            if markdown {
-                output.push_str(&format!("\n## Sayfa {}\n\n", page_index + 1));
+            let header = if markdown {
+                format!("\n## Sayfa {}\n\n", page_index + 1)
             } else {
-                output.push_str(&format!("\n--- Sayfa {} ---\n\n", page_index + 1));
-            }
-            output.push_str(&page_text);
-            if output.chars().count() > MAX_JOB_TEXT_CHARS {
+                format!("\n--- Sayfa {} ---\n\n", page_index + 1)
+            };
+            total_chars = total_chars
+                .saturating_add(header.chars().count())
+                .saturating_add(page_text.chars().count());
+            if total_chars > MAX_JOB_TEXT_CHARS {
                 return Err(job_failed(
                     "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
                     "Text extraction çıktı limiti aşıldı",
                 ));
             }
+            output.push_str(&header);
+            output.push_str(&page_text);
         }
         Ok(output)
     })
@@ -2369,21 +2462,55 @@ fn prepare_print_pdf(
     })
 }
 
-fn checked_target_width(page_width: f32, scale: f32) -> Result<i32, JobFailure> {
+fn checked_ocr_render_width(
+    page_width: f32,
+    page_height: f32,
+    scale: f32,
+) -> Result<i32, JobFailure> {
+    use crate::pdf_engine::render_service::{checked_rgba_len, MAX_PIXEL_DIMENSION};
+
     if !scale.is_finite() || !(0.1..=8.0).contains(&scale) {
         return Err(job_failed(
             "SESSION_JOB_INVALID_RENDER_PARAMETERS",
             "Render scale sınır dışında",
         ));
     }
-    let width = page_width * scale;
-    if !width.is_finite() || !(1.0..=16_384.0).contains(&width) {
+    let page_width = f64::from(page_width);
+    let page_height = f64::from(page_height);
+    if !page_width.is_finite()
+        || !page_height.is_finite()
+        || page_width <= 0.0
+        || page_height <= 0.0
+    {
+        return Err(job_failed(
+            "SESSION_JOB_INVALID_RENDER_PARAMETERS",
+            "Sayfa boyutları geçersiz",
+        ));
+    }
+    let max_dim = f64::from(MAX_PIXEL_DIMENSION);
+    let scaled_width = page_width * f64::from(scale);
+    if !scaled_width.is_finite() || !(1.0..=max_dim).contains(&scaled_width) {
         return Err(job_failed(
             "SESSION_JOB_INVALID_RENDER_PARAMETERS",
             "Render genişliği sınır dışında",
         ));
     }
-    Ok(width.round() as i32)
+    let target_width = scaled_width.round() as u32;
+    let estimated_height = (f64::from(target_width) * page_height / page_width).ceil();
+    if !estimated_height.is_finite() || !(1.0..=max_dim).contains(&estimated_height) {
+        return Err(job_failed(
+            "SESSION_JOB_INVALID_RENDER_PARAMETERS",
+            "Render yüksekliği sınır dışında",
+        ));
+    }
+    let target_height = (estimated_height as u32).max(1);
+    checked_rgba_len(target_width, target_height).map_err(|_| {
+        job_failed(
+            "SESSION_JOB_INVALID_RENDER_PARAMETERS",
+            "Render piksel/bellek sınırı aşıldı",
+        )
+    })?;
+    Ok(target_width as i32)
 }
 
 fn checked_output_path(job_dir: &Path, name: &str) -> Result<PathBuf, JobFailure> {
@@ -2420,21 +2547,56 @@ fn checked_existing_output_path(job_dir: &Path, name: &str) -> Result<PathBuf, J
     Ok(canonical_path)
 }
 
-fn validate_protocol_paths(request: &Path, response: &Path) -> Result<(), JobFailure> {
-    let request_name = request.file_name().and_then(|name| name.to_str());
+fn load_xfdf_input(
+    job_dir: &Path,
+    input_name: Option<&str>,
+    inline: Option<String>,
+) -> Result<String, JobFailure> {
+    if let Some(name) = input_name {
+        let staged = checked_existing_output_path(job_dir, name)?;
+        let metadata = fs::metadata(&staged).map_err(|error| {
+            JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF okunamadı: {error}"))
+        })?;
+        if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
+            return Err(job_failed(
+                "SESSION_XFDF_INVALID",
+                "XFDF dosyası 16 MiB sınırını aşıyor",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        fs::File::open(&staged)
+            .and_then(|file| {
+                file.take((crate::xfdf::MAX_XFDF_BYTES as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|error| {
+                JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF okunamadı: {error}"))
+            })?;
+        if bytes.len() > crate::xfdf::MAX_XFDF_BYTES {
+            return Err(job_failed(
+                "SESSION_XFDF_INVALID",
+                "XFDF dosyası 16 MiB sınırını aşıyor",
+            ));
+        }
+        return String::from_utf8(bytes).map_err(|error| {
+            JobFailure::new(
+                "SESSION_XFDF_INVALID",
+                format!("XFDF geçerli UTF-8 değil: {error}"),
+            )
+        });
+    }
+    inline.ok_or_else(|| job_failed("SESSION_XFDF_INVALID", "XFDF girdisi bulunamadı"))
+}
+
+fn validate_response_protocol_path(response: &Path) -> Result<(), JobFailure> {
     let response_name = response.file_name().and_then(|name| name.to_str());
-    let request_id = request_name
-        .and_then(|name| name.strip_prefix("worker-request-"))
-        .and_then(|name| name.strip_suffix(".json"));
     let response_id = response_name
         .and_then(|name| name.strip_prefix("worker-response-"))
         .and_then(|name| name.strip_suffix(".json"));
-    if !request.is_absolute()
-        || !response.is_absolute()
-        || request.parent() != response.parent()
-        || request_id.is_none()
-        || request_id != response_id
-        || request_id.is_some_and(|id| id.parse::<u64>().is_err())
+    if !response.is_absolute()
+        || response.parent().is_none()
+        || response_id.is_none()
+        || response_id.is_some_and(|id| id.parse::<u64>().is_err())
     {
         return Err(job_failed(
             "SESSION_JOB_WORKER_PATH_REJECTED",
@@ -2442,6 +2604,10 @@ fn validate_protocol_paths(request: &Path, response: &Path) -> Result<(), JobFai
         ));
     }
     Ok(())
+}
+
+fn has_flag(flag: &str) -> bool {
+    std::env::args_os().any(|argument| argument == flag)
 }
 
 fn argument_path(flag: &str) -> Result<PathBuf, JobFailure> {
@@ -2523,49 +2689,24 @@ fn create_cancellation_marker(path: &Path) -> Result<(), SessionJobOperationErro
     }
 }
 
-#[cfg(not(test))]
-fn write_json_create_new<T: Serialize>(
-    path: &Path,
+#[cfg_attr(test, allow(dead_code))]
+fn encode_request_payload<T: Serialize>(
     value: &T,
     maximum: u64,
-) -> Result<(), SessionJobOperationError> {
-    let bytes = serde_json::to_vec(value).map_err(|error| {
+) -> Result<zeroize::Zeroizing<Vec<u8>>, SessionJobOperationError> {
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(value).map_err(|error| {
         SessionJobOperationError::failed_with_code(
             "SESSION_JOB_WORKER_PROTOCOL_ERROR",
             format!("Job worker request encode edilemedi: {error}"),
         )
-    })?;
+    })?);
     if bytes.len() as u64 > maximum {
         return Err(SessionJobOperationError::failed_with_code(
             "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
             "Job worker request boyut limiti aşıldı",
         ));
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|error| {
-        SessionJobOperationError::failed_with_code(
-            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-            format!("Job worker request dosyası oluşturulamadı: {error}"),
-        )
-    })?;
-    file.write_all(&bytes).map_err(|error| {
-        SessionJobOperationError::failed_with_code(
-            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-            format!("Job worker request yazılamadı: {error}"),
-        )
-    })?;
-    file.sync_all().map_err(|error| {
-        SessionJobOperationError::failed_with_code(
-            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-            format!("Job worker request diske yazılamadı: {error}"),
-        )
-    })
+    Ok(bytes)
 }
 
 #[cfg(not(test))]
@@ -2602,31 +2743,26 @@ fn read_json_bounded<T: for<'de> Deserialize<'de>>(
     })
 }
 
-fn read_json_bounded_worker<T: for<'de> Deserialize<'de>>(
-    path: &Path,
+fn read_json_bounded_reader<T: for<'de> Deserialize<'de>, R: Read>(
+    reader: R,
     maximum: u64,
 ) -> Result<T, JobFailure> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        JobFailure::new(
-            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-            format!("Worker request bulunamadı: {error}"),
-        )
-    })?;
-    if metadata.len() > maximum {
-        return Err(job_failed(
-            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
-            "Worker request boyut limiti aşıldı",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    fs::File::open(path)
-        .and_then(|mut file| file.read_to_end(&mut bytes))
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    reader
+        .take(maximum.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|error| {
             JobFailure::new(
                 "SESSION_JOB_WORKER_PROTOCOL_ERROR",
                 format!("Worker request okunamadı: {error}"),
             )
         })?;
+    if bytes.len() as u64 > maximum {
+        return Err(job_failed(
+            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
+            "Worker request boyut limiti aşıldı",
+        ));
+    }
     serde_json::from_slice(&bytes).map_err(|error| {
         JobFailure::new(
             "SESSION_JOB_WORKER_PROTOCOL_ERROR",
@@ -2787,24 +2923,76 @@ mod tests {
     }
 
     #[test]
-    fn protocol_paths_must_share_the_private_job_directory() {
+    fn protocol_response_path_must_be_absolute_and_strictly_named() {
         // temp_dir() is absolute on every platform; "/tmp" is not on Windows.
         let root = std::env::temp_dir();
-        assert!(validate_protocol_paths(
-            &root.join("job").join("worker-request-1.json"),
-            &root.join("job").join("worker-response-1.json")
-        )
-        .is_ok());
-        assert!(validate_protocol_paths(
-            &root.join("job").join("worker-request-1.json"),
-            &root.join("other").join("worker-response-1.json")
-        )
-        .is_err());
-        assert!(validate_protocol_paths(
-            Path::new("job/worker-request-1.json"),
-            Path::new("job/worker-response-1.json")
+        assert!(
+            validate_response_protocol_path(&root.join("job").join("worker-response-1.json"))
+                .is_ok()
+        );
+        assert!(
+            validate_response_protocol_path(&root.join("job").join("worker-request-1.json"))
+                .is_err()
+        );
+        assert!(validate_response_protocol_path(
+            &root.join("job").join("worker-response-abc.json")
         )
         .is_err());
+        assert!(validate_response_protocol_path(Path::new("job/worker-response-1.json")).is_err());
+    }
+
+    #[test]
+    fn stdin_request_codec_transfers_credentials_without_disk_files_and_enforces_size_limit() {
+        let request = JobRequest {
+            protocol_version: JOB_WORKER_PROTOCOL_VERSION,
+            snapshot_path: PathBuf::from("/tmp/job/snapshot.pdf"),
+            credential: Some("s3cr3t-open-pass".to_string()),
+            authoritative_job_id: "job-id".to_string(),
+            authoritative_session_id: "session-id".to_string(),
+            command: JobCommand::ValidateSnapshot,
+        };
+        let encoded = encode_request_payload(&request, MAX_JOB_REQUEST_BYTES).unwrap();
+        let decoded: JobRequest =
+            read_json_bounded_reader(encoded.as_slice(), MAX_JOB_REQUEST_BYTES).unwrap();
+        assert_eq!(decoded.credential.as_deref(), Some("s3cr3t-open-pass"));
+
+        // Requests larger than the configured byte bound are rejected both at encode and decode.
+        assert!(encode_request_payload(&request, 16).is_err());
+        let err = read_json_bounded_reader::<JobRequest, _>(encoded.as_slice(), 16).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INPUT_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn validation_exchange_dir_stages_inside_hardened_temp_root() {
+        let custom_root = tempfile::tempdir().unwrap();
+        let exchange = create_validation_exchange_dir(Some(custom_root.path())).unwrap();
+        assert_eq!(exchange.path().parent(), Some(custom_root.path()));
+        let exchange_path = exchange.path().to_path_buf();
+        drop(exchange);
+        assert!(!exchange_path.exists());
+    }
+
+    #[test]
+    fn import_xfdf_recipe_never_carries_the_user_path_to_the_worker() {
+        let recipe = MutationRecipe::ImportXfdf {
+            source_path: Some(PathBuf::from("chosen-by-user/secret/comments.xfdf")),
+            input_name: Some("import-input.xfdf".to_string()),
+            xfdf: None,
+        };
+        let wire = serde_json::to_string(&recipe).unwrap();
+        assert!(!wire.contains("secret"), "{wire}");
+        let MutationRecipe::ImportXfdf {
+            source_path,
+            input_name,
+            xfdf,
+        } = serde_json::from_str(&wire).unwrap()
+        else {
+            panic!("ImportXfdf round-trip");
+        };
+        assert_eq!(source_path, None);
+        assert_eq!(input_name.as_deref(), Some("import-input.xfdf"));
+        assert_eq!(xfdf, None);
+        assert_eq!(recipe.operation_name(), "import_xfdf");
     }
 
     #[test]
@@ -3729,8 +3917,8 @@ mod tests {
         };
         let protect = SecurityOp::Protect {
             settings: ProtectionSettings {
-                user_password: "acma".into(),
-                owner_password: String::new(),
+                user_password: zeroize::Zeroizing::new("acma".to_string()),
+                owner_password: zeroize::Zeroizing::new(String::new()),
                 method: EncryptionMethod::Aes256,
                 permissions: PermissionSet {
                     print: PrintPermission::HighResolution,
@@ -3764,5 +3952,36 @@ mod tests {
             assert_eq!(path, directory.path().join("security-copy.pdf"));
             assert_eq!(report.signatures_invalidated, expected, "{source}");
         }
+    }
+
+    #[test]
+    fn checked_ocr_render_width_enforces_height_and_rgba_limits() {
+        assert_eq!(checked_ocr_render_width(612.0, 792.0, 2.0).unwrap(), 1224);
+        // Tall narrow page whose width * scale <= 16_384 but height * scale >> 16_384.
+        let err = checked_ocr_render_width(2_000.0, 100_000.0, 2.0).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INVALID_RENDER_PARAMETERS");
+        // Both scaled dimensions <= 16_384, but total RGBA > 256 MiB.
+        let err = checked_ocr_render_width(6_000.0, 6_000.0, 2.0).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INVALID_RENDER_PARAMETERS");
+    }
+
+    #[test]
+    fn semantic_text_budget_enforces_cumulative_char_and_byte_caps() {
+        let mut chars = 0usize;
+        let mut bytes = 0usize;
+        accumulate_semantic_text_budget(&mut chars, &mut bytes, "merhaba", 10, 20).unwrap();
+        assert_eq!(chars, 7);
+        assert_eq!(bytes, 7);
+
+        let err =
+            accumulate_semantic_text_budget(&mut chars, &mut bytes, "dunya", 10, 100).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
+
+        let mut chars_mb = 0usize;
+        let mut bytes_mb = 0usize;
+        // 3 four-byte chars = 3 chars (under 10), 12 bytes (over 10 bytes cap).
+        let err = accumulate_semantic_text_budget(&mut chars_mb, &mut bytes_mb, "🎉🎉🎉", 10, 10)
+            .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
     }
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { getFeature, getFeaturePresentation } from "./featureRegistry.js";
+import { CONTRACTS, PROTECTED_CONTRACT_IDS } from "./services/backend/contracts.js";
 
 const root = process.cwd();
 const read = (path) => readFileSync(resolve(root, path), "utf8");
@@ -10,10 +11,13 @@ describe("basic accessibility audit architecture", () => {
   it("keeps public naming and feature states honest", () => {
     expect(getFeature("basic_accessibility_audit")).toMatchObject({ status: "experimental", enabled: true });
     expect(getFeature("pdf_ua_validation")).toBeNull();
-    expect(getFeature("pdf_ua_machine_validation")).toMatchObject({ status: "disabled", enabled: false });
+    // Prompt 12: the user's own veraPDF, experimental; the warning denies any conformance claim.
+    expect(getFeature("pdf_ua_machine_validation")).toMatchObject({ status: "experimental", enabled: true });
+    expect(getFeature("pdf_ua_machine_validation").warning).toMatch(/uygunluk beyanı değildir; insan kontrolleri gerekir/);
+    expect(getFeaturePresentation("pdf_ua_machine_validation", { platform: "macos", build: "production" }).runnable).toBe(true);
     expect(getFeature("pdf_auto_tag")).toMatchObject({ status: "disabled", enabled: false });
     expect(getFeature("reading_order_editing")).toMatchObject({ status: "disabled", enabled: false });
-    for (const id of ["pdf_ua_machine_validation", "pdf_auto_tag", "reading_order_editing"]) {
+    for (const id of ["pdf_auto_tag", "reading_order_editing"]) {
       expect(getFeaturePresentation(id, { platform: "macos", build: "development" }).runnable).toBe(false);
     }
   });
@@ -44,8 +48,70 @@ describe("basic accessibility audit architecture", () => {
     expect(body).toMatch(/acquire_worker_read/);
     expect(body).toMatch(/WorkerCommand::AuditAccessibility/);
     expect(body).not.toMatch(/Document::load|mutate|save\(/);
-    expect(worker).toMatch(/document\.accessibility\.as_ref/);
+    expect(worker).toMatch(/document\.accessibility(?:_document\(\)|\.as_ref)/);
     expect(audit).toMatch(/MAX_STRUCTURE_DEPTH|MAX_STRUCTURE_NODES|MAX_ROLE_MAP_ENTRIES|MAX_PARENT_TREE_ENTRIES|MAX_REPORT_BYTES/);
     expect(audit).toMatch(/HashSet<ObjectId>/);
+  });
+
+  it("runs veraPDF only on the snapshot copy with a fixed, pathless, password-free command line (Prompt 12)", () => {
+    // Windows checkouts use CRLF; markers below are written with LF.
+    const production = (source, marker) => {
+      const text = source.replace(/\r\n/g, "\n");
+      const cut = text.indexOf(marker);
+      expect(cut, `marker ${JSON.stringify(marker)}`).toBeGreaterThan(0);
+      return text.slice(0, cut);
+    };
+    const fnBody = (source, signature) => {
+      const start = source.indexOf(signature);
+      expect(start, signature).toBeGreaterThanOrEqual(0);
+      const open = source.indexOf("{", source.indexOf(")", start));
+      let depth = 0;
+      for (let end = open; end < source.length; end += 1) {
+        if (source[end] === "{") depth += 1;
+        if (source[end] === "}" && --depth === 0) return source.slice(start, end + 1);
+      }
+      return source.slice(start);
+    };
+    const session = production(read("src-tauri/src/external_validation/session.rs"), "#[cfg(all(test, unix))]");
+    const harness = production(read("src-tauri/src/external_validation/verapdf.rs"), "#[doc(hidden)]\npub mod test_reports");
+    const lib = read("src-tauri/src/lib.rs");
+
+    // The command is a snapshot job, one per session, registered with Tauri.
+    const command = fnBody(session, "pub async fn run_session_verapdf_check");
+    expect(command).toMatch(/ActiveCheckGuard::acquire/);
+    expect(command).toMatch(/run_snapshot_job/);
+    expect(command).not.toMatch(/session_snapshot\(|display_path|working_path|original_path/);
+    expect(lib).toMatch(/external_validation::session::run_session_verapdf_check/);
+
+    // The operation hands veraPDF only the job copy, and never a password.
+    const operation = fnBody(session, "pub fn run_verapdf_check");
+    expect(operation).toMatch(/validation_command\(flavour, &context\.snapshot_path\)/);
+    expect(operation).toMatch(/context\.credential\.is_some\(\)/);
+    for (const forbidden of ["display_path", "working_path", "original_path", "credential.as_deref", "--password", "MockVerapdfHarness", "Document::load", "with_pdfium("]) {
+      expect(session, forbidden).not.toContain(forbidden);
+    }
+
+    // Fixed argv: built-in flavour, MRR, bare file name in the job directory.
+    const validation = fnBody(harness, "pub fn validation_command");
+    expect(validation).toMatch(/"--flavour"/);
+    expect(validation).toMatch(/"mrr"/);
+    expect(validation).toMatch(/current_dir\(directory\)/);
+    expect(validation).toMatch(/validate_input_file_name/);
+    for (const forbidden of ['"--password"', '"--verbose"', '"-v"', '"--profile"', '"--fixmetadata"', "to_string_lossy"]) {
+      expect(validation, forbidden).not.toContain(forbidden);
+    }
+    expect(fnBody(harness, "pub fn probe_command")).toMatch(/\["--list", "--version"\]/);
+    expect(harness).toMatch(/run_process_tree_with_bounded_output_timeout/);
+    expect(harness).not.toMatch(/"--password"|"--verbose"/);
+
+    // The frontend contract carries no path and is reachable only through the guarded action.
+    expect(Object.keys(CONTRACTS.runSessionVerapdfCheck.payload.required).sort()).toEqual(
+      ["expectedContentGeneration", "jobId", "profile", "sessionId"],
+    );
+    expect(PROTECTED_CONTRACT_IDS).toContain("runSessionVerapdfCheck");
+    const sectionSource = read("src/components/VerapdfCheckSection.svelte");
+    expect(sectionSource).toMatch(/startVerapdfCheckAction/);
+    expect(sectionSource).not.toMatch(/services\/backend\//);
+    expect(read("src/services/actions.js")).toMatch(/assertFeatureRunnable\("pdf_ua_machine_validation"/);
   });
 });

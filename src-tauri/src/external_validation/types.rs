@@ -100,13 +100,16 @@ pub struct ToolIdentity {
 }
 
 /// How the validator executable was located.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolResolutionMethod {
     /// Explicit configured local executable path.
     ConfiguredPath,
     /// Found via PATH lookup (policy-permitted).
     PathLookup,
+    /// Found in a documented default install location (Homebrew prefix,
+    /// veraPDF installer default `$USER_HOME/verapdf`).
+    KnownInstallLocation,
     /// Bundled with application.
     Bundled,
     /// Not resolved (tool unavailable).
@@ -223,6 +226,15 @@ pub struct ValidationRuleFinding {
     pub status: RuleFindingStatus,
     /// Human-readable message (bounded).
     pub message: Option<String>,
+    /// Specification clause (veraPDF `clause`, e.g. "7.1").
+    #[serde(default)]
+    pub clause: Option<String>,
+    /// Test number within the clause (veraPDF `testNumber`).
+    #[serde(default)]
+    pub test_number: Option<u32>,
+    /// Number of failed checks of this rule (veraPDF `failedChecks`).
+    #[serde(default)]
+    pub failed_checks: Option<u64>,
 }
 
 /// Status of a single validation rule.

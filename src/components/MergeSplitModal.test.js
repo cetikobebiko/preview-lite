@@ -170,6 +170,24 @@ describe("MergeSplitModal merge feedback", () => {
     expect(dialogMocks.save).not.toHaveBeenCalled();
   });
 
+  it("locks the active session file at the top of filesToMerge while allowing added files to be removed", async () => {
+    dialogMocks.open.mockResolvedValue(["/other.pdf"]);
+    renderMerge();
+
+    expect(screen.getByText("doc.pdf")).toBeTruthy();
+    expect(screen.getByText("Açık belge")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Listeden çıkar" })).toBeNull();
+
+    await fireEvent.click(screen.getByText("+ Dosya Ekle", { selector: "button" }));
+    await waitFor(() => expect(screen.getByText("other.pdf")).toBeTruthy());
+
+    const removeButtons = screen.getAllByRole("button", { name: "Listeden çıkar" });
+    expect(removeButtons).toHaveLength(1);
+    await fireEvent.click(removeButtons[0]);
+    expect(screen.queryByText("other.pdf")).toBeNull();
+    expect(screen.getByText("doc.pdf")).toBeTruthy();
+  });
+
   it("reports success through onsuccess and backend failures inline", async () => {
     dialogMocks.open.mockResolvedValue(["/other.pdf"]);
     dialogMocks.save.mockResolvedValue("/merged.pdf");

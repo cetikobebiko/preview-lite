@@ -1,5 +1,5 @@
 <script>
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     generateSessionRgbDerivedCoveragePreview,
     generateSessionRgbDerivedProcessPreview,
@@ -16,8 +16,8 @@
   let coverageResult = $state(null), coverageError = $state(""), coverageHandle = $state(null), coverageRequestId = $state("");
   let thresholdPercent = $state(300);
   let channels = $state({ c: true, m: true, y: true, k: true });
-  let observedContext = $state("");
-  let destroyed = $state(false);
+  let observedContext = "";
+  let destroyed = false;
   let fallbackRequestSequence = 0;
 
   const canUsePage = $derived(isDocumentReady && typeof sessionId === "string" && sessionId.length > 0 && Number.isSafeInteger(contentGeneration) && contentGeneration >= 0 && Number.isInteger(pageIndex) && pageIndex >= 0);
@@ -25,7 +25,10 @@
 
   $effect(() => {
     const context = canUsePage ? `${sessionId}\u0000${contentGeneration}\u0000${pageIndex}` : "";
-    if (context !== observedContext) { observedContext = context; resetAll(); }
+    if (context !== observedContext) {
+      observedContext = context;
+      untrack(() => resetAll());
+    }
   });
 
   function nextRequestId(prefix) {
@@ -186,9 +189,10 @@
   .boxes dt { color: var(--muted-foreground); }
   .boxes dd { margin: 0; font-family: var(--font-code); font-variant-numeric: tabular-nums; }
   .channels { display: flex; gap: 4px; }
-  .channels label { flex: 1; padding: 4px; border: 1px solid var(--border); border-radius: calc(var(--radius) * 0.6); text-align: center; color: var(--muted-foreground); cursor: pointer; }
+  .channels label { position: relative; flex: 1; padding: 4px; border: 1px solid var(--border); border-radius: calc(var(--radius) * 0.6); text-align: center; color: var(--muted-foreground); cursor: pointer; }
   .channels label.active { border-color: var(--primary); color: var(--foreground); background: color-mix(in srgb, var(--primary) 10%, transparent); }
-  .channels input { display: none; }
+  .channels label:has(input:focus-visible) { outline: 2px solid var(--ring, var(--primary)); outline-offset: 1px; }
+  .channels input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .threshold { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .threshold input { width: 70px; padding: 2px 6px; border: 1px solid var(--input); border-radius: calc(var(--radius) * 0.6); background: var(--background); }
 </style>

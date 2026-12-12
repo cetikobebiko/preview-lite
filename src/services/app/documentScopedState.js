@@ -9,7 +9,15 @@ import { remapPageKeyedDrawings } from "./pageIndexMapping.js";
  * Drawings must never reach another document's notes export.
  */
 export function createDocumentScopedStateReconciler({
-  viewer, annotation, closeDocumentModals = () => {},
+  viewer,
+  annotation,
+  closeDocumentModals = () => {},
+  aiController = null,
+  formDrafts = null,
+  formCommits = null,
+  formDesign = null,
+  documentCompareState = null,
+  onContextChange = () => {},
 }) {
   let documentKey;
   let contentGeneration;
@@ -30,6 +38,13 @@ export function createDocumentScopedStateReconciler({
       clearDrawings();
       closeDocumentModals();
     }
+    const normalizedSession = sessionId ?? "";
+    void aiController?.cancelActiveRequest?.();
+    formDrafts?.bindSession?.(normalizedSession);
+    formCommits?.reconcileContext?.({ sessionId: normalizedSession, contentGeneration: nextGeneration });
+    formDesign?.reconcileContext?.({ sessionId: normalizedSession, contentGeneration: nextGeneration });
+    documentCompareState?.reset?.();
+    onContextChange({ sessionId, contentGeneration: nextGeneration, imagePath, documentChanged });
     return true;
   }
 

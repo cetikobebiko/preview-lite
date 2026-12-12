@@ -88,6 +88,7 @@ export function createDocumentRuntime({
   const positionMemory = createDocumentPositionMemory({
     viewer,
     getPath: () => activeDisplayPath() || viewer.activeImageSourcePath,
+    getIsMounted,
     getState: getDocumentState,
     saveState: saveDocumentState,
     onToast,
@@ -149,6 +150,7 @@ export function createDocumentRuntime({
     getDefaultFileName: fileName,
     addRecentFile,
     onSaved: ({ kind }) => onToast(kind === "save_as" ? "Belge farklı kaydedildi." : "Belge kaydedildi."),
+    onClearError: () => onError(""),
     onError: ({ kind, error }) => onError(`${kind === "save_as" ? "Farklı kaydetme" : "Kayıt"} başarısız: ${error}`),
     onPasswordPrompt: passwordPresentation.show,
     onPasswordError: passwordPresentation.error,

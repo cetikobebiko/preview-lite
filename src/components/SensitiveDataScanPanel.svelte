@@ -19,8 +19,22 @@
     { label: "ABD Sosyal Güvenlik Numarası (SSN)", builtin: "ssn", active: false },
   ]);
 
+  let promoteError = $state("");
+
   function handleScan() {
+    promoteError = "";
     onScan(patterns);
+  }
+
+  async function handlePromote(event, item) {
+    event.stopPropagation();
+    promoteError = "";
+    if (typeof onPromote !== "function") return;
+    try {
+      await onPromote(item);
+    } catch (error) {
+      promoteError = error?.message || String(error);
+    }
   }
 
   function handleItemClick(pageIndex) {
@@ -42,11 +56,13 @@
     <p>• OCR yapılmamış görsel metni bulmayabilir.</p>
     <p>• Sonuçlar eksik veya hatalı olabilir.</p>
     <p>• Sonuçlar PDF’den içerik kaldırmaz.</p>
-    <p>• Güvenli redaksiyon bu sürümde kullanılamaz.</p>
   </div>
 
   {#if scanState?.error}
     <p class="desc warning-text">{scanState.error}</p>
+  {/if}
+  {#if promoteError}
+    <p class="desc warning-text" role="alert">{promoteError}</p>
   {/if}
 
   <div class="patterns">
@@ -59,6 +75,7 @@
   </div>
 
   <button
+    type="button"
     class="scan-btn"
     onclick={handleScan}
     disabled={scanState?.isScanning || !scanPresentation.runnable}
@@ -83,23 +100,27 @@
         <h4>Bulunanlar ({scanState.report.items.length})</h4>
         <div class="item-list">
           {#each scanState.report.items as item}
-            <div
-              class="result-item"
-              role="button"
-              tabindex="0"
-              onclick={() => handleItemClick(item.pageIndex)}
-              onkeydown={(e) => {
-                if (e.key === "Enter" || e.key === " ") handleItemClick(item.pageIndex);
-              }}
-            >
-              <div class="item-type">{getCategoryLabel(item.patternIndex)}</div>
-              <div class="item-text">{item.textPreview}</div>
-              <div class="item-page">Kaynak sayfa {item.pageIndex + 1}</div>
+            <div class="result-item">
+              <button
+                type="button"
+                class="result-item-trigger"
+                onclick={() => handleItemClick(item.pageIndex)}
+                onkeydown={(e) => {
+                  if (e.key === " ") {
+                    e.preventDefault();
+                    handleItemClick(item.pageIndex);
+                  }
+                }}
+              >
+                <span class="item-type">{getCategoryLabel(item.patternIndex)}</span>
+                <span class="item-text">{item.textPreview}</span>
+                <span class="item-page">Kaynak sayfa {item.pageIndex + 1}</span>
+              </button>
               {#if canPromote && item.geometryStatus === "resolved" && item.pageGeometry && item.sourceRectsPdfPoints?.length > 0}
                 <button
                   type="button"
                   class="promote-btn"
-                  onclick={(event) => { event.stopPropagation(); onPromote(item); }}
+                  onclick={(event) => void handlePromote(event, item)}
                 >Redaksiyon adayı olarak ekle</button>
               {/if}
             </div>
@@ -222,12 +243,29 @@
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 8px 10px;
-    cursor: pointer;
   }
 
   .result-item:hover {
     border-color: color-mix(in srgb, var(--primary) 45%, transparent);
     background: color-mix(in srgb, var(--primary) 6%, var(--card));
+  }
+
+  .result-item-trigger {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .result-item-trigger:focus-visible {
+    outline: 2px solid var(--ring, var(--primary));
+    outline-offset: 2px;
+    border-radius: calc(var(--radius) * 0.5);
   }
 
   .item-type {

@@ -317,15 +317,35 @@ pub fn combine(
             field_mdp: structural.and_then(|signature| signature.field_mdp.clone()),
             certification: false,
         });
-        if object.contents.is_none() && object.contents_length > 0 {
-            findings.push(
-                ValidationFinding::new(
-                    limits::SIGNATURE_RESOURCE_LIMIT_EXCEEDED,
-                    FindingSeverity::Error,
-                    "/Contents boyut sınırını aşıyor",
-                )
-                .with_context(format!("bytes={}", object.contents_length)),
-            );
+        if object.contents.is_none() {
+            if object.contents_length > MAX_CONTENTS_BYTES as u64 {
+                findings.push(
+                    ValidationFinding::new(
+                        limits::SIGNATURE_RESOURCE_LIMIT_EXCEEDED,
+                        FindingSeverity::Error,
+                        "/Contents boyut sınırını aşıyor",
+                    )
+                    .with_context(format!("bytes={}", object.contents_length)),
+                );
+            } else if object.contents_length == 0 {
+                findings.push(
+                    ValidationFinding::new(
+                        "SIGNATURE_CONTENTS_MISSING",
+                        FindingSeverity::Error,
+                        "İmza sözlüğünde /Contents eksik ya da boş",
+                    )
+                    .with_context(format!("byte_range={:?}", object.byte_range)),
+                );
+            } else {
+                findings.push(
+                    ValidationFinding::new(
+                        "SIGNATURE_CONTENTS_UNREADABLE",
+                        FindingSeverity::Error,
+                        "/Contents değeri okunamadı",
+                    )
+                    .with_context(format!("bytes={}", object.contents_length)),
+                );
+            }
         }
     }
     let mut empty_fields = pdfium_empty;

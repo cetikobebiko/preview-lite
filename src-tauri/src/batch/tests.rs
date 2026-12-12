@@ -700,8 +700,8 @@ async fn signature_loss_is_reported_per_file_for_pdf_copies_only() {
     let security = BatchOperation::Security {
         op: SecurityOp::Protect {
             settings: ProtectionSettings {
-                user_password: "acma".into(),
-                owner_password: String::new(),
+                user_password: String::from("acma").into(),
+                owner_password: String::new().into(),
                 method: EncryptionMethod::Aes256,
                 permissions: PermissionSet {
                     print: PrintPermission::HighResolution,

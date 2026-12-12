@@ -77,3 +77,23 @@ function trimDocumentStates() {
     delete states[path];
   }
 }
+
+// Prompt 12: optional location of the user's veraPDF launcher. The backend reads it
+// from app_config.json itself and validates it on every run; an empty value means
+// automatic lookup (PATH, Homebrew, ~/verapdf).
+export function getVerapdfPath() {
+  const value = configCache.externalValidation?.verapdfPath;
+  return typeof value === "string" ? value : "";
+}
+
+export async function setVerapdfPath(path) {
+  const value = typeof path === "string" ? path.trim() : "";
+  const current =
+    configCache.externalValidation && typeof configCache.externalValidation === "object"
+      ? { ...configCache.externalValidation }
+      : {};
+  if (value) current.verapdfPath = value;
+  else delete current.verapdfPath;
+  configCache.externalValidation = current;
+  await saveConfig();
+}

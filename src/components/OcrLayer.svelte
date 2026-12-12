@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy } from "svelte";
   import { runOcrOnPage } from "../pdfState.js";
   import { getOcrLanguages, isPageScanned } from "../ocrDocumentState.js";
   import { fade } from "svelte/transition";
@@ -15,9 +16,16 @@
   let isScanned = $state(false);
   let ocrData = $state(null);
   let isProcessing = $state(false);
+  let ocrError = $state("");
   let availableLangs = $state(["eng", "tur"]);
   let selectedLang = $state("eng");
   let requestSequence = 0;
+  let destroyed = false;
+
+  onDestroy(() => {
+    destroyed = true;
+    requestSequence += 1;
+  });
 
   function requestIsCurrent(
     sequence,
@@ -26,6 +34,7 @@
     requestPageIndex,
   ) {
     return (
+      !destroyed &&
       sequence === requestSequence &&
       requestSessionId === sessionId &&
       requestGeneration === contentGeneration &&
@@ -39,15 +48,20 @@
     const requestPageIndex = pageIndex;
     const sequence = ++requestSequence;
     ocrData = null;
+    ocrError = "";
     isScanned = false;
     isProcessing = false;
-    if (!requestSessionId) return;
-    void inspectPage(
-      requestSessionId,
-      requestGeneration,
-      requestPageIndex,
-      sequence,
-    );
+    if (requestSessionId) {
+      void inspectPage(
+        requestSessionId,
+        requestGeneration,
+        requestPageIndex,
+        sequence,
+      );
+    }
+    return () => {
+      requestSequence += 1;
+    };
   });
 
   async function inspectPage(
@@ -91,11 +105,12 @@
   }
 
   async function handleRunOcr() {
-    if (!sessionId) return;
+    if (!sessionId || isProcessing) return;
     const requestSessionId = sessionId;
     const requestGeneration = contentGeneration;
     const requestPageIndex = pageIndex;
     const sequence = ++requestSequence;
+    ocrError = "";
     isProcessing = true;
     try {
       const result = await runOcrOnPage(
@@ -119,7 +134,8 @@
         requestGeneration,
         requestPageIndex,
       )) {
-        alert("OCR İşlemi Başarısız: " + e + "\n\n(Tesseract kurulu olmayabilir. Lütfen Tesseract'ı sisteminize kurun: brew install tesseract)");
+        const message = e?.message || String(e);
+        ocrError = `OCR işlemi başarısız: ${message} (Tesseract OCR sisteminizde kurulu ve erişilebilir olmalıdır.)`;
       }
     } finally {
       if (requestIsCurrent(
@@ -137,17 +153,22 @@
 <!-- Taranmış Sayfa Uyarısı -->
 {#if isScanned && !ocrData}
   <div class="ocr-banner" transition:fade>
-    <span>Bu sayfa muhtemelen taranmış bir görsel. Metin seçimi için OCR çalıştırılsın mı?</span>
-    <select bind:value={selectedLang} class="lang-select">
-      {#each availableLangs as lang (lang)}
-        <option value={lang}>{lang}</option>
-      {/each}
-    </select>
-    <button class="tech-button primary" onclick={handleRunOcr} disabled={isProcessing}>
-      {isProcessing ? 'Taranıyor...' : 'OCR Başlat'}
-    </button>
-    {#if onOpenSearchablePdf}
-      <button class="tech-button" onclick={() => onOpenSearchablePdf()} disabled={isProcessing}>Aranabilir PDF olarak kaydet…</button>
+    <div class="ocr-banner-row">
+      <span>Bu sayfa muhtemelen taranmış bir görsel. Metin seçimi için OCR çalıştırılsın mı?</span>
+      <select bind:value={selectedLang} class="lang-select" aria-label="OCR dili">
+        {#each availableLangs as lang (lang)}
+          <option value={lang}>{lang}</option>
+        {/each}
+      </select>
+      <button type="button" class="tech-button primary" onclick={handleRunOcr} disabled={isProcessing}>
+        {isProcessing ? 'Taranıyor...' : 'OCR Başlat'}
+      </button>
+      {#if onOpenSearchablePdf}
+        <button type="button" class="tech-button" onclick={() => onOpenSearchablePdf()} disabled={isProcessing}>Aranabilir PDF olarak kaydet…</button>
+      {/if}
+    </div>
+    {#if ocrError}
+      <p class="ocr-error" role="alert">{ocrError}</p>
     {/if}
   </div>
 {/if}
@@ -183,8 +204,8 @@
     transform: translateX(-50%);
     z-index: 100;
     display: flex;
-    align-items: center;
-    gap: 12px;
+    flex-direction: column;
+    gap: 8px;
     padding: 12px 24px;
     border-radius: 4px;
     background: var(--card);
@@ -193,6 +214,21 @@
     font-size: 13px;
     color: var(--foreground);
     pointer-events: auto; /* Tıklanabilir olsun */
+  }
+
+  .ocr-banner-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .ocr-error {
+    margin: 0;
+    padding: 6px 10px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--destructive) 12%, transparent);
+    color: var(--destructive);
+    font-size: 12px;
   }
   
   .lang-select {

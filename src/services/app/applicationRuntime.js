@@ -7,6 +7,31 @@ import { configurePluginHookDispatcher, primePluginCommands } from "./pluginHook
 import { createWindowLifecycleController } from "./windowLifecycleController.js";
 import { confirmRunningBatchStop } from "./batchController.js";
 
+const INTERACTIVE_KEYBOARD_ROLES = new Set([
+  "slider",
+  "menuitem",
+  "listbox",
+  "option",
+  "combobox",
+]);
+
+const INTERACTIVE_KEYBOARD_SELECTOR =
+  'select, [role="slider"], [role="menuitem"], [role="listbox"], [role="option"], [role="combobox"]';
+
+export function isInteractiveKeyboardTarget(target = globalThis.document?.activeElement) {
+  if (!target) return false;
+  const tag = target.tagName?.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable) {
+    return true;
+  }
+  const role = target.getAttribute?.("role")?.toLowerCase();
+  if (role && INTERACTIVE_KEYBOARD_ROLES.has(role)) return true;
+  if (typeof target.closest === "function") {
+    return Boolean(target.closest(INTERACTIVE_KEYBOARD_SELECTOR));
+  }
+  return false;
+}
+
 /** Owns global startup, input routing and deterministic mount/unmount ordering. */
 export function createApplicationRuntime({
   viewer,
@@ -80,11 +105,10 @@ export function createApplicationRuntime({
 
   const keyboardController = createKeyboard({
     hasDocument: () => Boolean(documentRuntime.activeDisplayPath || viewer.activeImageSourcePath),
-    isEditableTarget: () => {
-      const active = globalThis.document?.activeElement;
-      const tag = active?.tagName?.toLowerCase();
-      return tag === "input" || tag === "textarea" || active?.isContentEditable;
-    },
+    isModalOpen: () => Boolean(ui.activeModal || asyncPrompt?.active),
+    isEditableTarget: (event) =>
+      isInteractiveKeyboardTarget(globalThis.document?.activeElement) ||
+      isInteractiveKeyboardTarget(event?.target),
     save: documentRuntime.save,
     saveAs: documentRuntime.saveAs,
     undo: documentRuntime.undo,
@@ -96,7 +120,9 @@ export function createApplicationRuntime({
       else ui.openModal("command_palette");
     }),
     openSearch: () => featureRuntime.runUiAction("search", () => ui.setPanel("search", true)),
-    openExport: () => ui.openModal("export"),
+    openExport: () => {
+      if (documentRuntime.isPdf) ui.openModal("export");
+    },
     requestPage: async () => {
       const page = await asyncPrompt.request({
         title: "Sayfaya Git",

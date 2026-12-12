@@ -18,8 +18,25 @@ use unicode_normalization::{char::canonical_combining_class, UnicodeNormalizatio
 
 struct WorkerDocument<'a> {
     document: PdfDocument<'a>,
-    accessibility: Result<lopdf::Document, String>,
-    _credential: Option<crate::worker::ipc::WorkerCredential>,
+    accessibility_source: Option<fs::File>,
+    accessibility: Option<Result<lopdf::Document, String>>,
+    credential: Option<crate::worker::ipc::WorkerCredential>,
+}
+
+impl WorkerDocument<'_> {
+    fn accessibility_document(&mut self) -> Result<&lopdf::Document, WorkerFailure> {
+        let credential = self.credential.as_ref().map(|c| c.expose());
+        let source = &mut self.accessibility_source;
+        let loaded = self
+            .accessibility
+            .get_or_insert_with(|| match source.take() {
+                Some(file) => load_accessibility_document_from_file(file, credential),
+                None => Err("PDF accessibility source metadata is unavailable".to_string()),
+            });
+        loaded.as_ref().map_err(|message| {
+            WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message.clone())
+        })
+    }
 }
 
 const MAX_WORKER_CREDENTIAL_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
@@ -132,7 +149,8 @@ fn handle_command<'a>(
                 ));
             }
 
-            let (document, accessibility) = if let Some(credential) = credential.as_ref() {
+            let accessibility_source = fs::File::open(path).ok();
+            let document = if let Some(credential) = credential.as_ref() {
                 let metadata = fs::metadata(path).map_err(|_| {
                     WorkerFailure::new(
                         WorkerFailureKind::FileNotFound,
@@ -151,17 +169,9 @@ fn handle_command<'a>(
                         "PDF file could not be read",
                     )
                 })?;
-                let accessibility =
-                    load_accessibility_document_from_bytes(&bytes, Some(credential.expose()));
-                (
-                    pdfium.load_pdf_from_byte_vec(bytes, Some(credential.expose())),
-                    accessibility,
-                )
+                pdfium.load_pdf_from_byte_vec(bytes, Some(credential.expose()))
             } else {
-                (
-                    pdfium.load_pdf_from_file(path, None),
-                    load_accessibility_document_from_path(path),
-                )
+                pdfium.load_pdf_from_file(path, None)
             };
             let document = document.map_err(|error| map_load_error(error, credential.is_some()))?;
             let page_count = u32::from(document.pages().len());
@@ -195,8 +205,9 @@ fn handle_command<'a>(
                 document_id,
                 WorkerDocument {
                     document,
-                    accessibility,
-                    _credential: credential.clone(),
+                    accessibility_source,
+                    accessibility: None,
+                    credential: credential.clone(),
                 },
             );
             Ok(WorkerResult::DocumentOpened {
@@ -362,20 +373,16 @@ fn handle_command<'a>(
                 })
         }
         WorkerCommand::GetStructureTree { document_id } => {
-            let document = get_document(documents, *document_id)?;
-            let accessibility = document.accessibility.as_ref().map_err(|message| {
-                WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message.clone())
-            })?;
+            let document = get_document_mut(documents, *document_id)?;
+            let accessibility = document.accessibility_document()?;
             let tree = crate::a11y::inspect_structure_tree_from_document(accessibility).map_err(
                 |message| WorkerFailure::new(WorkerFailureKind::StructureTreeUnavailable, message),
             )?;
             Ok(WorkerResult::AccessibilityStructure(tree))
         }
         WorkerCommand::AuditAccessibility { document_id } => {
-            let document = get_document(documents, *document_id)?;
-            let accessibility = document.accessibility.as_ref().map_err(|message| {
-                WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message.clone())
-            })?;
+            let document = get_document_mut(documents, *document_id)?;
+            let accessibility = document.accessibility_document()?;
             Ok(WorkerResult::AccessibilityAudit(
                 crate::a11y::audit_accessibility_document(accessibility),
             ))
@@ -383,26 +390,27 @@ fn handle_command<'a>(
     }
 }
 
-fn load_accessibility_document_from_path(path: &str) -> Result<lopdf::Document, String> {
-    let length = fs::metadata(path)
+fn load_accessibility_document_from_file(
+    file: fs::File,
+    credential: Option<&str>,
+) -> Result<lopdf::Document, String> {
+    use std::io::Read;
+
+    let length = file
+        .metadata()
         .map_err(|_| "PDF accessibility source metadata is unavailable".to_string())?
         .len();
     if length > MAX_WORKER_ACCESSIBILITY_DOCUMENT_BYTES {
         return Err("PDF exceeds the worker accessibility read limit".to_string());
     }
-    let bytes = std::fs::read(path)
+    let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+    file.take(MAX_WORKER_ACCESSIBILITY_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| "PDF accessibility data could not be parsed in the worker".to_string())?;
-    load_accessibility_document(&bytes, None)
-}
-
-fn load_accessibility_document_from_bytes(
-    bytes: &[u8],
-    credential: Option<&str>,
-) -> Result<lopdf::Document, String> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_WORKER_ACCESSIBILITY_DOCUMENT_BYTES {
         return Err("PDF exceeds the worker accessibility read limit".to_string());
     }
-    load_accessibility_document(bytes, credential)
+    load_accessibility_document(&bytes, credential)
 }
 
 /// lopdf 0.45 needs the password while loading; decrypting afterwards loses the objects in
@@ -1084,6 +1092,18 @@ fn get_document<'documents, 'pdfium>(
     })
 }
 
+fn get_document_mut<'documents, 'pdfium>(
+    documents: &'documents mut HashMap<u64, WorkerDocument<'pdfium>>,
+    document_id: u64,
+) -> Result<&'documents mut WorkerDocument<'pdfium>, WorkerFailure> {
+    documents.get_mut(&document_id).ok_or_else(|| {
+        WorkerFailure::new(
+            WorkerFailureKind::InvalidInput,
+            "Worker document identifier is stale or unknown",
+        )
+    })
+}
+
 fn get_page<'document>(
     document: &'document PdfDocument<'_>,
     page_index: u32,
@@ -1623,5 +1643,89 @@ mod tests {
             panic!("expected rendered page");
         };
         eprintln!("render-baseline a4 bitmap: {width}x{height}");
+    }
+
+    #[test]
+    fn open_document_defers_accessibility_lopdf_parse_until_requested() {
+        let Ok(pdfium) = crate::pdf_engine::get_pdfium() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("lazy-a11y.pdf");
+        write_a4_text_pdf(&path);
+
+        let pdfium_state = Ok(pdfium);
+        let mut documents = HashMap::new();
+        let mut next_document_id = 1u64;
+
+        let opened = handle_command(
+            &WorkerCommand::OpenDocument {
+                path: path.to_string_lossy().into_owned(),
+                credential: None,
+            },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        let WorkerResult::DocumentOpened { document_id, .. } = opened else {
+            panic!("expected DocumentOpened");
+        };
+
+        assert!(
+            documents.get(&document_id).unwrap().accessibility.is_none(),
+            "OpenDocument must not eagerly parse lopdf accessibility state"
+        );
+        assert!(
+            documents
+                .get(&document_id)
+                .unwrap()
+                .accessibility_source
+                .is_some(),
+            "OpenDocument should retain an already-open backing handle for lazy accessibility loads"
+        );
+
+        // Removing the backing path on Unix before the first accessibility request proves
+        // interactive reads never reopen the source path on disk.
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+
+        let audit = handle_command(
+            &WorkerCommand::AuditAccessibility { document_id },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(audit, WorkerResult::AccessibilityAudit(_)));
+        assert!(
+            documents
+                .get(&document_id)
+                .unwrap()
+                .accessibility
+                .as_ref()
+                .is_some_and(Result::is_ok),
+            "AuditAccessibility should lazily load and cache the lopdf document"
+        );
+        assert!(
+            documents
+                .get(&document_id)
+                .unwrap()
+                .accessibility_source
+                .is_none(),
+            "Backing file handle should be dropped once accessibility state is cached"
+        );
+
+        let tree = handle_command(
+            &WorkerCommand::GetStructureTree { document_id },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(tree, WorkerResult::AccessibilityStructure(_)));
     }
 }

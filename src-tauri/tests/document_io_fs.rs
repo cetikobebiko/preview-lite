@@ -50,12 +50,14 @@ fn production_pdfium_entry_points_are_type_checked_but_not_executed_here() {
             target,
             Some(TargetExpectation::Missing),
             None,
+            None,
         );
         let _ = document_io::atomic_copy_pdf(
             "unreachable",
             &source,
             target,
             Some(TargetExpectation::Digest("unreachable".to_string())),
+            None,
             None,
         );
         #[cfg(feature = "secure-redaction-test-support")]

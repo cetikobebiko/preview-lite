@@ -332,10 +332,9 @@ pub(crate) fn inspect_snapshot(
     snapshot_path: &Path,
     credential: Option<&str>,
 ) -> Result<Vec<PageLabelRange>, String> {
-    let bytes = std::fs::read(snapshot_path).map_err(|error| format!("PDF okunamadı: {error}"))?;
-    if bytes.len() > super::MAX_STRUCTURE_INPUT_BYTES {
-        return Err("PDF sayfa etiketlerini okumak için çok büyük (256 MiB sınırı)".to_string());
-    }
+    let bytes = super::read_bounded_bytes(snapshot_path, super::MAX_STRUCTURE_INPUT_BYTES, || {
+        "PDF sayfa etiketlerini okumak için çok büyük (256 MiB sınırı)".to_string()
+    })?;
     let document = crate::lopdf_compat::load_mem_with_credential(&bytes, credential)
         .map_err(|error| format!("PDF yapısı ayrıştırılamadı: {error:?}"))?;
     read_ranges(&document)

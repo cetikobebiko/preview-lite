@@ -532,7 +532,7 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     pageIndex: u32Type,
     targetPath: stringType,
-    format: stringType,
+    format: Object.freeze({ type: "string", enum: Object.freeze(["png", "jpeg"]) }),
   }),
   exportSessionPagesAsImages: command("export_session_pages_as_images", {
     jobId: renderIdentifierType,
@@ -540,7 +540,7 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     pages: arrayOf(u32Type),
     outputDir: stringType,
-    format: stringType,
+    format: Object.freeze({ type: "string", enum: Object.freeze(["png", "jpeg"]) }),
     dpi: numberType,
     // false: an existing file with a planned name fails the job with
     // SESSION_JOB_OUTPUT_CONFLICT and `conflictingNames`; nothing is written.
@@ -1086,6 +1086,15 @@ export const CONTRACTS = Object.freeze({
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
   }),
+  // Prompt 12: the user's own veraPDF checks the session snapshot copy against
+  // PDF/UA-1 or PDF/UA-2 (experimental). No path, password or tool location crosses
+  // this boundary; the backend resolves the launcher itself.
+  runSessionVerapdfCheck: command("run_session_verapdf_check", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    profile: enumOf("ua1", "ua2"),
+  }),
   // PAdES B-B signing (Prompt 11 G3). The PKCS#12 password crosses this boundary once per
   // call and goes straight to the main-process broker; the PKCS#12 file is passed by path,
   // its bytes never enter the WebView. Validation errors name the field, never the value.
@@ -1191,19 +1200,21 @@ export const CONTRACTS = Object.freeze({
 });
 
 export const PROTECTED_CONTRACT_IDS = Object.freeze([
-  "insertBlankPage",
-  "getFormFields",
-  "updateFormField",
+  "insertSessionBlankPage",
+  "getSessionPageFormFields",
+  "authorSessionFormFields",
+  "detectSessionFormFields",
+  "fillSessionFormFields",
   "exportAsSearchablePdf",
-  "getPageAnnotations",
-  "addAnnotation",
-  "deleteAnnotation",
-  "savePdfWithAnnotations",
+  "getSessionPageAnnotations",
+  "addSessionAnnotation",
+  "deleteSessionAnnotation",
   "planSecureRedaction",
   "executeSecureRedaction",
   "inspectDocumentSanitization",
   "executeDocumentSanitization",
   "inspectSessionSignatures",
+  "runSessionVerapdfCheck",
   "inspectPkcs12SigningIdentity",
   "createSessionPadesSignature",
   "listKeychainSigningIdentities",
@@ -1222,6 +1233,7 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "scanBatchInputs",
   "startBatch",
   "cancelBatch",
+  "getBatchStatus",
   "revealBatchOutputDir",
   "speakText",
   "stopSpeaking",

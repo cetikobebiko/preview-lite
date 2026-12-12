@@ -1518,6 +1518,20 @@ pub fn validate_redaction_feature_losses(
 
 pub fn evaluate_page_redaction_blockers(page_facts: &PageRedactionFacts) -> Vec<RedactionBlocker> {
     let mut page_blockers = Vec::new();
+    if page_facts.optional_content == InspectionFactState::Present {
+        push_aggregated_blocker(
+            &mut page_blockers,
+            RedactionBlocker {
+                schema_version: REDACTION_SCHEMA_VERSION.to_string(),
+                code: "REDACTION_BLOCKED_DOCUMENT_FEATURE".to_string(),
+                message: format!(
+                    "Page {} contains optional content (OCG) layers which are blocked under conservative policy",
+                    page_facts.page_index
+                ),
+                details: None,
+            },
+        );
+    }
     if page_facts.complex_resources == InspectionFactState::Unknown
         || page_facts.optional_content == InspectionFactState::Unknown
         || page_facts.structure_association == InspectionFactState::Unknown
@@ -1544,6 +1558,22 @@ pub fn evaluate_page_redaction_blockers(page_facts: &PageRedactionFacts) -> Vec<
         );
     }
     page_blockers
+}
+
+fn unaffected_page_action_blocker(page_facts: &PageRedactionFacts) -> Option<RedactionBlocker> {
+    if page_facts.page_actions == InspectionFactState::Present {
+        Some(RedactionBlocker {
+            schema_version: REDACTION_SCHEMA_VERSION.to_string(),
+            code: "REDACTION_BLOCKED_DOCUMENT_FEATURE".to_string(),
+            message: format!(
+                "Unaffected page {} contains page actions (/AA) which cannot survive redaction unverified",
+                page_facts.page_index
+            ),
+            details: None,
+        })
+    } else {
+        None
+    }
 }
 
 pub fn has_merged_source_id_overflow(regions: &[CanonicalRedactionRegion]) -> bool {
@@ -1719,6 +1749,8 @@ pub fn validate_page_redaction_plan(
         if let Some(blocker) = secure_redaction_rebuild_geometry_blocker(&page_plan.geometry) {
             push_aggregated_blocker(&mut expected_page_blockers, blocker);
         }
+    } else if let Some(blocker) = unaffected_page_action_blocker(&page_plan.facts) {
+        push_aggregated_blocker(&mut expected_page_blockers, blocker);
     }
     let has_source_id_overflow = has_merged_source_id_overflow(&page_plan.canonical_regions);
     if page_plan.canonical_regions.len() > MAX_CANONICAL_REGIONS_PER_PAGE || has_source_id_overflow
@@ -2259,6 +2291,19 @@ pub fn evaluate_document_blockers(
                 schema_version: REDACTION_SCHEMA_VERSION.to_string(),
                 code: "REDACTION_BLOCKED_DOCUMENT_FEATURE".to_string(),
                 message: "Names dictionary present or unknown".to_string(),
+                details: None,
+            },
+        );
+    }
+    if facts.optional_content == InspectionFactState::Present
+        || facts.optional_content == InspectionFactState::Unknown
+    {
+        push_aggregated_blocker(
+            &mut blockers,
+            RedactionBlocker {
+                schema_version: REDACTION_SCHEMA_VERSION.to_string(),
+                code: "REDACTION_BLOCKED_DOCUMENT_FEATURE".to_string(),
+                message: "Optional content layers (OCG) present or unknown".to_string(),
                 details: None,
             },
         );
@@ -4271,6 +4316,8 @@ pub fn build_secure_redaction_plan(
             if let Some(blocker) = secure_redaction_rebuild_geometry_blocker(geom) {
                 push_aggregated_blocker(&mut page_blockers, blocker);
             }
+        } else if let Some(blocker) = unaffected_page_action_blocker(page_facts) {
+            push_aggregated_blocker(&mut page_blockers, blocker);
         }
 
         // Section 10.1 & 10.2: Feature Loss Calculations strictly bound to actual facts
@@ -7031,5 +7078,78 @@ mod tests {
         );
 
         assert_eq!(warnings[0].details.as_deref(), Some("\u{E000}; 😀"));
+    }
+
+    #[test]
+    fn optional_content_present_and_unaffected_page_actions_are_blocked() {
+        let mut plan = canonical_wire_fixture_plan();
+        plan.facts.optional_content = InspectionFactState::Present;
+        let doc_blockers = evaluate_document_blockers(
+            &plan.facts,
+            &plan.policy,
+            &plan.acknowledgements,
+            Some(&plan.page_plans),
+        );
+        assert!(
+            doc_blockers
+                .iter()
+                .any(|b| b.code == "REDACTION_BLOCKED_DOCUMENT_FEATURE"),
+            "Document optional_content == Present must produce blocker"
+        );
+
+        let mut page_facts = sample_valid_page_plan().facts;
+        page_facts.optional_content = InspectionFactState::Present;
+        let page_blockers = evaluate_page_redaction_blockers(&page_facts);
+        assert!(
+            page_blockers
+                .iter()
+                .any(|b| b.code == "REDACTION_BLOCKED_DOCUMENT_FEATURE"),
+            "Page optional_content == Present must produce blocker"
+        );
+
+        // Unaffected page with /AA (page_actions == Present) must be blocked by planner & validator.
+        let mut p0_facts = sample_valid_page_plan().facts;
+        p0_facts.page_index = 0;
+        let mut p1_facts = sample_valid_page_plan().facts;
+        p1_facts.page_index = 1;
+        p1_facts.page_actions = InspectionFactState::Present;
+
+        let mut doc_facts = canonical_wire_fixture_plan().facts;
+        doc_facts.total_pages = 2;
+        let mut geom0 = sample_valid_page_plan().geometry;
+        geom0.page_index = 0;
+        let mut geom1 = sample_valid_page_plan().geometry;
+        geom1.page_index = 1;
+        let input = RedactionPlannerInput {
+            input_digest: "a".repeat(64),
+            content_generation: 1,
+            policy: sample_valid_policy(),
+            acknowledgements: sample_valid_acknowledgements(),
+            document_facts: doc_facts,
+            page_geometries: vec![geom0, geom1],
+            page_facts: vec![p0_facts, p1_facts],
+            region_inputs: vec![RedactionRegionInput {
+                id: "r1".to_string(),
+                page_index: 0,
+                normalized_top_left_rect: NormalizedTopLeftRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.2,
+                    height: 0.2,
+                },
+                source: "user_box".to_string(),
+            }],
+        };
+        let built = build_secure_redaction_plan(&input).unwrap();
+        assert!(!built.executable);
+        assert_eq!(
+            built.page_plans[1].strategy,
+            PageRedactionStrategy::ImportUnaffectedPage
+        );
+        assert!(built.page_plans[1]
+            .blockers
+            .iter()
+            .any(|b| b.code == "REDACTION_BLOCKED_DOCUMENT_FEATURE"));
+        validate_secure_redaction_plan(&built).unwrap();
     }
 }

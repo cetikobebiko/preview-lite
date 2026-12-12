@@ -111,4 +111,22 @@ describe("Print inspection and approximate preview panel", () => {
     await fireEvent.click(getByRole("button", { name: "PDF kaynaklarını incele" }));
     expect(await findByText(/encrypted session snapshot/)).toBeTruthy();
   });
+
+  it("keeps CMYK channel checkboxes accessible (visually hidden, not display:none) and interactive", async () => {
+    generateSessionRgbDerivedProcessPreview.mockImplementation((_a, _b, _c, requestId) => resolvedHandle(processPreview(requestId)));
+    const onChannels = vi.fn();
+    const { getByRole, getByLabelText } = renderReady({ onchannelsChanged: onChannels });
+    await fireEvent.click(getByRole("button", { name: "Tahmini C/M/Y/K görünümü üret" }));
+    await waitFor(() => expect(getByLabelText("C")).toBeTruthy());
+
+    const cyanCheckbox = getByLabelText("C");
+    expect(cyanCheckbox.tagName).toBe("INPUT");
+    expect(cyanCheckbox.getAttribute("type")).toBe("checkbox");
+    expect(getComputedStyle(cyanCheckbox).display).not.toBe("none");
+
+    await fireEvent.click(cyanCheckbox);
+    expect(onChannels).toHaveBeenCalledWith(expect.objectContaining({
+      channels: { c: false, m: true, y: true, k: true },
+    }));
+  });
 });

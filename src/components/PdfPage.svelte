@@ -112,9 +112,7 @@
   let pageRef;
   // $state: bound inside {#if}; read only in untracked or async code.
   let canvasRef = $state();
-  let isVisible = false;
   let isRendering = false;
-  let observer = null;
   let lastRenderedScale = $state(0);
   let renderErrorMsg = $state("");
   let isDestroyed = false;
@@ -636,14 +634,22 @@
       contentGeneration: documentGenerationId,
       pageIndex,
     };
+    const isSameIdentity = () =>
+      !isDestroyed &&
+      sessionId === identity.sessionId &&
+      documentGenerationId === identity.contentGeneration &&
+      pageIndex === identity.pageIndex;
+
     try {
       await retryPage(identity.sessionId, identity.contentGeneration, identity.pageIndex);
     } catch (err) {
       pageFailureRegistry.record({ ...identity, surface: "render" }, err);
+      if (!isSameIdentity()) return;
       renderErrorMsg = pageFailureMessage(err?.code, identity.pageIndex) ||
         `Sayfa ${identity.pageIndex + 1} yeniden denenemedi: ${err?.message || err}`;
       return;
     }
+    if (!isSameIdentity()) return;
     retryPending = true;
     failedRenderKey = "";
     renderErrorMsg = "";
@@ -679,9 +685,6 @@
       (entries) => {
         // Several threshold crossings can be batched; the last entry is the newest.
         const entry = entries[entries.length - 1];
-        const isVisibleRatio = entry.isIntersecting && entry.intersectionRatio >= 0.1;
-        isVisible = isVisibleRatio;
-
         if (typeof onIntersect === "function") {
           onIntersect(pageIndex, entry.isIntersecting ? entry.intersectionRatio : 0);
         }
@@ -693,7 +696,9 @@
     // page up to 4000 px/s with ~170 ms renders, two fewer live page canvases.
     bufferObserver = new IntersectionObserver(
       (entries) => {
-        isBufferIntersecting = entries[0].isIntersecting;
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        isBufferIntersecting = entry.isIntersecting;
       },
       { root: rootEl || null, rootMargin: '150% 0px 150% 0px' }
     );

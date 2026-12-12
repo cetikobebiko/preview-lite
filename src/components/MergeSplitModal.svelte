@@ -102,7 +102,12 @@
     }
   }
 
+  function isActiveSessionFile(file, index) {
+    return Boolean(sessionId && currentFilePath) && index === 0 && file === currentFilePath;
+  }
+
   function removeFile(index) {
+    if (isActiveSessionFile(filesToMerge[index], index)) return;
     filesToMerge.splice(index, 1);
     filesToMerge = [...filesToMerge];
   }
@@ -164,7 +169,7 @@
         errorMsg = "Birleştirme hatası: " + conflict;
       } else if (savePath) {
         if (!sessionId) throw new Error("Aktif document session bulunamadı.");
-        const extraFiles = filesToMerge.filter(f => f !== currentFilePath);
+        const extraFiles = filesToMerge.filter((f, idx) => !isActiveSessionFile(f, idx) && f !== currentFilePath);
         const report = await mergeSessionPdfs(sessionId, contentGeneration, extraFiles, savePath);
         // page_count: pages of the open document in the output (other files are not counted here).
         notifyPluginExportCompleted("pdf", maxPages);
@@ -173,8 +178,9 @@
       }
     } catch(e) {
       errorMsg = "Birleştirme hatası: " + exportErrorMessage(e);
+    } finally {
+      isProcessing = false;
     }
-    isProcessing = false;
   }
 
   async function executeSplit() {
@@ -243,11 +249,19 @@
     {#if mode === 'merge'}
       <p class="text-xs text-muted-foreground">Birleştirilecek PDF dosyalarını seçin ve sıralayın:</p>
       <ol class="grid gap-1">
-        {#each filesToMerge as file, i}
+        {#each filesToMerge as file, i (`${i}:${file}`)}
+          {@const locked = isActiveSessionFile(file, i)}
           <li class="flex items-center gap-2 rounded-md border bg-card px-2.5 py-1.5">
             <span class="text-xs text-muted-foreground tabular-nums">{i+1}.</span>
             <span class="min-w-0 flex-1 truncate">{file.split('/').pop().split('\\').pop()}</span>
-            <button type="button" class="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label="Listeden çıkar" onclick={() => removeFile(i)}><XIcon class="size-3.5" /></button>
+            {#if locked}
+              <span
+                class="shrink-0 rounded-sm bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                title="Açık belge her zaman birleştirmenin ilk dosyasıdır ve listeden çıkarılamaz."
+              >Açık belge</span>
+            {:else}
+              <button type="button" class="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground" aria-label="Listeden çıkar" onclick={() => removeFile(i)}><XIcon class="size-3.5" /></button>
+            {/if}
           </li>
         {/each}
       </ol>

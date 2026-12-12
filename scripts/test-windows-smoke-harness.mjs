@@ -175,6 +175,17 @@ console.log("\n[Test 3] PE architecture validation (pure Node Buffer)...");
     assert(pe64Res.architecture === "x86_64", "Recognized architecture is x86_64");
     assert(pe64Res.machineCode === "0x8664", "Machine code is 0x8664");
 
+    // 3b. Synthetic valid 64-bit x86_64 PE with IMAGE_FILE_LARGE_ADDRESS_AWARE (0x0020) set
+    // Real x64 Windows PE binaries routinely set 0x0022 (EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE).
+    const pe64LargeAddrFile = join(tmpDir, "valid_x86_64_large_addr.dll");
+    const pe64LargeAddrBuf = Buffer.from(pe64Buf);
+    pe64LargeAddrBuf.writeUInt16LE(0x0022, peOffset + 22); // EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE
+    writeFileSync(pe64LargeAddrFile, pe64LargeAddrBuf);
+
+    const pe64LargeAddrRes = validatePeArchitecture(pe64LargeAddrFile);
+    assert(pe64LargeAddrRes.ok === true, "Synthetic x86_64 PE with IMAGE_FILE_LARGE_ADDRESS_AWARE (0x0022) passes validation");
+    assert(pe64LargeAddrRes.architecture === "x86_64", "x86_64 PE with 0x0022 recognized as x86_64");
+
     // 4. Synthetic 32-bit x86 PE (Machine = 0x014c / IMAGE_FILE_MACHINE_I386)
     const pe32File = join(tmpDir, "pe32.dll");
     const pe32Buf = Buffer.alloc(256);
@@ -207,7 +218,7 @@ console.log("\n[Test 3] PE architecture validation (pure Node Buffer)...");
     const peArmRes = validatePeArchitecture(peArmFile);
     assert(peArmRes.ok === false && peArmRes.architecture === "arm64", "ARM64 PE rejected with mismatch");
 
-    // 6. Synthetic 64-bit AMD64 PE with 32-bit machine flag erroneously set (bit 0x0020)
+    // 6. Synthetic 64-bit AMD64 PE with 32-bit machine flag erroneously set (bit 0x0100)
     const pe32FlagFile = join(tmpDir, "pe32_flag.dll");
     const pe32FlagBuf = Buffer.alloc(256);
     pe32FlagBuf[0] = 0x4d;
@@ -218,7 +229,7 @@ console.log("\n[Test 3] PE architecture validation (pure Node Buffer)...");
     pe32FlagBuf[peOffset + 2] = 0x00;
     pe32FlagBuf[peOffset + 3] = 0x00;
     pe32FlagBuf.writeUInt16LE(0x8664, peOffset + 4);
-    pe32FlagBuf.writeUInt16LE(0x0020, peOffset + 22); // IMAGE_FILE_32BIT_MACHINE set!
+    pe32FlagBuf.writeUInt16LE(0x0100, peOffset + 22); // IMAGE_FILE_32BIT_MACHINE set!
     writeFileSync(pe32FlagFile, pe32FlagBuf);
 
     const pe32FlagRes = validatePeArchitecture(pe32FlagFile);

@@ -13,8 +13,9 @@ use preview_alternative_lib::secure_redaction_raster::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 // Each high-DPI worker independently holds several bounded raster buffers.
@@ -38,17 +39,23 @@ fn run_worker(
             .entry("authoritative_session_id")
             .or_insert_with(|| json!(format!("test-session-{id}")));
     }
-    let request = directory.join(format!("worker-request-{id}.json"));
     let response = directory.join(format!("worker-response-{id}.json"));
-    fs::write(&request, serde_json::to_vec(&request_body).unwrap()).unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_preview-alternative"))
+    let request_bytes = serde_json::to_vec(&request_body).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_preview-alternative"))
         .arg("--run-job-worker")
-        .arg("--job-request")
-        .arg(&request)
+        .arg("--job-request-stdin")
         .arg("--job-response")
         .arg(&response)
-        .status()
+        .stdin(Stdio::piped())
+        .spawn()
         .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&request_bytes)
+        .unwrap();
+    let status = child.wait().unwrap();
     assert!(status.success());
     serde_json::from_slice(&fs::read(response).unwrap()).unwrap()
 }
@@ -127,9 +134,7 @@ fn sanitization_inspection_worker_returns_a_bounded_read_only_report_without_out
         .collect();
     assert!(file_names.iter().all(|name| {
         let name = name.to_string_lossy();
-        name == "snapshot.pdf"
-            || name.starts_with("worker-request-")
-            || name.starts_with("worker-response-")
+        name == "snapshot.pdf" || name.starts_with("worker-response-")
     }));
 }
 
@@ -2136,18 +2141,23 @@ fn run_worker_with_peak_rss(
     id: u64,
     request_body: serde_json::Value,
 ) -> (serde_json::Value, u64) {
-    let request = directory.join(format!("worker-request-{id}.json"));
     let response = directory.join(format!("worker-response-{id}.json"));
-    fs::write(&request, serde_json::to_vec(&request_body).unwrap()).unwrap();
+    let request_bytes = serde_json::to_vec(&request_body).unwrap();
     // Reaped below with `wait4`, which also returns this child's rusage.
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(env!("CARGO_BIN_EXE_preview-alternative"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_preview-alternative"))
         .arg("--run-job-worker")
-        .arg("--job-request")
-        .arg(&request)
+        .arg("--job-request-stdin")
         .arg("--job-response")
         .arg(&response)
+        .stdin(Stdio::piped())
         .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&request_bytes)
         .unwrap();
     let mut status = 0;
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -2462,14 +2472,7 @@ fn signature_inspection_worker_returns_a_typed_read_only_report() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "snapshot.pdf",
-            "worker-request-41.json",
-            "worker-response-41.json"
-        ]
-    );
+    assert_eq!(names, ["snapshot.pdf", "worker-response-41.json"]);
 
     // A schema mismatch is a protocol error, not a report.
     let response = run_worker(
@@ -2547,15 +2550,7 @@ fn signature_preparation_worker_writes_only_the_staged_revision() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            staged,
-            "snapshot.pdf",
-            "worker-request-51.json",
-            "worker-response-51.json"
-        ]
-    );
+    assert_eq!(names, [staged, "snapshot.pdf", "worker-response-51.json"]);
 
     // A staged name outside the pattern is refused before anything is written.
     let response = run_worker(
@@ -2578,4 +2573,179 @@ fn signature_preparation_worker_writes_only_the_staged_revision() {
         response["result"]["Err"]["code"],
         "SIGNATURE_PROTOCOL_ERROR"
     );
+}
+
+#[test]
+fn job_worker_passes_credentials_and_protection_passwords_over_stdin_without_disk_request_json() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/minimal.pdf");
+    let user_secret = "stdin-only-user-password-9f8e7d";
+    let owner_secret = "stdin-only-owner-password-1a2b3c";
+    let response = run_worker(
+        directory.path(),
+        91,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "SecurityCopy": {
+                    "op": {
+                        "op": "protect",
+                        "settings": {
+                            "userPassword": user_secret,
+                            "ownerPassword": owner_secret,
+                            "method": "aes256",
+                            "permissions": {
+                                "print": "high_resolution",
+                                "modify": true,
+                                "copy": true,
+                                "annotate": true,
+                                "fillForms": true,
+                                "assemble": true
+                            },
+                            "encryptMetadata": true
+                        }
+                    },
+                    "output_name": "protected.pdf"
+                }
+            }
+        }),
+    );
+    assert!(
+        response["result"]["Ok"]["SecurityCopy"].is_object(),
+        "{response}"
+    );
+    // No worker-request-*.json and no `.plain` intermediate may exist on disk, and no file in
+    // the job directory may contain plaintext passwords.
+    for entry in fs::read_dir(directory.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with("worker-request-"), "unexpected {name}");
+        assert!(!name.ends_with(".plain"), "unexpected {name}");
+        let bytes = fs::read(entry.path()).unwrap();
+        assert!(
+            !bytes
+                .windows(user_secret.len())
+                .any(|w| w == user_secret.as_bytes()),
+            "user password leaked in {name}"
+        );
+        assert!(
+            !bytes
+                .windows(owner_secret.len())
+                .any(|w| w == owner_secret.as_bytes()),
+            "owner password leaked in {name}"
+        );
+    }
+
+    // Now reopen the protected PDF as snapshot using credential over stdin and verify ValidateSnapshot.
+    let reopen_dir = tempfile::tempdir().unwrap();
+    let protected_snapshot = reopen_dir.path().join("snapshot.pdf");
+    fs::copy(directory.path().join("protected.pdf"), &protected_snapshot).unwrap();
+    let validate = run_worker(
+        reopen_dir.path(),
+        92,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": protected_snapshot,
+            "credential": user_secret,
+            "command": "ValidateSnapshot"
+        }),
+    );
+    assert_eq!(validate["result"]["Ok"], "SnapshotValid");
+    for entry in fs::read_dir(reopen_dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with("worker-request-"), "unexpected {name}");
+        let bytes = fs::read(entry.path()).unwrap();
+        assert!(
+            !bytes
+                .windows(user_secret.len())
+                .any(|w| w == user_secret.as_bytes()),
+            "credential leaked in {name}"
+        );
+    }
+}
+
+#[test]
+fn image_export_worker_rejects_unsupported_formats_like_svg_and_webp() {
+    for (id, format) in [(93, "svg"), (94, "webp"), (95, "SVG")] {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = copy_fixture_snapshot(directory.path(), "pdf/release-smoke.pdf");
+        let mut request = image_export_request(&snapshot, json!([0]), 144.0);
+        request["command"]["ExportPagesAsImages"]["format"] = json!(format);
+        let response = run_worker(directory.path(), id, request);
+        assert_eq!(
+            response["result"]["Err"]["code"], "SESSION_JOB_INVALID_EXPORT_FORMAT",
+            "format {format}"
+        );
+        let output_dir = directory.path().join("worker-output-images");
+        assert_eq!(fs::read_dir(output_dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn xfdf_import_worker_parses_staged_file_and_rejects_hostile_payloads_isolated() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/minimal.pdf");
+    // Crafted 6-byte non-ASCII color + deeply nested fields must not panic or abort the worker.
+    let mut deep = String::from("<xfdf><fields>");
+    for index in 0..70 {
+        deep.push_str(&format!("<field name=\"f{index}\">"));
+    }
+    deep.push_str("<value>x</value>");
+    for _ in 0..70 {
+        deep.push_str("</field>");
+    }
+    deep.push_str("</fields></xfdf>");
+    fs::write(directory.path().join("import-input.xfdf"), deep).unwrap();
+    let response = run_worker(
+        directory.path(),
+        96,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "ImportXfdf": {
+                            "input_name": "import-input.xfdf"
+                        }
+                    },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    assert_eq!(response["result"]["Err"]["code"], "SESSION_XFDF_INVALID");
+
+    // Non-ASCII color attribute `#a€bc` in staged XFDF imports cleanly with color=None.
+    let directory2 = tempfile::tempdir().unwrap();
+    let snapshot2 = copy_fixture_snapshot(directory2.path(), "pdf/minimal.pdf");
+    let xfdf =
+        r##"<xfdf><annots><square page="0" rect="10,10,50,50" color="#a€bc"/></annots></xfdf>"##;
+    fs::write(directory2.path().join("import-input.xfdf"), xfdf).unwrap();
+    let response2 = run_worker(
+        directory2.path(),
+        97,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot2,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "ImportXfdf": {
+                            "input_name": "import-input.xfdf"
+                        }
+                    },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let mutated = &response2["result"]["Ok"]["MutatedXfdf"];
+    assert_eq!(mutated["summary"]["annotations"], 1, "{response2}");
+    assert_eq!(mutated["summary"]["fields"], 0);
 }

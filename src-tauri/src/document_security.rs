@@ -102,13 +102,34 @@ impl PermissionSet {
     }
 }
 
+mod zeroizing_string_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S>(value: &Zeroizing<String>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(value.as_str())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Zeroizing::new)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProtectionSettings {
     /// Belgeyi açma parolası; boşsa belge parolasız açılır.
-    pub user_password: String,
+    #[serde(with = "zeroizing_string_serde")]
+    pub user_password: zeroize::Zeroizing<String>,
     /// İzin (sahip) parolası; boşsa ve izinler kısıtlı değilse açma parolasıyla aynı olur.
-    pub owner_password: String,
+    #[serde(with = "zeroizing_string_serde")]
+    pub owner_password: zeroize::Zeroizing<String>,
     pub method: EncryptionMethod,
     pub permissions: PermissionSet,
     /// Yalnız AES: false ise XMP meta verisi arama motorları için şifresiz kalır.
@@ -193,6 +214,15 @@ pub fn validate_request(op: &SecurityOp) -> Result<(), String> {
     Ok(())
 }
 
+/// Geçici `.plain` dosyasını normal çıkış, hata veya panik yollarının tümünde siler.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// `snapshot`'ın `op`'a göre korunmuş ya da şifresiz kopyasını `output`'a yazar.
 /// `credential` oturumun belgeyi açtığı paroladır. Rapor, kaynaktaki imzaların kopyada
 /// geçersiz olup olmadığını söyler.
@@ -235,11 +265,12 @@ pub(crate) fn write_security_copy(
             .and_then(|name| name.to_str())
             .ok_or("Çıktı adı geçersiz")?
     ));
+    let plain_guard = RemoveOnDrop(plain.clone());
     let written = save_copy(bindings, source.handle, &plain, FPDF_REMOVE_SECURITY)
         .map_err(|failure| failure.detail);
     drop(source);
     let result = written.and_then(|()| write_output(&plain, op, output));
-    let _ = std::fs::remove_file(&plain);
+    drop(plain_guard);
     result?;
     verify_copy(bindings, output, op, page_count)?;
     Ok(report)
@@ -288,7 +319,7 @@ fn encrypt_document(
         EncryptionMethod::Aes256 => EncryptionVersion::V5 {
             encrypt_metadata: settings.encrypt_metadata,
             crypt_filters: filters(Arc::new(Aes256CryptFilter)),
-            file_encryption_key: &key,
+            file_encryption_key: key.as_ref(),
             stream_filter: b"StdCF".to_vec(),
             string_filter: b"StdCF".to_vec(),
             owner_password: owner,
@@ -384,13 +415,13 @@ fn ensure_file_identifier(document: &mut lopdf::Document) {
 
 /// AES-256 dosya anahtarı: üç rastgele (v4) UUID'nin SHA-256 özeti. Her UUID 122 bit
 /// işletim sistemi rastgeleliği taşır; özet 256 bitin tamamını doldurur.
-fn random_file_key() -> [u8; 32] {
+fn random_file_key() -> zeroize::Zeroizing<[u8; 32]> {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     for _ in 0..3 {
         hasher.update(uuid::Uuid::new_v4().as_bytes());
     }
-    hasher.finalize().into()
+    zeroize::Zeroizing::new(hasher.finalize().into())
 }
 
 fn verify_copy(
@@ -476,8 +507,8 @@ mod tests {
     ) -> SecurityOp {
         SecurityOp::Protect {
             settings: ProtectionSettings {
-                user_password: user.into(),
-                owner_password: owner.into(),
+                user_password: zeroize::Zeroizing::new(user.to_string()),
+                owner_password: zeroize::Zeroizing::new(owner.to_string()),
                 method,
                 permissions,
                 encrypt_metadata: true,
@@ -758,5 +789,62 @@ mod tests {
             std::fs::remove_file(&protected).unwrap();
             std::fs::remove_file(&plain).unwrap();
         }
+    }
+
+    #[test]
+    fn remove_on_drop_cleans_up_plain_intermediate_on_error_and_panic() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain_error = directory.path().join("out.pdf.plain");
+        std::fs::write(&plain_error, b"plaintext").unwrap();
+        let outcome: Result<(), &str> = {
+            let _guard = RemoveOnDrop(plain_error.clone());
+            Err("simulated failure")
+        };
+        assert!(outcome.is_err());
+        assert!(!plain_error.exists());
+
+        let plain_panic = directory.path().join("panic.pdf.plain");
+        std::fs::write(&plain_panic, b"plaintext").unwrap();
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = RemoveOnDrop(plain_panic.clone());
+            panic!("simulated unwind");
+        });
+        assert!(panicked.is_err());
+        assert!(!plain_panic.exists());
+
+        // Also confirm write_security_copy leaves no `.plain` artifact when output directory is missing.
+        let missing_dir = directory.path().join("nonexistent-dir");
+        let output = missing_dir.join("protected.pdf");
+        let op = protect("parola", "", EncryptionMethod::Aes256, all_permissions());
+        assert!(run(&fixture("minimal.pdf"), None, &op, &output).is_err());
+        assert!(!missing_dir.join("protected.pdf.plain").exists());
+    }
+
+    #[test]
+    fn protection_settings_zeroizing_serde_roundtrip_and_random_fek() {
+        let op = protect(
+            "user-secret",
+            "owner-secret",
+            EncryptionMethod::Aes256,
+            all_permissions(),
+        );
+        let debug = format!("{op:?}");
+        assert!(!debug.contains("user-secret"));
+        assert!(!debug.contains("owner-secret"));
+
+        let json = serde_json::to_string(&op).unwrap();
+        let decoded: SecurityOp = serde_json::from_str(&json).unwrap();
+        match decoded {
+            SecurityOp::Protect { settings } => {
+                assert_eq!(settings.user_password.as_str(), "user-secret");
+                assert_eq!(settings.owner_password.as_str(), "owner-secret");
+            }
+            SecurityOp::Remove => panic!("expected Protect"),
+        }
+
+        let key_a = random_file_key();
+        let key_b = random_file_key();
+        assert_eq!(key_a.len(), 32);
+        assert_ne!(key_a.as_slice(), key_b.as_slice());
     }
 }

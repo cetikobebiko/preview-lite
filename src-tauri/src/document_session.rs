@@ -338,7 +338,7 @@ pub(crate) struct DocumentSession {
     baseline: BaselineFingerprint,
     working_digest: Option<String>,
     health_warning: Option<String>,
-    credential: Option<String>,
+    credential: Option<zeroize::Zeroizing<String>>,
     active_transition: Option<SessionTransition>,
     last_save_commit: Option<SaveCommitDiagnostic>,
     history: SessionHistory,
@@ -574,7 +574,7 @@ enum SessionJobCleanupStatus {
 struct SessionJobMutable {
     operation_status: SessionJobOperationStatus,
     cleanup_status: SessionJobCleanupStatus,
-    credential_context: Option<String>,
+    credential_context: Option<zeroize::Zeroizing<String>>,
     cancel_requested: bool,
     cancellation_reason: Option<SessionJobCancellationReason>,
     cleanup_attempts: u8,
@@ -2846,7 +2846,7 @@ impl MutationTransactionContext {
         session_id: String,
         start_content_generation: u64,
         exchange_dir: PathBuf,
-        credential: Option<String>,
+        credential: Option<zeroize::Zeroizing<String>>,
         cancellation_token: CancellationToken,
         child_processes: SessionJobChildProcessOwner,
     ) -> Self {
@@ -2916,15 +2916,15 @@ impl std::fmt::Display for SessionJobOperationError {
 }
 
 #[derive(Clone)]
-pub struct SessionJobCredential(String);
+pub struct SessionJobCredential(zeroize::Zeroizing<String>);
 
 impl SessionJobCredential {
     pub fn as_deref(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     pub fn into_inner(self) -> String {
-        self.0
+        (*self.0).clone()
     }
 }
 
@@ -2979,6 +2979,10 @@ impl SessionJobCancellationCheckpoint {
 #[derive(Clone, Debug, Default)]
 pub struct SessionJobChildProcessOwner {
     children: Arc<Mutex<HashMap<u32, Arc<Mutex<Child>>>>>,
+    /// Children whose whole process tree is killed on cancel/timeout: on Unix they
+    /// lead their own process group, on Windows `taskkill /T` walks the tree (a `.bat`
+    /// launcher runs the real tool as a grandchild of `cmd.exe`).
+    tree_children: Arc<Mutex<HashSet<u32>>>,
     #[cfg(test)]
     test_hooks: Arc<SessionJobChildProcessTestHooks>,
 }
@@ -3002,17 +3006,26 @@ struct SessionJobChildRegistrationGuard {
     owner: SessionJobChildProcessOwner,
     child_id: u32,
     child: Arc<Mutex<Child>>,
+    kill_tree: bool,
 }
 
 impl SessionJobChildRegistrationGuard {
     fn register(owner: &SessionJobChildProcessOwner, child: Child) -> Self {
+        Self::register_with(owner, child, false)
+    }
+
+    fn register_with(owner: &SessionJobChildProcessOwner, child: Child, kill_tree: bool) -> Self {
         let child_id = child.id();
         let child = Arc::new(Mutex::new(child));
+        if kill_tree {
+            owner.tree_children.lock().insert(child_id);
+        }
         owner.children.lock().insert(child_id, Arc::clone(&child));
         Self {
             owner: owner.clone(),
             child_id,
             child,
+            kill_tree,
         }
     }
 
@@ -3053,6 +3066,30 @@ impl SessionJobChildRegistrationGuard {
         let mut child = self.child.lock();
         (child.stdout.take(), child.stderr.take())
     }
+
+    #[cfg(not(test))]
+    fn take_stdin(&self) -> Option<std::process::ChildStdin> {
+        self.child.lock().stdin.take()
+    }
+}
+
+#[cfg(not(test))]
+fn spawn_stdin_feeder(
+    stdin: Option<std::process::ChildStdin>,
+    mut payload: zeroize::Zeroizing<Vec<u8>>,
+) -> std::thread::JoinHandle<Result<(), std::io::Error>> {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let result = match stdin {
+            Some(mut pipe) => pipe.write_all(&payload).and_then(|()| pipe.flush()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "job worker stdin pipe missing",
+            )),
+        };
+        payload.clear();
+        result
+    })
 }
 
 impl Drop for SessionJobChildRegistrationGuard {
@@ -3060,19 +3097,77 @@ impl Drop for SessionJobChildRegistrationGuard {
         let mut child = self.child.lock();
         match child.try_wait() {
             Ok(Some(_)) => {
-                self.owner.children.lock().remove(&self.child_id);
+                self.owner.forget_child(self.child_id);
             }
             Ok(None) | Err(_) => {
+                if self.kill_tree {
+                    // Before the launcher dies, so the tree can still be found.
+                    kill_process_tree(self.child_id);
+                }
                 let _ = child.kill();
                 if child.wait().is_ok() {
-                    self.owner.children.lock().remove(&self.child_id);
+                    self.owner.forget_child(self.child_id);
                 }
             }
         }
     }
 }
 
+/// Kills every process of a tree started by `run_process_tree_with_bounded_output_timeout`.
+#[cfg(unix)]
+fn kill_process_tree(child_id: u32) {
+    // The child was spawned with `process_group(0)`, so its PID is the group ID.
+    let Ok(group) = libc::pid_t::try_from(child_id) else {
+        return;
+    };
+    if group > 1 {
+        // SAFETY: killpg only sends a signal; an unknown group yields ESRCH.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_process_tree(child_id: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut command = Command::new(system_root.join("System32").join("taskkill.exe"));
+    command
+        .args(["/PID", &child_id.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let Ok(mut taskkill) = command.spawn() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match taskkill.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = taskkill.kill();
+                let _ = taskkill.wait();
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn kill_process_tree(_child_id: u32) {}
+
 impl SessionJobChildProcessOwner {
+    fn forget_child(&self, child_id: u32) {
+        self.children.lock().remove(&child_id);
+        self.tree_children.lock().remove(&child_id);
+    }
+
     pub fn run_with_timeout(
         &self,
         command: &mut Command,
@@ -3092,22 +3187,68 @@ impl SessionJobChildProcessOwner {
         self.run_with_timeout_watched(command, timeout, cancellation, after_spawn, None)
     }
 
-    /// Runs a PDFium job worker. On macOS its footprint is held to the same
-    /// budget as the viewer worker (see `pdf_engine::memory_watchdog`).
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn run_job_worker_with_timeout(
+    /// Runs a PDFium job worker, streaming `stdin_payload` over an anonymous pipe so
+    /// credentials never touch disk. On macOS its footprint is held to the same budget
+    /// as the viewer worker (see `pdf_engine::memory_watchdog`).
+    #[cfg(not(test))]
+    pub(crate) fn run_job_worker_with_timeout_stdin(
         &self,
         command: &mut Command,
+        stdin_payload: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
         cancellation: &SessionJobCancellationCheckpoint,
     ) -> Result<ExitStatus, SessionJobOperationError> {
-        self.run_with_timeout_watched(
-            command,
-            timeout,
-            cancellation,
-            || {},
-            Some(crate::pdf_engine::memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES),
-        )
+        cancellation.check_cancelled()?;
+        let child = command.spawn().map_err(child_spawn_error)?;
+        let child_guard = SessionJobChildRegistrationGuard::register(self, child);
+        let stdin_feeder = spawn_stdin_feeder(child_guard.take_stdin(), stdin_payload);
+        let deadline = std::time::Instant::now() + timeout;
+        let memory_limit = Some(crate::pdf_engine::memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES);
+        let status_result = loop {
+            if cancellation.is_cancel_requested() {
+                break Err(SessionJobOperationError::Cancelled(
+                    cancellation
+                        .reason
+                        .lock()
+                        .unwrap_or(SessionJobCancellationReason::UserRequested),
+                ));
+            }
+            match child_guard.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(error) => {
+                    break Err(SessionJobOperationError::failed(format!(
+                        "Platform süreci izlenemedi: {error}"
+                    )));
+                }
+            }
+            if let Some(error) = child_guard.memory_limit_failure(memory_limit) {
+                break Err(error);
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err(SessionJobOperationError::failed(
+                    "Platform süreci zaman aşımına uğradı",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        drop(child_guard);
+        let write_result = stdin_feeder.join().map_err(|_| {
+            SessionJobOperationError::failed_with_code(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Job worker request aktarımı panikledi",
+            )
+        })?;
+        let status = status_result?;
+        if !status.success() {
+            if let Err(error) = write_result {
+                return Err(SessionJobOperationError::failed_with_code(
+                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                    format!("Job worker request stdin'e yazılamadı: {error}"),
+                ));
+            }
+        }
+        Ok(status)
     }
 
     fn run_with_timeout_watched(
@@ -3150,9 +3291,10 @@ impl SessionJobChildProcessOwner {
     }
 
     #[cfg(not(test))]
-    pub(crate) fn run_with_timeout_cooperative(
+    pub(crate) fn run_with_timeout_cooperative_stdin(
         &self,
         command: &mut Command,
+        stdin_payload: zeroize::Zeroizing<Vec<u8>>,
         timeout: Duration,
         cancellation: &SessionJobCancellationCheckpoint,
         cancellation_grace: Duration,
@@ -3161,37 +3303,46 @@ impl SessionJobChildProcessOwner {
         cancellation.check_cancelled()?;
         let child = command.spawn().map_err(child_spawn_error)?;
         let child_guard = SessionJobChildRegistrationGuard::register(self, child);
+        let stdin_feeder = spawn_stdin_feeder(child_guard.take_stdin(), stdin_payload);
         let deadline = std::time::Instant::now() + timeout;
         let mut cancellation_deadline = None;
         let mut signal_cancellation = Some(signal_cancellation);
-        loop {
+        let status_result = loop {
             if cancellation.is_cancel_requested() && cancellation_deadline.is_none() {
                 if let Some(signal) = signal_cancellation.take() {
-                    signal()?;
+                    if let Err(error) = signal() {
+                        break Err(error);
+                    }
                 }
                 cancellation_deadline = Some(std::time::Instant::now() + cancellation_grace);
             }
-            if let Some(status) = child_guard.try_wait().map_err(|error| {
-                SessionJobOperationError::failed(format!("Platform süreci izlenemedi: {error}"))
-            })? {
-                if cancellation_deadline.is_some() {
-                    return Err(SessionJobOperationError::Cancelled(
-                        cancellation
-                            .reason
-                            .lock()
-                            .unwrap_or(SessionJobCancellationReason::UserRequested),
-                    ));
+            match child_guard.try_wait() {
+                Ok(Some(status)) => {
+                    if cancellation_deadline.is_some() {
+                        break Err(SessionJobOperationError::Cancelled(
+                            cancellation
+                                .reason
+                                .lock()
+                                .unwrap_or(SessionJobCancellationReason::UserRequested),
+                        ));
+                    }
+                    break Ok(status);
                 }
-                return Ok(status);
+                Ok(None) => {}
+                Err(error) => {
+                    break Err(SessionJobOperationError::failed(format!(
+                        "Platform süreci izlenemedi: {error}"
+                    )));
+                }
             }
             // Only job workers use the cooperative path, so the budget always applies.
             if let Some(error) = child_guard.memory_limit_failure(Some(
                 crate::pdf_engine::memory_watchdog::WORKER_FOOTPRINT_LIMIT_BYTES,
             )) {
-                return Err(error);
+                break Err(error);
             }
             if cancellation_deadline.is_some_and(|value| std::time::Instant::now() >= value) {
-                return Err(SessionJobOperationError::Cancelled(
+                break Err(SessionJobOperationError::Cancelled(
                     cancellation
                         .reason
                         .lock()
@@ -3199,12 +3350,29 @@ impl SessionJobChildProcessOwner {
                 ));
             }
             if std::time::Instant::now() >= deadline {
-                return Err(SessionJobOperationError::failed(
+                break Err(SessionJobOperationError::failed(
                     "Platform süreci zaman aşımına uğradı",
                 ));
             }
             std::thread::sleep(Duration::from_millis(25));
+        };
+        drop(child_guard);
+        let write_result = stdin_feeder.join().map_err(|_| {
+            SessionJobOperationError::failed_with_code(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Job worker request aktarımı panikledi",
+            )
+        })?;
+        let status = status_result?;
+        if !status.success() {
+            if let Err(error) = write_result {
+                return Err(SessionJobOperationError::failed_with_code(
+                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                    format!("Job worker request stdin'e yazılamadı: {error}"),
+                ));
+            }
         }
+        Ok(status)
     }
 
     pub fn run_with_output_timeout(
@@ -3233,10 +3401,41 @@ impl SessionJobChildProcessOwner {
         cancellation: &SessionJobCancellationCheckpoint,
         limits: ChildOutputLimits,
     ) -> Result<Output, SessionJobOperationError> {
+        self.run_bounded_output(command, timeout, cancellation, limits, false)
+    }
+
+    /// Like `run_with_bounded_output_timeout`, for an external tool whose launcher
+    /// starts further processes (a shell or `.bat` script starting a JVM): stdin is
+    /// closed, on cancel/timeout/overflow the whole process tree is killed, and a
+    /// timeout carries `CHILD_TIMEOUT_CODE`.
+    pub fn run_process_tree_with_bounded_output_timeout(
+        &self,
+        command: &mut Command,
+        timeout: Duration,
+        cancellation: &SessionJobCancellationCheckpoint,
+        limits: ChildOutputLimits,
+    ) -> Result<Output, SessionJobOperationError> {
+        command.stdin(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        self.run_bounded_output(command, timeout, cancellation, limits, true)
+    }
+
+    fn run_bounded_output(
+        &self,
+        command: &mut Command,
+        timeout: Duration,
+        cancellation: &SessionJobCancellationCheckpoint,
+        limits: ChildOutputLimits,
+        kill_tree: bool,
+    ) -> Result<Output, SessionJobOperationError> {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         cancellation.check_cancelled()?;
         let child = command.spawn().map_err(child_spawn_error)?;
-        let child_guard = SessionJobChildRegistrationGuard::register(self, child);
+        let child_guard = SessionJobChildRegistrationGuard::register_with(self, child, kill_tree);
         let (stdout, stderr) = child_guard.take_output_pipes();
         #[cfg(test)]
         let fail_output_read = self
@@ -3293,13 +3492,34 @@ impl SessionJobChildProcessOwner {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                break Err(SessionJobOperationError::failed(
-                    "Platform süreci zaman aşımına uğradı",
-                ));
+                break Err(if kill_tree {
+                    SessionJobOperationError::failed_with_code(
+                        CHILD_TIMEOUT_CODE,
+                        "Platform süreci zaman aşımına uğradı",
+                    )
+                } else {
+                    SessionJobOperationError::failed("Platform süreci zaman aşımına uğradı")
+                });
             }
             std::thread::sleep(Duration::from_millis(50));
         };
         drop(child_guard);
+        // Hata/iptal/zaman aşımı/taşma yollarında süreç öldürülse bile pipe FD'lerini
+        // miras alan bir torun süreç `.join()` çağrısını süresiz bloklayabilir; bu
+        // nedenle okuyucu thread'ler yalnızca çocuk temiz biçimde çıktığında beklenir.
+        if stdout_overflow.load(Ordering::Acquire) {
+            drop(stdout_reader);
+            drop(stderr_reader);
+            return Err(child_output_too_large(limits.max_stdout_bytes));
+        }
+        let status = match status_result {
+            Ok(status) => status,
+            Err(error) => {
+                drop(stdout_reader);
+                drop(stderr_reader);
+                return Err(error);
+            }
+        };
         let stdout_bytes = join_child_output_reader(stdout_reader, "stdout");
         let stderr_bytes = join_child_output_reader(stderr_reader, "stderr");
         // Süreç kendi kendine çıkmış olsa bile taşma, okuma hatasından önce
@@ -3309,7 +3529,6 @@ impl SessionJobChildProcessOwner {
         }
         let stdout_bytes = stdout_bytes?;
         let stderr_bytes = stderr_bytes?;
-        let status = status_result?;
         Ok(Output {
             status,
             stdout: stdout_bytes,
@@ -3339,6 +3558,9 @@ impl SessionJobChildProcessOwner {
                     remove = true;
                 }
                 Ok(None) | Err(_) => {
+                    if self.tree_children.lock().contains(&child_id) {
+                        kill_process_tree(child_id);
+                    }
                     match child_guard.kill() {
                         Ok(_) => {
                             terminated += 1;
@@ -3359,7 +3581,7 @@ impl SessionJobChildProcessOwner {
                 }
             }
             if remove {
-                self.children.lock().remove(&child_id);
+                self.forget_child(child_id);
             }
         }
         MutationChildCleanupReport {
@@ -3402,6 +3624,10 @@ impl ChildOutputLimits {
 /// Program bulunamadığında ayrı bir kod döner; çağıran (ör. OCR) kullanıcıya
 /// "kurulu değil" mesajı gösterebilir. Mesaj metni değişmedi.
 pub(crate) const CHILD_PROGRAM_NOT_FOUND_CODE: &str = "SESSION_JOB_CHILD_PROGRAM_NOT_FOUND";
+/// Timeout code of `run_process_tree_with_bounded_output_timeout`.
+pub(crate) const CHILD_TIMEOUT_CODE: &str = "SESSION_JOB_CHILD_TIMEOUT";
+/// Output-overflow code of the bounded child runners.
+pub(crate) const CHILD_OUTPUT_TOO_LARGE_CODE: &str = "SESSION_JOB_CHILD_OUTPUT_TOO_LARGE";
 
 fn child_spawn_error(error: std::io::Error) -> SessionJobOperationError {
     let message = format!("Platform süreci başlatılamadı: {error}");
@@ -3414,7 +3640,7 @@ fn child_spawn_error(error: std::io::Error) -> SessionJobOperationError {
 
 fn child_output_too_large(max_bytes: usize) -> SessionJobOperationError {
     SessionJobOperationError::failed_with_code(
-        "SESSION_JOB_CHILD_OUTPUT_TOO_LARGE",
+        CHILD_OUTPUT_TOO_LARGE_CODE,
         format!("Child stdout çıktısı {max_bytes} bayt sınırını aşıyor"),
     )
 }
@@ -3509,6 +3735,7 @@ pub struct VerifiedArtifactExportPaths {
     pub working_path: PathBuf,
     pub session_dir: PathBuf,
     pub jobs_root: PathBuf,
+    pub temp_root: PathBuf,
 }
 
 pub type SecureRedactionExportPaths = VerifiedArtifactExportPaths;
@@ -3524,7 +3751,8 @@ impl SessionJobContext {
             owner_session_id: owner.into(),
             captured_content_generation: 0,
             snapshot_path,
-            credential: credential.map(SessionJobCredential),
+            credential: credential
+                .map(|value| SessionJobCredential(zeroize::Zeroizing::new(value))),
             cancellation: SessionJobCancellationCheckpoint {
                 token: CancellationToken::new(),
                 reason: Arc::new(Mutex::new(None)),
@@ -4034,7 +4262,7 @@ pub struct DocumentSessionStore {
     job_registry: Arc<Mutex<SessionJobRegistry>>,
     job_reaper_started: AtomicBool,
     job_reaper_shutdown: CancellationToken,
-    password_cache: Arc<Mutex<HashMap<String, String>>>,
+    password_cache: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
     worker_broker: PdfiumWorkerBroker,
     search_cancellations: Mutex<HashMap<String, (u64, CancellationToken)>>,
     mutation_transaction_manager: Arc<MutationTransactionManager>,
@@ -4095,14 +4323,14 @@ impl DocumentSessionStore {
     }
 
     pub fn initialize_with_password_cache(
-        password_cache: Arc<Mutex<HashMap<String, String>>>,
+        password_cache: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
     ) -> Result<Self, DocumentSessionError> {
         Self::initialize_with_password_cache_and_broker(password_cache, PdfiumWorkerBroker::new())
     }
 
     #[doc(hidden)]
     pub fn initialize_with_password_cache_and_broker(
-        password_cache: Arc<Mutex<HashMap<String, String>>>,
+        password_cache: Arc<Mutex<HashMap<String, zeroize::Zeroizing<String>>>>,
         worker_broker: PdfiumWorkerBroker,
     ) -> Result<Self, DocumentSessionError> {
         // Root kurulumu süreç içinde tek sıradadır: root henüz güvenli değilken iki store aynı anda
@@ -4294,6 +4522,11 @@ impl DocumentSessionStore {
         self.worker_broker.clone()
     }
 
+    pub fn configure_resource_dir(&self, resource_dir: PathBuf) {
+        crate::pdf_engine::configure_resource_dir(resource_dir.clone());
+        self.worker_broker.configure_resource_dir(resource_dir);
+    }
+
     pub(crate) async fn session_snapshot(
         &self,
         session_id: &str,
@@ -4349,7 +4582,13 @@ impl DocumentSessionStore {
         };
         let (_document_ref, page_count, _protected) = self
             .worker_broker
-            .ensure_document(&admission, key.clone(), path, credential, cancellation)
+            .ensure_document(
+                &admission,
+                key.clone(),
+                path,
+                credential.map(|secret| (*secret).clone()),
+                cancellation,
+            )
             .await
             .map_err(DocumentSessionError::from)?;
         Ok(WorkerReadContext {
@@ -4518,15 +4757,16 @@ impl DocumentSessionStore {
             .await
             .map_err(DocumentSessionError::from)?;
 
-        let result =
-            tauri::async_runtime::spawn_blocking(move || operation(working_path, credential))
-                .await
-                .map_err(|error| {
-                    DocumentSessionError::new(
-                        "DOCUMENT_SESSION_THREAD_ERROR",
-                        format!("Mutation worker tamamlanamadı: {error}"),
-                    )
-                })?;
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            operation(working_path, credential.map(|secret| (*secret).clone()))
+        })
+        .await
+        .map_err(|error| {
+            DocumentSessionError::new(
+                "DOCUMENT_SESSION_THREAD_ERROR",
+                format!("Mutation worker tamamlanamadı: {error}"),
+            )
+        })?;
 
         let mut state = entry.state.lock();
         match result {
@@ -4994,7 +5234,7 @@ impl DocumentSessionStore {
             session_id,
             working_path,
             target,
-            expectation,
+            baseline_digest,
             is_save_as,
             credential,
             content_generation,
@@ -5031,33 +5271,43 @@ impl DocumentSessionStore {
                 state.save_target_path.clone()
             };
             reject_private_target(&target, &self.temp_root)?;
-            let expectation = if is_save_as {
-                if target.exists() {
-                    Some(TargetExpectation::Digest(sha256_file(&target).map_err(
-                        |error| {
-                            DocumentSessionError::new(
-                                "SAVE_AS_TARGET_READ_FAILED",
-                                format!("Save As hedefi okunamadı: {error}"),
-                            )
-                        },
-                    )?))
-                } else {
-                    Some(TargetExpectation::Missing)
-                }
-            } else {
-                Some(TargetExpectation::Digest(state.baseline.digest.clone()))
-            };
             let publication_revision = checked_next_revision(state.state_revision)?;
             (
                 state.id.clone(),
                 state.working_path.clone(),
                 target,
-                expectation,
+                state.baseline.digest.clone(),
                 is_save_as,
                 state.credential.clone(),
                 state.content_generation,
                 publication_revision,
             )
+        };
+        let expectation = if is_save_as {
+            let target_for_hash = target.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if target_for_hash.exists() {
+                    sha256_file(&target_for_hash)
+                        .map(|digest| Some(TargetExpectation::Digest(digest)))
+                        .map_err(|error| {
+                            DocumentSessionError::new(
+                                "SAVE_AS_TARGET_READ_FAILED",
+                                format!("Save As hedefi okunamadı: {error}"),
+                            )
+                        })
+                } else {
+                    Ok(Some(TargetExpectation::Missing))
+                }
+            })
+            .await
+            .map_err(|error| {
+                DocumentSessionError::new(
+                    "SAVE_AS_TARGET_READ_FAILED",
+                    format!("Save As hedef hash görevi tamamlanamadı: {error}"),
+                )
+            })??
+        } else {
+            Some(TargetExpectation::Digest(baseline_digest))
         };
 
         #[cfg(test)]
@@ -5087,6 +5337,7 @@ impl DocumentSessionStore {
         }
         let source = working_path.clone();
         let target_for_worker = target.clone();
+        let validation_temp_root = self.jobs_root();
         let worker = tauri::async_runtime::spawn_blocking(move || {
             atomic_copy_pdf(
                 if is_save_as {
@@ -5097,7 +5348,8 @@ impl DocumentSessionStore {
                 &source,
                 &target_for_worker,
                 expectation,
-                credential,
+                credential.map(|secret| (*secret).clone()),
+                Some(validation_temp_root.as_path()),
             )
         });
         let worker_result = worker.await;
@@ -5362,7 +5614,7 @@ impl DocumentSessionStore {
         for (_session_id, (_search_id, cancellation)) in self.search_cancellations.lock().drain() {
             cancellation.cancel();
         }
-        for (_task_id, cancellation) in active_tasks.0.lock().drain() {
+        for (_task_id, (_instance_id, cancellation)) in active_tasks.0.lock().drain() {
             cancellation.cancel();
         }
         render_service.cancel_all();
@@ -5975,6 +6227,7 @@ impl DocumentSessionStore {
                 working_path: state.working_path.clone(),
                 session_dir: state.session_dir.clone(),
                 jobs_root: self.jobs_root(),
+                temp_root: self.temp_root.clone(),
             },
             _operation_lease: operation_lease,
         })
@@ -6040,6 +6293,7 @@ impl DocumentSessionStore {
             working_path: state.working_path.clone(),
             session_dir: state.session_dir.clone(),
             jobs_root: self.jobs_root(),
+            temp_root: self.temp_root.clone(),
         })
     }
 
@@ -6565,22 +6819,34 @@ impl MutationEngine for ProductionMutationEngine {
             },
             Duration::from_secs(180),
         )
-        .map_err(|err| {
-            DocumentSessionError::new(
+        .map_err(|err| match err {
+            SessionJobOperationError::Failed(failure) if failure.code == "SESSION_XFDF_INVALID" => {
+                DocumentSessionError::new("SESSION_XFDF_INVALID", failure.message)
+            }
+            other => DocumentSessionError::new(
                 "MUTATION_WORKER_FAILED",
-                format!("Mutation worker hatası: {err}"),
-            )
+                format!("Mutation worker hatası: {other}"),
+            ),
         })?;
 
-        match &output {
+        match output {
             JobResult::File(path) => {
-                crate::job_worker::validate_output_file(job_ctx, path).map_err(|err| {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
                     DocumentSessionError::new(
                         "MUTATION_WORKER_FAILED",
                         format!("Mutation worker çıktı doğrulama hatası: {err}"),
                     )
                 })?;
-                Ok(output)
+                Ok(JobResult::File(path))
+            }
+            JobResult::MutatedXfdf { path, .. } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                Ok(JobResult::File(path))
             }
             _ => Err(DocumentSessionError::new(
                 "MUTATION_WORKER_FAILED",
@@ -6631,37 +6897,155 @@ impl MutationEngine for ProductionMutationEngine {
     }
 }
 
-/// Kullanıcının seçtiği kaynak dosyayı (yalnız `ImportPages`) iş dizinine kopyalar ve tarifi
-/// worker'ın açabileceği iş dizini adıyla döndürür; worker kullanıcı yollarını hiç görmez.
+struct XfdfImportMutationEngine {
+    summary: Arc<Mutex<Option<crate::xfdf::XfdfSummary>>>,
+}
+
+impl MutationEngine for XfdfImportMutationEngine {
+    fn run_mutation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+        recipe: &MutationRecipe,
+    ) -> Result<JobResult, DocumentSessionError> {
+        let recipe = stage_mutation_inputs(job_ctx, recipe)?;
+        let output = crate::job_worker::run_job(
+            job_ctx,
+            JobCommand::MutatePdf {
+                recipe,
+                output_name: "mutation-output.pdf".to_string(),
+            },
+            Duration::from_secs(180),
+        )
+        .map_err(|err| match err {
+            SessionJobOperationError::Failed(failure) if failure.code == "SESSION_XFDF_INVALID" => {
+                DocumentSessionError::new("SESSION_XFDF_INVALID", failure.message)
+            }
+            other => DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                format!("Mutation worker hatası: {other}"),
+            ),
+        })?;
+
+        match output {
+            JobResult::MutatedXfdf { path, summary } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                *self.summary.lock() = Some(summary);
+                Ok(JobResult::File(path))
+            }
+            _ => Err(DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                "XFDF mutation worker beklenmeyen sonuç döndürdü",
+            )),
+        }
+    }
+
+    fn run_validation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+    ) -> Result<(), DocumentSessionError> {
+        ProductionMutationEngine.run_validation_worker(job_ctx)
+    }
+
+    fn commit_prevalidated_pdf(
+        &self,
+        operation: &'static str,
+        working_path: &Path,
+        output_path: &Path,
+        validated_digest: &str,
+    ) -> Result<AtomicWriteReport, DocumentIoError> {
+        ProductionMutationEngine.commit_prevalidated_pdf(
+            operation,
+            working_path,
+            output_path,
+            validated_digest,
+        )
+    }
+}
+
+/// Kullanıcının seçtiği kaynak dosyayı (`ImportPages` veya `ImportXfdf`) iş dizinine kopyalar ve
+/// tarifi worker'ın açabileceği iş dizini adıyla döndürür; worker kullanıcı yollarını hiç görmez
+/// ve ana süreç untrusted XFDF XML ayrıştırması yapmaz.
 fn stage_mutation_inputs(
     job_ctx: &SessionJobContext,
     recipe: &MutationRecipe,
 ) -> Result<MutationRecipe, DocumentSessionError> {
-    let MutationRecipe::ImportPages {
-        source_path: Some(source),
-        source_pages,
-        at_index,
-        replace_count,
-        ..
-    } = recipe
-    else {
-        return Ok(recipe.clone());
+    let job_dir = || {
+        job_ctx.snapshot_path.parent().ok_or_else(|| {
+            DocumentSessionError::new(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                "Mutation job dizini çözümlenemedi",
+            )
+        })
     };
-    let job_dir = job_ctx.snapshot_path.parent().ok_or_else(|| {
-        DocumentSessionError::new(
-            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-            "Sayfa ekleme job dizini çözümlenemedi",
-        )
-    })?;
-    let name = "import-input.pdf".to_string();
-    copy_source_consistent(source, &job_dir.join(&name))?;
-    Ok(MutationRecipe::ImportPages {
-        source_path: None,
-        input_name: Some(name),
-        source_pages: source_pages.clone(),
-        at_index: *at_index,
-        replace_count: *replace_count,
-    })
+    match recipe {
+        MutationRecipe::ImportPages {
+            source_path: Some(source),
+            source_pages,
+            at_index,
+            replace_count,
+            ..
+        } => {
+            let dir = job_dir()?;
+            let name = "import-input.pdf".to_string();
+            copy_source_consistent(source, &dir.join(&name))?;
+            Ok(MutationRecipe::ImportPages {
+                source_path: None,
+                input_name: Some(name),
+                source_pages: source_pages.clone(),
+                at_index: *at_index,
+                replace_count: *replace_count,
+            })
+        }
+        MutationRecipe::ImportXfdf {
+            source_path: Some(source),
+            ..
+        } => {
+            let dir = job_dir()?;
+            let name = "import-input.xfdf".to_string();
+            stage_xfdf_input_bounded(source, &dir.join(&name))?;
+            Ok(MutationRecipe::ImportXfdf {
+                source_path: None,
+                input_name: Some(name),
+                xfdf: None,
+            })
+        }
+        _ => Ok(recipe.clone()),
+    }
+}
+
+fn stage_xfdf_input_bounded(source: &Path, destination: &Path) -> Result<(), DocumentSessionError> {
+    use std::io::{Read, Write};
+    let invalid = |message: String| DocumentSessionError::new("SESSION_XFDF_INVALID", message);
+    let metadata =
+        fs::metadata(source).map_err(|error| invalid(format!("XFDF okunamadı: {error}")))?;
+    if !metadata.is_file() {
+        return Err(invalid("XFDF kaynağı normal bir dosya değil".to_string()));
+    }
+    if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
+        return Err(invalid("XFDF dosyası 16 MiB sınırını aşıyor".to_string()));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    fs::File::open(source)
+        .and_then(|file| {
+            file.take((crate::xfdf::MAX_XFDF_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| invalid(format!("XFDF okunamadı: {error}")))?;
+    if bytes.len() > crate::xfdf::MAX_XFDF_BYTES {
+        return Err(invalid("XFDF dosyası 16 MiB sınırını aşıyor".to_string()));
+    }
+    let mut file = create_secure_file(destination)?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            let _ = fs::remove_file(destination);
+            invalid(format!("XFDF geçici alana kopyalanamadı: {error}"))
+        })
 }
 
 pub(crate) struct MutationTransactionInput {
@@ -7557,12 +7941,31 @@ async fn execute_mutation_transaction(
     );
 
     // Snapshot, işlem öncesi working PDF'in kopyasıdır; commit'ten sonra geçmişe taşınır.
-    let snapshot_digest = match copy_with_digest(&working_path, &tx_context.snapshot_path) {
-        Ok(digest) => Some(digest),
-        Err(err) => {
+    let working_for_copy = working_path.clone();
+    let snapshot_for_copy = tx_context.snapshot_path.clone();
+    let snapshot_digest = match tauri::async_runtime::spawn_blocking(move || {
+        copy_with_digest(&working_for_copy, &snapshot_for_copy)
+    })
+    .await
+    {
+        Ok(Ok(digest)) => Some(digest),
+        Ok(Err(err)) => {
             let ds_err = DocumentSessionError::new(
                 "MUTATION_WORKER_FAILED",
                 format!("Snapshot PDF kopyalanamadı: {}", err.message),
+            );
+            return MutationOwnerResult {
+                transaction_id,
+                session_id,
+                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                child_owner: ctx.child_processes,
+                recovery_ctx: ctx.recovery_ctx,
+            };
+        }
+        Err(join_err) => {
+            let ds_err = DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                format!("Snapshot kopyalama görevi tamamlanamadı: {join_err}"),
             );
             return MutationOwnerResult {
                 transaction_id,
@@ -7770,22 +8173,37 @@ async fn execute_mutation_transaction(
         }
     }
 
-    let validated_digest = match sha256_file(&output_path) {
-        Ok(digest) => digest,
-        Err(err) => {
-            let ds_err = DocumentSessionError::new(
-                "MUTATION_VALIDATION_FAILED",
-                format!("Doğrulanmış mutation çıktısı hash edilemedi: {err}"),
-            );
-            return MutationOwnerResult {
-                transaction_id,
-                session_id,
-                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
-                child_owner: ctx.child_processes,
-                recovery_ctx: ctx.recovery_ctx,
-            };
-        }
-    };
+    let output_for_hash = output_path.clone();
+    let validated_digest =
+        match tauri::async_runtime::spawn_blocking(move || sha256_file(&output_for_hash)).await {
+            Ok(Ok(digest)) => digest,
+            Ok(Err(err)) => {
+                let ds_err = DocumentSessionError::new(
+                    "MUTATION_VALIDATION_FAILED",
+                    format!("Doğrulanmış mutation çıktısı hash edilemedi: {err}"),
+                );
+                return MutationOwnerResult {
+                    transaction_id,
+                    session_id,
+                    classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                    child_owner: ctx.child_processes,
+                    recovery_ctx: ctx.recovery_ctx,
+                };
+            }
+            Err(join_err) => {
+                let ds_err = DocumentSessionError::new(
+                    "MUTATION_VALIDATION_FAILED",
+                    format!("Mutation çıktı hash görevi tamamlanamadı: {join_err}"),
+                );
+                return MutationOwnerResult {
+                    transaction_id,
+                    session_id,
+                    classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                    child_owner: ctx.child_processes,
+                    recovery_ctx: ctx.recovery_ctx,
+                };
+            }
+        };
 
     if let Some(restored) = &restore_entry {
         if restored.digest != validated_digest {
@@ -8364,6 +8782,7 @@ pub async fn authenticate_document_session(
     store: State<'_, DocumentSessionStore>,
     password_cache: State<'_, PasswordCache>,
 ) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+    let password = zeroize::Zeroizing::new(password);
     let admission = store
         .worker_broker
         .admit_exclusive(&session_id)
@@ -8386,7 +8805,7 @@ pub async fn authenticate_document_session(
             &admission,
             key.clone(),
             working_path.to_string_lossy().to_string(),
-            Some(password.clone()),
+            Some((*password).clone()),
             None,
         )
         .await
@@ -8570,7 +8989,18 @@ pub async fn recover_document_session(
             )
         })?;
     let recovery_snapshot = recovery_dir.path().join("snapshot.pdf");
-    copy_with_digest(&path, &recovery_snapshot)?;
+    let path_for_copy = path.clone();
+    let snapshot_for_copy = recovery_snapshot.clone();
+    let digest = tauri::async_runtime::spawn_blocking(move || {
+        copy_with_digest(&path_for_copy, &snapshot_for_copy)
+    })
+    .await
+    .map_err(|error| {
+        DocumentSessionError::new(
+            "DOCUMENT_SESSION_RECOVERY_SNAPSHOT_FAILED",
+            format!("Recovery snapshot kopyalama görevi tamamlanamadı: {error}"),
+        )
+    })??;
     let validation_context = SessionJobContext {
         job_id: Uuid::new_v4(),
         owner_session_id: session_id.clone(),
@@ -8612,12 +9042,6 @@ pub async fn recover_document_session(
             "Recovery validation worker beklenmeyen sonuç döndürdü",
         ));
     }
-    let digest = sha256_file(&path).map_err(|error| {
-        DocumentSessionError::new(
-            "DOCUMENT_SESSION_RECOVERY_HASH_FAILED",
-            format!("Recovery PDF hash edilemedi: {error}"),
-        )
-    })?;
     let snap = {
         let mut state = entry.state.lock();
         state.working_digest = Some(digest);
@@ -8667,6 +9091,7 @@ pub async fn export_session_page_to_image(
             &session_id,
             expected_content_generation,
             move |context| {
+                crate::export::validate_export_image_format(&format)?;
                 let result = crate::job_worker::run_job(
                     &context,
                     crate::job_worker::JobCommand::ExportPagesAsImages {
@@ -8720,7 +9145,8 @@ pub async fn export_session_pages_as_images(
                 // sınırı worker içinde PDFium sayfa boyutuyla kontrol edilir.
                 crate::export::validate_export_dpi(dpi)?;
                 let output_dir = PathBuf::from(output_dir);
-                let planned = crate::export::planned_export_image_outputs(&pages, &format, &stem);
+                let planned =
+                    crate::export::try_planned_export_image_outputs(&pages, &format, &stem)?;
                 // Çakışma render'dan önce raporlanır; yayın sırasında yeniden denetlenir.
                 preflight_job_output_set(&output_dir, &planned, overwrite)?;
                 let sources = crate::copy_jobs::produce_page_images(&context, pages, format, dpi)?;
@@ -8857,6 +9283,18 @@ pub async fn split_session_pdf(
         .await
 }
 
+fn validate_merge_additional_paths(
+    additional_paths: &[String],
+) -> Result<(), DocumentSessionError> {
+    if additional_paths.len() >= crate::job_worker::MAX_JOB_PAGES {
+        return Err(DocumentSessionError::new(
+            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
+            "Merge girdi limiti aşıldı",
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn merge_session_pdfs(
     job_id: String,
@@ -8867,6 +9305,7 @@ pub async fn merge_session_pdfs(
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<crate::copy_jobs::CopySignatureReport>, DocumentSessionError> {
     reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    validate_merge_additional_paths(&additional_paths)?;
     store
         .run_snapshot_job(
             &job_id,
@@ -9761,6 +10200,82 @@ pub async fn get_session_page_form_fields(
     }
 }
 
+static NEXT_TEXT_LAYOUT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveTaskRegistrationGuard<'a> {
+    tasks: &'a Mutex<HashMap<String, (u64, CancellationToken)>>,
+    key: String,
+    instance_id: u64,
+}
+
+impl<'a> ActiveTaskRegistrationGuard<'a> {
+    fn register(
+        tasks: &'a Mutex<HashMap<String, (u64, CancellationToken)>>,
+        key: String,
+        instance_id: u64,
+        cancellation: CancellationToken,
+    ) -> (Self, Option<CancellationToken>) {
+        let previous = tasks
+            .lock()
+            .insert(key.clone(), (instance_id, cancellation))
+            .map(|(_prev_id, prev_token)| prev_token);
+        (
+            Self {
+                tasks,
+                key,
+                instance_id,
+            },
+            previous,
+        )
+    }
+}
+
+impl Drop for ActiveTaskRegistrationGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.tasks.lock();
+        if guard
+            .get(&self.key)
+            .is_some_and(|(active_id, _)| *active_id == self.instance_id)
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+async fn verify_readable_session_generation(
+    store: &DocumentSessionStore,
+    session_id: &str,
+    expected_content_generation: u64,
+) -> Result<(), DocumentSessionError> {
+    let entry = store.entry(session_id)?;
+    let _lease = entry.operation.clone().read_owned().await;
+    let state = entry.state.lock();
+    session_read_path(&state, Some(expected_content_generation))?;
+    Ok(())
+}
+
+async fn lookup_verified_search_cache(
+    store: &DocumentSessionStore,
+    search_cache: &SearchCache,
+    session_id: &str,
+    expected_content_generation: u64,
+    cache_key: &str,
+) -> Result<Option<SearchResult>, DocumentSessionError> {
+    verify_readable_session_generation(store, session_id, expected_content_generation).await?;
+    Ok(search_cache.0.lock().get(cache_key).cloned())
+}
+
+async fn lookup_verified_text_layout_cache(
+    store: &DocumentSessionStore,
+    layout_cache: &TextLayoutCache,
+    session_id: &str,
+    expected_content_generation: u64,
+    cache_key: &str,
+) -> Result<Option<Vec<TextLayoutData>>, DocumentSessionError> {
+    verify_readable_session_generation(store, session_id, expected_content_generation).await?;
+    Ok(layout_cache.0.lock().get(cache_key).cloned())
+}
+
 #[tauri::command]
 pub async fn search_session_pdf_text(
     session_id: String,
@@ -9781,7 +10296,15 @@ pub async fn search_session_pdf_text(
     }
     let cache_namespace = format!("session:{session_id}:generation:{expected_content_generation}");
     let cache_key = format!("{cache_namespace}:{}", query.to_lowercase());
-    if let Some(cached) = search_cache.0.lock().get(&cache_key).cloned() {
+    if let Some(cached) = lookup_verified_search_cache(
+        store.inner(),
+        search_cache.inner(),
+        &session_id,
+        expected_content_generation,
+        &cache_key,
+    )
+    .await?
+    {
         return Ok(cached);
     }
     let search_id = active_search_id
@@ -9789,18 +10312,19 @@ pub async fn search_session_pdf_text(
         .fetch_add(1, Ordering::SeqCst)
         .saturating_add(1);
     let cancellation = CancellationToken::new();
-    {
-        let mut active = store.search_cancellations.lock();
-        if let Some((_previous_id, previous)) =
-            active.insert(session_id.clone(), (search_id, cancellation.clone()))
-        {
-            tracing::debug!(
-                target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
-                event = "search_cancel",
-                trigger = "search_superseded",
-            );
-            previous.cancel();
-        }
+    let (_search_guard, previous) = ActiveTaskRegistrationGuard::register(
+        &store.search_cancellations,
+        session_id.clone(),
+        search_id,
+        cancellation.clone(),
+    );
+    if let Some(previous) = previous {
+        tracing::debug!(
+            target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
+            event = "search_cancel",
+            trigger = "search_superseded",
+        );
+        previous.cancel();
     }
     let store_ref = store.inner();
     let result = store
@@ -9819,15 +10343,7 @@ pub async fn search_session_pdf_text(
             &cancellation,
         )
         .await;
-    {
-        let mut active = store.search_cancellations.lock();
-        if active
-            .get(&session_id)
-            .is_some_and(|(active_id, _)| *active_id == search_id)
-        {
-            active.remove(&session_id);
-        }
-    }
+    drop(_search_guard);
     let result = match result {
         Ok(result) => result,
         Err(error) if error.code == "PDFIUM_WORKER_CANCELLED" => SearchResult {
@@ -9856,22 +10372,34 @@ pub async fn get_session_page_text_layout(
     let _ = password_cache;
     let cache_key =
         format!("session:{session_id}:generation:{expected_content_generation}:{page_index}");
-    if let Some(cached) = layout_cache.0.lock().get(&cache_key).cloned() {
+    if let Some(cached) = lookup_verified_text_layout_cache(
+        store.inner(),
+        layout_cache.inner(),
+        &session_id,
+        expected_content_generation,
+        &cache_key,
+    )
+    .await?
+    {
         return Ok(cached);
     }
     let task_id =
         format!("text_layout_session:{session_id}:{expected_content_generation}:{page_index}");
+    let instance_id = NEXT_TEXT_LAYOUT_TASK_ID.fetch_add(1, Ordering::Relaxed);
     let cancellation = CancellationToken::new();
-    {
-        let mut tasks = active_tasks.0.lock();
-        if let Some(previous) = tasks.insert(task_id.clone(), cancellation.clone()) {
-            tracing::debug!(
-                target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
-                event = "text_layout_cancel",
-                trigger = "text_layout_superseded",
-            );
-            previous.cancel();
-        }
+    let (_task_guard, previous) = ActiveTaskRegistrationGuard::register(
+        &active_tasks.0,
+        task_id,
+        instance_id,
+        cancellation.clone(),
+    );
+    if let Some(previous) = previous {
+        tracing::debug!(
+            target: crate::pdf_engine::subprocess_manager::WORKER_METRICS_TARGET,
+            event = "text_layout_cancel",
+            trigger = "text_layout_superseded",
+        );
+        previous.cancel();
     }
     let context = store
         .acquire_worker_read(
@@ -9898,7 +10426,7 @@ pub async fn get_session_page_text_layout(
             .map_err(DocumentSessionError::from),
         Err(error) => Err(error),
     };
-    active_tasks.0.lock().remove(&task_id);
+    drop(_task_guard);
     let layouts = match result? {
         WorkerResult::TextLayout(layouts) => layouts,
         _ => {
@@ -10520,7 +11048,8 @@ pub struct XfdfImportResult {
 }
 
 /// `source_path`'teki XFDF'in alan değerlerini doldurur ve açıklamalarını ekler (artımlı).
-/// XFDF XML olarak burada okunup ayrıştırılır; belgeye job worker'da uygulanır.
+/// Ana süreç yalnız dosya boyutunu sınırlar ve ham baytları iş dizinine kopyalar; untrusted
+/// XFDF ayrıştırması ve PDF'e uygulanması izole job worker içinde yürütülür.
 #[tauri::command]
 pub async fn import_session_xfdf(
     session_id: String,
@@ -10530,32 +11059,45 @@ pub async fn import_session_xfdf(
     vector_store: State<'_, crate::ai::VectorStore>,
 ) -> Result<XfdfImportResult, DocumentSessionError> {
     let invalid = |message: String| DocumentSessionError::new("SESSION_XFDF_INVALID", message);
-    let (xfdf, summary) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+    let source = PathBuf::from(source_path);
+    let source_for_check = source.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         let metadata =
-            fs::metadata(&source_path).map_err(|error| format!("XFDF okunamadı: {error}"))?;
+            fs::metadata(&source_for_check).map_err(|error| format!("XFDF okunamadı: {error}"))?;
+        if !metadata.is_file() {
+            return Err("XFDF kaynağı normal bir dosya değil".into());
+        }
         if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
             return Err("XFDF dosyası 16 MiB sınırını aşıyor".into());
         }
-        let text =
-            fs::read_to_string(&source_path).map_err(|error| format!("XFDF okunamadı: {error}"))?;
-        let summary = crate::xfdf::parse(&text)?.summary();
-        Ok((text, summary))
+        Ok(())
     })
     .await
     .map_err(|error| invalid(format!("XFDF okunamadı: {error}")))?
     .map_err(invalid)?;
-    if summary.fields == 0 && summary.annotations == 0 {
-        return Err(invalid(
-            "XFDF'te içe aktarılabilecek açıklama ya da form alanı yok".to_string(),
-        ));
-    }
+
+    let captured_summary = Arc::new(Mutex::new(None));
+    let engine = Arc::new(XfdfImportMutationEngine {
+        summary: Arc::clone(&captured_summary),
+    });
     let snapshot = store
-        .mutate_isolated(
+        .mutate_isolated_with_engine(
             session_id,
             expected_content_generation,
-            MutationRecipe::ImportXfdf { xfdf },
+            MutationRecipe::ImportXfdf {
+                source_path: Some(source),
+                input_name: None,
+                xfdf: None,
+            },
+            engine,
         )
         .await?;
+    let summary = captured_summary.lock().take().ok_or_else(|| {
+        DocumentSessionError::new(
+            "MUTATION_WORKER_FAILED",
+            "XFDF içe aktarma özeti worker tarafından döndürülmedi",
+        )
+    })?;
     vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
     Ok(XfdfImportResult { snapshot, summary })
 }
@@ -13267,7 +13809,15 @@ fn now_ms() -> u64 {
 }
 
 pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError> {
-    let created = match fs::create_dir(path) {
+    // Only the Unix branch below sets a mode.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let created = match builder.create(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(error) => {
@@ -13295,12 +13845,14 @@ pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError>
                 "Temp dizini symlink veya başka kullanıcıya ait",
             ));
         }
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            DocumentSessionError::new(
-                "TEMP_SECURITY_ERROR",
-                format!("Temp dizin izni 0700 yapılamadı: {error}"),
-            )
-        })?;
+        if !created || (metadata.mode() & 0o777) != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
+                DocumentSessionError::new(
+                    "TEMP_SECURITY_ERROR",
+                    format!("Temp dizin izni 0700 yapılamadı: {error}"),
+                )
+            })?;
+        }
     }
     // Var olan paylaşılan dizinlere (temp root, jobs root) DACL her çağrıda yeniden yazılmaz:
     // SetNamedSecurityInfoW kalıtılabilir ACE'leri bütün alt nesnelere yayar ve bu yayılım, o
@@ -13309,26 +13861,28 @@ pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError>
     if created || !windows_current_user_acl_already_enforced(path) {
         ensure_windows_current_user_acl(path, true)?;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(unix, windows)))]
     let _ = created;
     Ok(())
 }
 
 fn create_secure_file(path: &Path) -> Result<File, DocumentSessionError> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            DocumentSessionError::new(
-                "TEMP_SECURITY_ERROR",
-                format!(
-                    "Güvenli temp dosyası oluşturulamadı ({}): {error}",
-                    path.display()
-                ),
-            )
-        })?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|error| {
+        DocumentSessionError::new(
+            "TEMP_SECURITY_ERROR",
+            format!(
+                "Güvenli temp dosyası oluşturulamadı ({}): {error}",
+                path.display()
+            ),
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -13992,7 +14546,8 @@ mod tests {
             .join(format!("encrypted-{}.pdf", Uuid::new_v4()));
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let session_id = open_test_session(store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         session_id
     }
 
@@ -14248,7 +14803,7 @@ mod tests {
         let layout = CancellationToken::new();
         let active_tasks = ActiveRenderTasks(Mutex::new(HashMap::from([(
             "layout-task".to_string(),
-            layout.clone(),
+            (1, layout.clone()),
         )])));
         let render_service = RenderService::new();
 
@@ -15171,7 +15726,8 @@ mod tests {
 
     #[test]
     fn session_job_credential_debug_output_is_redacted() {
-        let credential = SessionJobCredential("do-not-log-this".to_string());
+        let credential =
+            SessionJobCredential(zeroize::Zeroizing::new("do-not-log-this".to_string()));
         let debug = format!("{credential:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("do-not-log-this"));
@@ -15213,7 +15769,8 @@ mod tests {
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let store = DocumentSessionStore::initialize().unwrap();
         let session_id = open_test_session(&store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         let job_id = Uuid::new_v4();
         store.snapshot_worker_panic_jobs.lock().insert(job_id);
 
@@ -15280,7 +15837,8 @@ mod tests {
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let store = Arc::new(DocumentSessionStore::initialize().unwrap());
         let session_id = open_test_session(&store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         let job_id = Uuid::new_v4();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -16046,7 +16604,8 @@ mod tests {
         fs::copy(fixture_path("encrypted.pdf"), &original).unwrap();
         let store = DocumentSessionStore::initialize().unwrap();
         let session_id = open_test_session(&store, &original);
-        store.entry(&session_id).unwrap().state.lock().credential = Some("fixture-password".into());
+        store.entry(&session_id).unwrap().state.lock().credential =
+            Some(zeroize::Zeroizing::new("fixture-password".to_string()));
         let job_id = Uuid::new_v4().to_string();
 
         let result =
@@ -16159,8 +16718,8 @@ mod tests {
     async fn copy_commands_report_signature_loss_only_for_signed_documents() {
         let protect = crate::document_security::SecurityOp::Protect {
             settings: crate::document_security::ProtectionSettings {
-                user_password: "acma".into(),
-                owner_password: String::new(),
+                user_password: zeroize::Zeroizing::new("acma".to_string()),
+                owner_password: zeroize::Zeroizing::new(String::new()),
                 method: crate::document_security::EncryptionMethod::Aes256,
                 permissions: crate::document_security::PermissionSet {
                     print: crate::document_security::PrintPermission::HighResolution,
@@ -18848,13 +19407,13 @@ mod tests {
         let credential_path = {
             let mut state = entry.state.lock();
             state.lifecycle = SessionLifecycle::CandidateActivationPrepared;
-            state.credential = Some("secret".to_string());
+            state.credential = Some(zeroize::Zeroizing::new("secret".to_string()));
             state.working_path.to_string_lossy().to_string()
         };
-        store
-            .password_cache
-            .lock()
-            .insert(credential_path.clone(), "secret".to_string());
+        store.password_cache.lock().insert(
+            credential_path.clone(),
+            zeroize::Zeroizing::new("secret".to_string()),
+        );
         let activation_token = "expired-activation".to_string();
         store.activations_by_token.lock().insert(
             activation_token.clone(),
@@ -18877,7 +19436,10 @@ mod tests {
         {
             let state = entry.state.lock();
             assert_eq!(state.lifecycle, SessionLifecycle::CandidateReady);
-            assert_eq!(state.credential.as_deref(), Some("secret"));
+            assert_eq!(
+                state.credential.as_ref().map(|value| value.as_str()),
+                Some("secret")
+            );
         }
         assert!(store.activations_by_token.lock().is_empty());
         assert!(store.activation_token_by_candidate.lock().is_empty());
@@ -18886,7 +19448,7 @@ mod tests {
                 .password_cache
                 .lock()
                 .get(&credential_path)
-                .map(String::as_str),
+                .map(|value| value.as_str()),
             Some("secret")
         );
         let (search_cache, layout_cache, vector_store) = test_derived_caches();
@@ -19033,13 +19595,13 @@ mod tests {
             let entry = store.entry(&candidate_id).unwrap();
             let mut state = entry.state.lock();
             state.lifecycle = SessionLifecycle::CandidateReady;
-            state.credential = Some("candidate-password".to_string());
+            state.credential = Some(zeroize::Zeroizing::new("candidate-password".to_string()));
             state.working_path.to_string_lossy().to_string()
         };
-        store
-            .password_cache
-            .lock()
-            .insert(credential_path.clone(), "candidate-password".to_string());
+        store.password_cache.lock().insert(
+            credential_path.clone(),
+            zeroize::Zeroizing::new("candidate-password".to_string()),
+        );
         let (search_cache, layout_cache, vector_store) = test_derived_caches();
 
         discard_candidate_session_in_store(
@@ -19148,12 +19710,12 @@ mod tests {
         let candidate_credential_path = {
             let candidate = store.entry(&candidate_id).unwrap();
             let mut state = candidate.state.lock();
-            state.credential = Some("candidate-password".to_string());
+            state.credential = Some(zeroize::Zeroizing::new("candidate-password".to_string()));
             state.working_path.to_string_lossy().to_string()
         };
         store.password_cache.lock().insert(
             candidate_credential_path.clone(),
-            "candidate-password".to_string(),
+            zeroize::Zeroizing::new("candidate-password".to_string()),
         );
         let mutated = store
             .mutate(old_id.clone(), 1, |path, password| {
@@ -21629,5 +22191,270 @@ mod tests {
             let error = reject_private_target(&target, private.path()).unwrap_err();
             assert_eq!(error.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
         }
+    }
+
+    #[tokio::test]
+    async fn export_session_page_to_image_rejects_svg_and_webp_without_writing_png() {
+        let documents = tempfile::tempdir().unwrap();
+        let source_path = documents.path().join("export-source.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &source_path).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &source_path);
+        *store.active_session_id.lock() = Some(session_id.clone());
+
+        for (ext, format) in [("svg", "svg"), ("webp", "webp"), ("svg", "SVG")] {
+            let target = documents.path().join(format!("out-{format}.{ext}"));
+            let outcome = export_session_page_to_image(
+                Uuid::new_v4().to_string(),
+                session_id.clone(),
+                1,
+                0,
+                target.to_string_lossy().into_owned(),
+                format.to_string(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            match outcome {
+                SessionJobOutcome::Failed { error, .. } => {
+                    assert_eq!(
+                        error.code,
+                        crate::export::EXPORT_FORMAT_INVALID_CODE,
+                        "format {format}"
+                    );
+                }
+                other => panic!("expected failure for {format}, got {other:?}"),
+            }
+            assert!(!target.exists(), "must not write PNG bytes for {format}");
+        }
+    }
+
+    #[tokio::test]
+    async fn import_session_xfdf_stages_and_parses_via_worker_without_main_process_panic() {
+        let documents = tempfile::tempdir().unwrap();
+        let source_path = documents.path().join("xfdf-source.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &source_path).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &source_path);
+        *store.active_session_id.lock() = Some(session_id.clone());
+
+        // Deeply nested <field> DoS payload is rejected cleanly via worker.
+        let mut deep = String::from("<xfdf><fields>");
+        for index in 0..70 {
+            deep.push_str(&format!("<field name=\"f{index}\">"));
+        }
+        deep.push_str("<value>x</value>");
+        for _ in 0..70 {
+            deep.push_str("</field>");
+        }
+        deep.push_str("</fields></xfdf>");
+        let bad_xfdf = documents.path().join("deep.xfdf");
+        fs::write(&bad_xfdf, deep).unwrap();
+        let error = import_session_xfdf(
+            session_id.clone(),
+            1,
+            bad_xfdf.to_string_lossy().into_owned(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "SESSION_XFDF_INVALID");
+
+        // 6-byte non-ASCII color `#a€bc` must not panic and imports cleanly via staged file.
+        let good_xfdf = documents.path().join("non-ascii-color.xfdf");
+        fs::write(
+            &good_xfdf,
+            r##"<xfdf><annots><square page="0" rect="10,10,50,50" color="#a€bc"/></annots></xfdf>"##,
+        )
+        .unwrap();
+        let imported = import_session_xfdf(
+            session_id.clone(),
+            1,
+            good_xfdf.to_string_lossy().into_owned(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported.summary.annotations, 1);
+        assert_eq!(imported.summary.fields, 0);
+        assert_eq!(imported.snapshot.content_generation, 2);
+    }
+
+    #[test]
+    fn active_task_registration_guard_preserves_superseding_token_and_cleans_self() {
+        let tasks: Mutex<HashMap<String, (u64, CancellationToken)>> = Mutex::new(HashMap::new());
+        let token_a = CancellationToken::new();
+        let (guard_a, prev_a) = ActiveTaskRegistrationGuard::register(
+            &tasks,
+            "layout:s1:1:0".to_string(),
+            1,
+            token_a.clone(),
+        );
+        assert!(prev_a.is_none());
+
+        // Request B supersedes request A for the same key.
+        let token_b = CancellationToken::new();
+        let (guard_b, prev_b) = ActiveTaskRegistrationGuard::register(
+            &tasks,
+            "layout:s1:1:0".to_string(),
+            2,
+            token_b.clone(),
+        );
+        prev_b.expect("should return previous token").cancel();
+        assert!(token_a.is_cancelled());
+        assert!(!token_b.is_cancelled());
+
+        // When superseded request A exits and drops its guard, B's token must stay registered.
+        drop(guard_a);
+        assert!(tasks
+            .lock()
+            .get("layout:s1:1:0")
+            .is_some_and(|(id, _)| *id == 2));
+
+        // When B finishes and drops its guard, the entry is cleaned up.
+        drop(guard_b);
+        assert!(tasks.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_and_text_layout_lru_lookups_verify_session_lifecycle_and_generation() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("lru-check.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+        let search_cache = SearchCache(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(8).unwrap(),
+        )));
+        let layout_cache = TextLayoutCache(Mutex::new(lru::LruCache::new(
+            std::num::NonZeroUsize::new(8).unwrap(),
+        )));
+
+        let search_key = format!("session:{session_id}:generation:1:hello");
+        search_cache.0.lock().put(
+            search_key.clone(),
+            SearchResult {
+                matches: Vec::new(),
+                is_cancelled: false,
+                total_matches: 1,
+            },
+        );
+        let layout_key = format!("session:{session_id}:generation:1:0");
+        layout_cache.0.lock().put(layout_key.clone(), Vec::new());
+
+        // Matching open session and generation returns cached values.
+        assert!(
+            lookup_verified_search_cache(&store, &search_cache, &session_id, 1, &search_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(lookup_verified_text_layout_cache(
+            &store,
+            &layout_cache,
+            &session_id,
+            1,
+            &layout_key
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+        // After generation advances, stale generation cache entries must not be served.
+        store
+            .entry(&session_id)
+            .unwrap()
+            .state
+            .lock()
+            .content_generation = 2;
+        let search_err =
+            lookup_verified_search_cache(&store, &search_cache, &session_id, 1, &search_key)
+                .await
+                .unwrap_err();
+        assert_eq!(search_err.code, "STALE_GENERATION");
+        let layout_err =
+            lookup_verified_text_layout_cache(&store, &layout_cache, &session_id, 1, &layout_key)
+                .await
+                .unwrap_err();
+        assert_eq!(layout_err.code, "STALE_GENERATION");
+
+        // After closing/removing the session, cached entries must fail with DOCUMENT_SESSION_NOT_FOUND.
+        store.sessions.write().remove(&session_id);
+        let search_err =
+            lookup_verified_search_cache(&store, &search_cache, &session_id, 1, &search_key)
+                .await
+                .unwrap_err();
+        assert_eq!(search_err.code, "DOCUMENT_SESSION_NOT_FOUND");
+        let layout_err =
+            lookup_verified_text_layout_cache(&store, &layout_cache, &session_id, 1, &layout_key)
+                .await
+                .unwrap_err();
+        assert_eq!(layout_err.code, "DOCUMENT_SESSION_NOT_FOUND");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_output_timeout_does_not_hang_when_grandchild_inherits_pipes() {
+        let owner = SessionJobChildProcessOwner::default();
+        let (_, checkpoint) = test_cancellation_checkpoint();
+        let started = std::time::Instant::now();
+        // Child spawns a background grandchild inheriting stdout/stderr and then waits.
+        // Killing only the direct child on timeout leaves the pipe open in the grandchild;
+        // run_with_bounded_output_timeout must return promptly without blocking on `.join()`.
+        let result = owner.run_with_bounded_output_timeout(
+            &mut shell_command("sleep 3 & sleep 3"),
+            Duration::from_millis(150),
+            &checkpoint,
+            ChildOutputLimits {
+                max_stdout_bytes: 4096,
+                max_stderr_bytes: 4096,
+            },
+        );
+        assert!(result.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded timeout hung waiting on grandchild pipe reader: {:?}",
+            started.elapsed()
+        );
+        assert!(owner.children.lock().is_empty());
+    }
+
+    #[test]
+    fn merge_session_pdfs_validates_additional_paths_limit_before_copying() {
+        let within_limit = vec!["a.pdf".to_string(); crate::job_worker::MAX_JOB_PAGES - 1];
+        assert!(validate_merge_additional_paths(&within_limit).is_ok());
+
+        let at_limit = vec!["a.pdf".to_string(); crate::job_worker::MAX_JOB_PAGES];
+        let err = validate_merge_additional_paths(&at_limit).unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INPUT_LIMIT_EXCEEDED");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_secure_dir_and_file_set_strict_unix_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let secure_dir = root.path().join("private-dir");
+        create_secure_dir(&secure_dir).unwrap();
+        let dir_mode = fs::symlink_metadata(&secure_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let secure_file = secure_dir.join("private-file.tmp");
+        let _file = create_secure_file(&secure_file).unwrap();
+        let file_mode = fs::symlink_metadata(&secure_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
     }
 }

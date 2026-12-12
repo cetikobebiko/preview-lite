@@ -56,7 +56,7 @@
   }
 </script>
 
-<AppDialog title="Açıklamalar ve Form Verisi (XFDF)" description="Açıklamaları ve form alanı değerlerini XFDF dosyası olarak alıp verin." onclose={close}>
+<AppDialog title="Açıklamalar ve Form Verisi (XFDF)" description="Açıklamaları ve form alanı değerlerini XFDF dosyası olarak alıp verin." dismissible={!busy} onclose={close}>
   <div class="grid gap-4 text-xs">
     <section class="grid gap-2">
       <h3 class="text-sm font-medium">Dışa aktar</h3>

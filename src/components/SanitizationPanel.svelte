@@ -105,7 +105,13 @@
 </script>
 
 {#if show}
-  <AppDialog title="PDF sanitization" description="Verified sanitization workflow" size="lg" onclose={onClose}>
+  <AppDialog
+    title="PDF sanitization"
+    description="Verified sanitization workflow"
+    size="lg"
+    dismissible={!editingDisabled}
+    onclose={() => { if (!editingDisabled) onClose?.(); }}
+  >
     <div class="sanitization">
       <div class="scope-note">
         Bu ön inceleme yalnız desteklenen PDF yapılarını tarar. Belgedeki bütün olası aktif veya gizli içeriğin bulunduğunu garanti etmez.

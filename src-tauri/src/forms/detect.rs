@@ -170,6 +170,10 @@ const MAX_RECT_POINTS: usize = 16;
 const NEAR: f64 = 1e-3;
 /// Bir sayfada okunan en fazla sayfa nesnesi (form XObject'lerinin içindekiler dahil).
 const MAX_OBJECTS: usize = 200_000;
+/// Bir path nesnesinde okunan en fazla segment sayısı.
+const MAX_PATH_SEGMENTS: usize = 4_096;
+/// Bir sayfada tüm path nesneleri boyunca okunan en fazla toplam segment sayısı.
+const MAX_PAGE_SEGMENTS: usize = 200_000;
 /// İç içe form XObject derinliği.
 const MAX_FORM_DEPTH: usize = 16;
 /// Tutulan en fazla kutu ve çizgi sayısı (her biri için).
@@ -205,6 +209,19 @@ struct Reading {
 }
 
 impl Reading {
+    fn push_box(&mut self, r: [f64; 4]) {
+        if self.shapes.boxes.len() < MAX_SHAPES {
+            self.shapes.boxes.push(r);
+        }
+        self.rectangle_edges(r);
+    }
+
+    fn push_rule(&mut self, r: [f64; 4]) {
+        if self.shapes.rules.len() < MAX_LINES {
+            self.shapes.rules.push(r);
+        }
+    }
+
     fn column(&mut self, x: f64, y0: f64, y1: f64) {
         if self.columns.len() < MAX_LINES {
             self.columns.push([x, y0.min(y1), x, y0.max(y1)]);
@@ -479,6 +496,7 @@ fn page_words(page: &PdfPage<'_>) -> Result<Vec<Word>, String> {
 fn page_shapes(page: &PdfPage<'_>) -> Shapes {
     let mut out = Reading::default();
     let mut budget = MAX_OBJECTS;
+    let mut segment_budget = MAX_PAGE_SEGMENTS;
     let objects = page.objects();
     for index in 0..objects.len() {
         if budget == 0 {
@@ -490,6 +508,7 @@ fn page_shapes(page: &PdfPage<'_>) -> Shapes {
                 [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 0,
                 &mut budget,
+                &mut segment_budget,
                 &mut out,
             );
         }
@@ -517,12 +536,16 @@ fn read_object(
     outer: Matrix,
     depth: usize,
     budget: &mut usize,
+    segment_budget: &mut usize,
     out: &mut Reading,
 ) {
     *budget = budget.saturating_sub(1);
     if let Some(path) = object.as_path_object() {
+        if *segment_budget == 0 {
+            return;
+        }
         if let Ok(own) = path.matrix() {
-            read_path(path, then(matrix(own), outer), out);
+            read_path(path, then(matrix(own), outer), segment_budget, out);
         }
     } else if let Some(form) = object.as_x_object_form_object() {
         if depth >= MAX_FORM_DEPTH {
@@ -535,7 +558,7 @@ fn read_object(
                 return;
             }
             if let Ok(child) = form.get(index) {
-                read_object(&child, ctm, depth + 1, budget, out);
+                read_object(&child, ctm, depth + 1, budget, segment_budget, out);
             }
         }
     }
@@ -544,7 +567,12 @@ fn read_object(
 /// Bir path nesnesinin alt yolları; PdfCraft'ın içerik akışı okuyucusunun (`m`, `l`, `c`,
 /// `h` ve boyama operatörleri) PDFium segmentleri üzerindeki karşılığı. PDFium `re`'yi dört
 /// kenarlı kapalı bir alt yol olarak verir.
-fn read_path(path: &PdfPagePathObject<'_>, ctm: Matrix, out: &mut Reading) {
+fn read_path(
+    path: &PdfPagePathObject<'_>,
+    ctm: Matrix,
+    segment_budget: &mut usize,
+    out: &mut Reading,
+) {
     let filled = !matches!(path.fill_mode(), Ok(PdfPathFillMode::None) | Err(_));
     let stroked = path.is_stroked().unwrap_or(false);
     if !filled && !stroked {
@@ -554,7 +582,12 @@ fn read_path(path: &PdfPagePathObject<'_>, ctm: Matrix, out: &mut Reading) {
     let mut current = DetectionPath::default();
     let mut cursor: Option<[f64; 2]> = None;
     let segments = path.segments();
-    for index in 0..segments.len() {
+    let total_segments = segments.len();
+    let budget_u32 = u32::try_from(*segment_budget).unwrap_or(u32::MAX);
+    let segment_limit = total_segments.min(MAX_PATH_SEGMENTS as u32).min(budget_u32);
+    *segment_budget = segment_budget.saturating_sub(segment_limit as usize);
+    let truncated = segment_limit < total_segments;
+    for index in 0..segment_limit {
         let Ok(segment) = segments.get(index) else {
             current.complex = true;
             continue;
@@ -565,7 +598,11 @@ fn read_path(path: &PdfPagePathObject<'_>, ctm: Matrix, out: &mut Reading) {
         );
         match segment.segment_type() {
             PdfPathSegmentType::MoveTo => {
-                current.finish(&mut subpaths);
+                if subpaths.len() < MAX_LINES {
+                    current.finish(&mut subpaths);
+                } else {
+                    current = DetectionPath::default();
+                }
                 current.points.push(point);
                 cursor = Some(point);
             }
@@ -586,13 +623,17 @@ fn read_path(path: &PdfPagePathObject<'_>, ctm: Matrix, out: &mut Reading) {
                         }
                     }
                     if (start[1] - point[1]).abs() < 0.5 && (start[0] - point[0]).abs() > 1.0 {
-                        current.rules.push([
-                            start[0].min(point[0]),
-                            start[1],
-                            start[0].max(point[0]),
-                            start[1],
-                        ]);
-                    } else if (start[0] - point[0]).abs() < 0.5 && (start[1] - point[1]).abs() > 1.0
+                        if current.rules.len() < MAX_LINES {
+                            current.rules.push([
+                                start[0].min(point[0]),
+                                start[1],
+                                start[0].max(point[0]),
+                                start[1],
+                            ]);
+                        }
+                    } else if (start[0] - point[0]).abs() < 0.5
+                        && (start[1] - point[1]).abs() > 1.0
+                        && current.columns.len() < MAX_LINES
                     {
                         current.columns.push([
                             start[0],
@@ -614,33 +655,37 @@ fn read_path(path: &PdfPagePathObject<'_>, ctm: Matrix, out: &mut Reading) {
             cursor = current.points.first().copied().or(cursor);
         }
     }
-    current.finish(&mut subpaths);
+    if truncated {
+        current.complex = true;
+    }
+    if subpaths.len() < MAX_LINES {
+        current.finish(&mut subpaths);
+    }
 
-    let mut rules = Vec::new();
     for subpath in subpaths {
         match subpath.rectangle(filled) {
             // Çok yassı dikdörtgen bir çizgidir.
             Some(r) if r[3] - r[1] < 1.5 && r[2] - r[0] > 1.0 => {
                 let y = (r[1] + r[3]) / 2.0;
-                out.shapes.rules.push([r[0], y, r[2], y]);
+                out.push_rule([r[0], y, r[2], y]);
             }
             // Çok dar dikdörtgen dikey bir çizgidir (kelime işlemcilerin tablo kenarlıkları).
             Some(r) if r[2] - r[0] < 1.5 && r[3] - r[1] > 1.0 => {
                 out.column((r[0] + r[2]) / 2.0, r[1], r[3]);
             }
             Some(r) => {
-                out.shapes.boxes.push(r);
-                out.rectangle_edges(r);
+                out.push_box(r);
             }
             None => {
-                rules.extend(subpath.rules);
+                for rule in subpath.rules {
+                    out.push_rule(rule);
+                }
                 for c in subpath.columns {
                     out.column(c[0], c[1], c[3]);
                 }
             }
         }
     }
-    out.shapes.rules.append(&mut rules);
 }
 
 /// İki kutu aynı yerde mi (köşeleri [`JOINT`] içinde).
@@ -1753,5 +1798,23 @@ mod tests {
             ],
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn reading_caps_boxes_and_rules_during_accumulation() {
+        let mut reading = Reading::default();
+        for i in 0..(MAX_SHAPES + 500) {
+            let x = i as f64;
+            reading.push_box([x, 0.0, x + 10.0, 10.0]);
+        }
+        assert_eq!(reading.shapes.boxes.len(), MAX_SHAPES);
+
+        for i in 0..(MAX_LINES + 500) {
+            let y = i as f64;
+            reading.push_rule([0.0, y, 100.0, y]);
+            reading.column(y, 0.0, 100.0);
+        }
+        assert_eq!(reading.shapes.rules.len(), MAX_LINES);
+        assert_eq!(reading.columns.len(), MAX_LINES);
     }
 }

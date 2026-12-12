@@ -84,7 +84,8 @@ export const EXPECTED_RUNTIME_REL = "lib/pdfium.dll";
  *     0x014c = IMAGE_FILE_MACHINE_I386 (32-bit x86)
  *     0xaa64 = IMAGE_FILE_MACHINE_ARM64 (ARM64)
  * - At e_lfanew + 22: 2-byte LE Characteristics:
- *     Bit 0x0020 (IMAGE_FILE_32BIT_MACHINE) must NOT be set for 64-bit AMD64.
+ *     Bit 0x0100 (IMAGE_FILE_32BIT_MACHINE) must NOT be set for 64-bit AMD64.
+ *     (Bit 0x0020 is IMAGE_FILE_LARGE_ADDRESS_AWARE and is normally set on x64 binaries.)
  */
 export function validatePeArchitecture(filePath) {
   if (!existsSync(filePath)) {
@@ -139,9 +140,10 @@ export function validatePeArchitecture(filePath) {
     };
   }
 
-  // 5. Characteristics: 32-bit machine flag must NOT be set
+  // 5. Characteristics: 32-bit machine flag (0x0100) must NOT be set
+  // (0x0020 is IMAGE_FILE_LARGE_ADDRESS_AWARE, which is standard on x64 binaries)
   const characteristics = buf.readUInt16LE(peOffset + 22);
-  const IMAGE_FILE_32BIT_MACHINE = 0x0020;
+  const IMAGE_FILE_32BIT_MACHINE = 0x0100;
   if ((characteristics & IMAGE_FILE_32BIT_MACHINE) !== 0) {
     return {
       ok: false,

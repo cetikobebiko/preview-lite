@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   fast-local:
-    name: FAST_LOCAL (independent, no PDFium / no artifact)
+    name: FAST_LOCAL (no PDFium execution / no artifact)
     runs-on: ubuntu-22.04
     timeout-minutes: 30
 
@@ -59,12 +59,30 @@ jobs:
       - name: Enforce B5 fail-closed static invariants
         run: node scripts/verify-test-evidence.mjs
 
+      - name: Validate packaging contracts (macOS, Linux, Windows)
+        run: |
+          node scripts/validate-macos-packaging-contract.mjs
+          node scripts/validate-linux-packaging-contract.mjs
+          node scripts/validate-windows-packaging-contract.mjs
+
+      - name: Run smoke harness self-tests (macOS, Linux, Windows)
+        run: |
+          node scripts/test-macos-smoke-harness.mjs
+          node scripts/test-linux-smoke-harness.mjs
+          node scripts/test-windows-smoke-harness.mjs
+
+      # tauri-build checks tauri.linux.conf.json bundle.resources (lib/libpdfium.so)
+      # during compilation even for FAST_LOCAL targets, although FAST_LOCAL tests never load PDFium.
       - name: Provision verified PDFium runtime
         if: runner.os != 'macOS'
         run: node scripts/provision-pdfium-runtime.mjs
 
       - name: Verify registry integrity (Rust)
         run: cargo test --locked --test test_execution_registry_integrity
+        working-directory: src-tauri
+
+      - name: Run plugin worker supervisor adversarial tests
+        run: cargo test --locked --features plugin-test-support --test plugin_worker_supervisor
         working-directory: src-tauri
 
       - name: Run FAST_LOCAL targets and capture evidence

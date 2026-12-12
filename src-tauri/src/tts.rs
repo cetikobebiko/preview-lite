@@ -153,17 +153,71 @@ pub fn resolve_macos_voice(requested: &str, installed: &[String]) -> Option<Stri
         .cloned()
 }
 
-fn list_installed_macos_voices() -> Option<Vec<String>> {
-    let output = Command::new("say")
-        .args(["-v", "?"])
+const VOICE_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_VOICE_LIST_STDOUT_BYTES: usize = 512 * 1024;
+
+fn run_command_stdout_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut child = command
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        return None;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut reader = stdout;
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = max_stdout_bytes.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        captured.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        captured
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    drop(reader);
+                    return None;
+                }
+                return reader.join().ok();
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Detach reader thread so an inherited-FD grandchild cannot block shutdown.
+                drop(reader);
+                return None;
+            }
+        }
     }
-    let voices = parse_say_voice_list(&String::from_utf8_lossy(&output.stdout));
+}
+
+fn list_installed_macos_voices() -> Option<Vec<String>> {
+    let mut command = Command::new("say");
+    command.args(["-v", "?"]);
+    let stdout = run_command_stdout_with_timeout(
+        &mut command,
+        VOICE_LIST_TIMEOUT,
+        MAX_VOICE_LIST_STDOUT_BYTES,
+    )?;
+    let voices = parse_say_voice_list(&String::from_utf8_lossy(&stdout));
     (!voices.is_empty()).then_some(voices)
 }
 
@@ -276,13 +330,13 @@ struct VoiceCache {
     fetched_at: Option<Instant>,
 }
 
+enum VoiceCacheLookup {
+    Fresh(Option<String>),
+    NeedsRefresh { fallback: Option<String> },
+}
+
 impl VoiceCache {
-    fn resolve(
-        &mut self,
-        requested: &str,
-        now: Instant,
-        list: impl FnOnce() -> Option<Vec<String>>,
-    ) -> Option<String> {
+    fn lookup(&self, requested: &str, now: Instant) -> VoiceCacheLookup {
         let age = self.fetched_at.map(|at| now.saturating_duration_since(at));
         let cached = self
             .voices
@@ -294,18 +348,36 @@ impl VoiceCache {
             (Some(age), None) => age >= VOICE_LIST_MISS_REFRESH,
             (Some(_), Some(_)) => false,
         };
-        if !refresh {
-            return cached;
+        if refresh {
+            VoiceCacheLookup::NeedsRefresh { fallback: cached }
+        } else {
+            VoiceCacheLookup::Fresh(cached)
         }
-        match list() {
-            Some(voices) => {
-                let resolved = resolve_macos_voice(requested, &voices);
-                self.voices = Some(Arc::from(voices));
-                self.fetched_at = Some(now);
-                resolved
-            }
-            // Sorgu başarısızsa eldeki (eski) liste kullanılır.
-            None => cached,
+    }
+
+    fn update(&mut self, voices: Vec<String>, now: Instant) {
+        self.voices = Some(Arc::from(voices));
+        self.fetched_at = Some(now);
+    }
+
+    #[cfg(test)]
+    fn resolve(
+        &mut self,
+        requested: &str,
+        now: Instant,
+        list: impl FnOnce() -> Option<Vec<String>>,
+    ) -> Option<String> {
+        match self.lookup(requested, now) {
+            VoiceCacheLookup::Fresh(cached) => cached,
+            VoiceCacheLookup::NeedsRefresh { fallback } => match list() {
+                Some(voices) => {
+                    let resolved = resolve_macos_voice(requested, &voices);
+                    self.update(voices, now);
+                    resolved
+                }
+                // Sorgu başarısızsa eldeki (eski) liste kullanılır.
+                None => fallback,
+            },
         }
     }
 }
@@ -437,13 +509,34 @@ impl SpeechController {
     /// İstenen ses yalnız kurulu olduğu doğrulanırsa `-v` ile verilir; aksi
     /// halde (kurulu değil veya liste alınamadı) sistem varsayılanı kullanılır.
     fn resolve_voice(&self, platform: SpeechPlatform, requested: &str) -> (Option<String>, bool) {
+        self.resolve_voice_with(platform, requested, list_installed_macos_voices)
+    }
+
+    fn resolve_voice_with(
+        &self,
+        platform: SpeechPlatform,
+        requested: &str,
+        list: impl FnOnce() -> Option<Vec<String>>,
+    ) -> (Option<String>, bool) {
         match platform {
             SpeechPlatform::MacOs => {
-                let resolved = self.installed_voices.lock().resolve(
-                    requested,
-                    Instant::now(),
-                    list_installed_macos_voices,
-                );
+                let now = Instant::now();
+                let lookup = self.installed_voices.lock().lookup(requested, now);
+                let resolved = match lookup {
+                    VoiceCacheLookup::Fresh(cached) => cached,
+                    VoiceCacheLookup::NeedsRefresh { fallback } => {
+                        // Alt süreç kilit dışında çalışır; asılı kalan `say` çağrısı
+                        // diğer TTS isteklerini kilitlemez.
+                        match list() {
+                            Some(voices) => {
+                                let resolved = resolve_macos_voice(requested, &voices);
+                                self.installed_voices.lock().update(voices, Instant::now());
+                                resolved
+                            }
+                            None => fallback,
+                        }
+                    }
+                };
                 let fallback = resolved.is_none();
                 (resolved, fallback)
             }
@@ -1127,5 +1220,43 @@ garbage
         }
         assert!(!path.exists(), "süreç bitince geçici dosya silinmeli");
         assert!(controller.current_pid().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_list_command_timeout_kills_hung_process() {
+        let started = Instant::now();
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let output =
+            run_command_stdout_with_timeout(&mut command, Duration::from_millis(150), 4096);
+        assert!(output.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "voice list command hung past timeout: {:?}",
+            started.elapsed()
+        );
+    }
+
+    // `recording_controller` is Unix-only (like the macOS/Linux speech back ends).
+    #[cfg(unix)]
+    #[test]
+    fn resolve_voice_runs_voice_lister_outside_cache_lock() {
+        let (controller, _events) = recording_controller();
+        let lock_was_free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lock_was_free_probe = Arc::clone(&lock_was_free);
+        let cache = Arc::clone(&controller.installed_voices);
+
+        let (resolved, fallback) =
+            controller.resolve_voice_with(SpeechPlatform::MacOs, "Yelda", move || {
+                // Must be able to acquire the cache mutex while listing voices.
+                let acquired = cache.try_lock().is_some();
+                lock_was_free_probe.store(acquired, std::sync::atomic::Ordering::Release);
+                Some(vec!["Yelda".to_string()])
+            });
+
+        assert!(lock_was_free.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(resolved.as_deref(), Some("Yelda"));
+        assert!(!fallback);
     }
 }

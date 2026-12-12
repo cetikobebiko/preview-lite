@@ -2,18 +2,20 @@ import { listen } from "@tauri-apps/api/event";
 import { aiState } from "../../stores/aiState.svelte.js";
 import * as backendAi from "../backend/ai.js";
 
-class AiController {
+export class AiController {
   constructor() {
     this._unsubStream = null;
+    this._streamListenPromise = null;
+    this._listenerEpoch = 0;
     this._disposed = false;
     this._hydrationPromise = null;
     this._pendingBootstraps = new Map();
     this._requests = new Map();
     this._lastSequenceByRequest = new Map();
+    this._activeIndexRequestId = null;
     this._getGuard = null;
     this._isGuardCurrent = null;
     this._initStorageMigration();
-    this._setupStreamListener();
   }
 
   init({ getGuard, isGuardCurrent } = {}) {
@@ -21,6 +23,7 @@ class AiController {
     this._pendingBootstraps.clear();
     this._requests.clear();
     this._lastSequenceByRequest.clear();
+    this._activeIndexRequestId = null;
     if (getGuard) this._getGuard = getGuard;
     if (isGuardCurrent) this._isGuardCurrent = isGuardCurrent;
     this._setupStreamListener();
@@ -29,6 +32,8 @@ class AiController {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._listenerEpoch += 1;
+    this._streamListenPromise = null;
 
     if (this._unsubStream) {
       const unsub = this._unsubStream;
@@ -68,6 +73,7 @@ class AiController {
     }
     this._requests.clear();
     this._lastSequenceByRequest.clear();
+    this._activeIndexRequestId = null;
     aiState.isIndexing = false;
     aiState.activeStreamingCount = 0;
   }
@@ -181,21 +187,42 @@ class AiController {
     }
   }
 
-  async _setupStreamListener() {
-    if (this._unsubStream || this._disposed) return;
-    try {
-      const unsub = await listen("ai_stream_event", (event) => {
-        if (this._disposed) return;
-        this.handleStreamEvent(event.payload);
-      });
-      if (this._disposed) {
-        if (typeof unsub === "function") unsub();
-      } else {
+  _setupStreamListener() {
+    if (this._disposed) return Promise.resolve(null);
+    if (this._unsubStream) return Promise.resolve(this._unsubStream);
+    if (this._streamListenPromise) return this._streamListenPromise;
+
+    const epoch = this._listenerEpoch;
+    const listenPromise = (async () => {
+      try {
+        const unsub = await listen("ai_stream_event", (event) => {
+          if (this._disposed || this._listenerEpoch !== epoch) return;
+          this.handleStreamEvent(event.payload);
+        });
+        if (this._disposed || this._listenerEpoch !== epoch) {
+          if (typeof unsub === "function") {
+            try {
+              unsub();
+            } catch {
+              // Ignore unlisten error
+            }
+          }
+          return null;
+        }
         this._unsubStream = unsub;
+        return unsub;
+      } catch {
+        // Event listener fallback for vitest environment
+        return null;
+      } finally {
+        if (this._streamListenPromise === listenPromise) {
+          this._streamListenPromise = null;
+        }
       }
-    } catch {
-      // Event listener fallback for vitest environment
-    }
+    })();
+
+    this._streamListenPromise = listenPromise;
+    return listenPromise;
   }
 
   handleStreamEvent(evt) {
@@ -207,17 +234,21 @@ class AiController {
     if (!ctx) return;
 
     const activeFp = aiState.activeProfile?.endpoint_fingerprint || aiState.activeProfile?.endpointFingerprint;
-    if (endpointFingerprint && ctx.endpointFingerprint && endpointFingerprint !== ctx.endpointFingerprint) {
+    const endpointMismatch =
+      (endpointFingerprint && ctx.endpointFingerprint && endpointFingerprint !== ctx.endpointFingerprint) ||
+      (activeFp && endpointFingerprint && endpointFingerprint !== activeFp);
+    const staleGuard = Boolean(ctx.capturedGuard && this._isGuardCurrent && !this._isGuardCurrent(ctx.capturedGuard));
+    if (endpointMismatch || staleGuard) {
+      this._finishRequest(requestId, "cancelled", null, null);
+      void backendAi
+        .cancelAiRequest(
+          requestId,
+          ctx.sessionId ?? null,
+          ctx.expectedContentGeneration ?? null,
+          ctx.callerAttemptId ?? null,
+        )
+        .catch(() => {});
       return;
-    }
-    if (activeFp && endpointFingerprint && endpointFingerprint !== activeFp) {
-      return;
-    }
-
-    if (ctx.capturedGuard && this._isGuardCurrent) {
-      if (!this._isGuardCurrent(ctx.capturedGuard)) {
-        return;
-      }
     }
 
     const lastSeq = this._lastSequenceByRequest.get(requestId) || 0;
@@ -380,6 +411,8 @@ class AiController {
     }
 
     const requestId = `req_${crypto.randomUUID()}`;
+    const capturedEmbedModel = aiState.embedModel;
+    this._activeIndexRequestId = requestId;
     aiState.isIndexing = true;
     aiState.clearError();
 
@@ -411,28 +444,35 @@ class AiController {
         expectedContentGeneration,
         chunkSize,
         chunkOverlap,
-        aiState.embedModel,
+        capturedEmbedModel,
         requestId,
       );
 
-      aiState.setIndexedMetadata({
-        sessionId,
-        generation: expectedContentGeneration,
-        embedModel: aiState.embedModel,
-        endpointFingerprint: activeFp,
-        chunkSize,
-        chunkOverlap,
-        chunkCount: (res && res.chunkCount) || 0,
-        totalChars: (res && res.totalChars) || 0,
-      });
+      if (!this._disposed && this._activeIndexRequestId === requestId && this._requests.has(requestId)) {
+        aiState.setIndexedMetadata({
+          sessionId,
+          generation: expectedContentGeneration,
+          embedModel: capturedEmbedModel,
+          endpointFingerprint: activeFp,
+          chunkSize,
+          chunkOverlap,
+          chunkCount: (res && res.chunkCount) || 0,
+          totalChars: (res && res.totalChars) || 0,
+        });
+      }
 
       return res;
     } catch (err) {
-      aiState.clearIndexedMetadata();
-      aiState.error = err;
+      if (this._activeIndexRequestId === requestId) {
+        aiState.clearIndexedMetadata();
+        aiState.error = err;
+      }
       throw err;
     } finally {
-      aiState.isIndexing = false;
+      if (this._activeIndexRequestId === requestId) {
+        aiState.isIndexing = false;
+        this._activeIndexRequestId = null;
+      }
       this._requests.delete(requestId);
     }
   }
@@ -913,12 +953,13 @@ class AiController {
     }
     try {
       await backendAi.cancelAiRequest(requestId, sessionId, expectedContentGeneration, callerAttemptId);
-      if (ctx) {
-        this._finishRequest(requestId, "cancelled", null, null);
-      }
     } catch (err) {
       aiState.error = err;
       throw err;
+    } finally {
+      if (ctx) {
+        this._finishRequest(requestId, "cancelled", null, null);
+      }
     }
   }
 

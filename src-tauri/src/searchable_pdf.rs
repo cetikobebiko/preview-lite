@@ -652,6 +652,86 @@ fn squashed_text(page: &PdfPage<'_>) -> String {
         .unwrap_or_default()
 }
 
+fn checked_verify_render_width(
+    page_width: f32,
+    page_height: f32,
+    label: u64,
+) -> Result<i32, SearchableFailure> {
+    use crate::pdf_engine::render_service::{checked_rgba_len, MAX_PIXEL_DIMENSION};
+
+    let page_width = f64::from(page_width);
+    let page_height = f64::from(page_height);
+    if !page_width.is_finite()
+        || !page_height.is_finite()
+        || page_width <= 0.0
+        || page_height <= 0.0
+    {
+        return Err(SearchableFailure::verify(format!(
+            "Sayfa {label} boyutları geçersiz"
+        )));
+    }
+    let max_dim = f64::from(MAX_PIXEL_DIMENSION);
+    let width_f = page_width.round().max(1.0);
+    if !width_f.is_finite() || width_f > max_dim {
+        return Err(SearchableFailure::verify(format!(
+            "Sayfa {label} doğrulama genişliği piksel sınırını aşıyor"
+        )));
+    }
+    let target_width = width_f as u32;
+    let height_f = (f64::from(target_width) * page_height / page_width)
+        .ceil()
+        .max(1.0);
+    if !height_f.is_finite() || height_f > max_dim {
+        return Err(SearchableFailure::verify(format!(
+            "Sayfa {label} doğrulama yüksekliği piksel sınırını aşıyor"
+        )));
+    }
+    let target_height = height_f as u32;
+    checked_rgba_len(target_width, target_height).map_err(|_| {
+        SearchableFailure::verify(format!(
+            "Sayfa {label} doğrulama bitmap belleği sınırı aşıyor"
+        ))
+    })?;
+    Ok(target_width as i32)
+}
+
+fn render_page_fingerprint(
+    page: &PdfPage<'_>,
+    config: &PdfRenderConfig,
+    label: u64,
+) -> Result<(u32, u32, [u8; 32]), SearchableFailure> {
+    use sha2::{Digest, Sha256};
+
+    let bitmap = page
+        .render_with_config(config)
+        .map_err(|_| SearchableFailure::verify(format!("Sayfa {label} render edilemedi")))?;
+    let width = bitmap.width() as u32;
+    let height = bitmap.height() as u32;
+    let rgba = bitmap.as_rgba_bytes();
+    let digest: [u8; 32] = Sha256::digest(&rgba).into();
+    Ok((width, height, digest))
+}
+
+fn verify_copy_page_visual(
+    source_page: &PdfPage<'_>,
+    copy_page: &PdfPage<'_>,
+    label: u64,
+) -> Result<(), SearchableFailure> {
+    let target_width =
+        checked_verify_render_width(source_page.width().value, source_page.height().value, label)?;
+    let config = PdfRenderConfig::new().set_target_width(target_width);
+    // Render and hash one page at a time so two full uncompressed RGBA buffers
+    // are never held in memory simultaneously.
+    let source_fp = render_page_fingerprint(source_page, &config, label)?;
+    let copy_fp = render_page_fingerprint(copy_page, &config, label)?;
+    if source_fp != copy_fp {
+        return Err(SearchableFailure::verify(format!(
+            "Sayfa {label} görsel olarak değişti"
+        )));
+    }
+    Ok(())
+}
+
 fn verify_copy(
     pdfium: &Pdfium,
     snapshot: &Path,
@@ -694,18 +774,7 @@ fn verify_copy(
             .pages()
             .get(index)
             .map_err(|_| SearchableFailure::verify("Sayfa bulunamadı"))?;
-        let config = PdfRenderConfig::new()
-            .set_target_width(source_page.width().value.round().max(1.0) as i32);
-        let render = |page: &PdfPage<'_>| {
-            page.render_with_config(&config)
-                .map(|bitmap| bitmap.as_rgba_bytes())
-                .map_err(|_| SearchableFailure::verify(format!("Sayfa {label} render edilemedi")))
-        };
-        if render(&source_page)? != render(&copy_page)? {
-            return Err(SearchableFailure::verify(format!(
-                "Sayfa {label} görsel olarak değişti"
-            )));
-        }
+        verify_copy_page_visual(&source_page, &copy_page, label)?;
         let wanted = format!("{}{}", squashed_text(&source_page), page.added);
         if squashed_text(&copy_page) != wanted {
             return Err(SearchableFailure::verify(format!(
@@ -1334,5 +1403,19 @@ pub(crate) mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn checked_verify_render_width_rejects_oversized_height_and_rgba_budget() {
+        assert_eq!(checked_verify_render_width(612.0, 792.0, 1).unwrap(), 612);
+        // Narrow page with huge height exceeds MAX_PIXEL_DIMENSION.
+        assert!(checked_verify_render_width(2_000.0, 100_000.0, 1).is_err());
+        // Both sides <= 16_384, but 16_000 * 16_000 * 4 > 256 MiB MAX_RENDER_BYTES.
+        assert!(checked_verify_render_width(16_000.0, 16_000.0, 1).is_err());
+        // Width > MAX_PIXEL_DIMENSION.
+        assert!(checked_verify_render_width(20_000.0, 100.0, 1).is_err());
+        // Invalid dimensions.
+        assert!(checked_verify_render_width(0.0, 100.0, 1).is_err());
+        assert!(checked_verify_render_width(f32::NAN, 100.0, 1).is_err());
     }
 }

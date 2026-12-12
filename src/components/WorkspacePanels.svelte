@@ -28,13 +28,12 @@
       && { id: "a11y", title: "Basic accessibility audit" },
     ui.panels.prepress && isPdf && (featureUi("print_resource_inspection").visible || featureUi("rgb_derived_print_preview").visible)
       && { id: "prepress", title: "Print Inspection & Approximate Preview" },
-    ui.isModalOpen("ai_assistant") && featureUi("local_ai").visible
-      && { id: "ai_assistant", title: "Yapay Zeka (Ollama)", actions: aiActions },
+    ui.panels.aiAssistant && featureUi("local_ai").visible
+      && { id: "aiAssistant", title: "Yapay Zeka (Ollama)", actions: aiActions },
   ].filter(Boolean));
 
   function closePanel(id) {
-    if (id === "ai_assistant") ui.closeModal("ai_assistant");
-    else ui.setPanel(id, false);
+    ui.setPanel(id, false);
   }
 
   const toDisplayIndex = (pageIndex) => viewer.pageOrder.indexOf(pageIndex);
@@ -98,8 +97,10 @@
     <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
   {:else if id === "prepress"}
     <PrepressPanel scale={viewer.scale} sessionId={documentSession.activeSessionId ?? ""} pageIndex={physicalPageIndex} contentGeneration={documentSession.contentGeneration} isDocumentReady={isLoadedPdfDocument} onprocessPreviewReady={(detail) => onProcessPreview({ detail })} oncoveragePreviewReady={(detail) => onCoveragePreview({ detail })} onchannelsChanged={(detail) => onChannels({ detail })} />
-  {:else if id === "ai_assistant"}
-    <AiSidebar sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
+  {:else if id === "aiAssistant"}
+    {#key documentSession.activeSessionId ?? ""}
+      <AiSidebar sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
+    {/key}
   {/if}
 {/snippet}
 

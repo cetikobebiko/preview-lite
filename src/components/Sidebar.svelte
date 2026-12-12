@@ -1,4 +1,5 @@
 <script>
+  import { onDestroy, untrack } from 'svelte';
   import { getSessionPdfOutline } from '../services/backend/session.js';
   import OutlineItem from './OutlineItem.svelte';
   import Thumbnail from './Thumbnail.svelte';
@@ -18,19 +19,41 @@
   const tabClass = "rounded-[5px] py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs";
   let outlineNodes = $state([]);
   let loadingOutline = $state(false);
-  let loadingOutlineKey = $state("");
-  let loadedOutlineKey = $state("");
+  let activeOutlineKey = "";
+  let loadingOutlineKey = "";
+  let loadedOutlineKey = "";
+  let failedOutlineKey = "";
   let outlineRequestSequence = 0;
 
+  onDestroy(() => {
+    outlineRequestSequence += 1;
+  });
+
   $effect(() => {
-    const key = `${sessionId}:${contentGeneration}`;
-    if (
-      !sessionId ||
-      activeTab !== "outline" ||
-      loadingOutlineKey === key ||
-      loadedOutlineKey === key
-    ) return;
-    void loadOutline(sessionId, contentGeneration, key);
+    const reqSessionId = sessionId;
+    const reqGeneration = contentGeneration;
+    const currentTab = activeTab;
+    const key = reqSessionId ? `${reqSessionId}:${reqGeneration}` : "";
+
+    untrack(() => {
+      if (key !== activeOutlineKey) {
+        activeOutlineKey = key;
+        outlineRequestSequence += 1;
+        outlineNodes = [];
+        loadingOutline = false;
+        loadingOutlineKey = "";
+        loadedOutlineKey = "";
+        failedOutlineKey = "";
+      }
+      if (
+        !reqSessionId ||
+        currentTab !== "outline" ||
+        loadingOutlineKey === key ||
+        loadedOutlineKey === key ||
+        failedOutlineKey === key
+      ) return;
+      void loadOutline(reqSessionId, reqGeneration, key);
+    });
   });
 
   async function loadOutline(requestSessionId, requestGeneration, key) {
@@ -49,8 +72,15 @@
       ) return;
       outlineNodes = result;
       loadedOutlineKey = key;
+      failedOutlineKey = "";
     } catch (e) {
-      if (requestSequence === outlineRequestSequence) {
+      if (
+        requestSequence === outlineRequestSequence &&
+        requestSessionId === sessionId &&
+        requestGeneration === contentGeneration
+      ) {
+        failedOutlineKey = key;
+        outlineNodes = [];
         console.error("Outline yüklenemedi:", e);
       }
     } finally {

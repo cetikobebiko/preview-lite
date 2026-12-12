@@ -16,21 +16,34 @@ export function createDocumentExportController({
     return index > 0 ? fileName.substring(0, index) : fileName;
   }
 
+  function normalizePageImageFormat(savePath) {
+    const fileName = String(savePath).split(/[\\/]/).pop() ?? "";
+    const dotIndex = fileName.lastIndexOf(".");
+    if (dotIndex <= 0 || dotIndex === fileName.length - 1) return "png";
+    const extension = fileName.slice(dotIndex + 1).toLowerCase();
+    if (extension === "jpg" || extension === "jpeg") return "jpeg";
+    if (extension === "png") return "png";
+    throw new Error(`Desteklenmeyen görsel formatı: .${extension}. Yalnızca PNG ve JPEG desteklenir.`);
+  }
+
   async function exportCurrentPageImage() {
     const context = getContext();
     if (!context.sessionId || context.pageIndex < 0) return;
     const pageNumber = context.displayPageIndex + 1;
     try {
       const savePath = await saveFile({
-        title: `Sayfa ${pageNumber} Görsel/SVG Olarak Aktar`,
-        defaultPath: `${baseName(context.fileName)}_sayfa_${pageNumber}.svg`,
-        filters: [{ name: "Vektörel SVG (*.svg)", extensions: ["svg"] }, { name: "PNG Görsel (*.png)", extensions: ["png"] }, { name: "JPEG Görsel (*.jpg)", extensions: ["jpg"] }, { name: "WebP Görsel (*.webp)", extensions: ["webp"] }],
+        title: `Sayfa ${pageNumber} Görsel (PNG / JPEG) Olarak Aktar`,
+        defaultPath: `${baseName(context.fileName)}_sayfa_${pageNumber}.png`,
+        filters: [
+          { name: "PNG Görsel (*.png)", extensions: ["png"] },
+          { name: "JPEG Görsel (*.jpg, *.jpeg)", extensions: ["jpg", "jpeg"] },
+        ],
       });
       if (!savePath) return;
-      const extension = savePath.split(".").pop()?.toLowerCase() || "svg";
-      await exportPage(context.sessionId, context.contentGeneration, context.pageIndex, savePath, extension);
-      onExportComplete(extension, 1);
-      if (isCurrent(context)) onToast(`Sayfa ${pageNumber} ${extension.toUpperCase()} olarak aktarıldı!`);
+      const format = normalizePageImageFormat(savePath);
+      await exportPage(context.sessionId, context.contentGeneration, context.pageIndex, savePath, format);
+      onExportComplete(format, 1);
+      if (isCurrent(context)) onToast(`Sayfa ${pageNumber} ${format.toUpperCase()} olarak aktarıldı!`);
     } catch (error) {
       console.error("Dışa aktarma hatası:", error);
       onToast("Dışa aktarma hatası: " + error.toString());

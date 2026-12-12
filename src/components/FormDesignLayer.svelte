@@ -45,7 +45,14 @@
   $effect(() => {
     const request = { sessionId, contentGeneration, pageIndex };
     widgets = [];
-    if (!request.sessionId || request.pageIndex < 0) return;
+    if (!request.sessionId || request.pageIndex < 0) {
+      untrack(() => {
+        if (design.selection && design.selection.sessionId !== request.sessionId) {
+          design.clearSelection();
+        }
+      });
+      return;
+    }
     let current = true;
     getPageFormFields(request.sessionId, request.contentGeneration, request.pageIndex)
       .then((result) => {
@@ -72,11 +79,12 @@
       if (widget) selectWidget(widget);
       return;
     }
-    // Seçim bu sayfanın eski bir generation'ına aitse geçersizdir.
+    // Seçim başka bir oturuma ya da bu sayfanın eski bir generation'ına aitse geçersizdir.
     if (
-      selection?.sessionId === request.sessionId &&
-      selection.pageIndex === request.pageIndex &&
-      selection.contentGeneration !== request.contentGeneration
+      selection &&
+      (selection.sessionId !== request.sessionId ||
+        (selection.pageIndex === request.pageIndex &&
+          selection.contentGeneration !== request.contentGeneration))
     ) {
       design.clearSelection();
     }

@@ -5,7 +5,7 @@ const gates = (states = {}) => (id) => ({ visible: false, runnable: false, warni
 const on = (badge = "") => ({ visible: true, runnable: true, warning: "", badge });
 
 function menu(overrides = {}) {
-  const ui = { panels: { a11y: false, prepress: false, sensitiveDataScan: false, readingRuler: false }, togglePanel: vi.fn(), openModal: vi.fn() };
+  const ui = { panels: { a11y: false, prepress: false, sensitiveDataScan: false, readingRuler: false, aiAssistant: false }, togglePanel: vi.fn(), openModal: vi.fn() };
   const onFeatureAction = vi.fn((_id, run) => run());
   const options = {
     isPdf: true,
@@ -89,18 +89,31 @@ describe("toolbar overflow menu", () => {
   });
 
   it("keeps page and inspection entries to PDFs and only file entries without a document", () => {
-    const image = menu({ isPdf: false, featureUi: gates({ sensitive_data_scan: on() }) });
+    const image = menu({ isPdf: false, featureUi: gates({ sensitive_data_scan: on(), page_manipulation: on() }) });
     expect(image.find("single-page")).toBeUndefined();
     expect(image.find("go-back")).toBeUndefined();
     expect(image.find("sensitive_data_scan")).toBeUndefined();
+    expect(image.find("page_organizer")).toBeUndefined();
+    expect(menu({ featureUi: gates({ page_manipulation: on() }) }).find("page_organizer")).toBeDefined();
     expect(image.find("security")).toBeUndefined();
     expect(menu().find("security")).toBeDefined();
     expect(image.find("optimize")).toBeUndefined();
     expect(menu().find("optimize")).toBeDefined();
     expect(image.find("smart-dark")).toBeDefined();
 
-    const idle = menu({ isPdf: false, hasDocument: false, featureUi: gates({ command_palette: on() }) });
+    const idle = menu({ isPdf: false, hasDocument: false, featureUi: gates({ command_palette: on(), page_manipulation: on() }) });
+    expect(idle.find("page_organizer")).toBeUndefined();
     expect(idle.sections.map((section) => section.id)).toEqual(["document", "app"]);
+  });
+
+  it("toggles the aiAssistant panel instead of opening a modal", () => {
+    const { find, ui, onFeatureAction } = menu({ featureUi: gates({ local_ai: on("EXPERIMENTAL") }) });
+    const ai = find("local_ai");
+    expect(ai).toMatchObject({ label: "Yapay zekâ asistanı", checked: false, disabled: false });
+    ai.onSelect();
+    expect(onFeatureAction).toHaveBeenCalledWith("local_ai", expect.any(Function));
+    expect(ui.togglePanel).toHaveBeenCalledWith("aiAssistant");
+    expect(ui.openModal).not.toHaveBeenCalled();
   });
 
   it("reflects navigation history and view state", () => {

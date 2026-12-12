@@ -230,4 +230,32 @@ describe("BatchProcessingModal", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "Yeni toplu işlem" }));
     expect(screen.getByText("0 PDF seçildi (en fazla 500).")).toBeTruthy();
   });
+
+  it("ignores stale rescan results when a newer scan finishes first", async () => {
+    let resolveFirst;
+    let resolveSecond;
+    batchMocks.scanBatchInputs
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+
+    render(BatchProcessingModal, { props: { createTracker: fakeTracker().create } });
+    dialogMocks.open.mockResolvedValueOnce("/klasör-1");
+    await fireEvent.click(await screen.findByRole("button", { name: "Klasör ekle…" }));
+    await waitFor(() => expect(batchMocks.scanBatchInputs).toHaveBeenCalledTimes(1));
+
+    // Toggle recursive programmatically while first scan is in flight to trigger overlapping rescan.
+    const checkbox = screen.getByLabelText("Alt klasörleri dahil et");
+    checkbox.disabled = false;
+    await fireEvent.change(checkbox, { target: { checked: true } });
+    await waitFor(() => expect(batchMocks.scanBatchInputs).toHaveBeenCalledTimes(2));
+
+    resolveSecond({ files: [{ path: "/klasör-1/yeni.pdf", size: 1024 }], rejected: [], truncated: false });
+    expect(await screen.findByText("yeni.pdf")).toBeTruthy();
+
+    resolveFirst({ files: [{ path: "/klasör-1/eski.pdf", size: 1024 }], rejected: [], truncated: false });
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(screen.queryByText("eski.pdf")).toBeNull();
+    expect(screen.getByText("yeni.pdf")).toBeTruthy();
+  });
 });

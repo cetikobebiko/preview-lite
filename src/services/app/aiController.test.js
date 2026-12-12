@@ -1,7 +1,13 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { callBackend } from "../backend/client.js";
-import { aiController } from "./aiController.js";
+import { AiController, aiController } from "./aiController.js";
 import { aiState } from "../../stores/aiState.svelte.js";
+
+const listenMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: listenMock,
+}));
 
 vi.mock("../backend/client.js", () => ({
   callBackend: vi.fn(),
@@ -24,7 +30,10 @@ describe("aiController unit and integration tests", () => {
   };
 
   beforeEach(() => {
+    aiController.dispose();
     vi.clearAllMocks();
+    listenMock.mockReset();
+    listenMock.mockImplementation(async () => vi.fn());
     callBackend.mockResolvedValue({});
     storage = {};
     globalThis.localStorage = mockStorage;
@@ -47,6 +56,10 @@ describe("aiController unit and integration tests", () => {
       created_at_ms: 1000,
     };
     aiController.init();
+  });
+
+  afterEach(() => {
+    aiController.dispose();
   });
 
   it("migrates legacy localStorage keys on initialization", () => {
@@ -1060,5 +1073,308 @@ describe("aiController unit and integration tests", () => {
     });
 
     expect(aiState.summaryStreamingText).toBe("");
+  });
+
+  describe("C2: Tauri ai_stream_event listener lifecycle", () => {
+    it("does not subscribe in constructor and registers ai_stream_event exactly once on init()", async () => {
+      listenMock.mockClear();
+      const unlisten = vi.fn();
+      listenMock.mockImplementationOnce(async () => unlisten);
+
+      const controller = new AiController();
+      expect(listenMock).not.toHaveBeenCalled();
+
+      controller.init();
+      await controller._setupStreamListener();
+
+      expect(listenMock).toHaveBeenCalledTimes(1);
+      expect(listenMock).toHaveBeenCalledWith("ai_stream_event", expect.any(Function));
+
+      controller.dispose();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+    });
+
+    it("coalesces concurrent init() calls to a single ai_stream_event listener", async () => {
+      listenMock.mockClear();
+      let resolveListen;
+      const unlisten = vi.fn();
+      listenMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveListen = () => resolve(unlisten);
+          }),
+      );
+
+      const controller = new AiController();
+      controller.init();
+      controller.init();
+      const p1 = controller._setupStreamListener();
+      const p2 = controller._setupStreamListener();
+
+      expect(listenMock).toHaveBeenCalledTimes(1);
+      expect(p1).toBe(p2);
+
+      resolveListen();
+      await p1;
+
+      // Calling init() again once already subscribed does not add a second listener
+      controller.init();
+      expect(listenMock).toHaveBeenCalledTimes(1);
+
+      controller.dispose();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+    });
+
+    it("delivers live sequence-1 Tauri events once without triggering AI_STREAM_SEQUENCE_ERROR", async () => {
+      listenMock.mockClear();
+      const callbacks = [];
+      listenMock.mockImplementation(async (eventName, cb) => {
+        if (eventName === "ai_stream_event") {
+          callbacks.push(cb);
+        }
+        return () => {
+          const idx = callbacks.indexOf(cb);
+          if (idx >= 0) callbacks.splice(idx, 1);
+        };
+      });
+
+      const controller = new AiController();
+      controller.init();
+      await controller._setupStreamListener();
+
+      expect(callbacks).toHaveLength(1);
+
+      const chunks = [];
+      const handle = controller.startSummary("test content", "short", (c) => chunks.push(c));
+      handle.done.catch(() => {});
+
+      const emitTauriEvent = (payload) => {
+        for (const cb of [...callbacks]) {
+          cb({ payload });
+        }
+      };
+
+      emitTauriEvent({
+        schemaVersion: 1,
+        requestId: handle.requestId,
+        sequence: 1,
+        kind: "delta",
+        delta: "First chunk",
+        endpointFingerprint: aiState.activeProfile.endpoint_fingerprint,
+        terminal: false,
+      });
+
+      expect(aiState.error).toBeNull();
+      expect(chunks).toEqual(["First chunk"]);
+      expect(aiState.summaryStreamingText).toBe("First chunk");
+
+      emitTauriEvent({
+        schemaVersion: 1,
+        requestId: handle.requestId,
+        sequence: 2,
+        kind: "completed",
+        result: { summary: "First chunk" },
+        endpointFingerprint: aiState.activeProfile.endpoint_fingerprint,
+        terminal: true,
+      });
+
+      await expect(handle.done).resolves.toEqual({ summary: "First chunk" });
+      expect(aiState.error).toBeNull();
+
+      controller.dispose();
+      expect(callbacks).toHaveLength(0);
+    });
+
+    it("unregisters listener even when dispose() is called while listen() is still pending", async () => {
+      listenMock.mockClear();
+      let resolveFirst;
+      let resolveSecond;
+      const unlistenFirst = vi.fn();
+      const unlistenSecond = vi.fn();
+      const capturedCallbacks = [];
+
+      listenMock
+        .mockImplementationOnce(
+          (eventName, cb) =>
+            new Promise((resolve) => {
+              capturedCallbacks.push(cb);
+              resolveFirst = () => resolve(unlistenFirst);
+            }),
+        )
+        .mockImplementationOnce(
+          (eventName, cb) =>
+            new Promise((resolve) => {
+              capturedCallbacks.push(cb);
+              resolveSecond = () => resolve(unlistenSecond);
+            }),
+        );
+
+      const controller = new AiController();
+      controller.init();
+      const firstSetup = controller._setupStreamListener();
+
+      // Dispose before first listen() resolves
+      controller.dispose();
+      expect(unlistenFirst).not.toHaveBeenCalled();
+
+      // Re-init before first listen() resolves to verify epoch isolation
+      controller.init();
+      const secondSetup = controller._setupStreamListener();
+
+      // First (stale) listen resolves after dispose + re-init
+      resolveFirst();
+      await firstSetup;
+      expect(unlistenFirst).toHaveBeenCalledTimes(1);
+
+      // Second (active) listen resolves and becomes the active listener
+      resolveSecond();
+      await secondSetup;
+      expect(unlistenSecond).not.toHaveBeenCalled();
+
+      // Stale callback from first listen must be ignored by epoch guard
+      const handle = controller.startSummary("text", "short");
+      handle.done.catch(() => {});
+      capturedCallbacks[0]({
+        payload: {
+          schemaVersion: 1,
+          requestId: handle.requestId,
+          sequence: 1,
+          kind: "delta",
+          delta: "stale",
+          endpointFingerprint: aiState.activeProfile.endpoint_fingerprint,
+          terminal: false,
+        },
+      });
+      expect(aiState.summaryStreamingText).toBe("");
+
+      // Active callback from second listen delivers cleanly
+      capturedCallbacks[1]({
+        payload: {
+          schemaVersion: 1,
+          requestId: handle.requestId,
+          sequence: 1,
+          kind: "delta",
+          delta: "fresh",
+          endpointFingerprint: aiState.activeProfile.endpoint_fingerprint,
+          terminal: false,
+        },
+      });
+      expect(aiState.summaryStreamingText).toBe("fresh");
+      expect(aiState.error).toBeNull();
+
+      controller.dispose();
+      expect(unlistenSecond).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("H11: Stale stream cleanup, cancel-error cleanup, and index model capture", () => {
+    it("finishes and cleans up active streaming state when handleStreamEvent hits stale guard or endpoint mismatch", async () => {
+      let currentSessionId = "session_A";
+      let currentGen = 1;
+
+      aiController.init({
+        getGuard: () => ({ sessionId: currentSessionId, contentGeneration: currentGen }),
+        isGuardCurrent: (guard) =>
+          guard && guard.sessionId === currentSessionId && guard.contentGeneration === currentGen,
+      });
+
+      const handle = aiController.startQueryDocumentRag("session_A", 1, "Question");
+      expect(aiState.activeStreamingCount).toBe(1);
+      expect(aiState.isStreaming).toBe(true);
+
+      // Switch document before stream completes
+      currentSessionId = "session_B";
+      aiController.handleStreamEvent({
+        schemaVersion: 1,
+        requestId: handle.requestId,
+        sequence: 1,
+        kind: "delta",
+        delta: "stale chunk",
+        endpointFingerprint: aiState.activeProfile.endpoint_fingerprint,
+        terminal: false,
+      });
+
+      await expect(handle.done).rejects.toMatchObject({ code: "AI_REQUEST_CANCELLED" });
+      expect(aiState.activeStreamingCount).toBe(0);
+      expect(aiState.isStreaming).toBe(false);
+      expect(aiController._requests.size).toBe(0);
+      expect(aiController._lastSequenceByRequest.size).toBe(0);
+
+      // Endpoint mismatch also finishes and cleans up
+      const handle2 = aiController.startSummary("text", "short");
+      expect(aiState.activeStreamingCount).toBe(1);
+      aiController.handleStreamEvent({
+        schemaVersion: 1,
+        requestId: handle2.requestId,
+        sequence: 1,
+        kind: "delta",
+        delta: "wrong endpoint",
+        endpointFingerprint: "fp_other",
+        terminal: false,
+      });
+      await expect(handle2.done).rejects.toMatchObject({ code: "AI_REQUEST_CANCELLED" });
+      expect(aiState.activeStreamingCount).toBe(0);
+      expect(aiController._requests.size).toBe(0);
+    });
+
+    it("still finishes request and decrements activeStreamingCount if cancelAiRequest throws", async () => {
+      const handle = aiController.startSummary("text", "short");
+      expect(aiState.activeStreamingCount).toBe(1);
+
+      const errObj = { code: "CANCEL_IPC_FAILED", message: "Backend unavailable" };
+      callBackend.mockImplementation(async (cmd) => {
+        if (cmd === "cancelAiRequest") throw errObj;
+        return {};
+      });
+
+      await expect(handle.cancel()).rejects.toEqual(errObj);
+      await expect(handle.done).rejects.toMatchObject({ code: "AI_REQUEST_CANCELLED" });
+      expect(aiState.activeStreamingCount).toBe(0);
+      expect(aiState.isStreaming).toBe(false);
+      expect(aiController._requests.size).toBe(0);
+    });
+
+    it("captures embedModel before awaiting buildSemanticIndex and guards isIndexing by request ID", async () => {
+      let resolveFirst;
+      let resolveSecond;
+      callBackend
+        .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r; }))
+        .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r; }));
+
+      aiState.embedModel = "model-a";
+      const firstPromise = aiController.buildSemanticIndex("s1", 1);
+      await vi.waitFor(() => expect(aiState.isIndexing).toBe(true));
+
+      // User changes embed model mid-index and starts a second index
+      aiState.embedModel = "model-b";
+      const secondPromise = aiController.buildSemanticIndex("s1", 1);
+      await vi.waitFor(() => expect(callBackend).toHaveBeenCalledTimes(2));
+      expect(aiState.isIndexing).toBe(true);
+
+      // First (stale) index resolves while second is still running
+      resolveFirst({
+        status: "completed",
+        jobId: "00000000-0000-4000-8000-000000000011",
+        sessionId: "s1",
+        contentGeneration: 1,
+        value: { chunkCount: 5, totalChars: 100 },
+      });
+      await firstPromise;
+      // Second index is still active: isIndexing remains true and stale metadata is not written
+      expect(aiState.isIndexing).toBe(true);
+      expect(aiState.indexedMetadata).toBeNull();
+
+      // Now second resolves with model-b
+      resolveSecond({
+        status: "completed",
+        jobId: "00000000-0000-4000-8000-000000000012",
+        sessionId: "s1",
+        contentGeneration: 1,
+        value: { chunkCount: 8, totalChars: 200 },
+      });
+      await secondPromise;
+      expect(aiState.isIndexing).toBe(false);
+      expect(aiState.indexedMetadata?.embedModel).toBe("model-b");
+    });
   });
 });

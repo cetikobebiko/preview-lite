@@ -117,9 +117,9 @@ export function createSecureRedactionController({
     return true;
   }
 
-  function validateContext() {
+  function validateContext({ requirePanel = true } = {}) {
     const context = getContext?.() || {};
-    if (!mounted || !context.panelOpen || !context.isPdf || !context.sessionId) {
+    if (!mounted || (requirePanel && !context.panelOpen) || !context.isPdf || !context.sessionId) {
       throw new Error("Güvenli redaksiyon için açık ve etkin bir PDF oturumu gereklidir.");
     }
     if (!Number.isSafeInteger(context.contentGeneration) || context.contentGeneration < 0) {
@@ -300,7 +300,7 @@ export function createSecureRedactionController({
       item?.geometryStatus !== "resolved" || !item.pageGeometry ||
       !Array.isArray(item.sourceRectsPdfPoints) || item.sourceRectsPdfPoints.length === 0
     ) return [];
-    const context = validateContext();
+    const context = validateContext({ requirePanel: false });
     return mutate(() => {
       state.captureContext(context.sessionId, context.contentGeneration);
       const candidates = item.sourceRectsPdfPoints.map((pdfRect) => {

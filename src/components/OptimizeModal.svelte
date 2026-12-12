@@ -50,7 +50,7 @@
   }
 </script>
 
-<AppDialog title="Dosya Boyutunu Küçült" description="Görüntüleri yeniden örnekleyip sıkıştırarak ve kullanılmayan nesneleri atarak belgenin daha küçük bir kopyasını kaydedin. Açık belge değişmez." size="lg" onclose={close}>
+<AppDialog title="Dosya Boyutunu Küçült" description="Görüntüleri yeniden örnekleyip sıkıştırarak ve kullanılmayan nesneleri atarak belgenin daha küçük bir kopyasını kaydedin. Açık belge değişmez." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-3">
     <OptimizeSettingsFields bind:settings bind:presetId disabled={saving} />
 

@@ -19,19 +19,19 @@ CI does not invent new, conflicting test classifications.
 
 | Job class | Execution class | Runner | Status |
 |---|---|---|---|
-| `FAST_LOCAL` | FAST_LOCAL | `ubuntu-22.04` (single, platform-independent) | implemented (F2) |
-| `MACOS_NATIVE` | NATIVE_PLATFORM | `macos-15` (arm64) | runtime committed; needs rewrite |
-| `LINUX_NATIVE` | NATIVE_PLATFORM | `ubuntu-22.04` (x64) | BLOCKED — runtime absent |
-| `WINDOWS_NATIVE` | NATIVE_PLATFORM | `windows-latest` (x64) | BLOCKED — runtime absent |
-| `MACOS_ARTIFACT_BUILD` | EXACT_ARTIFACT | `macos-15` | F3+ |
-| `LINUX_ARTIFACT_BUILD` | EXACT_ARTIFACT | `ubuntu-22.04` | F3+ |
-| `WINDOWS_ARTIFACT_BUILD` | EXACT_ARTIFACT | `windows-latest` | F3+ |
-| `MACOS_ARTIFACT_SMOKE` | EXACT_ARTIFACT | `macos-15` | F3+ |
-| `LINUX_ARTIFACT_SMOKE` | EXACT_ARTIFACT | `ubuntu-22.04` | F3+ |
-| `WINDOWS_ARTIFACT_SMOKE` | EXACT_ARTIFACT | `windows-latest` | F3+ |
+| `FAST_LOCAL` | FAST_LOCAL | `ubuntu-22.04` (single, platform-independent) | implemented (`fast-local.yml`; stages SHA-256-pinned `libpdfium.so` for `tauri-build` resource check, executes zero PDFium tests) |
+| `MACOS_NATIVE` | NATIVE_PLATFORM | `macos-15` (arm64) | implemented (`atomic-document-io.yml`, `secure-redaction-acceptance.yml`; repo-committed `libpdfium.dylib`) |
+| `LINUX_NATIVE` | NATIVE_PLATFORM | `ubuntu-22.04` (x64) | runtime SHA-256 pinned (`platform-support.json`, `supplyChainStatus: COMPLETE`), provisioned via `scripts/provision-pdfium-runtime.mjs` |
+| `WINDOWS_NATIVE` | NATIVE_PLATFORM | `windows-latest` (x64) | runtime SHA-256 pinned (`platform-support.json`, `supplyChainStatus: COMPLETE`), provisioned via `scripts/provision-pdfium-runtime.mjs` |
+| `MACOS_ARTIFACT_BUILD` | EXACT_ARTIFACT | `macos-15` | `release.yml` (`publish-release`) |
+| `LINUX_ARTIFACT_BUILD` | EXACT_ARTIFACT | `ubuntu-22.04` | `release.yml` (`publish-release`) |
+| `WINDOWS_ARTIFACT_BUILD` | EXACT_ARTIFACT | `windows-latest` | `build-windows.yml` / `release.yml` (`publish-release`) |
+| `MACOS_ARTIFACT_SMOKE` | EXACT_ARTIFACT | `macos-15` | F3+ (offline harness self-tests wired in CI) |
+| `LINUX_ARTIFACT_SMOKE` | EXACT_ARTIFACT | `ubuntu-22.04` | F3+ (offline harness self-tests wired in CI) |
+| `WINDOWS_ARTIFACT_SMOKE` | EXACT_ARTIFACT | `windows-latest` | F3+ (offline harness self-tests wired in CI) |
 | `EXTERNAL_VALIDATION` | optional diagnostic | — | not required (disabled) |
-| `DEPENDENCY_AUDIT` | supply-chain check (no test class) | `ubuntu-22.04` | implemented: `dependency-audit.yml`, `cargo audit` on PRs, `main` and weekly |
-| `RELEASE_GATE` | signing/publish | — | 11I-G/11R scope |
+| `DEPENDENCY_AUDIT` | supply-chain check (no test class) | `ubuntu-22.04` | implemented: `dependency-audit.yml` (`cargo audit` + `npm audit` on PRs, `main`, and weekly) |
+| `RELEASE_GATE` | signing/publish | — | `release.yml` splits read-only `verify` from `contents: write` `publish-release` |
 
 ## 3. CI DAG
 
@@ -53,8 +53,11 @@ MACOS_ARTIFACT_SMOKE  LINUX/WINDOWS_ARTIFACT_SMOKE
 RELEASE_GATE
 ```
 
-`FAST_LOCAL` is an independent preflight with no PDFium, no artifact, and no
-platform runtime provisioning dependency (§6).
+`FAST_LOCAL` executes no PDFium runtime tests and requires no packaged artifact.
+Because `tauri-build` checks `tauri.linux.conf.json` `bundle.resources` (`lib/libpdfium.so`)
+at compile time, `fast-local.yml` stages the SHA-256-pinned Linux library via
+`scripts/provision-pdfium-runtime.mjs` before compiling Rust `FAST_LOCAL` test binaries;
+no `FAST_LOCAL` test loads PDFium at runtime.
 
 ## 4. F2 deliverables
 
@@ -78,18 +81,18 @@ consumer: download → verify-artifact-identity.mjs (re-hash == producer hash) �
 
 ## 6. Permissions (default deny / least privilege)
 
-- `FAST_LOCAL` and all test jobs: `contents: read` only.
+- `FAST_LOCAL`, `atomic-document-io.yml`, `build-windows.yml`, `dependency-audit.yml`, and `release.yml` (`verify` job): `contents: read` only, with explicit `concurrency` and `timeout-minutes`.
 - Artifact build/smoke: `contents: read` (+ `actions: read` where cross-job download is used).
-- `RELEASE_GATE`: `contents: write` explicit, signing secrets, trusted tag push only.
-- No top-level `write-all`.
+- `RELEASE_GATE` (`release.yml` `publish-release` job): `contents: write` scoped strictly to the publish job (gated on `needs: [verify]`), tag push / manual dispatch only.
+- No top-level `write-all` or workflow-wide `contents: write`.
 
 ## 7. Untrusted PR boundary
 
 - No `pull_request_target` anywhere (audited F1). Untrusted PR code runs with
-  default `contents: read` in `fast-local.yml`.
+  default `contents: read` in `fast-local.yml`, `atomic-document-io.yml`, and `dependency-audit.yml`.
 - Signing/release credentials are never exposed to `pull_request` events.
-- `release.yml` (tag push) currently injects signing secrets into `tauri-action`;
-  F3+ restructures this under `RELEASE_GATE` with explicit permissions.
+- `release.yml` runs `verify` with `contents: read` before `publish-release` (`contents: write`),
+  and does not pass unused updater signing secrets (`tauri-plugin-updater` is not configured).
 
 ## 8. False-green contract (B5)
 
@@ -101,29 +104,32 @@ evidence files. Vitest runs with `passWithNoTests: false` and `allowOnly: false`
 
 | Job | Network |
 |---|---|
-| FAST_LOCAL | `DEPENDENCY_PROVISIONING_ONLY` (npm ci, cargo --locked fetch; no PDFium, no artifact) |
+| FAST_LOCAL | `DEPENDENCY_PROVISIONING_ONLY` (npm ci, cargo --locked fetch, plus SHA-256-pinned Linux `libpdfium.so` archive staging for `tauri-build` resource check; no PDFium execution) |
 | NATIVE (macOS) | `NONE_REQUIRED` for runtime (repo-committed dylib) + dependency provisioning |
-| NATIVE (linux/windows) | `RUNTIME_PROVISIONING` — BLOCKED until canonical metadata is pinned |
-| ARTIFACT_BUILD | `DEPENDENCY_PROVISIONING_ONLY` |
+| NATIVE (linux/windows) | `RUNTIME_PROVISIONING` via `scripts/provision-pdfium-runtime.mjs` (SHA-256 pinned in `platform-support.json`, `supplyChainStatus: COMPLETE`) |
+| ARTIFACT_BUILD | `DEPENDENCY_PROVISIONING_ONLY` + `RUNTIME_PROVISIONING` (non-macOS) |
 | ARTIFACT_SMOKE | `ARTIFACT_TRANSFER` (download-artifact; runtime bundled in artifact) |
 | RELEASE_GATE | `EXTERNAL_SERVICE_REQUIRED` (trusted publish) |
-| DEPENDENCY_AUDIT | `ADVISORY_DB_FETCH` (crates.io for the pinned cargo-audit, RustSec advisory-db) |
+| DEPENDENCY_AUDIT | `ADVISORY_DB_FETCH` (crates.io for pinned `cargo-audit`, RustSec advisory-db, and npm registry for `npm audit`) |
 
-## 10. Known gaps (unchanged by F2)
+## 10. Known gaps
 
 ```
-CI_ACTION_PIN_REQUIRED            — all actions floating (@v4/@stable/@v0); no SHA fabricated
-RUNTIME_PROVISIONING_INPUT_INCOMPLETE — Linux libpdfium.so / Windows pdfium.dll absent
+CI_ACTION_PIN_REQUIRED                — actions pinned by major/version tags (@v4/@v0/@1.99.1); commit SHAs not yet pinned
+EXACT_ARTIFACT_SMOKE_CI_DEFERRED      — offline harness self-tests run in CI; live packaged-artifact smoke jobs remain F3+
 BRANCH_PROTECTION_REQUIREMENTS: UNKNOWN — not visible from codebase
-CI EXECUTION: NOT RUN               — local agent is strict-offline; no workflow dispatch
+CI EXECUTION: NOT RUN                 — local agent is strict-offline; no workflow dispatch
 ```
 
 ## 11. Dependency audit
 
-`dependency-audit.yml` runs `cargo audit` (cargo-audit 0.22.2, Rust 1.99.1) in
-`src-tauri/` on every pull request, on `main` and every Monday. A RustSec
-vulnerability fails the job; unmaintained/unsound warnings are reported only. It is
-kept out of FAST_LOCAL because fetching the advisory database is outside that job's
-network model. Ignored advisories live in `src-tauri/.cargo/audit.toml`, each with
-its containment and exit condition. The list is empty: RUSTSEC-2026-0187 (lopdf 0.34)
-was removed with the lopdf 0.45 upgrade.
+`dependency-audit.yml` runs two read-only jobs on every pull request, on `main`, and
+every Monday:
+- `cargo-audit`: runs `cargo audit` (cargo-audit 0.22.2, Rust 1.99.1) in `src-tauri/`
+  against `Cargo.lock`. A RustSec vulnerability fails the job; unmaintained/unsound
+  warnings are reported only. Ignored advisories live in `src-tauri/.cargo/audit.toml`,
+  each with its containment and exit condition (currently empty).
+- `npm-audit`: runs `npm audit` against `package-lock.json` (Node 22.16.0, npm 10.9.2).
+
+Both are kept out of `FAST_LOCAL` because fetching advisory databases is outside that
+job's network model.

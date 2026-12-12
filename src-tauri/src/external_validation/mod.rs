@@ -6,6 +6,7 @@
 //! here; execution requires local tool availability and reports
 //! `ToolUnavailable` / `TOOL_UNAVAILABLE` fail-closed otherwise.
 
+pub mod session;
 pub mod types;
 pub mod verapdf;
 

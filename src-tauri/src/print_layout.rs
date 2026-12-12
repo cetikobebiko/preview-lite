@@ -62,11 +62,16 @@ impl Matrix {
     }
 }
 
+/// Maximum number of output sheets permitted by [`layout`] unless overridden via
+/// [`layout_with_limit`]. Matches `job_worker::MAX_JOB_PAGES`.
+pub const DEFAULT_MAX_SHEETS: usize = 10_000;
+
 /// Why sheets cannot be laid out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayoutError {
     NoPages,
     Invalid(String),
+    SheetLimitExceeded(usize),
 }
 
 impl std::fmt::Display for LayoutError {
@@ -74,6 +79,9 @@ impl std::fmt::Display for LayoutError {
         match self {
             LayoutError::NoPages => f.write_str("Yazdırılacak sayfa yok"),
             LayoutError::Invalid(message) => f.write_str(message),
+            LayoutError::SheetLimitExceeded(limit) => {
+                write!(f, "Yazdırma tabaka sayısı sınırı ({limit}) aşıldı")
+            }
         }
     }
 }
@@ -362,8 +370,19 @@ fn fit_scale((dw, dh): (f64, f64), (cw, ch): (f64, f64)) -> f64 {
     }
 }
 
-/// Lay out the sheets for `settings` given each source page's display size.
+/// Lay out the sheets for `settings` given each source page's display size, capped at
+/// [`DEFAULT_MAX_SHEETS`] cumulative output sheets.
 pub fn layout(sizes: &[(f64, f64)], settings: &Settings) -> Result<Vec<Sheet>, LayoutError> {
+    layout_with_limit(sizes, settings, DEFAULT_MAX_SHEETS)
+}
+
+/// Lay out the sheets for `settings` given each source page's display size, failing before
+/// allocating if the cumulative sheet count would exceed `max_sheets`.
+pub fn layout_with_limit(
+    sizes: &[(f64, f64)],
+    settings: &Settings,
+    max_sheets: usize,
+) -> Result<Vec<Sheet>, LayoutError> {
     let pages: Vec<usize> = settings
         .pages
         .iter()
@@ -380,6 +399,9 @@ pub fn layout(sizes: &[(f64, f64)], settings: &Settings) -> Result<Vec<Sheet>, L
     let mut sheets = Vec::new();
     match settings.layout {
         Layout::Size(mode) => {
+            if pages.len() > max_sheets {
+                return Err(LayoutError::SheetLimitExceeded(max_sheets));
+            }
             for &p in &pages {
                 let d = sizes[p];
                 let size = oriented(paper, settings.orientation, d.0 > d.1);
@@ -451,6 +473,9 @@ pub fn layout(sizes: &[(f64, f64)], settings: &Settings) -> Result<Vec<Sheet>, L
                 ));
             }
             let sheet_count = pages.len().div_ceil(per_sheet);
+            if sheet_count > max_sheets {
+                return Err(LayoutError::SheetLimitExceeded(max_sheets));
+            }
             for sheet_index in 0..sheet_count {
                 let mut sheet = Sheet {
                     size,
@@ -523,6 +548,14 @@ pub fn layout(sizes: &[(f64, f64)], settings: &Settings) -> Result<Vec<Sheet>, L
         Layout::Booklet { subset, binding } => {
             // Pad to a multiple of 4 with blank pages (None).
             let n4 = pages.len().div_ceil(4) * 4;
+            let sides_per_group = usize::from(subset != BookletSubset::BackOnly)
+                + usize::from(subset != BookletSubset::FrontOnly);
+            if (n4 / 4)
+                .checked_mul(sides_per_group)
+                .is_none_or(|total| total > max_sheets)
+            {
+                return Err(LayoutError::SheetLimitExceeded(max_sheets));
+            }
             let at = |i: usize| pages.get(i).copied();
             let size = oriented(paper, Orientation::Landscape, true);
             let half = (size.0 - 2.0 * MARGIN) / 2.0;
@@ -585,10 +618,15 @@ pub fn layout(sizes: &[(f64, f64)], settings: &Settings) -> Result<Vec<Sheet>, L
                 let nx = (((sw - overlap) / stepx).ceil() as usize).max(1);
                 let ny = (((sh - overlap) / stepy).ceil() as usize).max(1);
                 // The counts saturate at usize::MAX for a huge scale, so their product can overflow.
-                if nx.checked_mul(ny).is_none_or(|n| n > 1024) {
-                    return Err(LayoutError::Invalid(
-                        "Poster 1024'ten fazla tabaka gerektiriyor".into(),
-                    ));
+                let page_tiles = nx.checked_mul(ny).filter(|&n| n <= 1024).ok_or_else(|| {
+                    LayoutError::Invalid("Poster 1024'ten fazla tabaka gerektiriyor".into())
+                })?;
+                if sheets
+                    .len()
+                    .checked_add(page_tiles)
+                    .is_none_or(|total| total > max_sheets)
+                {
+                    return Err(LayoutError::SheetLimitExceeded(max_sheets));
                 }
                 // Tiles from the top-left, row by row.
                 for ty in 0..ny {
@@ -1071,6 +1109,39 @@ mod tests {
         assert_eq!(
             layout(&[(297.0, 684.0)], &s).unwrap()[0].size,
             (297.0, 684.0)
+        );
+    }
+
+    #[test]
+    fn poster_enforces_cumulative_sheet_ceiling_before_allocating() {
+        // 10_000 copies of a single page at 2800% poster scale (~30x30 = 900 tiles/page <= 1024
+        // per-page cap) would request 9_000_000 sheets (~multi-GB allocation) if only checked per
+        // page. Must fail fast at the cumulative cap before allocating.
+        let poster = settings(
+            vec![0; DEFAULT_MAX_SHEETS],
+            Layout::Poster {
+                scale: 2800.0,
+                overlap: 0.0,
+                cut_marks: true,
+            },
+        );
+        assert_eq!(
+            layout(&[(612.0, 792.0)], &poster),
+            Err(LayoutError::SheetLimitExceeded(DEFAULT_MAX_SHEETS))
+        );
+
+        // Tighter custom ceiling via layout_with_limit.
+        let small = settings(
+            vec![0, 0, 0],
+            Layout::Poster {
+                scale: 200.0,
+                overlap: 0.0,
+                cut_marks: false,
+            },
+        );
+        assert_eq!(
+            layout_with_limit(&[(612.0, 792.0)], &small, 5),
+            Err(LayoutError::SheetLimitExceeded(5))
         );
     }
 }

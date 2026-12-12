@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import { createSearchState } from "./searchState.svelte.js";
 
 describe("search state", () => {
-  it("resets results without owning document identity", () => {
+  it("resets results without owning document identity and marks searching active after reset", () => {
     const state = createSearchState();
     state.query = "needle";
     state.begin(2);
     expect(state.query).toBe("needle");
     expect(state.results).toEqual([]);
+    expect(state.isSearching).toBe(true);
+    expect(state.requestId).toBe(2);
     expect(state).not.toHaveProperty("activeSessionId");
     expect(state).not.toHaveProperty("contentGeneration");
   });

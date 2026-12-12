@@ -17,7 +17,7 @@ use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
 use cms::content_info::ContentInfo;
 use cms::encrypted_data::EncryptedData;
 use const_oid::ObjectIdentifier;
-use der::asn1::{Any, OctetString};
+use der::asn1::{Any, AnyRef, OctetString};
 use der::{Decode, Encode, Sequence};
 use hmac::{Hmac, KeyInit, Mac};
 use spki::AlgorithmIdentifierOwned;
@@ -88,13 +88,13 @@ struct DigestInfo {
 }
 
 #[derive(Sequence)]
-struct SafeBag {
+struct SafeBag<'a> {
     bag_id: ObjectIdentifier,
     #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
-    bag_value: Any,
+    bag_value: AnyRef<'a>,
     /// Kept opaque: attribute order inside the SET is not checked.
     #[asn1(optional = "true")]
-    bag_attributes: Option<Any>,
+    bag_attributes: Option<AnyRef<'a>>,
 }
 
 #[derive(Sequence)]
@@ -271,19 +271,19 @@ fn pbkdf2_parameters(
 }
 
 /// The authenticated safe is the content of the outer `id-data` ContentInfo.
-fn authenticated_safe(pfx: &Pfx) -> Result<Vec<u8>, BrokerError> {
+fn authenticated_safe(pfx: &Pfx) -> Result<Zeroizing<Box<[u8]>>, BrokerError> {
     if pfx.auth_safe.content_type != ID_DATA {
         return Err(invalid(
             "PKCS#12 yalnız parola bütünlük kipinde desteklenir",
         ));
     }
-    Ok(pfx
-        .auth_safe
-        .content
-        .decode_as::<OctetString>()
-        .map_err(|_| invalid("PKCS#12 içeriği okunamadı"))?
-        .as_bytes()
-        .to_vec())
+    Ok(Zeroizing::new(
+        pfx.auth_safe
+            .content
+            .decode_as::<OctetString>()
+            .map_err(|_| invalid("PKCS#12 içeriği okunamadı"))?
+            .into_bytes(),
+    ))
 }
 
 fn verify_mac(mac: &MacData, auth_safe: &[u8], password: &Password) -> Result<(), BrokerError> {
@@ -383,17 +383,18 @@ fn collect_bags(
     password: &Password,
     out: &mut Collected,
 ) -> Result<(), BrokerError> {
-    let bags = Vec::<SafeBag>::from_der(safe_contents)
+    let bags = Vec::<SafeBag<'_>>::from_der(safe_contents)
         .map_err(|_| invalid("PKCS#12 içerik torbaları okunamadı"))?;
     for bag in bags {
         out.bags = out.bags.saturating_add(1);
         if out.bags > MAX_BAGS {
             return Err(invalid("PKCS#12 dosyasında çok fazla öğe var"));
         }
-        let value = bag
-            .bag_value
-            .to_der()
-            .map_err(|_| invalid("PKCS#12 torbası okunamadı"))?;
+        let value = Zeroizing::new(
+            bag.bag_value
+                .to_der()
+                .map_err(|_| invalid("PKCS#12 torbası okunamadı"))?,
+        );
         if bag.bag_id == CERT_BAG {
             let certificate =
                 CertBag::from_der(&value).map_err(|_| invalid("Sertifika torbası okunamadı"))?;
@@ -427,7 +428,7 @@ fn collect_bags(
                     password,
                 )?
             } else {
-                Zeroizing::new(value)
+                value
             };
             out.key = Some(SecretBytes::from_zeroizing(key));
         }
@@ -465,11 +466,14 @@ pub fn decode(bytes: &[u8], password: &Password) -> Result<DecodedPkcs12, Broker
     };
     for content in &contents {
         if content.content_type == ID_DATA {
-            let data = content
-                .content
-                .decode_as::<OctetString>()
-                .map_err(|_| invalid("PKCS#12 içeriği okunamadı"))?;
-            collect_bags(data.as_bytes(), password, &mut collected)?;
+            let data = Zeroizing::new(
+                content
+                    .content
+                    .decode_as::<OctetString>()
+                    .map_err(|_| invalid("PKCS#12 içeriği okunamadı"))?
+                    .into_bytes(),
+            );
+            collect_bags(&data, password, &mut collected)?;
         } else if content.content_type == ID_ENCRYPTED_DATA {
             let encrypted = content
                 .content

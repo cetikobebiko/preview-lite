@@ -4542,7 +4542,7 @@
     {
       "id": "pdf_ua_machine_validation",
       "name": "Pdf Ua Machine Validation",
-      "statusObservation": "disabled",
+      "statusObservation": "experimental",
       "fixtureIds": [],
       "testIds": [],
       "dimensions": {

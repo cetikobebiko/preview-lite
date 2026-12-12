@@ -13,6 +13,7 @@
     createAsyncPromptCoordinator,
   } from "./services/asyncPrompt.svelte.js";
   import { createApplicationRuntime } from "./services/app/applicationRuntime.js";
+  import { aiController } from "./services/app/aiController.js";
   import { createDocumentRuntime } from "./services/app/documentRuntime.js";
   import { createDocumentScopedStateReconciler } from "./services/app/documentScopedState.js";
   import { createFeatureRuntime } from "./services/app/featureRuntime.js";
@@ -23,18 +24,10 @@
     RENDER_SESSION_CONTEXT,
   } from "./services/renderSession.js";
   import { createAnnotationState } from "./stores/annotationState.svelte.js";
-  import {
-    createFormDraftState,
-    FORM_DRAFTS_CONTEXT,
-  } from "./stores/formDraftState.svelte.js";
-  import {
-    createFormDesignState,
-    FORM_DESIGN_CONTEXT,
-  } from "./stores/formDesignState.svelte.js";
-  import {
-    createDocumentSessionStore,
-    DOCUMENT_SESSION_CONTEXT,
-  } from "./stores/documentSession.svelte.js";
+  import { createFormDraftState, FORM_DRAFTS_CONTEXT } from "./stores/formDraftState.svelte.js";
+  import { formCommitControllerFor } from "./stores/formCommitController.svelte.js";
+  import { createFormDesignState, FORM_DESIGN_CONTEXT } from "./stores/formDesignState.svelte.js";
+  import { createDocumentSessionStore, DOCUMENT_SESSION_CONTEXT } from "./stores/documentSession.svelte.js";
   import { createPrepressState } from "./stores/prepressState.svelte.js";
   import { createSearchState } from "./stores/searchState.svelte.js";
   import { createSensitiveDataScanState } from "./stores/sensitiveDataScanState.svelte.js";
@@ -50,7 +43,9 @@
   setContext(DOCUMENT_SESSION_CONTEXT, documentSession);
   const asyncPrompt = createAsyncPromptCoordinator();
   setContext(ASYNC_PROMPT_CONTEXT, asyncPrompt);
-  setContext(FORM_DRAFTS_CONTEXT, createFormDraftState());
+  const formDrafts = createFormDraftState();
+  setContext(FORM_DRAFTS_CONTEXT, formDrafts);
+  const formCommits = formCommitControllerFor(formDrafts);
   const formDesign = createFormDesignState();
   setContext(FORM_DESIGN_CONTEXT, formDesign);
 
@@ -85,7 +80,7 @@
     onError: presentation.setError,
   });
   const documentScopedState = createDocumentScopedStateReconciler({
-    viewer, annotation,
+    viewer, annotation, aiController, formDrafts, formCommits, formDesign, documentCompareState,
     closeDocumentModals: () => ui.closeModal("bionic"),
   });
   const documentRuntime = createDocumentRuntime({
@@ -148,7 +143,8 @@
       ? (documentRuntime.isLoadedPdfDocument ? documentRuntime.activeDisplayPath : "")
       : viewer.activeImageSourcePath;
     document.title = titlePath ? `${titlePath} - Antigravity` : "Antigravity PDF Reader";
-    prepress.updateContext(getPrepressContext());
+    const prepressContext = getPrepressContext();
+    untrack(() => prepress.updateContext(prepressContext));
   });
 
   $effect(() => {
@@ -233,7 +229,7 @@
   />
 
   {#if ui.panels.markup && (documentRuntime.isPdf || viewer.activeImageSourcePath) && featureRuntime.featureUi("annotation").visible}
-    <MarkupToolbar {annotation} {ui} featureUi={featureRuntime.featureUi} {colorPalette} {formDesign} onDetectFormFields={detectFormFields} />
+    <MarkupToolbar isPdf={documentRuntime.isPdf} {annotation} {ui} featureUi={featureRuntime.featureUi} {colorPalette} {formDesign} onDetectFormFields={detectFormFields} />
   {/if}
 
   <div class="workspace-body">
@@ -242,6 +238,7 @@
       {searchState}
       featureUi={featureRuntime.featureUi}
       onSearch={featureRuntime.handleSearchQuery}
+      onSemanticSearch={featureRuntime.handleSemanticSearch}
       onNext={featureRuntime.searchNext}
       onPrevious={featureRuntime.searchPrevious}
     />

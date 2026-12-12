@@ -26,7 +26,7 @@
   import { cn } from "$lib/utils";
   import { badgeLabel } from "../services/app/toolbarMenu.js";
 
-  let { annotation, ui, featureUi, colorPalette, formDesign = null, onDetectFormFields = null } = $props();
+  let { isPdf = true, annotation, ui, featureUi, colorPalette, formDesign = null, onDetectFormFields = null } = $props();
 
   const annotationState = $derived(featureUi("annotation"));
   const formAuthoringState = $derived(featureUi("form_authoring"));
@@ -39,16 +39,19 @@
     { value: "form-list", label: "Liste kutusu ekle", icon: ListIcon },
   ];
   const tools = [
-    { value: "pointer", label: "Seçim", icon: MousePointerIcon, gated: false },
-    { value: "highlight", label: "Vurgula", icon: HighlighterIcon, gated: true },
-    { value: "underline", label: "Altını çiz", icon: UnderlineIcon, gated: true },
-    { value: "strikeout", label: "Üstünü çiz", icon: StrikethroughIcon, gated: true },
-    { value: "squiggly", label: "Dalgalı altı çizili", icon: SplineIcon, gated: true },
-    { value: "square", label: "Dikdörtgen", icon: SquareIcon, gated: true },
-    { value: "circle", label: "Elips", icon: CircleIcon, gated: true },
-    { value: "ink", label: "Serbest çizim", icon: PencilIcon, gated: true },
-    { value: "text", label: "Metin notu", icon: TypeIcon, gated: true },
+    { value: "pointer", label: "Seçim", icon: MousePointerIcon, gated: false, imageSupported: true },
+    { value: "highlight", label: "Vurgula", icon: HighlighterIcon, gated: true, imageSupported: true },
+    { value: "underline", label: "Altını çiz", icon: UnderlineIcon, gated: true, imageSupported: false },
+    { value: "strikeout", label: "Üstünü çiz", icon: StrikethroughIcon, gated: true, imageSupported: false },
+    { value: "squiggly", label: "Dalgalı altı çizili", icon: SplineIcon, gated: true, imageSupported: false },
+    { value: "square", label: "Dikdörtgen", icon: SquareIcon, gated: true, imageSupported: true },
+    { value: "circle", label: "Elips", icon: CircleIcon, gated: true, imageSupported: false },
+    { value: "ink", label: "Serbest çizim", icon: PencilIcon, gated: true, imageSupported: true },
+    { value: "text", label: "Metin notu", icon: TypeIcon, gated: true, imageSupported: true },
   ];
+  const visibleTools = $derived(
+    tools.filter((tool) => (!tool.gated || annotationState.visible) && (isPdf || tool.imageSupported)),
+  );
 </script>
 
 <Tooltip.Provider delayDuration={600}>
@@ -59,7 +62,7 @@
       spacing={1}
       bind:value={() => annotation.activeTool, (tool) => { if (tool) annotation.activeTool = tool; }}
     >
-      {#each tools.filter((tool) => !tool.gated || annotationState.visible) as tool (tool.value)}
+      {#each visibleTools as tool (tool.value)}
         {@const disabled = tool.gated && !annotationState.runnable}
         <Tooltip.Root>
           <Tooltip.Trigger>
@@ -74,7 +77,7 @@
       {/each}
     </ToggleGroup.Root>
 
-    {#if formAuthoringState.visible && formDesign}
+    {#if isPdf && formAuthoringState.visible && formDesign}
       <div class="h-5 w-px bg-border" aria-hidden="true"></div>
       <ToggleGroup.Root
         type="single"

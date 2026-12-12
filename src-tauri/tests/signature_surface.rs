@@ -146,7 +146,20 @@ fn private_key_and_signing_apis_live_only_in_the_signing_broker() {
             broker_files += 1;
             continue;
         }
+        // These files use `Zeroizing` solely for memory hygiene on PDF opening/protection
+        // passwords, AES-256 file encryption keys, or password-carrying IPC buffers
+        // (never signing keys, private keys, or Keychain handles).
+        let zeroizing_allowed = path.strip_prefix(&src).is_ok_and(|rel| {
+            rel == Path::new("lib.rs")
+                || rel == Path::new("document_session.rs")
+                || rel == Path::new("job_worker.rs")
+                || rel == Path::new("document_security.rs")
+                || rel == Path::new("worker").join("ipc.rs")
+        });
         for identifier in KEY_APIS {
+            if *identifier == "Zeroizing" && zeroizing_allowed {
+                continue;
+            }
             assert!(
                 !uses(&content, identifier),
                 "{path:?} uses the private-key/signing identifier {identifier} outside src/signing_broker"

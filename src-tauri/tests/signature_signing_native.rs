@@ -1067,7 +1067,15 @@ mod pdfium_runtime_targets {
                 .iter()
                 .filter(|(name, _)| name.contains("worker-request-"))
                 .count();
-            assert!(request_files > 0, "the scan saw the worker requests");
+            assert_eq!(
+                request_files, 0,
+                "worker requests must travel over stdin, never persisted to disk"
+            );
+            let response_files = seen
+                .iter()
+                .filter(|(name, _)| name.contains("worker-response-"))
+                .count();
+            assert!(response_files > 0, "the scan saw the worker responses");
             for (label, secret) in &secrets {
                 for (name, bytes) in seen.iter() {
                     assert!(!contains(bytes, secret), "{label} found in {name}");
