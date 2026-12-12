@@ -239,9 +239,9 @@ const RAW_FEATURES = [
   {
     id: "reading_order_editing",
     label: "Reading-order editing",
-    status: "disabled",
-    enabled: false,
-    warning: "Okuma sırası düzenlemesi uygulanmamıştır.",
+    status: "experimental",
+    enabled: true,
+    warning: "Deneysel: Etiketli belgede yapı öğelerinin sırasını ve sayfaların sekme sırasını değiştirir; sayfa içeriği ve görünümü değişmez. Sonuç insan incelemesi gerektirir ve uygunluk beyanı değildir.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#accessibility--pdf-ua",
   },

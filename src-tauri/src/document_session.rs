@@ -11216,6 +11216,64 @@ pub async fn auto_tag_session(
     Ok(snapshot)
 }
 
+/// Okuma sırası düzeni: her sayfanın yapı öğeleri okuma sırasıyla ve kutularıyla (salt okunur
+/// snapshot işi).
+#[tauri::command]
+pub async fn get_session_reading_order(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    store: State<'_, DocumentSessionStore>,
+) -> Result<
+    SessionJobOutcome<crate::a11y_tagging::reading_order::ReadingOrderLayout>,
+    DocumentSessionError,
+> {
+    store
+        .run_snapshot_job(
+            &job_id,
+            &session_id,
+            expected_content_generation,
+            move |context| {
+                context.cancellation.check_cancelled()?;
+                match crate::job_worker::run_job(
+                    &context,
+                    JobCommand::InspectReadingOrder,
+                    Duration::from_secs(120),
+                )? {
+                    JobResult::ReadingOrder(layout) => Ok(layout),
+                    _ => Err(SessionJobOperationError::failed_with_code(
+                        "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                        "Okuma sırası worker'ı beklenmeyen sonuç döndürdü",
+                    )),
+                }
+            },
+        )
+        .await
+}
+
+/// Yapı öğelerinin sırasını ve sayfaların sekme sırasını değiştirir. Tek mutasyon, tek geri alma
+/// adımı; MCID'ler ve içerik akışı değişmez.
+#[tauri::command]
+pub async fn set_session_reading_order(
+    session_id: String,
+    expected_content_generation: u64,
+    edit: crate::a11y_tagging::reading_order::ReadingOrderEdit,
+    store: State<'_, DocumentSessionStore>,
+    vector_store: State<'_, crate::ai::VectorStore>,
+) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+    crate::a11y_tagging::reading_order::validate_request(&edit)
+        .map_err(|message| DocumentSessionError::new("SESSION_READING_ORDER_INVALID", message))?;
+    let snapshot = store
+        .mutate_isolated(
+            session_id,
+            expected_content_generation,
+            MutationRecipe::SetReadingOrder { edit },
+        )
+        .await?;
+    vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
+    Ok(snapshot)
+}
+
 #[tauri::command]
 pub async fn save_document_session(
     session_id: String,
@@ -17495,6 +17553,54 @@ mod tests {
             .unwrap();
         assert_eq!(working_bytes(&store, &session_id), tagged_bytes);
         assert_eq!(redone.undo_operation.as_deref(), Some("auto_tag"));
+    }
+
+    // Prompt 13B: okuma sırası düzenleme tek bir izole mutasyon ve tek bir geri alma adımıdır.
+    #[tokio::test]
+    async fn reading_order_edit_is_one_undoable_isolated_mutation() {
+        use crate::a11y_tagging::reading_order::{
+            ReadingOrderEdit, ReadingOrderMove, TabOrder, TabsEdit,
+        };
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("reading-order.pdf");
+        fs::copy(fixture_path("a11y-tagged-simple.pdf"), &original).unwrap();
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+        let opened = working_bytes(&store, &session_id);
+        let edit = ReadingOrderEdit {
+            moves: vec![ReadingOrderMove {
+                parent: "7 0".to_string(),
+                first: "8 0".to_string(),
+                second: "9 0".to_string(),
+            }],
+            tabs: vec![TabsEdit {
+                page_index: 0,
+                order: TabOrder::C,
+            }],
+        };
+        let edited = store
+            .mutate_isolated(
+                session_id.clone(),
+                1,
+                MutationRecipe::SetReadingOrder { edit },
+            )
+            .await
+            .unwrap();
+        assert_eq!(edited.undo_operation.as_deref(), Some("set_reading_order"));
+        let edited_bytes = working_bytes(&store, &session_id);
+        assert!(edited_bytes.starts_with(&opened));
+        assert_eq!(history_files(&store, &session_id), 1);
+        let undone = store
+            .mutate_isolated_restore(session_id.clone(), 2, HistoryDirection::Undo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store, &session_id), opened);
+        assert_eq!(undone.redo_operation.as_deref(), Some("set_reading_order"));
+        store
+            .mutate_isolated_restore(session_id.clone(), 3, HistoryDirection::Redo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store, &session_id), edited_bytes);
     }
 
     // Uçtan uca form tasarımı: op'lar, form tasarım katmanının tarayıcıda gönderdiği JSON'un

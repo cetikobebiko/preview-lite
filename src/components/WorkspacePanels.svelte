@@ -12,7 +12,7 @@
 
   let {
     isPdf, ui, viewer, documentSession, sensitiveScanState, documentCompareState, secureRedactionState, secureRedaction, featureUi, physicalPageIndex, isLoadedPdfDocument,
-    onJump, onJumpPhysical, onScanSensitiveData, onSessionSnapshot, onProcessPreview, onCoveragePreview, onChannels, children,
+    onJump, onJumpPhysical, onScanSensitiveData, onSessionSnapshot, onSessionMutation = null, onProcessPreview, onCoveragePreview, onChannels, children,
   } = $props();
 
   const inspectorPanels = $derived([
@@ -94,7 +94,7 @@
   {:else if id === "signatureVerification"}
     <SignatureVerificationPanel {isPdf} sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
   {:else if id === "a11y"}
-    <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onrequestautotag={featureUi("pdf_auto_tag").visible && documentSession.active?.editable !== false ? () => ui.openModal("auto_tag") : null} />
+    <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onrequestautotag={featureUi("pdf_auto_tag").visible && documentSession.active?.editable !== false ? () => ui.openModal("auto_tag") : null} readingOrderEnabled={featureUi("reading_order_editing").visible} editable={documentSession.active?.editable !== false} currentPageIndex={physicalPageIndex} onsessionmutation={onSessionMutation} />
   {:else if id === "prepress"}
     <PrepressPanel scale={viewer.scale} sessionId={documentSession.activeSessionId ?? ""} pageIndex={physicalPageIndex} contentGeneration={documentSession.contentGeneration} isDocumentReady={isLoadedPdfDocument} onprocessPreviewReady={(detail) => onProcessPreview({ detail })} oncoveragePreviewReady={(detail) => onCoveragePreview({ detail })} onchannelsChanged={(detail) => onChannels({ detail })} />
   {:else if id === "aiAssistant"}

@@ -261,7 +261,11 @@ state. Request sequence, session identity, content generation, and mounted state
 stale commits. The production panel contains no score, conformance badge, screen-reader
 simulation, accessibility editing form, or reading-order drag/drop. Its only write entry
 point is "Add structure tags…" for untagged documents, which opens `AutoTagModal.svelte`
-(Prompt 13A: one `auto_tag_session` mutation, honest "human review required" wording).
+(Prompt 13A: one `auto_tag_session` mutation, honest "human review required" wording). The
+"Reading order" tab hosts `ReadingOrderEditor.svelte` (Prompt 13B): it reads the layout through a
+snapshot job, keeps the draft locally, publishes it to `readingOrderState` for the page
+`ReadingOrderLayer.svelte` (drawing only), and applies it as one `set_session_reading_order`
+mutation. `TagTreeExplorer.svelte` stays read-only.
 
 Audit schema `accessibility-audit/2` exposes `/MarkInfo` dictionary presence, `/Marked`
 entry presence, and the boolean `/Marked == true` result separately. Session close,

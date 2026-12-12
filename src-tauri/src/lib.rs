@@ -1590,6 +1590,8 @@ pub fn run() {
             document_session::set_session_page_labels,
             document_session::set_session_outline,
             document_session::auto_tag_session,
+            document_session::get_session_reading_order,
+            document_session::set_session_reading_order,
             document_session::apply_session_page_marks,
             document_session::get_session_page_labels,
             document_session::save_session_security_copy,

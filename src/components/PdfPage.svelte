@@ -38,6 +38,7 @@
   import FormDesignLayer from "./FormDesignLayer.svelte";
   import { isFormTool } from "../stores/formDesignState.svelte.js";
   import OcrLayer from "./OcrLayer.svelte";
+  import ReadingOrderLayer from "./ReadingOrderLayer.svelte";
   import { paintBufferToCanvas } from "../utils/canvasUtils.js";
   import { createTextLayerItems } from "../utils/textLayerUtils.js";
   import { positionSearchBox } from "../utils/searchResultUtils.js";
@@ -1001,6 +1002,7 @@
                     {onsessionSnapshot}
                   />
                 {/if}
+                <ReadingOrderLayer {sessionId} contentGeneration={documentGenerationId} {pageIndex} />
               </div>
             {/if}
           </div>

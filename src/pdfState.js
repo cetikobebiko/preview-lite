@@ -327,6 +327,15 @@ export async function autoTagDocument(sessionId, generation, language) {
   return await sessionBackend.autoTagSession(sessionId, generation, trimmed ? { language: trimmed } : {});
 }
 
+/**
+ * Applies a reading-order draft: adjacent sibling swaps and page tab orders. Content, MCIDs and
+ * appearance do not change; the structure order does.
+ */
+export async function setReadingOrder(sessionId, generation, edit) {
+  await ensureSignedIncrementalEditAccepted(sessionId, generation, "Okuma sırası düzenleme");
+  return await sessionBackend.setSessionReadingOrder(sessionId, generation, edit);
+}
+
 /** Header/footer, watermark or background (`op`, see `page_marks::PageMarkOp`); `pages` empty = all. */
 export async function applyPageMarks(sessionId, generation, op, pages) {
   await ensureSignedIncrementalEditAccepted(sessionId, generation, "Sayfa işaretleri");

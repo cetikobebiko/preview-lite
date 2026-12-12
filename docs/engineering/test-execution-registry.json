@@ -148,7 +148,7 @@
         "job_worker_executable"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 32,
+      "expectedTestCount": 34,
       "expectedTestPresence": "at_least_one"
     },
     {
