@@ -54,9 +54,12 @@ describe("basic accessibility audit architecture", () => {
   });
 
   it("runs veraPDF only on the snapshot copy with a fixed, pathless, password-free command line (Prompt 12)", () => {
+    // Windows checkouts use CRLF; markers below are written with LF.
     const production = (source, marker) => {
-      const cut = source.indexOf(marker);
-      return cut >= 0 ? source.slice(0, cut) : source;
+      const text = source.replace(/\r\n/g, "\n");
+      const cut = text.indexOf(marker);
+      expect(cut, `marker ${JSON.stringify(marker)}`).toBeGreaterThan(0);
+      return text.slice(0, cut);
     };
     const fnBody = (source, signature) => {
       const start = source.indexOf(signature);
