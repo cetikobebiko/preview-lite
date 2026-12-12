@@ -479,6 +479,7 @@ describe("backend service boundaries", () => {
       ["update_session_metadata", "SetMetadata"],
       ["set_session_page_labels", "SetPageLabels"],
       ["set_session_outline", "SetOutline"],
+      ["auto_tag_session", "AutoTag"],
     ]) {
       expect(handlerRegistry).toMatch(new RegExp(`document_session::${handler}`));
       const start = sessionSource.indexOf(`fn ${handler}`);

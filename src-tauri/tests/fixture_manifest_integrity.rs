@@ -776,8 +776,11 @@ fn test_canonical_corpus_manifest_parses_and_validates() {
     // Prompt 11I-A3 baseline: 5 canonical generators, plus the heavy-page
     // generator added for the worker page-quarantine policy and the scanned
     // Turkish generator for the searchable-PDF export, and the TEST ONLY Rust signature
-    // generator (Prompt 11 G2).
-    assert_eq!(manifest.generators.len(), 8);
+    // generator (Prompt 11 G2), and the Prompt 13A auto-tagging generator.
+    assert_eq!(manifest.generators.len(), 9);
+    assert!(manifest
+        .generators
+        .contains_key("py-a11y-tagging-generator"));
     assert!(manifest.generators.contains_key("rust-signature-generator"));
     assert!(manifest.generators.contains_key("py-heavy-page-generator"));
     assert!(manifest
@@ -794,11 +797,12 @@ fn test_canonical_corpus_manifest_parses_and_validates() {
     assert!(manifest.generators.contains_key("pypdf-historical-method"));
 
     // Prompt 11I-A3: 56 fixtures, plus core-heavy-page (page quarantine),
-    // core-scanned-turkish (searchable-PDF export) and 32 G2 signature fixtures.
+    // core-scanned-turkish (searchable-PDF export), 32 G2 signature fixtures and the two
+    // Prompt 13A auto-tagging fixtures (a11y-untagged-mixed, a11y-tagged-simple).
     assert_eq!(
         manifest.fixtures.len(),
-        90,
-        "Canonical corpus-manifest.json must contain exactly 90 fixtures"
+        92,
+        "Canonical corpus-manifest.json must contain exactly 92 fixtures"
     );
 
     // Exactly one fixture carrying release_smoke category
@@ -2258,8 +2262,8 @@ fn test_corpus_roots_enumeration_and_no_unmanifested_pdf() {
 
     assert_eq!(
         declared_paths.len(),
-        90,
-        "Expected 90 unique declared fixture paths in canonical manifest"
+        92,
+        "Expected 92 unique declared fixture paths in canonical manifest"
     );
 
     let corpus_roots = [
@@ -2312,8 +2316,8 @@ fn test_corpus_roots_enumeration_and_no_unmanifested_pdf() {
 
     assert_eq!(
         disk_paths.len(),
-        90,
-        "Found {} PDF files on disk across corpus roots, expected 90",
+        92,
+        "Found {} PDF files on disk across corpus roots, expected 92",
         disk_paths.len()
     );
 

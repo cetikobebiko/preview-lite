@@ -61,6 +61,21 @@ describe("document structure contracts", () => {
     });
   });
 
+  it("checks auto-tag requests (language only, optional)", async () => {
+    await callBackend("autoTagSession", { ...base, request: {} });
+    expect(invokeMock).toHaveBeenCalledWith("auto_tag_session", { ...base, request: {} });
+    await callBackend("autoTagSession", { ...base, request: { language: "tr" } });
+    expect(invokeMock).toHaveBeenCalledWith("auto_tag_session", { ...base, request: { language: "tr" } });
+    invokeMock.mockClear();
+    await expect(
+      callBackend("autoTagSession", { ...base, request: { language: "tr", alt: "invented" } }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("alt") });
+    await expect(
+      callBackend("autoTagSession", { ...base, request: { language: "x".repeat(36) } }),
+    ).rejects.toBeTruthy();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("checks page label ranges", async () => {
     const ranges = [{ startPage: 0, style: "lower_roman", prefix: "", firstNumber: 1 }];
     await callBackend("setSessionPageLabels", { ...base, ranges });

@@ -290,6 +290,11 @@ outlineEditNode.required.children = arrayOf(outlineEditNode);
 Object.freeze(outlineEditNode.required);
 Object.freeze(outlineEditNode);
 
+// Mirrors `a11y_tagging::AutoTagRequest`: only the document language, never guessed.
+const autoTagRequest = objectOf({}, {
+  language: nullable(Object.freeze({ type: "string", maxLength: 35 })),
+});
+
 // Mirrors `page_marks::PageMarkOp` (tagged by `op`). `spec` takes the union of the spec fields;
 // the op's validator requires exactly the fields of its own spec.
 const markColorType = Object.freeze({ type: "string", minLength: 7, maxLength: 7 });
@@ -866,6 +871,11 @@ export const CONTRACTS = Object.freeze({
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
     tree: arrayOf(outlineEditNode),
+  }),
+  autoTagSession: command("auto_tag_session", {
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    request: autoTagRequest,
   }),
   getSessionPageLabels: command("get_session_page_labels", {
     jobId: renderIdentifierType,

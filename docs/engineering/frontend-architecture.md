@@ -259,7 +259,9 @@ Production `src-tauri/src/` altında `SignatureValidationResult`, `SignatureOpti
 inspection wrappers. Both responses cross strict schema/enum/size validation before UI
 state. Request sequence, session identity, content generation, and mounted state prevent
 stale commits. The production panel contains no score, conformance badge, screen-reader
-simulation, auto-tag action, accessibility editing form, or reading-order drag/drop.
+simulation, accessibility editing form, or reading-order drag/drop. Its only write entry
+point is "Add structure tags…" for untagged documents, which opens `AutoTagModal.svelte`
+(Prompt 13A: one `auto_tag_session` mutation, honest "human review required" wording).
 
 Audit schema `accessibility-audit/2` exposes `/MarkInfo` dictionary presence, `/Marked`
 entry presence, and the boolean `/Marked == true` result separately. Session close,

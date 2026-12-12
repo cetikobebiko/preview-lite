@@ -92,6 +92,15 @@
       "networkRequirement": "none",
       "reproducibilityStatus": "deterministic_by_construction",
       "notes": "TEST ONLY. Sabit anahtarlar (fixtures/signature/keys, OpenSSL 4.1.0 ile bir kez uretildi; EC skalerleri sabit etiketlerden), deterministik RSA PKCS#1 v1.5 / PSS (sabit tuz) / ECDSA RFC 6979; rand yok. src-tauri/tests/signature_fixture_generator.rs commit edilen baytlarin uretici ciktisiyla ayni oldugunu dogrular."
+    },
+    "py-a11y-tagging-generator": {
+      "kind": "committed_script",
+      "path": "src-tauri/tests/fixtures/pdf/generate_a11y_tagging_fixtures.py",
+      "language": "python3",
+      "dependencies": [],
+      "networkRequirement": "none",
+      "reproducibilityStatus": "deterministic_by_construction",
+      "notes": "Yalnizca Python standart kutuphanesini kullanir; sabitlenmis nesne sirasi ve baytlarla deterministiktir. --check committed dosyalarla karsilastirir."
     }
   },
   "fixtures": [
@@ -2869,6 +2878,72 @@
       ],
       "featureManifest": "src-tauri/tests/fixtures/signature/manifest.json",
       "notes": "Baska anahtarla imzalandi.",
+      "allowEmpty": false
+    },
+    {
+      "id": "a11y-untagged-mixed",
+      "path": "src-tauri/tests/fixtures/pdf/a11y-untagged-mixed.pdf",
+      "sha256": "d10fb1c575295b818be0669c9be37575f99c0ff98bbc4e942332c0f2faa3a563",
+      "byteLength": 4406,
+      "pdfVersion": "1.7",
+      "license": null,
+      "licenseStatus": "repository_license_reference",
+      "copyright": null,
+      "sourceType": "deterministically_generated",
+      "source": "Generated deterministically via src-tauri/tests/fixtures/pdf/generate_a11y_tagging_fixtures.py",
+      "provenanceStatus": "complete",
+      "generatorId": "py-a11y-tagging-generator",
+      "generatedFrom": null,
+      "encrypted": false,
+      "passwordReference": null,
+      "categories": [
+        "accessibility",
+        "document_structure"
+      ],
+      "expectedCapabilities": [
+        "has_text",
+        "has_vector_content",
+        "multi_page"
+      ],
+      "expectedFindings": [],
+      "allowedTests": [
+        "unit",
+        "integration"
+      ],
+      "featureManifest": null,
+      "notes": "Prompt 13A: three untagged pages (headings, paragraphs, list, table, image/Form XObject/inline image, transparency, link/text/widget annotations, /Rotate 90 + CropBox page).",
+      "allowEmpty": false
+    },
+    {
+      "id": "a11y-tagged-simple",
+      "path": "src-tauri/tests/fixtures/pdf/a11y-tagged-simple.pdf",
+      "sha256": "77ca4e6b5b450a341f174bcb062d715623eb1e55b89b53f50f4487408def13bf",
+      "byteLength": 1271,
+      "pdfVersion": "1.7",
+      "license": null,
+      "licenseStatus": "repository_license_reference",
+      "copyright": null,
+      "sourceType": "deterministically_generated",
+      "source": "Generated deterministically via src-tauri/tests/fixtures/pdf/generate_a11y_tagging_fixtures.py",
+      "provenanceStatus": "complete",
+      "generatorId": "py-a11y-tagging-generator",
+      "generatedFrom": null,
+      "encrypted": false,
+      "passwordReference": null,
+      "categories": [
+        "accessibility",
+        "document_structure"
+      ],
+      "expectedCapabilities": [
+        "has_text"
+      ],
+      "expectedFindings": [],
+      "allowedTests": [
+        "unit",
+        "integration"
+      ],
+      "featureManifest": null,
+      "notes": "Prompt 13A: one already tagged page (StructTreeRoot, ParentTree, MarkInfo, MCIDs) for the 'already tagged' refusal and later reading-order editing.",
       "allowEmpty": false
     }
   ]

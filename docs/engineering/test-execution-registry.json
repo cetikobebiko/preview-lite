@@ -125,6 +125,8 @@
         "macos"
       ],
       "fixtureIds": [
+        "a11y-tagged-simple",
+        "a11y-untagged-mixed",
         "core-large-page-dimensions",
         "core-minimal",
         "core-release-smoke",
@@ -146,7 +148,7 @@
         "job_worker_executable"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 30,
+      "expectedTestCount": 32,
       "expectedTestPresence": "at_least_one"
     },
     {

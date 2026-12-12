@@ -4,7 +4,7 @@
   import TagTreeExplorer from "./TagTreeExplorer.svelte";
   import VerapdfCheckSection from "./VerapdfCheckSection.svelte";
 
-  let { sessionId = "", contentGeneration = 0 } = $props();
+  let { sessionId = "", contentGeneration = 0, onrequestautotag = null } = $props();
   let activeTab = $state("summary");
   let isLoading = $state(false);
   let errorMsg = $state("");
@@ -136,6 +136,13 @@
         <p class="text-xs text-muted-foreground mb-4">This basic audit covers only implemented machine checks. It does not establish PDF/UA conformance or document accessibility.</p>
         {#if report.summaryStatus === "no_findings_in_implemented_checks"}
           <p class="text-xs text-blue-700 dark:text-blue-300 mb-4">No issues were found in the implemented checks. Unchecked areas and items requiring human review remain.</p>
+        {/if}
+        {#if !report.documentFacts.hasStructureTree && !report.documentFacts.marked && onrequestautotag}
+          <!-- Only for untagged documents; the generated tree is heuristic and needs human review. -->
+          <div class="p-3 rounded-md border border-border bg-muted/60 mb-4 text-xs" data-testid="a11y-untagged-action">
+            <div class="mb-2">This document has no structure tree. A heuristic tree can be added without changing how the pages look; the result needs human review and is not a conformance claim.</div>
+            <button type="button" class="rounded-md border border-border bg-background px-2 py-1 font-medium hover:bg-muted" onclick={() => onrequestautotag()}>Add structure tags…</button>
+          </div>
         {/if}
         <div class="grid grid-cols-2 gap-2 text-xs mb-4">
           <div class="p-2 bg-muted/60 rounded-md">Findings: {report.checks.filter((item) => item.result === "fail").length}</div>

@@ -3850,6 +3850,289 @@
         "verificationType": "pades_signing_keychain_chain",
         "notes": "Unknown, malformed and upper-case fingerprints: SIGNATURE_SIGNER_NOT_FOUND before a snapshot exists (real Keychain, real PDFium, real job worker processes)"
       }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust_unit:a11y_tagging::tests::untagged_mixed_fixture_gets_a_consistent_tree_and_looks_the_same",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Every MCID in exactly one element, ParentTree one-to-one, no unmarked object, H1/P/L/LI/LBody/Table/TH/TD/Figure/Link/Form/Annot present, Figures without /Alt, renders pixel-identical, one incremental update"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust_unit:a11y_tagging::tests::rotated_cropped_page_with_form_xobject_and_inline_image_is_tagged_without_visual_change",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "/Rotate 90 + CropBox page with Form XObject (whole Do as one MCID), image XObject and inline image keeps its render; /Lang written only when given"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust:job_worker_process::auto_tag_worker_tags_an_untagged_snapshot_without_changing_its_appearance",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Real job worker MutatePdf AutoTag on the snapshot; separate worker reopen-validates; output has StructTreeRoot, /StructParents, /Tabs /S; renders identical"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust_unit:document_session::auto_tag_is_one_undoable_isolated_mutation",
+      "relation": "direct",
+      "dimensions": [
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/document_session.rs",
+        "verificationType": "session_job_assertion",
+        "notes": "One isolated mutation and one undo step; undo/redo restore exact bytes; a second run on the tagged copy is refused unchanged"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust:job_worker_process::auto_tag_worker_refuses_a_tagged_snapshot_and_writes_nothing",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Already tagged snapshot refused with 'zaten etiketli' by the real worker"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust_unit:a11y_tagging::tests::tagged_partially_tagged_and_encrypted_documents_are_refused_unchanged",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Tagged, MarkInfo-only, inline-MCID, /Properties-MCID and /StructParents documents are refused byte-for-byte unchanged"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-encrypted",
+      "testId": "rust_unit:a11y_tagging::tests::tagged_partially_tagged_and_encrypted_documents_are_refused_unchanged",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Encrypted fixture refused with and without the credential; file unchanged"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-scanned-turkish",
+      "testId": "rust_unit:a11y_tagging::tests::searchable_ocr_copy_tags_the_text_and_keeps_the_scan_as_background",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "unicode"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_render_text_geometry_assertion",
+        "notes": "Searchable (OCR) copy of the Turkish scan: invisible OCR words tagged as P, page-covering scan an Artifact, renders identical"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-ai-text-rich",
+      "testId": "rust_unit:a11y_tagging::tests::page_mark_artifacts_are_kept_and_everything_else_is_tagged",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Pagination Artifacts written by page_marks stay artifacts; all other text gets MCIDs; renders identical"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-ai-text-rich",
+      "testId": "rust_unit:a11y_tagging::tests::verification_rejects_an_output_whose_mcids_differ_from_the_plan",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "The PDFium verifier rejects MCIDs that differ from the plan and an untagged output"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-release-smoke",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-reorder-rich",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-reorder-with-form",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-annotations",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-minimal",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-large-page-dimensions",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-scanned-turkish",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-ai-text-rich",
+      "testId": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Tagged with pixel-identical renders and a consistent tree"
+      }
+    },
+    {
+      "featureId": "pdf_auto_tag",
+      "fixtureId": "core-minimal",
+      "testId": "rust_unit:a11y_tagging::tests::language_must_be_a_language_tag",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Invalid BCP 47 language refused before writing; file unchanged"
+      }
     }
   ],
   "features": [
@@ -4563,22 +4846,47 @@
     {
       "id": "pdf_auto_tag",
       "name": "Pdf Auto Tag",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "a11y-tagged-simple",
+        "a11y-untagged-mixed",
+        "core-ai-text-rich",
+        "core-annotations",
+        "core-encrypted",
+        "core-large-page-dimensions",
+        "core-minimal",
+        "core-release-smoke",
+        "core-reorder-rich",
+        "core-reorder-with-form",
+        "core-scanned-turkish",
+        "core-three-distinct-pages"
+      ],
+      "testIds": [
+        "rust:job_worker_process::auto_tag_worker_refuses_a_tagged_snapshot_and_writes_nothing",
+        "rust:job_worker_process::auto_tag_worker_tags_an_untagged_snapshot_without_changing_its_appearance",
+        "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+        "rust_unit:a11y_tagging::tests::language_must_be_a_language_tag",
+        "rust_unit:a11y_tagging::tests::page_mark_artifacts_are_kept_and_everything_else_is_tagged",
+        "rust_unit:a11y_tagging::tests::rotated_cropped_page_with_form_xobject_and_inline_image_is_tagged_without_visual_change",
+        "rust_unit:a11y_tagging::tests::searchable_ocr_copy_tags_the_text_and_keeps_the_scan_as_background",
+        "rust_unit:a11y_tagging::tests::tagged_partially_tagged_and_encrypted_documents_are_refused_unchanged",
+        "rust_unit:a11y_tagging::tests::untagged_mixed_fixture_gets_a_consistent_tree_and_looks_the_same",
+        "rust_unit:a11y_tagging::tests::verification_rejects_an_output_whose_mcids_differ_from_the_plan",
+        "rust_unit:document_session::auto_tag_is_one_undoable_isolated_mutation"
+      ],
       "dimensions": {
-        "positive": "planned",
-        "negative": "not_covered",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
-        "unicode": "not_applicable",
-        "persistence": "planned",
-        "worker": "planned"
+        "positive": "covered",
+        "negative": "covered",
+        "malformed": "not_covered",
+        "encrypted": "covered",
+        "unicode": "covered",
+        "persistence": "covered",
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
-        "linux": "not_run",
-        "windows": "not_run"
+        "macos": "source_only",
+        "linux": "source_only",
+        "windows": "source_only"
       }
     },
     {
@@ -6473,6 +6781,72 @@
       "kind": "integration_test",
       "state": "current",
       "sourcePath": "src-tauri/tests/signature_keychain_native.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::untagged_mixed_fixture_gets_a_consistent_tree_and_looks_the_same",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::rotated_cropped_page_with_form_xobject_and_inline_image_is_tagged_without_visual_change",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::corpus_fixtures_are_tagged_with_identical_renders",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::page_mark_artifacts_are_kept_and_everything_else_is_tagged",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::searchable_ocr_copy_tags_the_text_and_keeps_the_scan_as_background",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::tagged_partially_tagged_and_encrypted_documents_are_refused_unchanged",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::verification_rejects_an_output_whose_mcids_differ_from_the_plan",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::tests::language_must_be_a_language_tag",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/tests.rs"
+    },
+    {
+      "id": "rust_unit:document_session::auto_tag_is_one_undoable_isolated_mutation",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/document_session.rs"
+    },
+    {
+      "id": "rust:job_worker_process::auto_tag_worker_tags_an_untagged_snapshot_without_changing_its_appearance",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:job_worker_process::auto_tag_worker_refuses_a_tagged_snapshot_and_writes_nothing",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
     }
   ],
   "gaps": [
@@ -6625,16 +6999,6 @@
       "plannedPrompt": "11V-E",
       "releaseBlocking": false,
       "description": "Execute VeraPDF automated PDF/UA machine conformance validator"
-    },
-    {
-      "id": "gap-pdf-auto-tag",
-      "featureId": "pdf_auto_tag",
-      "dimension": "positive",
-      "severity": "medium",
-      "requiredLayer": "integration",
-      "plannedPrompt": "11I-B",
-      "releaseBlocking": false,
-      "description": "Implement automated structure tree generation for untagged documents"
     },
     {
       "id": "gap-reading-order-editing",

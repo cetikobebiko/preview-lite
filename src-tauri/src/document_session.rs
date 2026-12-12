@@ -11193,6 +11193,29 @@ pub async fn set_session_outline(
     Ok(snapshot)
 }
 
+/// Etiketsiz belgeye yapı ağacı ekler (otomatik etiketleme). Tek mutasyon, tek geri alma adımı;
+/// sonuç insan incelemesi gerektirir.
+#[tauri::command]
+pub async fn auto_tag_session(
+    session_id: String,
+    expected_content_generation: u64,
+    request: crate::a11y_tagging::AutoTagRequest,
+    store: State<'_, DocumentSessionStore>,
+    vector_store: State<'_, crate::ai::VectorStore>,
+) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+    crate::a11y_tagging::validate_request(&request)
+        .map_err(|message| DocumentSessionError::new("SESSION_AUTO_TAG_INVALID", message))?;
+    let snapshot = store
+        .mutate_isolated(
+            session_id,
+            expected_content_generation,
+            MutationRecipe::AutoTag { request },
+        )
+        .await?;
+    vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
+    Ok(snapshot)
+}
+
 #[tauri::command]
 pub async fn save_document_session(
     session_id: String,
@@ -17420,6 +17443,58 @@ mod tests {
         let state = state.state.lock();
         assert_ne!(fs::read(&state.working_path).unwrap(), original_before);
         assert!(state.working_digest.is_some());
+    }
+
+    // Prompt 13A: otomatik etiketleme tek bir izole mutasyon ve tek bir geri alma adımıdır.
+    #[tokio::test]
+    async fn auto_tag_is_one_undoable_isolated_mutation() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("auto-tag.pdf");
+        fs::copy(fixture_path("a11y-untagged-mixed.pdf"), &original).unwrap();
+        let original_before = fs::read(&original).unwrap();
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+        let opened = working_bytes(&store, &session_id);
+        let auto_tag = || MutationRecipe::AutoTag {
+            request: crate::a11y_tagging::AutoTagRequest::default(),
+        };
+
+        let tagged = store
+            .mutate_isolated(session_id.clone(), 1, auto_tag())
+            .await
+            .unwrap();
+        assert_eq!(tagged.content_generation, 2);
+        assert_eq!(tagged.undo_operation.as_deref(), Some("auto_tag"));
+        assert_eq!(fs::read(&original).unwrap(), original_before);
+        let tagged_bytes = working_bytes(&store, &session_id);
+        assert!(tagged_bytes.starts_with(&opened));
+        let tagged_document = lopdf::Document::load_mem(&tagged_bytes).unwrap();
+        assert!(tagged_document.catalog().unwrap().has(b"StructTreeRoot"));
+        assert_eq!(history_files(&store, &session_id), 1);
+
+        // A tagged document is refused and nothing changes.
+        let refused = store
+            .mutate_isolated(session_id.clone(), 2, auto_tag())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("zaten etiketli"),
+            "{refused:?}"
+        );
+        assert_eq!(working_bytes(&store, &session_id), tagged_bytes);
+
+        let undone = store
+            .mutate_isolated_restore(session_id.clone(), 2, HistoryDirection::Undo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store, &session_id), opened);
+        assert_eq!(undone.redo_operation.as_deref(), Some("auto_tag"));
+        let redone = store
+            .mutate_isolated_restore(session_id.clone(), 3, HistoryDirection::Redo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store, &session_id), tagged_bytes);
+        assert_eq!(redone.undo_operation.as_deref(), Some("auto_tag"));
     }
 
     // Uçtan uca form tasarımı: op'lar, form tasarım katmanının tarayıcıda gönderdiği JSON'un

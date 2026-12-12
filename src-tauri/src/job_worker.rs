@@ -129,6 +129,10 @@ pub enum MutationRecipe {
         /// Boş: bütün sayfalar.
         pages: Vec<u32>,
     },
+    /// Etiketsiz belgeye yapı ağacı ekler; bkz. `a11y_tagging`.
+    AutoTag {
+        request: crate::a11y_tagging::AutoTagRequest,
+    },
 }
 
 impl MutationRecipe {
@@ -162,6 +166,7 @@ impl MutationRecipe {
             Self::SetPageLabels { .. } => "set_page_labels",
             Self::SetOutline { .. } => "set_outline",
             Self::PageMarks { .. } => "add_page_marks",
+            Self::AutoTag { .. } => "auto_tag",
         }
     }
 }
@@ -2146,6 +2151,10 @@ fn execute_mutation(
         MutationRecipe::PageMarks { op, pages } => {
             copy_mutation_input(snapshot_path, output_path)?;
             crate::page_marks::add_page_marks_report(output, op, pages, password)
+        }
+        MutationRecipe::AutoTag { request } => {
+            copy_mutation_input(snapshot_path, output_path)?;
+            crate::a11y_tagging::auto_tag_report(output, request, password)
         }
     };
     report.map(|_| ()).map_err(|error| {

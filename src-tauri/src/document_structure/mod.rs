@@ -90,6 +90,11 @@ impl StructureWriter {
     }
 
     /// Önceki revizyonun sayfa nesneleri, belge sırasıyla.
+    /// The document as it was before this update (what the original bytes hold).
+    pub(crate) fn previous(&self) -> &lopdf::Document {
+        self.incremental.get_prev_documents()
+    }
+
     pub(crate) fn page_ids(&self) -> Vec<ObjectId> {
         self.incremental
             .get_prev_documents()

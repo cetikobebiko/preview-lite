@@ -27,6 +27,12 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-12, Prompt 13A: `auto_tag_session(sessionId,
+> expectedContentGeneration, request: { language? })` is registered and has the
+> `autoTagSession` contract (unknown keys rejected, language ≤ 35 chars). It runs
+> `MutationRecipe::AutoTag` through `mutate_isolated` (job worker, snapshot copy, one
+> undo step). No alt-text or reading-order command exists.
+
 Current path exceptions are deliberate: session-open/encryption preflight,
 external operands such as merge inputs/images/batch inputs, and user-selected
 output targets. Active PDF sharing remains

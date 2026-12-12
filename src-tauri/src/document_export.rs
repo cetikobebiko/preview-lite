@@ -12,14 +12,14 @@
 
 pub(crate) mod markdown;
 mod pptx;
-mod writers;
+pub(crate) mod writers;
 mod zip;
 
 use crate::job_worker::JobFailure;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use writers::{Block, Image, Page};
+pub(crate) use writers::{Block, Image, Page};
 
 /// Bir belgeden alınacak en fazla görüntü ve kodlanmış toplam boyutları. Yazıcılar Word
 /// paketinde de 1000 görüntü ve 512 MiB ile sınırlıdır.
@@ -83,7 +83,7 @@ fn write(pages: &[Page], format: DocumentExportFormat, title: &str) -> Vec<u8> {
 
 /// Sayfanın görüntülendiği hâline (`/Rotate` uygulanmış, sol alt köken) dönüşüm.
 #[derive(Clone, Copy, Debug)]
-struct Frame {
+pub(crate) struct Frame {
     left: f64,
     bottom: f64,
     width: f64,
@@ -92,7 +92,11 @@ struct Frame {
 }
 
 impl Frame {
-    fn displayed_size(self) -> (f64, f64) {
+    pub(crate) fn rotation(self) -> u16 {
+        self.rotation
+    }
+
+    pub(crate) fn displayed_size(self) -> (f64, f64) {
         if self.rotation % 180 == 90 {
             (self.height, self.width)
         } else {
@@ -111,13 +115,13 @@ impl Frame {
     }
 
     /// `[x0, y0, x1, y1]` in page space → the displayed page's axis-aligned box.
-    fn rect(self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+    pub(crate) fn rect(self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
         let (a, b) = (self.point(x0, y0), self.point(x1, y1));
         [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
     }
 }
 
-fn frame(pdfium: &Pdfium, page: &PdfPage<'_>) -> Frame {
+pub(crate) fn frame(pdfium: &Pdfium, page: &PdfPage<'_>) -> Frame {
     if let Some(geometry) = crate::redaction::extract_page_geometry(pdfium, page) {
         let b = geometry.effective_box;
         return Frame {
@@ -196,26 +200,26 @@ struct Budget {
 
 /// What makes two pieces of text one block: the same look and direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Style {
-    size: f64,
-    bold: bool,
-    italic: bool,
-    color: [f64; 3],
-    rotation: f64,
+pub(crate) struct Style {
+    pub(crate) size: f64,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) color: [f64; 3],
+    pub(crate) rotation: f64,
 }
 
 /// A run of same-styled text on one line.
 #[derive(Clone, Debug, PartialEq)]
-struct Segment {
-    text: String,
-    rect: [f64; 4],
-    style: Style,
-    starts_line: bool,
-    ends_line: bool,
+pub(crate) struct Segment {
+    pub(crate) text: String,
+    pub(crate) rect: [f64; 4],
+    pub(crate) style: Style,
+    pub(crate) starts_line: bool,
+    pub(crate) ends_line: bool,
     /// The source had a word space (or a word-sized gap) just before / just after `text`,
     /// which `text` leaves out because the style changed there.
-    space_before: bool,
-    space_after: bool,
+    pub(crate) space_before: bool,
+    pub(crate) space_after: bool,
 }
 
 fn char_style(character: &PdfPageTextChar<'_>, page_rotation: u16) -> Style {
@@ -393,10 +397,20 @@ fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 /// Blocks from segments: whole upright lines in the same style, one under the other with
 /// ordinary line spacing and overlapping horizontally, become one paragraph.
 fn paragraphs(segments: Vec<Segment>) -> Vec<Block> {
+    paragraph_members(segments)
+        .into_iter()
+        .map(|(block, _)| block)
+        .collect()
+}
+
+/// [`paragraphs`] with, for each block, the indices of the segments it was made from. The
+/// automatic tagger (`a11y_tagging`) groups page objects with the same rules as the export.
+pub(crate) fn paragraph_members(segments: Vec<Segment>) -> Vec<(Block, Vec<usize>)> {
     let mut blocks: Vec<Block> = Vec::new();
+    let mut members: Vec<Vec<usize>> = Vec::new();
     // Whether the last block is made of whole lines, so a following line may join it.
     let mut open = false;
-    for segment in segments {
+    for (index, segment) in segments.into_iter().enumerate() {
         let whole_line = segment.starts_line && segment.ends_line;
         let joins = open
             && whole_line
@@ -431,6 +445,9 @@ fn paragraphs(segments: Vec<Segment>) -> Vec<Block> {
                 block.rect = union(block.rect, segment.rect);
                 block.space_around[1] = segment.space_after;
             }
+            if let Some(last) = members.last_mut() {
+                last.push(index);
+            }
             continue;
         }
         open = whole_line && segment.style.rotation == 0.0;
@@ -444,8 +461,9 @@ fn paragraphs(segments: Vec<Segment>) -> Vec<Block> {
             rotation: segment.style.rotation,
             space_around: [segment.space_before, segment.space_after],
         });
+        members.push(vec![index]);
     }
-    blocks
+    blocks.into_iter().zip(members).collect()
 }
 
 /// The page's own image objects as PNG; images past the budget or too large are left out.
