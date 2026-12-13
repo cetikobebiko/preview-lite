@@ -4133,6 +4133,134 @@
         "verificationType": "structural_assertion",
         "notes": "Invalid BCP 47 language refused before writing; file unchanged"
       }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust_unit:a11y_tagging::reading_order::tests::tagged_page_lists_its_elements_in_reading_order_with_boxes",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "H1 then P with sibling links and one PDFium box each, in the unit square, heading above paragraph"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust_unit:a11y_tagging::reading_order::tests::swapping_siblings_changes_only_the_order_and_tabs",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Swap + /Tabs R: one incremental update, decoded content, ParentTree, MCIDs and renders identical; layout reads P then H1; swapping back restores"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust_unit:a11y_tagging::reading_order::tests::an_auto_tagged_document_can_be_reordered_page_by_page",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Auto-tagged 3-page fixture: every page listed with boxes; swapping two page-1 siblings keeps renders/MCIDs and leaves other pages untouched"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust_unit:a11y_tagging::reading_order::tests::only_adjacent_siblings_may_swap",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "A swap that skips a sibling is refused byte-for-byte unchanged"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust_unit:a11y_tagging::reading_order::tests::invalid_stale_and_unsupported_edits_are_refused_unchanged",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Stale/non-sibling ids, unchanged tabs and missing pages refused; untagged layout says why"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "core-encrypted",
+      "testId": "rust_unit:a11y_tagging::reading_order::tests::invalid_stale_and_unsupported_edits_are_refused_unchanged",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Encrypted fixture refused unchanged"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust_unit:document_session::reading_order_edit_is_one_undoable_isolated_mutation",
+      "relation": "direct",
+      "dimensions": [
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/document_session.rs",
+        "verificationType": "session_job_assertion",
+        "notes": "One isolated mutation, one undo step; undo/redo restore exact bytes"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-tagged-simple",
+      "testId": "rust:job_worker_process::reading_order_worker_reads_and_reorders_a_tagged_snapshot",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Real job worker InspectReadingOrder + MutatePdf SetReadingOrder; reopen-validated; content streams unchanged; re-read order P, H1 with /Tabs R"
+      }
+    },
+    {
+      "featureId": "reading_order_editing",
+      "fixtureId": "a11y-untagged-mixed",
+      "testId": "rust:job_worker_process::reading_order_worker_refuses_an_untagged_snapshot",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Untagged snapshot refused by the real worker"
+      }
     }
   ],
   "features": [
@@ -4892,22 +5020,35 @@
     {
       "id": "reading_order_editing",
       "name": "Reading Order Editing",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "a11y-tagged-simple",
+        "a11y-untagged-mixed",
+        "core-encrypted"
+      ],
+      "testIds": [
+        "rust:job_worker_process::reading_order_worker_reads_and_reorders_a_tagged_snapshot",
+        "rust:job_worker_process::reading_order_worker_refuses_an_untagged_snapshot",
+        "rust_unit:a11y_tagging::reading_order::tests::an_auto_tagged_document_can_be_reordered_page_by_page",
+        "rust_unit:a11y_tagging::reading_order::tests::invalid_stale_and_unsupported_edits_are_refused_unchanged",
+        "rust_unit:a11y_tagging::reading_order::tests::only_adjacent_siblings_may_swap",
+        "rust_unit:a11y_tagging::reading_order::tests::swapping_siblings_changes_only_the_order_and_tabs",
+        "rust_unit:a11y_tagging::reading_order::tests::tagged_page_lists_its_elements_in_reading_order_with_boxes",
+        "rust_unit:document_session::reading_order_edit_is_one_undoable_isolated_mutation"
+      ],
       "dimensions": {
-        "positive": "planned",
-        "negative": "not_covered",
-        "malformed": "not_applicable",
-        "encrypted": "not_applicable",
+        "positive": "covered",
+        "negative": "covered",
+        "malformed": "not_covered",
+        "encrypted": "covered",
         "unicode": "not_applicable",
-        "persistence": "planned",
-        "worker": "planned"
+        "persistence": "covered",
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
-        "linux": "not_run",
-        "windows": "not_run"
+        "macos": "source_only",
+        "linux": "source_only",
+        "windows": "source_only"
       }
     },
     {
@@ -6847,6 +6988,54 @@
       "kind": "integration_test",
       "state": "current",
       "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::reading_order::tests::tagged_page_lists_its_elements_in_reading_order_with_boxes",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::reading_order::tests::swapping_siblings_changes_only_the_order_and_tabs",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::reading_order::tests::an_auto_tagged_document_can_be_reordered_page_by_page",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::reading_order::tests::invalid_stale_and_unsupported_edits_are_refused_unchanged",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs"
+    },
+    {
+      "id": "rust_unit:a11y_tagging::reading_order::tests::only_adjacent_siblings_may_swap",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/a11y_tagging/reading_order/tests.rs"
+    },
+    {
+      "id": "rust_unit:document_session::reading_order_edit_is_one_undoable_isolated_mutation",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/document_session.rs"
+    },
+    {
+      "id": "rust:job_worker_process::reading_order_worker_reads_and_reorders_a_tagged_snapshot",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:job_worker_process::reading_order_worker_refuses_an_untagged_snapshot",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
     }
   ],
   "gaps": [
@@ -6999,16 +7188,6 @@
       "plannedPrompt": "11V-E",
       "releaseBlocking": false,
       "description": "Execute VeraPDF automated PDF/UA machine conformance validator"
-    },
-    {
-      "id": "gap-reading-order-editing",
-      "featureId": "reading_order_editing",
-      "dimension": "positive",
-      "severity": "low",
-      "requiredLayer": "integration",
-      "plannedPrompt": "11I-B",
-      "releaseBlocking": false,
-      "description": "Implement visual reading order editing and structure reordering"
     },
     {
       "id": "gap-pdf-x-export-pipeline",

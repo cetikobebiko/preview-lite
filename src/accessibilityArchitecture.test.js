@@ -16,13 +16,15 @@ describe("basic accessibility audit architecture", () => {
     expect(getFeature("pdf_ua_machine_validation").warning).toMatch(/uygunluk beyanı değildir; insan kontrolleri gerekir/);
     expect(getFeaturePresentation("pdf_ua_machine_validation", { platform: "macos", build: "production" }).runnable).toBe(true);
     // Prompt 13A: automatic tagging is real but heuristic; its warning denies any conformance
-    // claim and asks for human review. Reading-order editing (13B) is not implemented yet.
+    // claim and asks for human review. Prompt 13B: reading-order editing likewise.
     expect(getFeature("pdf_auto_tag")).toMatchObject({ status: "experimental", enabled: true });
     expect(getFeature("pdf_auto_tag").warning).toMatch(/insan incelemesi gerektirir ve uygunluk beyanı değildir/);
     expect(getFeature("pdf_auto_tag").warning).toMatch(/alt metin yazılmaz/);
     expect(getFeaturePresentation("pdf_auto_tag", { platform: "macos", build: "production" }).runnable).toBe(true);
-    expect(getFeature("reading_order_editing")).toMatchObject({ status: "disabled", enabled: false });
-    expect(getFeaturePresentation("reading_order_editing", { platform: "macos", build: "development" }).runnable).toBe(false);
+    expect(getFeature("reading_order_editing")).toMatchObject({ status: "experimental", enabled: true });
+    expect(getFeature("reading_order_editing").warning).toMatch(/görünümü değişmez/);
+    expect(getFeature("reading_order_editing").warning).toMatch(/insan incelemesi gerektirir ve uygunluk beyanı değildir/);
+    expect(getFeaturePresentation("reading_order_editing", { platform: "macos", build: "production" }).runnable).toBe(true);
   });
 
   it("removes misleading production commands and editing affordances", () => {
@@ -81,6 +83,48 @@ describe("basic accessibility audit architecture", () => {
     expect(panel).toMatch(/!report\.documentFacts\.hasStructureTree && !report\.documentFacts\.marked && onrequestautotag/);
     expect(host).toMatch(/isModalOpen\("auto_tag"\)[^\n]*featureUi\("pdf_auto_tag"\)\.visible/);
     expect(host).toMatch(/Etiketlendi; insan incelemesi gerekli\./);
+  });
+
+  it("edits reading order only through a snapshot read and one session mutation (Prompt 13B)", () => {
+    const session = read("src-tauri/src/document_session.rs");
+    const lib = read("src-tauri/src/lib.rs");
+    const worker = read("src-tauri/src/job_worker.rs");
+    const order = read("src-tauri/src/a11y_tagging/reading_order.rs");
+    const editor = read("src/components/ReadingOrderEditor.svelte");
+    const layer = read("src/components/ReadingOrderLayer.svelte");
+    const panel = read("src/components/A11yPanel.svelte");
+    const tree = read("src/components/TagTreeExplorer.svelte");
+
+    expect(lib).toMatch(/document_session::get_session_reading_order/);
+    expect(lib).toMatch(/document_session::set_session_reading_order/);
+    const read_ = session.slice(session.indexOf("pub async fn get_session_reading_order"), session.indexOf("pub async fn get_session_reading_order") + 1400);
+    expect(read_).toMatch(/run_snapshot_job/);
+    expect(read_).toMatch(/JobCommand::InspectReadingOrder/);
+    const write = session.slice(session.indexOf("pub async fn set_session_reading_order"), session.indexOf("pub async fn set_session_reading_order") + 1000);
+    expect(write).toMatch(/validate_request/);
+    expect(write).toMatch(/\.mutate_isolated\(/);
+    expect(write).toMatch(/MutationRecipe::SetReadingOrder \{ edit \}/);
+    expect(worker).toMatch(/Self::SetReadingOrder \{ \.\. \} => "set_reading_order"/);
+
+    // Only /K order and /Tabs are written; content, MCIDs and ParentTree are verified unchanged.
+    expect(order).toMatch(/atomic_write_pdf/);
+    expect(order).toMatch(/içerik akışını değiştirdi/);
+    expect(order).toMatch(/ParentTree'yi değiştirdi/);
+    expect(order).toMatch(/MCID'leri değiştirdi/);
+    expect(order).not.toMatch(/\.FPDFPage_GenerateContent\(|\.FPDFPageObj_AddMark\(|"Alt"|b"Alt"/);
+
+    // The editor is its own component; the tag tree explorer stays read-only, the old mock overlay
+    // stays gone, and the layer only draws worker boxes.
+    expect(panel).toMatch(/<ReadingOrderEditor /);
+    expect(tree).not.toMatch(/draggable|dragstart|dragover|drop|nodeReorder|canReorder/);
+    expect(editor).toMatch(/setReadingOrder\(/);
+    expect(editor).toMatch(/event\.altKey && \(event\.key === "ArrowUp" \|\| event\.key === "ArrowDown"\)/);
+    expect(editor).toMatch(/role="listbox"/);
+    expect(editor).toMatch(/not a conformance claim/);
+    expect(layer).not.toMatch(/invoke|callBackend|services\/backend/);
+    for (const source of [editor, layer, order]) {
+      expect(source).not.toMatch(/PDF\/UA uyumlu|erişilebilir hale|is accessible|PDF\/UA compliant|conformant|Screen Reader Preview|\/100/i);
+    }
   });
 
   it("keeps the audit session-native, worker-owned, bounded and read-only", () => {

@@ -133,6 +133,11 @@ pub enum MutationRecipe {
     AutoTag {
         request: crate::a11y_tagging::AutoTagRequest,
     },
+    /// Yapı öğelerinin sırasını ve sayfaların sekme sırasını değiştirir; bkz.
+    /// `a11y_tagging::reading_order`.
+    SetReadingOrder {
+        edit: crate::a11y_tagging::reading_order::ReadingOrderEdit,
+    },
 }
 
 impl MutationRecipe {
@@ -167,6 +172,7 @@ impl MutationRecipe {
             Self::SetOutline { .. } => "set_outline",
             Self::PageMarks { .. } => "add_page_marks",
             Self::AutoTag { .. } => "auto_tag",
+            Self::SetReadingOrder { .. } => "set_reading_order",
         }
     }
 }
@@ -194,6 +200,9 @@ pub enum JobCommand {
     },
     /// Read-only: the snapshot's page label ranges (`/PageLabels`), read with lopdf.
     InspectPageLabels,
+    /// Read-only: the structure elements of every page in reading order, with their boxes; see
+    /// `a11y_tagging::reading_order`.
+    InspectReadingOrder,
     /// Read-only: the snapshot's comments and/or form values as an XFDF file; see `xfdf`.
     ExportXfdf {
         include_comments: bool,
@@ -436,6 +445,7 @@ pub enum JobResult {
     PageTexts(Vec<JobPageText>),
     Comparison(crate::compare::DocumentComparison),
     PageLabels(Vec<crate::document_structure::labels::PageLabelRange>),
+    ReadingOrder(crate::a11y_tagging::reading_order::ReadingOrderLayout),
     PrintResourceInspection(PrintResourceInspectionReport),
     RgbDerivedCoveragePreview(RgbDerivedCoveragePreview),
     RgbDerivedProcessPreview(RgbDerivedProcessPreview),
@@ -1019,6 +1029,16 @@ fn execute_command(
                 path: output_path,
                 report,
             })
+        }
+        JobCommand::InspectReadingOrder => {
+            let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+            let layout = crate::a11y_tagging::reading_order::inspect_snapshot(
+                &pdfium,
+                snapshot_path,
+                credential,
+            )
+            .map_err(|message| JobFailure::new("SESSION_READING_ORDER_UNREADABLE", message))?;
+            Ok(JobResult::ReadingOrder(layout))
         }
         JobCommand::InspectPageLabels => {
             let ranges =
@@ -2155,6 +2175,10 @@ fn execute_mutation(
         MutationRecipe::AutoTag { request } => {
             copy_mutation_input(snapshot_path, output_path)?;
             crate::a11y_tagging::auto_tag_report(output, request, password)
+        }
+        MutationRecipe::SetReadingOrder { edit } => {
+            copy_mutation_input(snapshot_path, output_path)?;
+            crate::a11y_tagging::reading_order::set_reading_order_report(output, edit, password)
         }
     };
     report.map(|_| ()).map_err(|error| {

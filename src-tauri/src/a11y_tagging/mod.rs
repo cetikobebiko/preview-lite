@@ -15,6 +15,7 @@
 
 pub(crate) mod analysis;
 pub(crate) mod content;
+pub(crate) mod reading_order;
 pub(crate) mod roles;
 mod verify;
 mod writer;

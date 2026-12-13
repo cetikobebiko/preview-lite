@@ -259,6 +259,7 @@
       onScanSensitiveData={featureRuntime.scanSensitiveData}
       secureRedaction={featureRuntime.secureRedaction}
       onSessionSnapshot={documentRuntime.applyBackendSessionSnapshot}
+      onSessionMutation={(snapshot) => void documentRuntime.applyMutationSnapshot(snapshot)}
       onProcessPreview={(event) => applyPrepress("applyProcessPreview", event)}
       onCoveragePreview={(event) => applyPrepress("applyCoveragePreview", event)}
       onChannels={(event) => applyPrepress("applyChannels", event)}

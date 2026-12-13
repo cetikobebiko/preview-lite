@@ -27,6 +27,13 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-13, Prompt 13B: `get_session_reading_order(jobId,
+> sessionId, expectedContentGeneration)` (snapshot job `InspectReadingOrder`, read-only) and
+> `set_session_reading_order(sessionId, expectedContentGeneration, edit: { moves, tabs })`
+> (`MutationRecipe::SetReadingOrder` through `mutate_isolated`, one undo step) are registered
+> with the `getSessionReadingOrder` / `setSessionReadingOrder` contracts (unknown keys
+> rejected, tab orders S/R/C only).
+
 > Current-state note — 2026-12-12, Prompt 13A: `auto_tag_session(sessionId,
 > expectedContentGeneration, request: { language? })` is registered and has the
 > `autoTagSession` contract (unknown keys rejected, language ≤ 35 chars). It runs

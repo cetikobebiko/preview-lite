@@ -10,7 +10,7 @@ The public session command is `audit_session_accessibility`. The structure endpo
 
 - Full PDF/UA-1 or PDF/UA-2 machine validation
 - WCAG conformance
-- Reading-order verification or editing
+- Reading-order verification (editing is a separate mutation, see `auto-tagging-and-reading-order.md`)
 - Alternative-text editing (automatic tagging is a separate mutation, see `auto-tagging-and-reading-order.md`; this audit only re-reads its result)
 - Unicode/ToUnicode conformance
 - Color contrast, multimedia, mathematical and cognitive accessibility
@@ -116,7 +116,7 @@ The UI commits a result only while its request sequence, session ID, content gen
 
 ## UI wording
 
-The panel uses Summary, Checks, Structure, Human Review and Coverage. It does not show a score, pass badge, editing form, drag/drop, or screen-reader simulation. For a document without a structure tree (and not marked) the Summary offers one action, "Add structure tags…", which opens the automatic-tagging dialog (Prompt 13A); the tagging is a separate session mutation and the audit simply re-runs on the new generation. Even a no-findings result is phrased only in terms of implemented checks.
+The panel uses Summary, Checks, Structure, Human Review and Coverage. It does not show a score, pass badge, editing form, drag/drop, or screen-reader simulation. For a document without a structure tree (and not marked) the Summary offers one action, "Add structure tags…", which opens the automatic-tagging dialog (Prompt 13A); the tagging is a separate session mutation and the audit simply re-runs on the new generation. For PDFs, a "Reading order" tab hosts the separate `ReadingOrderEditor` (Prompt 13B); the Structure tab's tree stays read-only. Even a no-findings result is phrased only in terms of implemented checks.
 
 ## Test corpus
 

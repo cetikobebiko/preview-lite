@@ -3,8 +3,9 @@
   import FeatureNotice from "./FeatureNotice.svelte";
   import TagTreeExplorer from "./TagTreeExplorer.svelte";
   import VerapdfCheckSection from "./VerapdfCheckSection.svelte";
+  import ReadingOrderEditor from "./ReadingOrderEditor.svelte";
 
-  let { sessionId = "", contentGeneration = 0, onrequestautotag = null } = $props();
+  let { sessionId = "", contentGeneration = 0, onrequestautotag = null, readingOrderEnabled = false, editable = true, currentPageIndex = 0, onsessionmutation = null } = $props();
   let activeTab = $state("summary");
   let isLoading = $state(false);
   let errorMsg = $state("");
@@ -61,14 +62,15 @@
     isLoading = false;
   }
 
-  const tabs = [
+  const tabs = $derived([
     ["summary", "Summary"],
     ["checks", "Checks"],
     ["structure", "Structure"],
+    ...(readingOrderEnabled ? [["readingOrder", "Reading order"]] : []),
     ["review", "Review"],
     ["external", "veraPDF"],
     ["coverage", "Coverage"],
-  ];
+  ]);
   let tabListRef = $state(null);
 
   function handleTabKeydown(event, index) {
@@ -119,7 +121,10 @@
     id="a11y-tabpanel-{activeTab}"
     aria-labelledby="a11y-tab-{activeTab}"
   >
-    {#if activeTab === "external"}
+    {#if activeTab === "readingOrder" && readingOrderEnabled}
+      <!-- Separate component: the read-only TagTreeExplorer never edits. -->
+      <ReadingOrderEditor {sessionId} {contentGeneration} {currentPageIndex} {editable} {onsessionmutation} />
+    {:else if activeTab === "external"}
       <!-- Separate model and section: the external check never feeds the basic audit. -->
       <VerapdfCheckSection {sessionId} {contentGeneration} referenceProfile={report?.referenceProfile ?? null} />
     {:else}

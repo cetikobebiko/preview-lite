@@ -76,6 +76,20 @@ describe("document structure contracts", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it("checks reading-order edits (swaps and tab orders only)", async () => {
+    const edit = { moves: [{ parent: "7 0", first: "8 0", second: "9 0" }], tabs: [{ pageIndex: 0, order: "R" }] };
+    await callBackend("setSessionReadingOrder", { ...base, edit });
+    expect(invokeMock).toHaveBeenCalledWith("set_session_reading_order", { ...base, edit });
+    invokeMock.mockClear();
+    await expect(
+      callBackend("setSessionReadingOrder", { ...base, edit: { tabs: [{ pageIndex: 0, order: "W" }] } }),
+    ).rejects.toBeTruthy();
+    await expect(
+      callBackend("setSessionReadingOrder", { ...base, edit: { moves: [{ parent: "7 0", first: "8 0", second: "9 0", alt: "x" }] } }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("alt") });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("checks page label ranges", async () => {
     const ranges = [{ startPage: 0, style: "lower_roman", prefix: "", firstNumber: 1 }];
     await callBackend("setSessionPageLabels", { ...base, ranges });

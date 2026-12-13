@@ -13,6 +13,7 @@ const OPERATION_LABELS = Object.freeze({
   author_form_fields: "Form alanı düzenleme",
   detect_form_fields: "Form alanı algılama",
   auto_tag: "Otomatik etiketleme",
+  set_reading_order: "Okuma sırası düzenleme",
 });
 
 export function historyOperationLabel(operation) {

@@ -295,6 +295,21 @@ const autoTagRequest = objectOf({}, {
   language: nullable(Object.freeze({ type: "string", maxLength: 35 })),
 });
 
+// Mirrors `a11y_tagging::reading_order::ReadingOrderEdit`: adjacent sibling swaps and page tab
+// orders. Element ids are "<object> <generation>"; the structure root is "root".
+const structureElementId = Object.freeze({ type: "string", minLength: 3, maxLength: 24 });
+const readingOrderEdit = objectOf({}, {
+  moves: arrayOf(objectOf({
+    parent: structureElementId,
+    first: structureElementId,
+    second: structureElementId,
+  })),
+  tabs: arrayOf(objectOf({
+    pageIndex: u32Type,
+    order: Object.freeze({ type: "string", enum: Object.freeze(["S", "R", "C"]) }),
+  })),
+});
+
 // Mirrors `page_marks::PageMarkOp` (tagged by `op`). `spec` takes the union of the spec fields;
 // the op's validator requires exactly the fields of its own spec.
 const markColorType = Object.freeze({ type: "string", minLength: 7, maxLength: 7 });
@@ -871,6 +886,16 @@ export const CONTRACTS = Object.freeze({
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
     tree: arrayOf(outlineEditNode),
+  }),
+  getSessionReadingOrder: command("get_session_reading_order", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+  }),
+  setSessionReadingOrder: command("set_session_reading_order", {
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    edit: readingOrderEdit,
   }),
   autoTagSession: command("auto_tag_session", {
     sessionId: renderIdentifierType,

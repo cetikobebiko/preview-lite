@@ -1,7 +1,7 @@
 # Automatic tagging (Prompt 13A) and reading-order editing (13B)
 
-Status: 13A implemented (`pdf_auto_tag`, `experimental`). 13B (`reading_order_editing`) is
-not implemented and stays `disabled`.
+Status: 13A implemented (`pdf_auto_tag`, `experimental`). 13B implemented
+(`reading_order_editing`, `experimental`).
 
 Nothing here claims accessibility or PDF/UA conformance. A tagged document is reported as
 "tagged; human review required". Figures never get invented or empty alternative text.
@@ -160,6 +160,48 @@ shown in the UI (the session's save already reports the file it writes).
 - External: a real veraPDF run is NOT RUN on this machine (no veraPDF/Java). With veraPDF
   installed, the user can run Prompt 12's check on the tagged document; its result is still
   not a conformance claim.
+
+## 13B: reading-order editing
+
+For a tagged document, the A11y panel's "Reading order" tab (`ReadingOrderEditor.svelte`) lists
+the current page's structure elements in reading order, and `ReadingOrderLayer.svelte` draws them
+on the page as numbered boxes. `TagTreeExplorer` stays read-only.
+
+- Read: `get_session_reading_order` → snapshot job `JobCommand::InspectReadingOrder` →
+  `a11y_tagging::reading_order::inspect_snapshot`. The structure tree is walked with lopdf
+  (bounded: 200,000 nodes, depth 128, cycle-safe; `/Pg` is inherited; RoleMap gives the mapped
+  type). For every page, the elements with content there are listed depth-first; top-level
+  elements that only group others (Document, …) are not listed. Boxes come from PDFium: the
+  bounds of the page objects carrying each MCID (`FPDFPageObj_GetMarkedContentID`), and an
+  annotation's `/Rect` for an `OBJR`, normalized to the displayed page with `PageDisplayTransform`.
+  Content that cannot be placed (an MCR into a Form XObject stream, a missing annotation) is
+  flagged as "some content has no box". The layout says whether the structure is editable: not
+  for encrypted documents or when the `a11y` inspection has findings.
+- Edit: in the draft, `Alt+↑/↓` (or the row buttons, or dragging a row onto a sibling) swaps an
+  element with its adjacent sibling. Only siblings that are next to each other in the parent's
+  `/K` and have content on the same page can swap, so v1 never moves an element to another parent
+  or another page. The page's tab order (`/Tabs` S/R/C) is chosen per page. "Apply order" sends
+  the whole draft as one `set_session_reading_order` → `MutationRecipe::SetReadingOrder`
+  mutation (one undo step).
+- Write (`set_reading_order_report`, job worker, `atomic_write_pdf`, one incremental update with
+  `StructureWriter`): only the changed `/K` arrays (inline or indirect) and `/Tabs` are written.
+  Each swap is checked against the document as it is; a stale, non-sibling or non-adjacent swap
+  refuses the whole edit. Before publishing, the output is verified: every page's decoded content
+  is byte-equal, the ParentTree is unchanged, PDFium reads the same MCID on every object, every
+  changed `/K` is a permutation of the old one in the requested order, `/Tabs` is written, and
+  the `a11y` inspection has no findings.
+- Refused unchanged: no structure tree, structure with findings, encrypted, empty or unchanged
+  edits, pages that do not exist. Signed documents go through the signed-edit notice.
+
+Evidence: `a11y_tagging::reading_order::tests` (6, real PDFium: layout, swap + tabs with
+identical renders/MCIDs/ParentTree/content, auto-tagged document reordered page by page,
+refusals, adjacency), `document_session::reading_order_edit_is_one_undoable_isolated_mutation`,
+`job_worker_process::reading_order_worker_reads_and_reorders_a_tagged_snapshot` and
+`…_refuses_an_untagged_snapshot` (real worker, closes `gap-reading-order-editing`),
+`readingOrderDraft.test.js`, `ReadingOrderEditor.test.js`, `ReadingOrderLayer.test.js`.
+
+Not in 13B: moving an element to another parent or page, reordering MCIDs inside an element,
+editing nested Form XObject content order, screen-reader preview.
 
 ## Not in 13A
 

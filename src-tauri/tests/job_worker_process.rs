@@ -2871,3 +2871,153 @@ fn auto_tag_worker_refuses_a_tagged_snapshot_and_writes_nothing() {
     let unchanged = !output.exists() || fs::read(&output).unwrap() == fs::read(&snapshot).unwrap();
     assert!(unchanged, "a refused job must not produce a tagged output");
 }
+
+/// Prompt 13B: the real job worker lists a tagged snapshot's reading order, swaps two siblings in a
+/// `MutatePdf` job and leaves every content stream as it was; a separate worker reopen-validates.
+#[test]
+fn reading_order_worker_reads_and_reorders_a_tagged_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/a11y-tagged-simple.pdf");
+    let original = fs::read(&snapshot).unwrap();
+    let inspect = |id: u64, snapshot: &std::path::Path| {
+        run_worker(
+            directory.path(),
+            id,
+            json!({
+                "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+                "snapshot_path": snapshot,
+                "credential": null,
+                "command": "InspectReadingOrder"
+            }),
+        )
+    };
+    let types = |response: &Value| -> Vec<String> {
+        response["result"]["Ok"]["ReadingOrder"]["pages"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["structureType"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let before = inspect(140, &snapshot);
+    assert_eq!(types(&before), ["H1", "P"], "{before}");
+    assert_eq!(before["result"]["Ok"]["ReadingOrder"]["editable"], true);
+
+    let response = run_worker(
+        directory.path(),
+        141,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": { "SetReadingOrder": { "edit": {
+                        "moves": [{ "parent": "7 0", "first": "8 0", "second": "9 0" }],
+                        "tabs": [{ "pageIndex": 0, "order": "R" }]
+                    } } },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let output = directory.path().join("mutation-output.pdf");
+    assert_eq!(
+        response["result"]["Ok"]["File"],
+        output.to_string_lossy().as_ref(),
+        "{response}"
+    );
+    assert_eq!(
+        fs::read(&snapshot).unwrap(),
+        original,
+        "the snapshot is immutable"
+    );
+    assert!(
+        fs::read(&output).unwrap().starts_with(&original),
+        "one incremental update"
+    );
+    let validation = run_worker(
+        directory.path(),
+        142,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ValidateMutationOutput": { "output_name": "mutation-output.pdf" } }
+        }),
+    );
+    assert_eq!(
+        validation["result"]["Ok"], "MutationValidated",
+        "{validation}"
+    );
+
+    let (old, new) = (
+        lopdf::Document::load(&snapshot).unwrap(),
+        lopdf::Document::load(&output).unwrap(),
+    );
+    let contents = |document: &lopdf::Document| -> Vec<Vec<u8>> {
+        document
+            .get_pages()
+            .values()
+            .map(|page| document.get_page_content(*page))
+            .collect()
+    };
+    assert_eq!(
+        contents(&old),
+        contents(&new),
+        "content streams are unchanged"
+    );
+
+    let reordered_dir = tempfile::tempdir().unwrap();
+    let reordered = reordered_dir.path().join("snapshot.pdf");
+    fs::copy(&output, &reordered).unwrap();
+    let after = run_worker(
+        reordered_dir.path(),
+        143,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": reordered,
+            "credential": null,
+            "command": "InspectReadingOrder"
+        }),
+    );
+    assert_eq!(types(&after), ["P", "H1"], "{after}");
+    assert_eq!(
+        after["result"]["Ok"]["ReadingOrder"]["pages"][0]["tabs"],
+        "R"
+    );
+}
+
+/// Prompt 13B: an untagged snapshot has no reading order to edit; the job is refused.
+#[test]
+fn reading_order_worker_refuses_an_untagged_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/a11y-untagged-mixed.pdf");
+    let response = run_worker(
+        directory.path(),
+        144,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": { "SetReadingOrder": { "edit": { "tabs": [{ "pageIndex": 0, "order": "S" }] } } },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let error = &response["result"]["Err"];
+    assert_eq!(
+        error["code"], "SESSION_MUTATION_WORKER_FAILED",
+        "{response}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("yapı ağacı yok"),
+        "{response}"
+    );
+}

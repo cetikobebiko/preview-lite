@@ -489,6 +489,24 @@ export const autoTagSession = (sessionId, expectedContentGeneration, request) =>
     request,
   });
 
+/** Every page's structure elements in reading order with their boxes (read-only snapshot job). */
+export const getSessionReadingOrder = (sessionId, expectedContentGeneration) =>
+  runSessionJob(sessionId, (jobId) =>
+    callBackend("getSessionReadingOrder", {
+      jobId,
+      sessionId,
+      expectedContentGeneration,
+    }),
+  ).promise;
+
+/** Swaps adjacent structure siblings and sets page tab orders (one undoable mutation). */
+export const setSessionReadingOrder = (sessionId, expectedContentGeneration, edit) =>
+  callBackend("setSessionReadingOrder", {
+    sessionId,
+    expectedContentGeneration,
+    edit,
+  });
+
 export const applySessionPageMarks = (sessionId, expectedContentGeneration, op, pages) =>
   callBackend("applySessionPageMarks", {
     sessionId,
