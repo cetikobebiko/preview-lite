@@ -703,6 +703,13 @@ export const CONTRACTS = Object.freeze({
       layout: nullable(printLayoutWire),
     },
   ),
+  runSessionPdfXReadinessCheck: command("run_session_pdf_x_readiness_check", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    requestId: renderIdentifierType,
+    target: Object.freeze({ type: "string", enum: Object.freeze(["PDF/X-4"]) }),
+  }),
   inspectSessionPrintResources: command("inspect_session_print_resources", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,

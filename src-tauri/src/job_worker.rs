@@ -291,6 +291,12 @@ pub enum JobCommand {
         physical_page_index: u32,
         request_id: String,
     },
+    /// Read-only PDF/X readiness checklist for `target` (only "PDF/X-4"); see `pdf_x_readiness`.
+    CheckPdfXReadiness {
+        content_generation: u64,
+        request_id: String,
+        target: String,
+    },
     GenerateRgbDerivedCoveragePreview {
         content_generation: u64,
         physical_page_index: u32,
@@ -458,6 +464,7 @@ pub enum JobResult {
     ReadingOrder(crate::a11y_tagging::reading_order::ReadingOrderLayout),
     PageBoxes(crate::page_boxes::PageBoxLayout),
     PrintResourceInspection(PrintResourceInspectionReport),
+    PdfXReadiness(crate::pdf_x_readiness::PdfXReadinessReport),
     RgbDerivedCoveragePreview(RgbDerivedCoveragePreview),
     RgbDerivedProcessPreview(RgbDerivedProcessPreview),
     SensitiveReport(SensitiveScanReport),
@@ -594,6 +601,7 @@ pub fn run_job(
         let cooperative_prepress = matches!(
             &command,
             JobCommand::InspectPrintResources { .. }
+                | JobCommand::CheckPdfXReadiness { .. }
                 | JobCommand::GenerateRgbDerivedCoveragePreview { .. }
                 | JobCommand::GenerateRgbDerivedProcessPreview { .. }
                 | JobCommand::ExportNotesMarkdown { .. }
@@ -1446,6 +1454,26 @@ fn execute_command(
             )
             .map_err(operation_failure)?;
             Ok(JobResult::PrintResourceInspection(report))
+        }
+        JobCommand::CheckPdfXReadiness {
+            content_generation,
+            request_id,
+            target,
+        } => {
+            let marker = job_dir.join(PREPRESS_CANCELLATION_MARKER);
+            let report = crate::pdf_x_readiness::check_snapshot(
+                snapshot_path,
+                credential,
+                &target,
+                crate::pdf_x_readiness::ReadinessIdentity {
+                    session_id: authoritative_session_id.to_string(),
+                    content_generation,
+                    request_id,
+                },
+                crate::prepress::PrepressCancellation::marker(&marker),
+            )
+            .map_err(operation_failure)?;
+            Ok(JobResult::PdfXReadiness(report))
         }
         JobCommand::GenerateRgbDerivedCoveragePreview {
             content_generation,

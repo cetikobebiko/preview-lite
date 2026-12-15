@@ -6,6 +6,7 @@
     inspectSessionPrintResources,
   } from "../services/backend/prepress.js";
   import FeatureNotice from "./FeatureNotice.svelte";
+  import PdfXReadinessSection from "./PdfXReadinessSection.svelte";
 
   let {
     scale = 1.5, sessionId = "", pageIndex = -1, contentGeneration = 0, isDocumentReady = false,
@@ -138,6 +139,8 @@
       </div>
     {/if}
   </section>
+
+  <PdfXReadinessSection {sessionId} {contentGeneration} {isDocumentReady} />
 
   <section>
     <h4>RGB-türevli tahmini C/M/Y/K görünümü</h4>

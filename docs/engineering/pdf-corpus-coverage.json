@@ -4489,6 +4489,120 @@
         "verificationType": "structural_assertion",
         "notes": "Encrypted fixture refused unchanged; inspection lists it read-only without a plan"
       }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-marked",
+      "testId": "rust_unit:pdf_x_readiness::tests::marked_fixture_passes_every_sourced_machine_check",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "All 13 sourced checks pass_machine_check; SOURCE_REQUIRED rules not_checked with observations; digest-bound; conformanceClaim false"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-marked",
+      "testId": "rust_unit:pdf_x_readiness::tests::reports_and_policy_never_claim_conformance",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs",
+        "verificationType": "unit_assertion",
+        "notes": "Reports and policy contain no conformance wording; conformanceClaim false"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-gaps",
+      "testId": "rust_unit:pdf_x_readiness::tests::reports_and_policy_never_claim_conformance",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs",
+        "verificationType": "unit_assertion",
+        "notes": "Gap report contains no conformance wording"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-gaps",
+      "testId": "rust_unit:pdf_x_readiness::tests::gaps_fixture_fails_and_lists_observations",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Missing OutputIntent/XMP, non-embedded font, JavaScript, multimedia, external data and page boxes fail; observations listed for SOURCE_REQUIRED rules"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-gaps",
+      "testId": "rust_unit:pdf_x_readiness::tests::readiness_does_not_change_the_snapshot",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Snapshot bytes unchanged after the check"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "core-encrypted",
+      "testId": "rust_unit:pdf_x_readiness::tests::encrypted_document_fails_encryption_and_checks_nothing_else",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Encrypted fixture: encryption fails, every other rule not_checked"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-marked",
+      "testId": "rust:job_worker_process::pdf_x_readiness_worker_checks_a_snapshot_without_changing_it",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Real job worker CheckPdfXReadiness: 13 passed, 8 SOURCE_REQUIRED, snapshot unchanged"
+      }
+    },
+    {
+      "featureId": "pdf_x_readiness_check",
+      "fixtureId": "pdfx4-readiness-gaps",
+      "testId": "rust:job_worker_process::pdf_x_readiness_worker_refuses_an_unsupported_target",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Unsupported target refused by the real worker"
+      }
     }
   ],
   "features": [
@@ -5784,6 +5898,39 @@
         "encrypted": "covered",
         "unicode": "not_applicable",
         "persistence": "covered",
+        "worker": "covered"
+      },
+      "platformEvidence": {
+        "macos": "source_only",
+        "linux": "source_only",
+        "windows": "source_only"
+      }
+    },
+    {
+      "id": "pdf_x_readiness_check",
+      "name": "Pdf X Readiness Check",
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "core-encrypted",
+        "pdfx4-readiness-gaps",
+        "pdfx4-readiness-marked"
+      ],
+      "testIds": [
+        "rust:job_worker_process::pdf_x_readiness_worker_checks_a_snapshot_without_changing_it",
+        "rust:job_worker_process::pdf_x_readiness_worker_refuses_an_unsupported_target",
+        "rust_unit:pdf_x_readiness::tests::encrypted_document_fails_encryption_and_checks_nothing_else",
+        "rust_unit:pdf_x_readiness::tests::gaps_fixture_fails_and_lists_observations",
+        "rust_unit:pdf_x_readiness::tests::marked_fixture_passes_every_sourced_machine_check",
+        "rust_unit:pdf_x_readiness::tests::readiness_does_not_change_the_snapshot",
+        "rust_unit:pdf_x_readiness::tests::reports_and_policy_never_claim_conformance"
+      ],
+      "dimensions": {
+        "positive": "covered",
+        "negative": "covered",
+        "malformed": "not_covered",
+        "encrypted": "covered",
+        "unicode": "not_applicable",
+        "persistence": "not_applicable",
         "worker": "covered"
       },
       "platformEvidence": {
@@ -7401,6 +7548,48 @@
       "kind": "unit_test",
       "state": "current",
       "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:pdf_x_readiness::tests::marked_fixture_passes_every_sourced_machine_check",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs"
+    },
+    {
+      "id": "rust_unit:pdf_x_readiness::tests::reports_and_policy_never_claim_conformance",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs"
+    },
+    {
+      "id": "rust_unit:pdf_x_readiness::tests::gaps_fixture_fails_and_lists_observations",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs"
+    },
+    {
+      "id": "rust_unit:pdf_x_readiness::tests::readiness_does_not_change_the_snapshot",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs"
+    },
+    {
+      "id": "rust_unit:pdf_x_readiness::tests::encrypted_document_fails_encryption_and_checks_nothing_else",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/pdf_x_readiness/tests.rs"
+    },
+    {
+      "id": "rust:job_worker_process::pdf_x_readiness_worker_checks_a_snapshot_without_changing_it",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:job_worker_process::pdf_x_readiness_worker_refuses_an_unsupported_target",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
     }
   ],
   "gaps": [

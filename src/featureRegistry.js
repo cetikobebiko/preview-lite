@@ -264,6 +264,15 @@ const RAW_FEATURES = [
     documentation: "docs/engineering/feature-matrix.md#prepress--pdf-x",
   },
   {
+    id: "pdf_x_readiness_check",
+    label: "PDF/X readiness check",
+    status: "experimental",
+    enabled: true,
+    warning: "Deneysel: PDF/X-4 için salt okunur bir kontrol listesidir. Kurallar lisanslı ISO metninden değil, herkese açık ikincil kaynaklardan alınmıştır; kaynağı olmayan kurallar sonuç üretmez. Sonuç bir uygunluk beyanı değildir ve bağımsız doğrulamanın yerini tutmaz.",
+    platform: ALL_DESKTOP_PLATFORMS,
+    documentation: "docs/engineering/feature-matrix.md#prepress--pdf-x",
+  },
+  {
     id: "print_resource_inspection",
     label: "Print resource inspection",
     status: "experimental",
