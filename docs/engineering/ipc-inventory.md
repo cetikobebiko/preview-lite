@@ -27,6 +27,13 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-15, Prompt 14B: `run_session_pdf_x_readiness_check(jobId,
+> sessionId, expectedContentGeneration, requestId, target)` (snapshot job `CheckPdfXReadiness`,
+> read-only, cooperative cancellation) is registered with the `runSessionPdfXReadinessCheck`
+> contract (`target` only `PDF/X-4`, unknown keys rejected). Its report `pdf-x-readiness/1` is
+> validated by `validatePdfXReadinessReport` (`conformanceClaim` must be false). No PDF/X export
+> command exists.
+
 > Current-state note — 2026-12-13, Prompt 14A: `get_session_page_boxes(jobId, sessionId,
 > expectedContentGeneration, request: { pages, edit? })` (snapshot job `InspectPageBoxes`, read-only;
 > with `edit` it returns the plan without applying it) and `set_session_page_boxes(sessionId,
@@ -166,6 +173,7 @@ tarafından enjekte edildiği için istemci payload sütunundan çıkarılmışt
 | `cancel_plugin_execution` | `execution_id: String` | `src-tauri/src/plugins/mod.rs`, pub async | evet | `src/pluginStore.js` |
 | `get_plugin_execution_status` | `execution_id: String` | `src-tauri/src/plugins/mod.rs`, pub async | evet | `src/pluginStore.js` |
 | `inspect_session_print_resources` | `job_id; session_id; expected_content_generation; physical_page_index; request_id` | `document_session.rs` → isolated worker | evet | `PrepressPanel.svelte` |
+| `run_session_pdf_x_readiness_check` | `job_id; session_id; expected_content_generation; request_id; target` | `document_session.rs` → snapshot job `CheckPdfXReadiness` | evet | `PdfXReadinessSection.svelte` |
 | `get_session_page_boxes` | `job_id; session_id; expected_content_generation; request: { pages, edit? }` | `document_session.rs` → snapshot job `InspectPageBoxes` | evet | `PageBoxesModal.svelte` |
 | `set_session_page_boxes` | `session_id; expected_content_generation; edit: { pages, changes }` | `document_session.rs` → `mutate_isolated` `SetPageBoxes` | evet | `PageBoxesModal.svelte` via `pdfState.setPageBoxes` |
 | `generate_session_rgb_derived_coverage_preview` | identity + `threshold_percent; scale` | `document_session.rs` → isolated worker | evet | `PrepressPanel.svelte` |

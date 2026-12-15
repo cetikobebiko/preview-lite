@@ -110,6 +110,15 @@
       "networkRequirement": "none",
       "reproducibilityStatus": "deterministic_by_construction",
       "notes": "Yalnizca Python standart kutuphanesini kullanir; sabitlenmis nesne sirasi ve baytlarla deterministiktir. --check committed dosyayla karsilastirir."
+    },
+    "py-pdf-x-readiness-generator": {
+      "kind": "committed_script",
+      "path": "src-tauri/tests/fixtures/pdf/generate_pdf_x_readiness_fixtures.py",
+      "language": "python3",
+      "dependencies": [],
+      "networkRequirement": "none",
+      "reproducibilityStatus": "deterministic_by_construction",
+      "notes": "Yalnizca Python standart kutuphanesini kullanir; sabitlenmis nesne sirasi ve baytlarla deterministiktir. --check committed dosyalarla karsilastirir. ICC akisi yalniz 128 baytlik sentetik bir basliktir, kullanilabilir bir profil degildir."
     }
   },
   "fixtures": [
@@ -2987,6 +2996,71 @@
       ],
       "featureManifest": null,
       "notes": "Prompt 14A: inherited MediaBox/CropBox on the page tree root, an inverted page CropBox with BleedBox/TrimBox, /Rotate 90 with an offset CropBox, /UserUnit 2 with a smaller MediaBox; text, vector fills and one /Text annotation.",
+      "allowEmpty": false
+    },
+    {
+      "id": "pdfx4-readiness-marked",
+      "path": "src-tauri/tests/fixtures/pdf/pdfx4-readiness-marked.pdf",
+      "sha256": "6563490fd494bf2f2b3696032b105a83edf85153f58785dcc253a7410070679a",
+      "byteLength": 2516,
+      "pdfVersion": "1.6",
+      "license": null,
+      "licenseStatus": "repository_license_reference",
+      "copyright": null,
+      "sourceType": "deterministically_generated",
+      "source": "Generated deterministically via src-tauri/tests/fixtures/pdf/generate_pdf_x_readiness_fixtures.py",
+      "provenanceStatus": "complete",
+      "generatorId": "py-pdf-x-readiness-generator",
+      "generatedFrom": null,
+      "encrypted": false,
+      "passwordReference": null,
+      "categories": [
+        "document_structure"
+      ],
+      "expectedCapabilities": [
+        "multi_page",
+        "has_vector_content"
+      ],
+      "expectedFindings": [],
+      "allowedTests": [
+        "unit",
+        "integration"
+      ],
+      "featureManifest": null,
+      "notes": "Prompt 14B: marked the way public secondary sources describe PDF/X-4 (GTS_PDFX OutputIntent with a synthetic 128-byte ICC header, XMP with required properties, pdfxid:GTS_PDFXVersion, pdf:Trapped, matching Info, TrimBox/ArtBox). Not a PDF/X file and makes no conformance claim.",
+      "allowEmpty": false
+    },
+    {
+      "id": "pdfx4-readiness-gaps",
+      "path": "src-tauri/tests/fixtures/pdf/pdfx4-readiness-gaps.pdf",
+      "sha256": "17a5ce8692c9525502f9c9e35ed43477f9a8906ceedd55a80df0c272c1d4c99d",
+      "byteLength": 1873,
+      "pdfVersion": "1.7",
+      "license": null,
+      "licenseStatus": "repository_license_reference",
+      "copyright": null,
+      "sourceType": "deterministically_generated",
+      "source": "Generated deterministically via src-tauri/tests/fixtures/pdf/generate_pdf_x_readiness_fixtures.py",
+      "provenanceStatus": "complete",
+      "generatorId": "py-pdf-x-readiness-generator",
+      "generatedFrom": null,
+      "encrypted": false,
+      "passwordReference": null,
+      "categories": [
+        "document_structure"
+      ],
+      "expectedCapabilities": [
+        "has_text",
+        "multi_page",
+        "has_vector_content"
+      ],
+      "expectedFindings": [],
+      "allowedTests": [
+        "unit",
+        "integration"
+      ],
+      "featureManifest": null,
+      "notes": "Prompt 14B: deliberate readiness gaps: no OutputIntent or XMP, non-embedded Helvetica, JavaScript OpenAction, Screen annotation, external stream data, embedded file, missing and duplicated trim/art boxes, BleedBox inside TrimBox.",
       "allowEmpty": false
     }
   ]

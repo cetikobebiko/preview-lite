@@ -1,0 +1,263 @@
+{
+  "schemaVersion": "pdf-x-readiness-policy/1",
+  "policyId": "pdf-x-4",
+  "policyVersion": "1.0.0",
+  "target": "PDF/X-4",
+  "normativeSource": {
+    "name": "ISO 15930-7:2010",
+    "status": "licensed_not_in_repository",
+    "note": "No rule below is taken from the ISO text. Public secondary sources are cited per rule; a rule without a public source is SOURCE_REQUIRED and never produces a machine result."
+  },
+  "sources": {
+    "loc-fdd000124": {
+      "name": "PDF/X Format Family (PDF for Prepress Graphics File Exchange)",
+      "publisher": "Library of Congress, Sustainability of Digital Formats",
+      "url": "https://www.loc.gov/preservation/digital/formats/fdd/fdd000124.shtml",
+      "lastUpdate": "2024-05-08",
+      "accessed": "2026-12-15",
+      "kind": "public_secondary"
+    },
+    "eci-pdfx-faq-2005": {
+      "name": "PDF/X Frequently Asked Questions (Nov 2005), section 37",
+      "publisher": "Global Graphics Software (Martin Bailey), hosted by ECI",
+      "url": "https://eci.org/lib/exe/pdfx_faq_english_nov05.pdf",
+      "lastUpdate": "2005-11",
+      "accessed": "2026-12-15",
+      "kind": "public_secondary",
+      "scope": "Summarizes PDF/X-1a:2001 and PDF/X-3:2002 only and says it is not complete enough to implement a verifier; never used alone for a PDF/X-4 machine result."
+    }
+  },
+  "rules": [
+    {
+      "id": "PDFX4-ENCRYPTION",
+      "title": "Şifreleme yok",
+      "description": "The document is not encrypted (no /Encrypt in the trailer).",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Sustainability factors > Technical protection considerations", "quote": "Encryption is prohibited in all conformance levels of PDF/X" },
+      "check": "encryption",
+      "input": "lopdf trailer (/Encrypt)",
+      "notCheckedWhen": []
+    },
+    {
+      "id": "PDFX4-OUTPUT-INTENT",
+      "title": "OutputIntent var",
+      "description": "The catalog has at least one OutputIntent dictionary.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > Key constraints for blind exchange", "quote": "Colorspaces must be specified in a device-independent manner, using an OutputIntent" },
+      "check": "output_intent_present",
+      "input": "print-resource-inspection/1 outputIntents",
+      "notCheckedWhen": ["encrypted", "inspection truncated before output intents"]
+    },
+    {
+      "id": "PDFX4-OUTPUT-PROFILE-EMBEDDED",
+      "title": "Çıktı profili gömülü",
+      "description": "An OutputIntent carries an embedded DestOutputProfile stream (an external profile reference is the PDF/X-4p variant, not PDF/X-4).",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > Key constraints for blind exchange; PDF/X-4p entry", "quote": "the colorspace definition (e.g., ICC profile) must be embedded" },
+      "check": "output_profile_embedded",
+      "input": "print-resource-inspection/1 outputIntents + iccProfiles",
+      "notCheckedWhen": ["encrypted", "inspection truncated before output intents"]
+    },
+    {
+      "id": "PDFX4-FONTS-EMBEDDED",
+      "title": "Fontlar gömülü (tanım düzeyi)",
+      "description": "Every font dictionary in the file has an embedded font program (FontFile, FontFile2 or FontFile3; for Type0 in its descendant font; Type3 glyphs are content). Glyph coverage is not checked.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > Key constraints for blind exchange", "quote": "All fonts and images must be embedded" },
+      "check": "fonts_embedded",
+      "input": "lopdf font dictionaries",
+      "notCheckedWhen": ["encrypted"]
+    },
+    {
+      "id": "PDFX4-XMP-METADATA",
+      "title": "XMP meta verisi var",
+      "description": "The catalog has a /Metadata stream holding an XMP packet.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Sustainability factors > Self-documentation", "quote": "the use of embedded XMP-based document metadata has been mandatory" },
+      "check": "xmp_present",
+      "input": "lopdf catalog /Metadata",
+      "notCheckedWhen": ["encrypted", "metadata stream cannot be decoded"]
+    },
+    {
+      "id": "PDFX4-XMP-REQUIRED-PROPERTIES",
+      "title": "Gerekli XMP özellikleri",
+      "description": "XMP has xmp:CreateDate, xmp:ModifyDate, xmp:MetadataDate, dc:title, xmpMM:DocumentID and xmpMM:VersionID (by namespace, any prefix).",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Sustainability factors > Self-documentation", "quote": "Also required are a UUID-based identifier for the document (xmpMM:DocumentID)" },
+      "check": "xmp_required_properties",
+      "input": "XMP packet",
+      "notCheckedWhen": ["encrypted", "no XMP packet"]
+    },
+    {
+      "id": "PDFX4-VERSION-IDENTIFIER",
+      "title": "PDF/X-4 kimliği (pdfxid:GTS_PDFXVersion)",
+      "description": "XMP has pdfxid:GTS_PDFXVersion with the value \"PDF/X-4\". Presence of this identifier is a declaration by the producer, not evidence of conformance.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Notes > Self-identification of PDF/X Conformance Levels", "quote": "Within that stream there is a mandatory pdfxid:GTS_PDFXVersion entry" },
+      "check": "version_identifier",
+      "input": "XMP packet",
+      "notCheckedWhen": ["encrypted", "no XMP packet"]
+    },
+    {
+      "id": "PDFX4-INFO-MATCHES-XMP",
+      "title": "Info sözlüğü XMP ile tutarlı",
+      "description": "When the Info dictionary has Title, Trapped or GTS_PDFXVersion, the XMP counterpart exists and has the same value. Other Info entries are not compared.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > PDF/X-4 entry", "quote": "its values must match those in the XMP-based metadata" },
+      "check": "info_matches_xmp",
+      "input": "lopdf trailer /Info + XMP packet",
+      "notCheckedWhen": ["encrypted", "no XMP packet"]
+    },
+    {
+      "id": "PDFX4-TRAPPED",
+      "title": "Tuzaklama (trapping) durumu açık",
+      "description": "XMP pdf:Trapped is True or False. The value Unknown is reported as not checked: the public source does not list allowed values for PDF/X-4.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > Key constraints for blind exchange", "quote": "Trapping status must be explicit." },
+      "check": "trapped",
+      "input": "XMP packet",
+      "notCheckedWhen": ["encrypted", "no XMP packet", "pdf:Trapped is Unknown"]
+    },
+    {
+      "id": "PDFX4-PAGE-BOXES",
+      "title": "Her sayfada TrimBox ya da ArtBox",
+      "description": "Every page has its own TrimBox or ArtBox (valid rectangle). The public PDF/X-4 source names no box; the box names come from the 2005 FAQ for PDF/X-1a/X-3.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > Key constraints for blind exchange", "quote": "Boxes that specify the print and trim areas must be explicitly defined" },
+      "secondarySource": { "ref": "eci-pdfx-faq-2005", "section": "37, Page boxes", "quote": "Each page must include one (but not both) of ArtBox and TrimBox." },
+      "check": "page_boxes",
+      "input": "lopdf page dictionaries (page_boxes model)",
+      "notCheckedWhen": ["encrypted"]
+    },
+    {
+      "id": "PDFX4-NO-SCRIPTING",
+      "title": "Betik eylemi (JavaScript) yok",
+      "description": "No JavaScript action, /JS entry or catalog JavaScript name tree anywhere in the file.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description (first paragraph)", "quote": "such as annotations, scripting actions, and embedded multimedia" },
+      "check": "no_scripting",
+      "input": "lopdf object scan",
+      "notCheckedWhen": ["encrypted"]
+    },
+    {
+      "id": "PDFX4-NO-MULTIMEDIA",
+      "title": "Gömülü multimedya yok",
+      "description": "No Screen, Movie, Sound, RichMedia or 3D annotation, Sound object, or Rendition/Movie/Sound action anywhere in the file.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description (first paragraph)", "quote": "such as annotations, scripting actions, and embedded multimedia" },
+      "check": "no_multimedia",
+      "input": "lopdf object scan",
+      "notCheckedWhen": ["encrypted"]
+    },
+    {
+      "id": "PDFX4-NO-EXTERNAL-CONTENT",
+      "title": "Dış içerik bağımlılığı yok",
+      "description": "No stream whose data is in an external file (/F), no reference XObject (/Ref) and no OPI dictionary. The OutputIntent profile reference is checked by PDFX4-OUTPUT-PROFILE-EMBEDDED.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Sustainability factors > External dependencies", "quote": "constrained to avoid external dependencies" },
+      "check": "no_external_content",
+      "input": "lopdf object scan",
+      "notCheckedWhen": ["encrypted"]
+    },
+    {
+      "id": "PDFX4-OUTPUT-INTENT-SUBTYPE",
+      "title": "OutputIntent alt türü GTS_PDFX",
+      "description": "Not stated by the public sources read; the observed /S values are listed.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_output_intent_subtypes",
+      "input": "print-resource-inspection/1 outputIntents",
+      "notCheckedWhen": ["always (no public source)"]
+    },
+    {
+      "id": "PDFX4-OUTPUT-CONDITION-IDENTIFIER",
+      "title": "OutputConditionIdentifier",
+      "description": "Not stated by the public sources read; the observed identifiers are listed.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_output_condition_identifiers",
+      "input": "print-resource-inspection/1 outputIntents",
+      "notCheckedWhen": ["always (no public source)"]
+    },
+    {
+      "id": "PDFX4-TRIM-ART-EXCLUSIVE",
+      "title": "TrimBox ve ArtBox birlikte değil",
+      "description": "The only public statement found is for PDF/X-1a/X-3 (FAQ 2005); pages with both boxes are listed.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_trim_and_art",
+      "input": "lopdf page dictionaries",
+      "notCheckedWhen": ["always (no public PDF/X-4 source)"]
+    },
+    {
+      "id": "PDFX4-BLEED-RELATION",
+      "title": "BleedBox ile TrimBox ilişkisi",
+      "description": "Not stated by the public sources read; pages whose BleedBox does not contain the TrimBox are listed.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_bleed_relation",
+      "input": "lopdf page dictionaries",
+      "notCheckedWhen": ["always (no public source)"]
+    },
+    {
+      "id": "PDFX4-ANNOTATION-PLACEMENT",
+      "title": "Açıklamaların kesim alanına göre konumu",
+      "description": "The public PDF/X-4 source mentions annotations only in a general sentence; the placement rule found is for PDF/X-1a/X-3 (FAQ 2005). Annotations overlapping TrimBox/ArtBox/BleedBox are listed.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_annotation_placement",
+      "input": "lopdf page /Annots",
+      "notCheckedWhen": ["always (no public PDF/X-4 source)"]
+    },
+    {
+      "id": "PDFX4-EMBEDDED-FILES",
+      "title": "Gömülü dosyalar",
+      "description": "Not stated by the public sources read; embedded files and file attachment annotations are counted.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_embedded_files",
+      "input": "lopdf catalog /Names /EmbeddedFiles + /FileAttachment annotations",
+      "notCheckedWhen": ["always (no public source)"]
+    },
+    {
+      "id": "PDFX4-HEADER-VERSION",
+      "title": "PDF başlık sürümü",
+      "description": "The public source says PDF/X-4 is based on PDF 1.6 but states no header-version rule; the header version is listed.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_header_version",
+      "input": "lopdf header",
+      "notCheckedWhen": ["always (no public source for a header rule)"]
+    },
+    {
+      "id": "PDFX4-SPOT-ALTERNATE",
+      "title": "Spot renklerin alternatif renk uzayı",
+      "description": "Not stated by the public sources read; spot colour definitions are counted.",
+      "sourceStatus": "SOURCE_REQUIRED",
+      "source": null,
+      "check": "observe_spot_colors",
+      "input": "print-resource-inspection/1 spotColors",
+      "notCheckedWhen": ["always (no public source)"]
+    },
+    {
+      "id": "PDFX4-CONTENT-COLOUR-USAGE",
+      "title": "İçerikte kullanılan renk uzayları",
+      "description": "Content-stream colour usage is not inspected (definitions only), so device-dependent colour use cannot be checked.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Description > Key constraints for blind exchange", "quote": "Colorspaces must be specified in a device-independent manner, using an OutputIntent" },
+      "check": "not_inspectable",
+      "input": "content streams (not inspected)",
+      "notCheckedWhen": ["always (content usage is not inspected)"]
+    },
+    {
+      "id": "PDFX4-FONT-GLYPH-COVERAGE",
+      "title": "Gömülü fontların glif kapsamı",
+      "description": "Whether embedded subsets contain every glyph used is not inspected.",
+      "sourceStatus": "public_secondary",
+      "source": { "ref": "loc-fdd000124", "section": "Sustainability factors > External dependencies", "quote": "All necessary fonts and color-management definitions must be embedded." },
+      "check": "not_inspectable",
+      "input": "content streams and font programs (not inspected)",
+      "notCheckedWhen": ["always (glyph usage is not inspected)"]
+    }
+  ]
+}

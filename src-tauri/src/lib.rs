@@ -41,6 +41,7 @@ pub mod page_geometry;
 pub mod page_marks;
 pub mod pdf_engine;
 pub mod pdf_optimizer;
+pub mod pdf_x_readiness;
 pub mod plugins;
 pub mod prepress;
 pub mod print_imposition;
@@ -1595,6 +1596,7 @@ pub fn run() {
             document_session::set_session_reading_order,
             document_session::get_session_page_boxes,
             document_session::set_session_page_boxes,
+            document_session::run_session_pdf_x_readiness_check,
             document_session::apply_session_page_marks,
             document_session::get_session_page_labels,
             document_session::save_session_security_copy,

@@ -9728,6 +9728,49 @@ pub async fn inspect_session_print_resources(
         .await
 }
 
+/// PDF/X hazırlık denetimi (salt okunur snapshot işi; yalnız `target = "PDF/X-4"`). Sonuç bir
+/// uygunluk beyanı değildir (`conformanceClaim: false`).
+#[tauri::command]
+pub async fn run_session_pdf_x_readiness_check(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    request_id: String,
+    target: String,
+    store: State<'_, DocumentSessionStore>,
+) -> Result<SessionJobOutcome<crate::pdf_x_readiness::PdfXReadinessReport>, DocumentSessionError> {
+    crate::pdf_x_readiness::policy_for(&target)
+        .map_err(|message| DocumentSessionError::new("SESSION_PDF_X_READINESS_INVALID", message))?;
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err(DocumentSessionError::new(
+            "SESSION_PDF_X_READINESS_INVALID",
+            "requestId 1–128 karakter olmalı",
+        ));
+    }
+    store
+        .run_snapshot_job(
+            &job_id,
+            &session_id,
+            expected_content_generation,
+            move |context| match crate::job_worker::run_job(
+                &context,
+                crate::job_worker::JobCommand::CheckPdfXReadiness {
+                    content_generation: expected_content_generation,
+                    request_id,
+                    target,
+                },
+                Duration::from_secs(300),
+            )? {
+                crate::job_worker::JobResult::PdfXReadiness(report) => Ok(report),
+                _ => Err(SessionJobOperationError::failed_with_code(
+                    "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                    "PDF/X hazırlık denetimi worker'ı beklenmeyen sonuç döndürdü",
+                )),
+            },
+        )
+        .await
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Flat Tauri IPC boundary includes job/session/page ownership plus preview controls.
 pub async fn generate_session_rgb_derived_coverage_preview(

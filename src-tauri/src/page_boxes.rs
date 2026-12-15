@@ -528,6 +528,23 @@ fn page_model(document: &Document, page: ObjectId) -> Result<PageModel, String> 
     })
 }
 
+/// Bir sayfanın kutuları, başka modüllerin salt okunur kullanımı için (ör. PDF/X hazırlık
+/// denetimi). `own` sırası Crop, Bleed, Trim, Art: `None` yok, `Some(None)` bozuk; değerler
+/// normalize. `effective` varsayılanları uygulanmış etkin değerlerdir.
+pub(crate) struct PageBoxFacts {
+    pub(crate) own: [Option<Option<[f64; 4]>>; 4],
+    pub(crate) effective: [Option<[f64; 4]>; 4],
+}
+
+pub(crate) fn page_box_facts(document: &Document, page: ObjectId) -> Result<PageBoxFacts, String> {
+    let model = page_model(document, page)?;
+    let effective = model.effective(&[None; 4]);
+    Ok(PageBoxFacts {
+        own: model.own,
+        effective: effective.rects,
+    })
+}
+
 /// Kutuların etkin değerleri (varsayılanlar uygulanmış) ve kaynakları.
 #[derive(Clone, Copy, Debug)]
 struct Effective {
