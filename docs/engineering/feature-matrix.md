@@ -168,7 +168,7 @@ atomic publication kabulünden sonra mümkündür.
 | RGB-derived coverage preview | `PrepressPanel.svelte` | `generate_session_rgb_derived_coverage_preview` → worker | `experimental` | PDFium display RGB pixels produce a deterministic threshold heatmap and channel-sum statistics with explicit approximate metadata. | Not real TAC, ink consumption, color-managed output, or RIP output. | Formula/input/metadata/schema/panel tests. |
 | RGB-derived process preview | `PrepressPanel.svelte` | `generate_session_rgb_derived_process_preview` → worker | `experimental` | Four approximate C/M/Y/K display images; visible legend and permanent warning. | Not printing plates, real separations, spot preservation, overprint simulation, or ICC transform. | Formula/input/metadata/schema/panel tests. |
 | Page-box editing | Production UI/IPC yok | Yok | `disabled` | Effective boxes are read-only inspection observations. | Editing/remediation is a separate future feature. | Negative architecture and panel tests. |
-| PDF/X export | Production UI/IPC yok | Yok | `disabled` | Registry explicitly states conversion/validation is not implemented. | Requires target policy, ICC assets/CMM, independent validator, rewrite and cross-platform packaging. | Negative source tests; future design document. |
+| PDF/X export | Production UI/IPC yok | Yok | `disabled` | Registry explicitly states conversion/validation is not implemented. | Requires target policy, ICC assets/CMM, independent validator, rewrite and cross-platform packaging; candidates and required approvals in `pdf-x-conversion-decision-record.md` (PROPOSED). | Negative source tests; future design document. |
 
 ## Plugins
 
