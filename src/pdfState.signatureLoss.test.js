@@ -15,6 +15,7 @@ vi.mock("./services/backend/session.js", () => ({
   deleteSessionAnnotation: vi.fn(async () => ({ contentGeneration: 2 })),
   autoTagSession: vi.fn(async () => ({ contentGeneration: 2 })),
   setSessionReadingOrder: vi.fn(async () => ({ contentGeneration: 2 })),
+  setSessionPageBoxes: vi.fn(async () => ({ contentGeneration: 2 })),
 }));
 
 afterEach(() => {
@@ -37,6 +38,7 @@ const incrementalCases = [
   ["deleteAnnotation", "deleteSessionAnnotation", (id) => pdfState.deleteAnnotation(id, 1, 0, "0", runnable)],
   ["autoTagDocument", "autoTagSession", (id) => pdfState.autoTagDocument(id, 1, " tr ")],
   ["setReadingOrder", "setSessionReadingOrder", (id) => pdfState.setReadingOrder(id, 1, { moves: [], tabs: [{ pageIndex: 0, order: "R" }] })],
+  ["setPageBoxes", "setSessionPageBoxes", (id) => pdfState.setPageBoxes(id, 1, { pages: [0], changes: [{ box: "crop", spec: { kind: "clear" } }] })],
 ];
 
 function expectDeclinedBeforeBackend() {

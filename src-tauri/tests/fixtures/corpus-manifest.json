@@ -101,6 +101,15 @@
       "networkRequirement": "none",
       "reproducibilityStatus": "deterministic_by_construction",
       "notes": "Yalnizca Python standart kutuphanesini kullanir; sabitlenmis nesne sirasi ve baytlarla deterministiktir. --check committed dosyalarla karsilastirir."
+    },
+    "py-page-box-generator": {
+      "kind": "committed_script",
+      "path": "src-tauri/tests/fixtures/pdf/generate_page_box_fixtures.py",
+      "language": "python3",
+      "dependencies": [],
+      "networkRequirement": "none",
+      "reproducibilityStatus": "deterministic_by_construction",
+      "notes": "Yalnizca Python standart kutuphanesini kullanir; sabitlenmis nesne sirasi ve baytlarla deterministiktir. --check committed dosyayla karsilastirir."
     }
   },
   "fixtures": [
@@ -2944,6 +2953,40 @@
       ],
       "featureManifest": null,
       "notes": "Prompt 13A: one already tagged page (StructTreeRoot, ParentTree, MarkInfo, MCIDs) for the 'already tagged' refusal and later reading-order editing.",
+      "allowEmpty": false
+    },
+    {
+      "id": "page-boxes",
+      "path": "src-tauri/tests/fixtures/pdf/page-boxes.pdf",
+      "sha256": "d4ed1ef94d7f467292615de3cc73ae491ea171b9e6d4aa6ec5346fd58d5779c6",
+      "byteLength": 1714,
+      "pdfVersion": "1.7",
+      "license": null,
+      "licenseStatus": "repository_license_reference",
+      "copyright": null,
+      "sourceType": "deterministically_generated",
+      "source": "Generated deterministically via src-tauri/tests/fixtures/pdf/generate_page_box_fixtures.py",
+      "provenanceStatus": "complete",
+      "generatorId": "py-page-box-generator",
+      "generatedFrom": null,
+      "encrypted": false,
+      "passwordReference": null,
+      "categories": [
+        "document_structure",
+        "mutation"
+      ],
+      "expectedCapabilities": [
+        "has_text",
+        "multi_page",
+        "has_vector_content"
+      ],
+      "expectedFindings": [],
+      "allowedTests": [
+        "unit",
+        "integration"
+      ],
+      "featureManifest": null,
+      "notes": "Prompt 14A: inherited MediaBox/CropBox on the page tree root, an inverted page CropBox with BleedBox/TrimBox, /Rotate 90 with an offset CropBox, /UserUnit 2 with a smaller MediaBox; text, vector fills and one /Text annotation.",
       "allowEmpty": false
     }
   ]

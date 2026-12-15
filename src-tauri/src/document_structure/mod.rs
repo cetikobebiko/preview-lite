@@ -182,6 +182,16 @@ impl StructureWriter {
         Ok(f(dict))
     }
 
+    /// Yeni revizyona yazılacak (değiştirilmiş ya da eklenmiş) nesnelerin kimlikleri.
+    pub(crate) fn written_object_ids(&self) -> Vec<ObjectId> {
+        self.incremental
+            .new_document
+            .objects
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Artımlı güncellemeyi `temp`'e yazar ve orijinal baytların korunduğunu doğrular.
     pub(crate) fn finish(mut self, temp: &Path) -> Result<(), DocumentIoFailure> {
         {

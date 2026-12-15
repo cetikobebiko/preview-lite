@@ -36,6 +36,7 @@ pub mod manipulation;
 pub mod notes_export;
 pub mod ocr;
 pub(crate) mod output_names;
+pub mod page_boxes;
 pub mod page_geometry;
 pub mod page_marks;
 pub mod pdf_engine;
@@ -1592,6 +1593,8 @@ pub fn run() {
             document_session::auto_tag_session,
             document_session::get_session_reading_order,
             document_session::set_session_reading_order,
+            document_session::get_session_page_boxes,
+            document_session::set_session_page_boxes,
             document_session::apply_session_page_marks,
             document_session::get_session_page_labels,
             document_session::save_session_security_copy,

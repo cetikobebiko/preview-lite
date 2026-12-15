@@ -310,6 +310,58 @@ const readingOrderEdit = objectOf({}, {
   })),
 });
 
+// Mirrors `page_boxes::PageBoxEdit`: the pages (physical, 0-based) and one change per box. A
+// spec is tagged by `kind`; margins and rectangles are in the page's displayed frame before the
+// edit (see `page_boxes.rs`); values are user units. MediaBox is not editable.
+const PAGE_BOX_SPEC_FIELDS = Object.freeze({
+  margins: Object.freeze(["top", "right", "bottom", "left"]),
+  normalized: Object.freeze(["x", "y", "width", "height"]),
+  contentBounds: Object.freeze(["margin"]),
+  clear: Object.freeze([]),
+});
+const pageBoxMarginType = Object.freeze({ type: "number", min: -1_000_000, max: 1_000_000 });
+const pageBoxSpec = objectOf(
+  { kind: enumOf("margins", "normalized", "contentBounds", "clear") },
+  {
+    top: pageBoxMarginType,
+    right: pageBoxMarginType,
+    bottom: pageBoxMarginType,
+    left: pageBoxMarginType,
+    x: unitIntervalType,
+    y: unitIntervalType,
+    width: unitExtentType,
+    height: unitExtentType,
+    margin: Object.freeze({ type: "number", min: 0, max: 1000 }),
+  },
+  (spec) => {
+    const fields = PAGE_BOX_SPEC_FIELDS[spec.kind];
+    const keys = Object.keys(spec).filter((key) => key !== "kind");
+    if (!(fields.every((key) => keys.includes(key)) && keys.every((key) => fields.includes(key)))) {
+      return `${spec.kind} spec must carry exactly: ${fields.join(", ") || "nothing"}`;
+    }
+    if (spec.kind === "normalized" && (spec.x + spec.width > 1 + NORMALIZED_RECT_EPSILON || spec.y + spec.height > 1 + NORMALIZED_RECT_EPSILON)) {
+      return "normalized rect must stay inside the unit page square";
+    }
+    return null;
+  },
+);
+const pageBoxEdit = objectOf(
+  {
+    pages: arrayOf(u32Type),
+    changes: arrayOf(objectOf({ box: enumOf("crop", "bleed", "trim", "art"), spec: pageBoxSpec })),
+  },
+  {},
+  (edit) => {
+    if (edit.pages.length === 0 || edit.pages.length > 10_000) return "pages must list 1 to 10000 pages";
+    if (new Set(edit.pages).size !== edit.pages.length) return "pages must not repeat";
+    if (edit.changes.length === 0 || edit.changes.length > 4) return "changes must list 1 to 4 boxes";
+    if (new Set(edit.changes.map((change) => change.box)).size !== edit.changes.length) return "a box may change once";
+    return null;
+  },
+);
+const pageBoxInspectRequest = objectOf({ pages: arrayOf(u32Type) }, { edit: pageBoxEdit }, (request) =>
+  request.pages.length > 10_000 ? "pages must list at most 10000 pages" : null);
+
 // Mirrors `page_marks::PageMarkOp` (tagged by `op`). `spec` takes the union of the spec fields;
 // the op's validator requires exactly the fields of its own spec.
 const markColorType = Object.freeze({ type: "string", minLength: 7, maxLength: 7 });
@@ -886,6 +938,17 @@ export const CONTRACTS = Object.freeze({
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
     tree: arrayOf(outlineEditNode),
+  }),
+  getSessionPageBoxes: command("get_session_page_boxes", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    request: pageBoxInspectRequest,
+  }),
+  setSessionPageBoxes: command("set_session_page_boxes", {
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    edit: pageBoxEdit,
   }),
   getSessionReadingOrder: command("get_session_reading_order", {
     jobId: renderIdentifierType,

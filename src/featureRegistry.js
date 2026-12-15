@@ -255,6 +255,15 @@ const RAW_FEATURES = [
     documentation: "docs/engineering/feature-matrix.md#prepress--pdf-x",
   },
   {
+    id: "page_box_editing",
+    label: "Page-box editing",
+    status: "experimental",
+    enabled: true,
+    warning: "Deneysel: Seçili sayfaların CropBox, BleedBox, TrimBox ve ArtBox değerlerini artımlı olarak değiştirir; içerik değişmez, MediaBox düzenlenmez. PDF/X uygunluğu ya da baskıya hazırlık beyanı değildir.",
+    platform: ALL_DESKTOP_PLATFORMS,
+    documentation: "docs/engineering/feature-matrix.md#prepress--pdf-x",
+  },
+  {
     id: "print_resource_inspection",
     label: "Print resource inspection",
     status: "experimental",

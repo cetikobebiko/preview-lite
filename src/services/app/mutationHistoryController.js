@@ -14,6 +14,7 @@ const OPERATION_LABELS = Object.freeze({
   detect_form_fields: "Form alanı algılama",
   auto_tag: "Otomatik etiketleme",
   set_reading_order: "Okuma sırası düzenleme",
+  set_page_boxes: "Sayfa kutusu düzenleme",
 });
 
 export function historyOperationLabel(operation) {

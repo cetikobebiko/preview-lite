@@ -4261,6 +4261,234 @@
         "verificationType": "real_job_worker_process",
         "notes": "Untagged snapshot refused by the real worker"
       }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::inspection_reports_inherited_inverted_rotated_and_user_unit_boxes",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Inherited Media/Crop, inverted CropBox normalized, defaults, /Rotate 90 display size, /UserUnit 2 and CropBox ∩ MediaBox display size"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::crop_is_written_only_on_the_selected_page_and_the_inherited_value_stays",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "One incremental update; PDFium reads the new CropBox on page 1; other pages and the page-tree CropBox unchanged"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::box_edit_changes_only_box_keys_of_edited_page_dictionaries",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "lopdf object-level comparison: every object except edited page dictionaries identical; page dictionaries differ only in box keys; decoded content identical"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::rotated_page_display_rectangle_maps_to_user_space",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "/Rotate 90 page: displayed rectangle maps to user space; PDFium bbox read back"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::user_unit_page_boxes_stay_in_user_units",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "/UserUnit 2: boxes written and read back in user units; UserUnit warning"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::invalid_box_relations_are_rejected_and_the_file_is_unchanged",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Outside MediaBox, zero size, missing page and no-op refused; all-or-nothing; file byte-identical"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::clearing_a_page_crop_box_restores_the_inherited_value",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Clearing the page CropBox restores the inherited value"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::print_box_relations_produce_warnings_not_rejections",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "unit_assertion",
+        "notes": "Trim outside Bleed, boxes outside CropBox and Annex C sizes are warnings"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::content_bounds_trim_whitespace_without_annotations",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Content bounds from a PDFium render without annotations; blank page refused"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::text_layer_and_annotations_follow_the_new_crop_box",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_render_text_geometry_assertion",
+        "notes": "After a CropBox edit, text-layer words and annotation rects are normalized to the new displayed box"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::verification_fails_when_pdfium_reads_another_box",
+      "relation": "direct",
+      "dimensions": [
+        "negative"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Read-back verification fails on a CropBox or displayed-box mismatch"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:document_session::page_box_edit_is_one_undoable_isolated_mutation",
+      "relation": "direct",
+      "dimensions": [
+        "persistence"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/document_session.rs",
+        "verificationType": "session_job_assertion",
+        "notes": "Several pages and boxes in one isolated mutation, one undo step; undo/redo restore exact bytes"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust:job_worker_process::page_box_worker_inspects_plans_and_writes_a_crop_box",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "Real job worker InspectPageBoxes (plan, read-only) + MutatePdf SetPageBoxes; reopen-validated; content streams unchanged"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust:job_worker_process::page_box_worker_refuses_a_crop_box_outside_the_media_box",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/job_worker_process.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "CropBox outside MediaBox refused by the real worker; no edited output"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:print_imposition::tests::display_size_is_the_displayed_box_with_inherited_and_inverted_boxes",
+      "relation": "direct",
+      "dimensions": [
+        "positive"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/print_imposition.rs",
+        "verificationType": "pdfium_assertion",
+        "notes": "Print layout measures the displayed box (inherited and inverted boxes, /Rotate, CropBox ∩ MediaBox)"
+      }
+    },
+    {
+      "featureId": "page_box_editing",
+      "fixtureId": "core-encrypted",
+      "testId": "rust_unit:page_boxes::tests::encrypted_documents_are_refused",
+      "relation": "direct",
+      "dimensions": [
+        "encrypted"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/src/page_boxes/tests.rs",
+        "verificationType": "structural_assertion",
+        "notes": "Encrypted fixture refused unchanged; inspection lists it read-only without a plan"
+      }
     }
   ],
   "features": [
@@ -5515,6 +5743,47 @@
         "encrypted": "not_covered",
         "unicode": "not_applicable",
         "persistence": "not_applicable",
+        "worker": "covered"
+      },
+      "platformEvidence": {
+        "macos": "source_only",
+        "linux": "source_only",
+        "windows": "source_only"
+      }
+    },
+    {
+      "id": "page_box_editing",
+      "name": "Page Box Editing",
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "core-encrypted",
+        "page-boxes"
+      ],
+      "testIds": [
+        "rust:job_worker_process::page_box_worker_inspects_plans_and_writes_a_crop_box",
+        "rust:job_worker_process::page_box_worker_refuses_a_crop_box_outside_the_media_box",
+        "rust_unit:document_session::page_box_edit_is_one_undoable_isolated_mutation",
+        "rust_unit:page_boxes::tests::box_edit_changes_only_box_keys_of_edited_page_dictionaries",
+        "rust_unit:page_boxes::tests::clearing_a_page_crop_box_restores_the_inherited_value",
+        "rust_unit:page_boxes::tests::content_bounds_trim_whitespace_without_annotations",
+        "rust_unit:page_boxes::tests::crop_is_written_only_on_the_selected_page_and_the_inherited_value_stays",
+        "rust_unit:page_boxes::tests::encrypted_documents_are_refused",
+        "rust_unit:page_boxes::tests::inspection_reports_inherited_inverted_rotated_and_user_unit_boxes",
+        "rust_unit:page_boxes::tests::invalid_box_relations_are_rejected_and_the_file_is_unchanged",
+        "rust_unit:page_boxes::tests::print_box_relations_produce_warnings_not_rejections",
+        "rust_unit:page_boxes::tests::rotated_page_display_rectangle_maps_to_user_space",
+        "rust_unit:page_boxes::tests::text_layer_and_annotations_follow_the_new_crop_box",
+        "rust_unit:page_boxes::tests::user_unit_page_boxes_stay_in_user_units",
+        "rust_unit:page_boxes::tests::verification_fails_when_pdfium_reads_another_box",
+        "rust_unit:print_imposition::tests::display_size_is_the_displayed_box_with_inherited_and_inverted_boxes"
+      ],
+      "dimensions": {
+        "positive": "covered",
+        "negative": "covered",
+        "malformed": "not_covered",
+        "encrypted": "covered",
+        "unicode": "not_applicable",
+        "persistence": "covered",
         "worker": "covered"
       },
       "platformEvidence": {
@@ -7036,6 +7305,102 @@
       "kind": "integration_test",
       "state": "current",
       "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::inspection_reports_inherited_inverted_rotated_and_user_unit_boxes",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::crop_is_written_only_on_the_selected_page_and_the_inherited_value_stays",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::box_edit_changes_only_box_keys_of_edited_page_dictionaries",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::rotated_page_display_rectangle_maps_to_user_space",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::user_unit_page_boxes_stay_in_user_units",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::invalid_box_relations_are_rejected_and_the_file_is_unchanged",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::clearing_a_page_crop_box_restores_the_inherited_value",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::print_box_relations_produce_warnings_not_rejections",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::content_bounds_trim_whitespace_without_annotations",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::text_layer_and_annotations_follow_the_new_crop_box",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::verification_fails_when_pdfium_reads_another_box",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
+    },
+    {
+      "id": "rust_unit:document_session::page_box_edit_is_one_undoable_isolated_mutation",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/document_session.rs"
+    },
+    {
+      "id": "rust:job_worker_process::page_box_worker_inspects_plans_and_writes_a_crop_box",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:job_worker_process::page_box_worker_refuses_a_crop_box_outside_the_media_box",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust_unit:print_imposition::tests::display_size_is_the_displayed_box_with_inherited_and_inverted_boxes",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/print_imposition.rs"
+    },
+    {
+      "id": "rust_unit:page_boxes::tests::encrypted_documents_are_refused",
+      "kind": "unit_test",
+      "state": "current",
+      "sourcePath": "src-tauri/src/page_boxes/tests.rs"
     }
   ],
   "gaps": [
