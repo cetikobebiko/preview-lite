@@ -138,6 +138,10 @@ pub enum MutationRecipe {
     SetReadingOrder {
         edit: crate::a11y_tagging::reading_order::ReadingOrderEdit,
     },
+    /// Seçili sayfaların Crop/Bleed/Trim/Art kutularını değiştirir; bkz. `page_boxes`.
+    SetPageBoxes {
+        edit: crate::page_boxes::PageBoxEdit,
+    },
 }
 
 impl MutationRecipe {
@@ -173,6 +177,7 @@ impl MutationRecipe {
             Self::PageMarks { .. } => "add_page_marks",
             Self::AutoTag { .. } => "auto_tag",
             Self::SetReadingOrder { .. } => "set_reading_order",
+            Self::SetPageBoxes { .. } => "set_page_boxes",
         }
     }
 }
@@ -203,6 +208,11 @@ pub enum JobCommand {
     /// Read-only: the structure elements of every page in reading order, with their boxes; see
     /// `a11y_tagging::reading_order`.
     InspectReadingOrder,
+    /// Read-only: page boxes of the listed pages and, optionally, the plan of an edit without
+    /// applying it; see `page_boxes`.
+    InspectPageBoxes {
+        request: crate::page_boxes::PageBoxInspectRequest,
+    },
     /// Read-only: the snapshot's comments and/or form values as an XFDF file; see `xfdf`.
     ExportXfdf {
         include_comments: bool,
@@ -446,6 +456,7 @@ pub enum JobResult {
     Comparison(crate::compare::DocumentComparison),
     PageLabels(Vec<crate::document_structure::labels::PageLabelRange>),
     ReadingOrder(crate::a11y_tagging::reading_order::ReadingOrderLayout),
+    PageBoxes(crate::page_boxes::PageBoxLayout),
     PrintResourceInspection(PrintResourceInspectionReport),
     RgbDerivedCoveragePreview(RgbDerivedCoveragePreview),
     RgbDerivedProcessPreview(RgbDerivedProcessPreview),
@@ -1039,6 +1050,13 @@ fn execute_command(
             )
             .map_err(|message| JobFailure::new("SESSION_READING_ORDER_UNREADABLE", message))?;
             Ok(JobResult::ReadingOrder(layout))
+        }
+        JobCommand::InspectPageBoxes { request } => {
+            let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+            let layout =
+                crate::page_boxes::inspect_snapshot(&pdfium, snapshot_path, credential, &request)
+                    .map_err(|message| JobFailure::new("SESSION_PAGE_BOXES_UNREADABLE", message))?;
+            Ok(JobResult::PageBoxes(layout))
         }
         JobCommand::InspectPageLabels => {
             let ranges =
@@ -2179,6 +2197,10 @@ fn execute_mutation(
         MutationRecipe::SetReadingOrder { edit } => {
             copy_mutation_input(snapshot_path, output_path)?;
             crate::a11y_tagging::reading_order::set_reading_order_report(output, edit, password)
+        }
+        MutationRecipe::SetPageBoxes { edit } => {
+            copy_mutation_input(snapshot_path, output_path)?;
+            crate::page_boxes::set_page_boxes_report(output, edit, password)
         }
     };
     report.map(|_| ()).map_err(|error| {

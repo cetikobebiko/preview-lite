@@ -489,6 +489,28 @@ export const autoTagSession = (sessionId, expectedContentGeneration, request) =>
     request,
   });
 
+/**
+ * Page boxes of the listed pages and, with `request.edit`, the plan of a box edit without
+ * applying it (read-only snapshot job).
+ */
+export const getSessionPageBoxes = (sessionId, expectedContentGeneration, request) =>
+  runSessionJob(sessionId, (jobId) =>
+    callBackend("getSessionPageBoxes", {
+      jobId,
+      sessionId,
+      expectedContentGeneration,
+      request,
+    }),
+  ).promise;
+
+/** Sets or clears the Crop/Bleed/Trim/Art boxes of pages (one undoable mutation). */
+export const setSessionPageBoxes = (sessionId, expectedContentGeneration, edit) =>
+  callBackend("setSessionPageBoxes", {
+    sessionId,
+    expectedContentGeneration,
+    edit,
+  });
+
 /** Every page's structure elements in reading order with their boxes (read-only snapshot job). */
 export const getSessionReadingOrder = (sessionId, expectedContentGeneration) =>
   runSessionJob(sessionId, (jobId) =>

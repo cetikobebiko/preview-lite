@@ -27,6 +27,14 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-13, Prompt 14A: `get_session_page_boxes(jobId, sessionId,
+> expectedContentGeneration, request: { pages, edit? })` (snapshot job `InspectPageBoxes`, read-only;
+> with `edit` it returns the plan without applying it) and `set_session_page_boxes(sessionId,
+> expectedContentGeneration, edit: { pages, changes })` (`MutationRecipe::SetPageBoxes` through
+> `mutate_isolated`, one undo step) are registered with the `getSessionPageBoxes` /
+> `setSessionPageBoxes` contracts (unknown keys rejected, MediaBox not accepted, one change per box,
+> spec fields exact per `kind`).
+
 > Current-state note — 2026-12-13, Prompt 13B: `get_session_reading_order(jobId,
 > sessionId, expectedContentGeneration)` (snapshot job `InspectReadingOrder`, read-only) and
 > `set_session_reading_order(sessionId, expectedContentGeneration, edit: { moves, tabs })`
@@ -158,6 +166,8 @@ tarafından enjekte edildiği için istemci payload sütunundan çıkarılmışt
 | `cancel_plugin_execution` | `execution_id: String` | `src-tauri/src/plugins/mod.rs`, pub async | evet | `src/pluginStore.js` |
 | `get_plugin_execution_status` | `execution_id: String` | `src-tauri/src/plugins/mod.rs`, pub async | evet | `src/pluginStore.js` |
 | `inspect_session_print_resources` | `job_id; session_id; expected_content_generation; physical_page_index; request_id` | `document_session.rs` → isolated worker | evet | `PrepressPanel.svelte` |
+| `get_session_page_boxes` | `job_id; session_id; expected_content_generation; request: { pages, edit? }` | `document_session.rs` → snapshot job `InspectPageBoxes` | evet | `PageBoxesModal.svelte` |
+| `set_session_page_boxes` | `session_id; expected_content_generation; edit: { pages, changes }` | `document_session.rs` → `mutate_isolated` `SetPageBoxes` | evet | `PageBoxesModal.svelte` via `pdfState.setPageBoxes` |
 | `generate_session_rgb_derived_coverage_preview` | identity + `threshold_percent; scale` | `document_session.rs` → isolated worker | evet | `PrepressPanel.svelte` |
 | `generate_session_rgb_derived_process_preview` | identity + `scale` | `document_session.rs` → isolated worker | evet | `PrepressPanel.svelte` |
 | `plan_secure_redaction` | `job_id; session_id; expected_content_generation; policy; acknowledgements; regions` | `src-tauri/src/redaction.rs`, session-job + isolated planner worker | `src/services/app/secureRedactionController.js` | Canonical 8B planning operation; `redaction` feature `experimental`/enabled olduğundan production UI'da runnable'dır. |

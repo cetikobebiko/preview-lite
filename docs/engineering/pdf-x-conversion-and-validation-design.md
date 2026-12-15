@@ -43,7 +43,7 @@ All phases remain session-native: the main Tauri process owns identity and publi
 - Fonts: actual glyph usage, complete embedding/subsetting, encoding/CMap consistency, glyph widths, and target-specific forbidden constructs.
 - Transparency: blend spaces, groups, soft masks, blend modes, flattening policy for targets that require it, and post-transform verification.
 - Spot colors: preservation policy, name conflicts, alternate-space validity, tint-transform behavior, and multicolor target constraints.
-- Page geometry: effective Media/Crop/Bleed/Trim/Art boxes and target-specific relationships.
+- Page geometry: effective Media/Crop/Bleed/Trim/Art boxes and target-specific relationships. Prompt 14A added general (non-PDF/X) page-box editing — see `page-box-editing.md`; it applies ISO 32000 relations only and makes no PDF/X claim.
 - Full rewrite: conversion must assume a controlled complete rewrite may be necessary. Incremental metadata edits cannot establish compliance.
 
 ## Color-management engine options

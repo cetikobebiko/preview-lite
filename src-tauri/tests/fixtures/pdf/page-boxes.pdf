@@ -1,0 +1,72 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 7 0 R 9 0 R 11 0 R] /Count 4 /MediaBox [0 0 612 792] /CropBox [20 20 592 772] >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [6 0 R] >>
+endobj
+5 0 obj
+<<  /Length 73 >>
+stream
+BT /F1 24 Tf 100 700 Td (Box one) Tj ET
+q 0 0 1 rg 100 300 200 100 re f Q
+endstream
+endobj
+6 0 obj
+<< /Type /Annot /Subtype /Text /Rect [400 600 420 620] /Contents (Note) /P 4 0 R >>
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 8 0 R /CropBox [560 750 40 30] /BleedBox [50 40 550 740] /TrimBox [60 50 540 730] >>
+endobj
+8 0 obj
+<<  /Length 69 >>
+stream
+BT /F1 24 Tf 120 600 Td (Box two) Tj ET
+q 1 0 0 rg 70 70 50 50 re f Q
+endstream
+endobj
+9 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 10 0 R /Rotate 90 /CropBox [30 70 530 720] >>
+endobj
+10 0 obj
+<<  /Length 41 >>
+stream
+BT /F1 24 Tf 100 500 Td (Box three) Tj ET
+endstream
+endobj
+11 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 3 0 R >> >> /Contents 12 0 R /UserUnit 2 /MediaBox [0 0 300 400] >>
+endobj
+12 0 obj
+<<  /Length 39 >>
+stream
+BT /F1 20 Tf 40 300 Td (Box four) Tj ET
+endstream
+endobj
+xref
+0 13
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000189 00000 n 
+0000000286 00000 n 
+0000000404 00000 n 
+0000000528 00000 n 
+0000000627 00000 n 
+0000000805 00000 n 
+0000000925 00000 n 
+0000001064 00000 n 
+0000001157 00000 n 
+0000001297 00000 n 
+trailer
+<< /Size 13 /Root 1 0 R >>
+startxref
+1388
+%%EOF

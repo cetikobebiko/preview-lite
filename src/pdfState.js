@@ -336,6 +336,15 @@ export async function setReadingOrder(sessionId, generation, edit) {
   return await sessionBackend.setSessionReadingOrder(sessionId, generation, edit);
 }
 
+/**
+ * Sets or clears the Crop/Bleed/Trim/Art boxes of pages (`edit`, see `page_boxes::PageBoxEdit`).
+ * Content does not change; the pages display (and print) a different area.
+ */
+export async function setPageBoxes(sessionId, generation, edit) {
+  await ensureSignedIncrementalEditAccepted(sessionId, generation, "Sayfa kutusu düzenleme");
+  return await sessionBackend.setSessionPageBoxes(sessionId, generation, edit);
+}
+
 /** Header/footer, watermark or background (`op`, see `page_marks::PageMarkOp`); `pages` empty = all. */
 export async function applyPageMarks(sessionId, generation, op, pages) {
   await ensureSignedIncrementalEditAccepted(sessionId, generation, "Sayfa işaretleri");

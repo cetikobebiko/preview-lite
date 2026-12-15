@@ -11274,6 +11274,64 @@ pub async fn set_session_reading_order(
     Ok(snapshot)
 }
 
+/// Seçili sayfaların kutuları ve (istenirse) bir kutu düzenlemesinin uygulanmadan planı (salt
+/// okunur snapshot işi).
+#[tauri::command]
+pub async fn get_session_page_boxes(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    request: crate::page_boxes::PageBoxInspectRequest,
+    store: State<'_, DocumentSessionStore>,
+) -> Result<SessionJobOutcome<crate::page_boxes::PageBoxLayout>, DocumentSessionError> {
+    crate::page_boxes::validate_inspect_request(&request)
+        .map_err(|message| DocumentSessionError::new("SESSION_PAGE_BOXES_INVALID", message))?;
+    store
+        .run_snapshot_job(
+            &job_id,
+            &session_id,
+            expected_content_generation,
+            move |context| {
+                context.cancellation.check_cancelled()?;
+                match crate::job_worker::run_job(
+                    &context,
+                    JobCommand::InspectPageBoxes { request },
+                    Duration::from_secs(300),
+                )? {
+                    JobResult::PageBoxes(layout) => Ok(layout),
+                    _ => Err(SessionJobOperationError::failed_with_code(
+                        "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                        "Sayfa kutusu worker'ı beklenmeyen sonuç döndürdü",
+                    )),
+                }
+            },
+        )
+        .await
+}
+
+/// Seçili sayfaların Crop/Bleed/Trim/Art kutularını değiştirir. Tek mutasyon, tek geri alma
+/// adımı; içerik akışları, kaynaklar ve açıklamalar değişmez.
+#[tauri::command]
+pub async fn set_session_page_boxes(
+    session_id: String,
+    expected_content_generation: u64,
+    edit: crate::page_boxes::PageBoxEdit,
+    store: State<'_, DocumentSessionStore>,
+    vector_store: State<'_, crate::ai::VectorStore>,
+) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+    crate::page_boxes::validate_edit(&edit)
+        .map_err(|message| DocumentSessionError::new("SESSION_PAGE_BOXES_INVALID", message))?;
+    let snapshot = store
+        .mutate_isolated(
+            session_id,
+            expected_content_generation,
+            MutationRecipe::SetPageBoxes { edit },
+        )
+        .await?;
+    vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
+    Ok(snapshot)
+}
+
 #[tauri::command]
 pub async fn save_document_session(
     session_id: String,
@@ -17553,6 +17611,56 @@ mod tests {
             .unwrap();
         assert_eq!(working_bytes(&store, &session_id), tagged_bytes);
         assert_eq!(redone.undo_operation.as_deref(), Some("auto_tag"));
+    }
+
+    // Prompt 14A: sayfa kutusu düzenleme tek bir izole mutasyon ve tek bir geri alma adımıdır;
+    // birden çok sayfa ve kutu tek adımda değişir.
+    #[tokio::test]
+    async fn page_box_edit_is_one_undoable_isolated_mutation() {
+        use crate::page_boxes::{BoxChange, BoxSpec, PageBoxEdit, PageBoxKind};
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("page-boxes.pdf");
+        fs::copy(fixture_path("page-boxes.pdf"), &original).unwrap();
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+        let opened = working_bytes(&store, &session_id);
+        let edit = PageBoxEdit {
+            pages: vec![0, 1, 2],
+            changes: vec![
+                BoxChange {
+                    target: PageBoxKind::Crop,
+                    spec: BoxSpec::Margins {
+                        top: 10.0,
+                        right: 10.0,
+                        bottom: 10.0,
+                        left: 10.0,
+                    },
+                },
+                BoxChange {
+                    target: PageBoxKind::Art,
+                    spec: BoxSpec::ContentBounds { margin: 2.0 },
+                },
+            ],
+        };
+        let edited = store
+            .mutate_isolated(session_id.clone(), 1, MutationRecipe::SetPageBoxes { edit })
+            .await
+            .unwrap();
+        assert_eq!(edited.undo_operation.as_deref(), Some("set_page_boxes"));
+        let edited_bytes = working_bytes(&store, &session_id);
+        assert!(edited_bytes.starts_with(&opened));
+        assert_eq!(history_files(&store, &session_id), 1);
+        let undone = store
+            .mutate_isolated_restore(session_id.clone(), 2, HistoryDirection::Undo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store, &session_id), opened);
+        assert_eq!(undone.redo_operation.as_deref(), Some("set_page_boxes"));
+        store
+            .mutate_isolated_restore(session_id.clone(), 3, HistoryDirection::Redo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store, &session_id), edited_bytes);
     }
 
     // Prompt 13B: okuma sırası düzenleme tek bir izole mutasyon ve tek bir geri alma adımıdır.
