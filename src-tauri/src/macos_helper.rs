@@ -438,9 +438,13 @@ mod tests {
         assert!(source.contains(
             "inputPath: arguments[2], typeIdentifier: arguments[3], outputDirectory: arguments[4])"
         ));
-        // Tarama çıktısı yalnız yeni dosya olarak, symlink izlenmeden yazılır.
-        assert!(source.contains("O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW"));
-        assert!(source.contains("lstat(path, &info)"));
+        // Tarama çıktısı yalnız yeni dosya olarak, fd-relative openat ile symlink izlenmeden yazılır.
+        assert!(source.contains("O_RDONLY | O_DIRECTORY | O_NOFOLLOW"));
+        assert!(
+            source.contains("openat(directory.fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW")
+        );
+        assert!(source.contains("serviceTimeout.isFinite && serviceTimeout > 0"));
+        assert!(source.contains("#if DEBUG"));
         assert!(source.contains("NSMenuItem.importFromDeviceIdentifier"));
         assert!(source.contains("guard #available(macOS 10.14, *) else"));
         assert!(source.contains("try handler.perform([request])"));
@@ -504,6 +508,10 @@ mod tests {
             vec!["ocr"],
             vec!["share", "/tmp/x.pdf"],
             vec!["share", "/tmp/x.pdf", "abc"],
+            vec!["share", "/tmp/x.pdf", "0"],
+            vec!["share", "/tmp/x.pdf", "-5"],
+            vec!["share", "/tmp/x.pdf", "nan"],
+            vec!["share", "/tmp/x.pdf", "inf"],
             vec!["share", "/tmp/x.pdf", "600", "1", "2", "3"],
             vec!["share", "/tmp/x.pdf", "600", "1", "2", "3", "4", "5"],
             vec!["share", "/tmp/x.pdf", "600", "a", "2", "3", "4"],

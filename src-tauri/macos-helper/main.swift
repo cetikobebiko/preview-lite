@@ -29,8 +29,13 @@ import Foundation
 import ImageIO
 import Vision
 
+#if DEBUG
 let usage =
     "Kullanım: antigravity-macos-helper ocr <görsel-yolu> | share <dosya-yolu> <servis-üst-süresi-sn> [<x> <y> <genişlik> <yükseklik>] | scan <çıktı-dizini> <bekleme-üst-süresi-sn> [<x> <y> <genişlik> <yükseklik>] | normalize-pasteboard <girdi-dosyası> <uti> <çıktı-dizini>"
+#else
+let usage =
+    "Kullanım: antigravity-macos-helper ocr <görsel-yolu> | share <dosya-yolu> <servis-üst-süresi-sn> [<x> <y> <genişlik> <yükseklik>] | scan <çıktı-dizini> <bekleme-üst-süresi-sn> [<x> <y> <genişlik> <yükseklik>]"
+#endif
 
 func fail(_ message: String, _ code: Int32) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -150,6 +155,9 @@ func pickerAnchorPoint(_ anchor: ShareAnchor?) -> NSPoint {
 }
 
 func runShare(filePath: String, serviceTimeout: Double, anchor: ShareAnchor?) -> Never {
+    guard serviceTimeout.isFinite && serviceTimeout > 0 else {
+        fail(usage, 64)
+    }
     let fileURL = URL(fileURLWithPath: filePath)
     guard FileManager.default.isReadableFile(atPath: fileURL.path) else {
         fail("Paylaşılacak dosya okunamadı", 65)
@@ -301,34 +309,69 @@ func normalizeScanImages(_ data: Data) throws -> [ScanImage] {
     return images
 }
 
+/// Doğrulanmış, symlink olmayan, boş tarama çıktı dizininin dosya tanıtıcısı.
+/// Çıktı dosyaları bu fd üzerinden `openat` ile oluşturularak TOCTOU önlenir.
+final class ScanOutputDirectory {
+    let fd: Int32
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    deinit {
+        if fd >= 0 {
+            close(fd)
+        }
+    }
+}
+
 /// Çıktı dizini mutlak, var olan, symlink olmayan ve boş bir dizin olmalıdır.
-func validateScanOutputDirectory(_ path: String) throws -> URL {
+func validateScanOutputDirectory(_ path: String) throws -> ScanOutputDirectory {
     guard path.hasPrefix("/") else {
         throw ScanFailure("Tarama çıktı dizini mutlak yol olmalıdır", 65)
     }
-    var info = stat()
-    guard lstat(path, &info) == 0 else {
+    let dirfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    guard dirfd >= 0 else {
+        if errno == ELOOP || errno == ENOTDIR {
+            throw ScanFailure("Tarama çıktı yolu bir dizin değil (symlink kabul edilmez)", 65)
+        }
         throw ScanFailure("Tarama çıktı dizini bulunamadı", 65)
     }
-    guard (info.st_mode & S_IFMT) == S_IFDIR else {
+    let directory = ScanOutputDirectory(fd: dirfd)
+    var info = stat()
+    guard fstat(directory.fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
         throw ScanFailure("Tarama çıktı yolu bir dizin değil (symlink kabul edilmez)", 65)
     }
-    let contents: [String]
-    do {
-        contents = try FileManager.default.contentsOfDirectory(atPath: path)
-    } catch {
-        throw ScanFailure("Tarama çıktı dizini okunamadı: \(error.localizedDescription)", 65)
+    let scanFd = dup(directory.fd)
+    guard scanFd >= 0 else {
+        throw ScanFailure("Tarama çıktı dizini okunamadı", 65)
     }
-    guard contents.isEmpty else {
-        throw ScanFailure("Tarama çıktı dizini boş değil", 65)
+    guard let dir = fdopendir(scanFd) else {
+        close(scanFd)
+        throw ScanFailure("Tarama çıktı dizini okunamadı", 65)
     }
-    return URL(fileURLWithPath: path, isDirectory: true)
+    defer { closedir(dir) }
+    errno = 0
+    while let entry = readdir(dir) {
+        let capacity = MemoryLayout.size(ofValue: entry.pointee.d_name)
+        let name = withUnsafePointer(to: entry.pointee.d_name) { ptr -> String in
+            ptr.withMemoryRebound(to: CChar.self, capacity: capacity) {
+                String(cString: $0)
+            }
+        }
+        if name != "." && name != ".." {
+            throw ScanFailure("Tarama çıktı dizini boş değil", 65)
+        }
+    }
+    if errno != 0 {
+        throw ScanFailure("Tarama çıktı dizini okunamadı: \(String(cString: strerror(errno)))", 65)
+    }
+    return directory
 }
 
-/// Dosyayı yalnız yeni oluşturarak (O_EXCL, symlink izlemeden) yazar.
-func writeScanFile(_ data: Data, named name: String, in directory: URL) throws {
-    let path = directory.appendingPathComponent(name).path
-    let descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+/// Dosyayı yalnız yeni oluşturarak (`openat`, `O_EXCL`, symlink izlemeden) yazar.
+func writeScanFile(_ data: Data, named name: String, in directory: ScanOutputDirectory) throws {
+    let descriptor = openat(directory.fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
     guard descriptor >= 0 else {
         throw ScanFailure("\(name) oluşturulamadı: \(String(cString: strerror(errno)))", 73)
     }
@@ -356,7 +399,7 @@ func writeScanFile(_ data: Data, named name: String, in directory: URL) throws {
 }
 
 /// Çıktıyı sabit adlarla yazar ve adları döndürür.
-func writeScanOutput(_ output: ScanOutput, to directory: URL) throws -> (kind: String, files: [String]) {
+func writeScanOutput(_ output: ScanOutput, to directory: ScanOutputDirectory) throws -> (kind: String, files: [String]) {
     switch output {
     case .pdf(let data):
         try writeScanFile(data, named: "scan.pdf", in: directory)
@@ -374,7 +417,7 @@ func writeScanOutput(_ output: ScanOutput, to directory: URL) throws -> (kind: S
 
 /// Normalleştirme sonucunu yazar, stdout'a tek satır JSON bildirir ve çıkar.
 /// Adlar sabit kalıpta (ASCII) olduğundan JSON elle kurulur.
-func finishScan(_ result: Result<ScanOutput, Error>, directory: URL) -> Never {
+func finishScan(_ result: Result<ScanOutput, Error>, directory: ScanOutputDirectory) -> Never {
     do {
         let written = try writeScanOutput(try result.get(), to: directory)
         let files = written.files.map { "\"\($0)\"" }.joined(separator: ",")
@@ -387,7 +430,7 @@ func finishScan(_ result: Result<ScanOutput, Error>, directory: URL) -> Never {
     }
 }
 
-func scanOutputDirectoryOrFail(_ path: String) -> URL {
+func scanOutputDirectoryOrFail(_ path: String) -> ScanOutputDirectory {
     do {
         return try validateScanOutputDirectory(path)
     } catch let failure as ScanFailure {
@@ -600,6 +643,7 @@ func runScan(outputDirectory: String, waitTimeout: Double, anchor: ShareAnchor?)
     exit(0)
 }
 
+#if DEBUG
 /// Cihazsız sınama: `inputPath` baytlarını özel bir pasteboard'a `typeIdentifier`
 /// ile koyar ve taramayla aynı normalleştirme/yazma yolunu çalıştırır.
 func runNormalizePasteboard(inputPath: String, typeIdentifier: String, outputDirectory: String) -> Never {
@@ -623,6 +667,7 @@ func runNormalizePasteboard(inputPath: String, typeIdentifier: String, outputDir
     pasteboard.releaseGlobally()
     finishScan(result, directory: directory)
 }
+#endif
 
 // MARK: - Entry point
 
@@ -634,7 +679,7 @@ switch arguments[1] {
 case "ocr" where arguments.count == 3:
     runOCR(imagePath: arguments[2])
 case "share" where arguments.count == 4 || arguments.count == 8:
-    guard let serviceTimeout = Double(arguments[3]), serviceTimeout > 0 else {
+    guard let serviceTimeout = Double(arguments[3]), serviceTimeout.isFinite, serviceTimeout > 0 else {
         fail(usage, 64)
     }
     var anchor: ShareAnchor? = nil
@@ -657,9 +702,11 @@ case "scan" where arguments.count == 4 || arguments.count == 8:
         anchor = parsed
     }
     runScan(outputDirectory: arguments[2], waitTimeout: waitTimeout, anchor: anchor)
+#if DEBUG
 case "normalize-pasteboard" where arguments.count == 5:
     runNormalizePasteboard(
         inputPath: arguments[2], typeIdentifier: arguments[3], outputDirectory: arguments[4])
+#endif
 default:
     fail(usage, 64)
 }

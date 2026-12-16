@@ -553,7 +553,26 @@ fn observed_payload_digests(
     document: &Document,
 ) -> Result<BTreeSet<String>, SessionJobOperationError> {
     fn payload_stream_context(key: &[u8]) -> bool {
-        matches!(key, b"JS" | b"Metadata" | b"EF" | b"RF" | b"EmbeddedFile")
+        matches!(
+            key,
+            b"JS" | b"Metadata" | b"EF" | b"RF" | b"EmbeddedFile" | b"Thumb"
+        )
+    }
+
+    fn stream_uses_passthrough_image_codec(stream: &lopdf::Stream) -> bool {
+        fn is_image_codec_name(name: &[u8]) -> bool {
+            matches!(
+                name,
+                b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"
+            )
+        }
+        match stream.dict.get(b"Filter").ok() {
+            Some(Object::Name(name)) => is_image_codec_name(name),
+            Some(Object::Array(filters)) if filters.len() == 1 => {
+                filters[0].as_name().ok().is_some_and(is_image_codec_name)
+            }
+            _ => false,
+        }
     }
 
     fn stream_requires_decoded_payload_scan(stream: &lopdf::Stream, inherited: bool) -> bool {
@@ -577,6 +596,7 @@ fn observed_payload_digests(
         state: &mut PayloadScanState<'_>,
         depth: usize,
         inherited_payload_context: bool,
+        inherited_thumb_context: bool,
     ) -> Result<(), SessionJobOperationError> {
         if depth > MAX_SANITIZATION_TRAVERSAL_DEPTH {
             return Err(verification_error(
@@ -600,7 +620,14 @@ fn observed_payload_digests(
                             "Payload graph dangling reference içeriyor",
                         )
                     })?;
-                    scan(document, value, state, depth + 1, inherited_payload_context)?;
+                    scan(
+                        document,
+                        value,
+                        state,
+                        depth + 1,
+                        inherited_payload_context,
+                        inherited_thumb_context,
+                    )?;
                 }
             }
             Object::String(value, _) => {
@@ -611,7 +638,14 @@ fn observed_payload_digests(
             }
             Object::Array(values) => {
                 for value in values {
-                    scan(document, value, state, depth + 1, inherited_payload_context)?;
+                    scan(
+                        document,
+                        value,
+                        state,
+                        depth + 1,
+                        inherited_payload_context,
+                        inherited_thumb_context,
+                    )?;
                 }
             }
             Object::Dictionary(dictionary) => {
@@ -622,15 +656,19 @@ fn observed_payload_digests(
                         state,
                         depth + 1,
                         inherited_payload_context || payload_stream_context(key),
+                        inherited_thumb_context || key == b"Thumb",
                     )?;
                 }
             }
             Object::Stream(stream) => {
                 // Only streams that can carry transform fingerprint payloads are
                 // decoded. Their decoded bytes are the absence-proof authority;
-                // encoded bytes are never substituted on decode failure.
+                // encoded bytes are never substituted on decode failure (image-only
+                // thumbnail codecs like DCTDecode are fingerprinted as raw image bytes).
                 if stream_requires_decoded_payload_scan(stream, inherited_payload_context) {
-                    let decoded = if stream.dict.get(b"Filter").is_err() {
+                    let decoded = if stream.dict.get(b"Filter").is_err()
+                        || (inherited_thumb_context && stream_uses_passthrough_image_codec(stream))
+                    {
                         stream.content.clone()
                     } else {
                         stream.get_plain_content().map_err(|_| {
@@ -653,6 +691,7 @@ fn observed_payload_digests(
                         state,
                         depth + 1,
                         inherited_payload_context || payload_stream_context(key),
+                        inherited_thumb_context || key == b"Thumb",
                     )?;
                 }
             }
@@ -676,10 +715,11 @@ fn observed_payload_digests(
         &mut state,
         0,
         false,
+        false,
     )?;
     for (id, object) in &document.objects {
         if state.visited.insert(*id) {
-            scan(document, object, &mut state, 0, false)?;
+            scan(document, object, &mut state, 0, false, false)?;
         }
     }
     Ok(observed)
@@ -1502,7 +1542,7 @@ mod tests {
         let artifact = temp.path().join(SANITIZATION_TRANSFORM_OUTPUT_NAME);
         let mut document = Document::load(&artifact).unwrap();
         let bad_stream = document.add_object(Stream::new(
-            dictionary! { "Filter" => "RunLengthDecode" },
+            dictionary! { "Filter" => "UnsupportedDecode" },
             b"not-a-deflate-stream".to_vec(),
         ));
         document
@@ -1855,5 +1895,91 @@ mod tests {
     fn actual_output_page_budget_accepts_exact_boundary_and_rejects_plus_one() {
         validate_verification_page_count(MAX_SANITIZATION_VERIFICATION_PAGES).unwrap();
         assert!(validate_verification_page_count(MAX_SANITIZATION_VERIFICATION_PAGES + 1).is_err());
+    }
+
+    #[test]
+    fn page_thumbnails_removal_verifies_independently_and_rejects_reinjected_thumb() {
+        for (label, filter, marker) in [
+            ("raw", None, b"VERIFY_THUMB_RAW_001".as_slice()),
+            ("dct", Some("DCTDecode"), b"VERIFY_THUMB_DCT_002".as_slice()),
+        ] {
+            let source_dir = tempfile::tempdir().unwrap();
+            let source = source_dir.path().join(format!("thumb-{label}.pdf"));
+            let mut doc = Document::load(fixture("clean-minimal.pdf")).unwrap();
+            let page_id = doc.get_pages()[&1];
+            let mut thumb_dict = lopdf::dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            };
+            if let Some(filter_name) = filter {
+                thumb_dict.set("Filter", Object::Name(filter_name.as_bytes().to_vec()));
+            }
+            let thumb_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                thumb_dict.clone(),
+                marker.to_vec(),
+            )));
+            doc.get_dictionary_mut(page_id)
+                .unwrap()
+                .set("Thumb", Object::Reference(thumb_id));
+            doc.save(&source).unwrap();
+
+            let temp = tempfile::tempdir().unwrap();
+            let selected = policy(&["page_thumbnails"]);
+            let transform_report = transform(&source, temp.path(), &selected);
+            let verification = verify(temp.path(), &selected, &transform_report).unwrap();
+            assert!(verification.is_verified, "{label}: {verification:?}");
+            let control = verification
+                .controls
+                .iter()
+                .find(|entry| entry.control_id == "page_thumbnails")
+                .unwrap();
+            assert!(control.detected_before, "{label}");
+            assert_eq!(control.forbidden_findings_after, 0, "{label}");
+            assert_eq!(control.payload_fingerprints_checked, 1, "{label}");
+            assert_eq!(control.payload_fingerprints_remaining, 0, "{label}");
+            assert_eq!(
+                control.status,
+                SanitizationVerificationStatus::Passed,
+                "{label}"
+            );
+
+            // Tampering the artifact to re-inject /Thumb must fail independent verification.
+            let artifact = temp.path().join(SANITIZATION_TRANSFORM_OUTPUT_NAME);
+            let mut tampered = Document::load(&artifact).unwrap();
+            let tampered_page = tampered.get_pages()[&1];
+            let reinjected = tampered.add_object(Object::Stream(lopdf::Stream::new(
+                thumb_dict,
+                marker.to_vec(),
+            )));
+            tampered
+                .get_dictionary_mut(tampered_page)
+                .unwrap()
+                .set("Thumb", Object::Reference(reinjected));
+            tampered.save(&artifact).unwrap();
+
+            let mut tampered_transform = transform_report.clone();
+            tampered_transform.output_digest = crate::document_io::sha256_file(&artifact).unwrap();
+            let failed = verify(temp.path(), &selected, &tampered_transform).unwrap();
+            assert!(
+                !failed.is_verified,
+                "{label} tampered output must not verify"
+            );
+            let failed_control = failed
+                .controls
+                .iter()
+                .find(|entry| entry.control_id == "page_thumbnails")
+                .unwrap();
+            assert_eq!(failed_control.forbidden_findings_after, 1, "{label}");
+            assert_eq!(failed_control.payload_fingerprints_remaining, 1, "{label}");
+            assert_eq!(
+                failed_control.status,
+                SanitizationVerificationStatus::Failed,
+                "{label}"
+            );
+        }
     }
 }

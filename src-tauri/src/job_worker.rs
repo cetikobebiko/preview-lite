@@ -12,7 +12,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
 use std::process::{Command, Stdio};
-#[cfg(not(test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tempfile::NamedTempFile;
@@ -21,11 +20,12 @@ pub const JOB_WORKER_PROTOCOL_VERSION: u16 = 12;
 pub const SECURE_REDACTION_TRANSFORM_OUTPUT_NAME: &str = "secure-redaction-transform.pdf";
 const PREPRESS_CANCELLATION_MARKER: &str = "prepress-cancel.requested";
 const MAX_JOB_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_INLINE_MUTATION_RECIPE_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_STAGED_MUTATION_RECIPE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_JOB_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_JOB_TEXT_CHARS: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOB_PAGES: usize = 10_000;
-#[cfg(not(test))]
 static NEXT_JOB_WORKER_EXCHANGE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -186,6 +186,12 @@ pub enum JobCommand {
     InspectBatchInput,
     MutatePdf {
         recipe: MutationRecipe,
+        output_name: String,
+    },
+    /// Large `MutationRecipe` JSON staged into `job_dir` when inline JSON would risk exceeding
+    /// `MAX_JOB_REQUEST_BYTES` (e.g. high-point Ink strokes, 10k-node outlines, 10k page labels).
+    MutatePdfStaged {
+        recipe_input_name: String,
         output_name: String,
     },
     ValidateMutationOutput {
@@ -559,6 +565,7 @@ pub fn run_job(
             "Job snapshot dizini çözümlenemedi",
         )
     })?;
+    let command = stage_large_mutation_command(job_dir, command)?;
     #[cfg(test)]
     {
         execute_command(
@@ -945,50 +952,13 @@ fn execute_command(
         JobCommand::MutatePdf {
             recipe,
             output_name,
+        } => execute_mutate_pdf_command(job_dir, snapshot_path, credential, recipe, &output_name),
+        JobCommand::MutatePdfStaged {
+            recipe_input_name,
+            output_name,
         } => {
-            let output_path = checked_output_path(job_dir, &output_name)?;
-            if let MutationRecipe::ImportXfdf {
-                input_name, xfdf, ..
-            } = recipe
-            {
-                let xfdf_text = load_xfdf_input(job_dir, input_name.as_deref(), xfdf)?;
-                copy_mutation_input(snapshot_path, &output_path)?;
-                let (_, summary) = crate::xfdf::import_report_with_summary(
-                    output_path.to_string_lossy().to_string(),
-                    xfdf_text,
-                    credential.map(str::to_string),
-                )
-                .map_err(|error| {
-                    let code = if error.stage == crate::document_io::DocumentIoStage::Preflight {
-                        "SESSION_XFDF_INVALID"
-                    } else {
-                        "SESSION_MUTATION_WORKER_FAILED"
-                    };
-                    JobFailure::new(code, error.detail)
-                })?;
-                return Ok(JobResult::MutatedXfdf {
-                    path: output_path,
-                    summary,
-                });
-            }
-            let recipe = match recipe {
-                MutationRecipe::ImportPages {
-                    input_name: Some(name),
-                    source_pages,
-                    at_index,
-                    replace_count,
-                    ..
-                } => MutationRecipe::ImportPages {
-                    source_path: Some(checked_existing_output_path(job_dir, &name)?),
-                    input_name: Some(name),
-                    source_pages,
-                    at_index,
-                    replace_count,
-                },
-                recipe => recipe,
-            };
-            execute_mutation(snapshot_path, credential, &output_path, recipe)?;
-            Ok(JobResult::File(output_path))
+            let recipe = load_staged_mutation_recipe(job_dir, &recipe_input_name)?;
+            execute_mutate_pdf_command(job_dir, snapshot_path, credential, recipe, &output_name)
         }
         JobCommand::ValidateMutationOutput { output_name } => {
             let output_path = checked_existing_output_path(job_dir, &output_name)?;
@@ -2580,6 +2550,154 @@ fn checked_existing_output_path(job_dir: &Path, name: &str) -> Result<PathBuf, J
     Ok(canonical_path)
 }
 
+fn execute_mutate_pdf_command(
+    job_dir: &Path,
+    snapshot_path: &Path,
+    credential: Option<&str>,
+    recipe: MutationRecipe,
+    output_name: &str,
+) -> Result<JobResult, JobFailure> {
+    let output_path = checked_output_path(job_dir, output_name)?;
+    if let MutationRecipe::ImportXfdf {
+        input_name, xfdf, ..
+    } = recipe
+    {
+        let xfdf_text = load_xfdf_input(job_dir, input_name.as_deref(), xfdf)?;
+        copy_mutation_input(snapshot_path, &output_path)?;
+        let (_, summary) = crate::xfdf::import_report_with_summary(
+            output_path.to_string_lossy().to_string(),
+            xfdf_text,
+            credential.map(str::to_string),
+        )
+        .map_err(|error| {
+            let code = if error.stage == crate::document_io::DocumentIoStage::Preflight {
+                "SESSION_XFDF_INVALID"
+            } else {
+                "SESSION_MUTATION_WORKER_FAILED"
+            };
+            JobFailure::new(code, error.detail)
+        })?;
+        return Ok(JobResult::MutatedXfdf {
+            path: output_path,
+            summary,
+        });
+    }
+    let recipe = match recipe {
+        MutationRecipe::ImportPages {
+            input_name: Some(name),
+            source_pages,
+            at_index,
+            replace_count,
+            ..
+        } => MutationRecipe::ImportPages {
+            source_path: Some(checked_existing_output_path(job_dir, &name)?),
+            input_name: Some(name),
+            source_pages,
+            at_index,
+            replace_count,
+        },
+        recipe => recipe,
+    };
+    execute_mutation(snapshot_path, credential, &output_path, recipe)?;
+    Ok(JobResult::File(output_path))
+}
+
+fn stage_large_mutation_command(
+    job_dir: &Path,
+    command: JobCommand,
+) -> Result<JobCommand, SessionJobOperationError> {
+    let JobCommand::MutatePdf {
+        recipe,
+        output_name,
+    } = command
+    else {
+        return Ok(command);
+    };
+    let bytes = serde_json::to_vec(&recipe).map_err(|error| {
+        SessionJobOperationError::failed_with_code(
+            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+            format!("Mutation tarifi encode edilemedi: {error}"),
+        )
+    })?;
+    if bytes.len() as u64 <= MAX_INLINE_MUTATION_RECIPE_BYTES {
+        return Ok(JobCommand::MutatePdf {
+            recipe,
+            output_name,
+        });
+    }
+    if bytes.len() as u64 > MAX_STAGED_MUTATION_RECIPE_BYTES {
+        return Err(SessionJobOperationError::failed_with_code(
+            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
+            "Mutation tarifi 64 MiB boyut sınırını aşıyor",
+        ));
+    }
+    let exchange_id = NEXT_JOB_WORKER_EXCHANGE_ID.fetch_add(1, Ordering::Relaxed);
+    let recipe_input_name = format!("mutation-recipe-{exchange_id}.json");
+    let staged_path = job_dir.join(&recipe_input_name);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged_path).map_err(|error| {
+        SessionJobOperationError::failed_with_code(
+            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+            format!("Mutation tarifi geçici dosyası oluşturulamadı: {error}"),
+        )
+    })?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| {
+            let _ = fs::remove_file(&staged_path);
+            SessionJobOperationError::failed_with_code(
+                "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                format!("Mutation tarifi geçici dosyaya yazılamadı: {error}"),
+            )
+        })?;
+    Ok(JobCommand::MutatePdfStaged {
+        recipe_input_name,
+        output_name,
+    })
+}
+
+fn load_staged_mutation_recipe(
+    job_dir: &Path,
+    recipe_input_name: &str,
+) -> Result<MutationRecipe, JobFailure> {
+    let valid_id = recipe_input_name
+        .strip_prefix("mutation-recipe-")
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()));
+    if !valid_id {
+        return Err(job_failed(
+            "SESSION_JOB_WORKER_PATH_REJECTED",
+            "Mutation tarifi dosya adı geçersiz",
+        ));
+    }
+    let staged = checked_existing_output_path(job_dir, recipe_input_name)?;
+    let metadata = fs::metadata(&staged).map_err(|error| {
+        JobFailure::new(
+            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+            format!("Mutation tarifi dosyası okunamadı: {error}"),
+        )
+    })?;
+    if metadata.len() > MAX_STAGED_MUTATION_RECIPE_BYTES {
+        return Err(job_failed(
+            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
+            "Mutation tarifi boyut limiti aşıldı",
+        ));
+    }
+    let file = fs::File::open(&staged).map_err(|error| {
+        JobFailure::new(
+            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+            format!("Mutation tarifi dosyası açılamadı: {error}"),
+        )
+    })?;
+    read_json_bounded_reader(file, MAX_STAGED_MUTATION_RECIPE_BYTES)
+}
+
 fn load_xfdf_input(
     job_dir: &Path,
     input_name: Option<&str>,
@@ -2993,6 +3111,139 @@ mod tests {
         assert!(encode_request_payload(&request, 16).is_err());
         let err = read_json_bounded_reader::<JobRequest, _>(encoded.as_slice(), 16).unwrap_err();
         assert_eq!(err.code, "SESSION_JOB_INPUT_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn large_mutation_recipes_stage_to_bounded_job_file_and_fit_within_request_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot_path = dir.path().join("snapshot.pdf");
+
+        // 1. Preflight-valid Ink annotation (> 1 MiB JSON when serialized inline).
+        let strokes: Vec<Vec<crate::annotations::NormalizedPoint>> = (0..32)
+            .map(|s| {
+                (0..2_000)
+                    .map(|p| crate::annotations::NormalizedPoint {
+                        x: (p as f32) / 2_000.0,
+                        y: (s as f32) / 32.0,
+                    })
+                    .collect()
+            })
+            .collect();
+        let ink_recipe = MutationRecipe::AddAnnotation {
+            page_index: 0,
+            annot_type: "Ink".to_string(),
+            normalized_rect: NormalizedPageRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            ink_strokes: Some(strokes),
+            color: "#112233".to_string(),
+            contents: None,
+        };
+
+        // 2. Preflight-valid SetOutline (10k nodes with 120-char titles > 1 MiB JSON).
+        let outline_tree: Vec<crate::document_structure::outline::OutlineEditNode> = (0..10_000u32)
+            .map(|i| crate::document_structure::outline::OutlineEditNode {
+                title: format!("Section {i:05} {}", "x".repeat(120)),
+                source: None,
+                page_index: Some(0),
+                children: Vec::new(),
+            })
+            .collect();
+        crate::document_structure::outline::validate_request(&outline_tree).unwrap();
+        let outline_recipe = MutationRecipe::SetOutline { tree: outline_tree };
+
+        // 3. Preflight-valid SetPageLabels (10k ranges with 120-byte prefixes > 1 MiB JSON).
+        let label_ranges: Vec<crate::document_structure::labels::PageLabelRange> = (0..10_000u32)
+            .map(|i| crate::document_structure::labels::PageLabelRange {
+                start_page: i,
+                style: crate::document_structure::labels::PageLabelStyle::Decimal,
+                prefix: format!("P{i:05}-{}", "a".repeat(120)),
+                first_number: 1,
+            })
+            .collect();
+        crate::document_structure::labels::validate_request(&label_ranges).unwrap();
+        let labels_recipe = MutationRecipe::SetPageLabels {
+            ranges: label_ranges,
+        };
+
+        for (label, recipe) in [
+            ("ink", ink_recipe),
+            ("outline", outline_recipe),
+            ("labels", labels_recipe),
+        ] {
+            let inline_len = serde_json::to_vec(&recipe).unwrap().len() as u64;
+            assert!(
+                inline_len > MAX_JOB_REQUEST_BYTES,
+                "{label} fixture should exceed 1 MiB inline limit (got {inline_len})"
+            );
+
+            let staged_cmd = stage_large_mutation_command(
+                dir.path(),
+                JobCommand::MutatePdf {
+                    recipe,
+                    output_name: "mutation-output.pdf".to_string(),
+                },
+            )
+            .unwrap();
+            let JobCommand::MutatePdfStaged {
+                ref recipe_input_name,
+                ref output_name,
+            } = staged_cmd
+            else {
+                panic!("{label} should have staged to MutatePdfStaged");
+            };
+            assert_eq!(output_name, "mutation-output.pdf");
+
+            // The stdin JobRequest envelope fits comfortably within MAX_JOB_REQUEST_BYTES.
+            let request = JobRequest {
+                protocol_version: JOB_WORKER_PROTOCOL_VERSION,
+                snapshot_path: snapshot_path.clone(),
+                credential: None,
+                authoritative_job_id: "job-id".to_string(),
+                authoritative_session_id: "session-id".to_string(),
+                command: staged_cmd.clone(),
+            };
+            let encoded = encode_request_payload(&request, MAX_JOB_REQUEST_BYTES).unwrap();
+            assert!((encoded.len() as u64) <= MAX_JOB_REQUEST_BYTES);
+
+            // Worker reloads the staged recipe from job_dir cleanly.
+            let reloaded = load_staged_mutation_recipe(dir.path(), recipe_input_name).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&reloaded).unwrap().len() as u64,
+                inline_len
+            );
+        }
+
+        // Small recipes stay inline without touching disk.
+        let small = stage_large_mutation_command(
+            dir.path(),
+            JobCommand::MutatePdf {
+                recipe: MutationRecipe::RotatePage {
+                    page_index: 0,
+                    degrees: 90,
+                },
+                output_name: "mutation-output.pdf".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(small, JobCommand::MutatePdf { .. }));
+
+        // Path traversal and non-recipe names are rejected fail-closed.
+        assert_eq!(
+            load_staged_mutation_recipe(dir.path(), "../mutation-recipe-1.json")
+                .unwrap_err()
+                .code,
+            "SESSION_JOB_WORKER_PATH_REJECTED"
+        );
+        assert_eq!(
+            load_staged_mutation_recipe(dir.path(), "snapshot.pdf")
+                .unwrap_err()
+                .code,
+            "SESSION_JOB_WORKER_PATH_REJECTED"
+        );
     }
 
     #[test]

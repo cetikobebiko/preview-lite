@@ -1167,7 +1167,7 @@ mod pdfium_runtime_targets {
 
     /// The controls the panel's minimum profile selects (every control with
     /// production removal support, sanitization-controls-v1.json).
-    const UI_MINIMUM_PROFILE_CONTROLS: [&str; 16] = [
+    const UI_MINIMUM_PROFILE_CONTROLS: [&str; 17] = [
         "document_javascript",
         "additional_actions",
         "annotation_actions",
@@ -1182,6 +1182,7 @@ mod pdfium_runtime_targets {
         "document_info",
         "xmp_metadata",
         "page_metadata",
+        "page_thumbnails",
         "object_metadata",
         "incremental_revisions",
     ];

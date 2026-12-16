@@ -524,6 +524,15 @@ impl<'a> ObjectGraphScanner<'a> {
                 None,
             )?;
         }
+        if type_name == Some(b"Page") && dictionary.has(b"Thumb") {
+            self.accumulator.add(
+                "page_thumbnails",
+                identity_for(reference_id(dictionary.get(b"Thumb").ok()), path),
+                reference_id(dictionary.get(b"Thumb").ok()),
+                "Page/Thumb",
+                None,
+            )?;
+        }
         if type_name == Some(b"Metadata") {
             self.accumulator
                 .add("object_metadata", identity(), object_id, path, None)?;
@@ -1935,5 +1944,50 @@ mod tests {
             assert_eq!(signature_blocker(&report), signed, "{material:?}");
             crate::sanitization::validate_inspection_report(&report).unwrap();
         }
+    }
+
+    #[test]
+    fn page_thumbnails_control_detects_page_thumb_stream_and_remains_absent_when_missing() {
+        let clean = inspect("clean-minimal.pdf");
+        let clean_thumb = control(&clean, "page_thumbnails");
+        assert!(!clean_thumb.present);
+        assert_eq!(clean_thumb.finding_count, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let with_thumb = dir.path().join("with-thumb.pdf");
+        let mut doc = Document::load(fixture("clean-minimal.pdf")).unwrap();
+        let page_id = doc.get_pages()[&1];
+        let thumb_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            b"THUMBNAIL_LEAK_PAYLOAD_001".to_vec(),
+        )));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Thumb", Object::Reference(thumb_id));
+        doc.save(&with_thumb).unwrap();
+
+        let report = inspect_snapshot(
+            &with_thumb,
+            None,
+            SANITIZATION_REPORT_SCHEMA_VERSION,
+            SANITIZATION_POLICY_SCHEMA_VERSION,
+            SANITIZATION_INSPECTION_PROFILE,
+        )
+        .unwrap();
+        crate::sanitization::validate_inspection_report(&report).unwrap();
+        let thumb_control = control(&report, "page_thumbnails");
+        assert!(thumb_control.present);
+        assert_eq!(thumb_control.finding_count, 1);
+        assert_eq!(
+            thumb_control.representative_evidence[0].logical_path,
+            "Page/Thumb"
+        );
     }
 }

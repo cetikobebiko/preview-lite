@@ -571,6 +571,7 @@ fn compile_macos_helper() {
         })
         .collect();
 
+    let is_debug_profile = std::env::var("PROFILE").as_deref() == Ok("debug");
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source_path = manifest_dir.join(MACOS_HELPER_SOURCE);
     let source = std::fs::read(&source_path).unwrap_or_else(|error| {
@@ -578,6 +579,11 @@ fn compile_macos_helper() {
     });
     let mut hasher = Sha256::new();
     hasher.update(&source);
+    hasher.update(if is_debug_profile {
+        b"profile:debug" as &[u8]
+    } else {
+        b"profile:release" as &[u8]
+    });
     for (_, swift_target) in &swift_targets {
         hasher.update(swift_target.as_bytes());
     }
@@ -605,8 +611,13 @@ fn compile_macos_helper() {
     let mut slices = Vec::new();
     for (triple, swift_target) in &swift_targets {
         let compiled = out_dir.join(format!("{MACOS_HELPER_NAME}-{triple}"));
-        let status = std::process::Command::new("swiftc")
-            .args(["-O", "-swift-version", "5", "-target", swift_target, "-o"])
+        let mut command = std::process::Command::new("swiftc");
+        command.args(["-O", "-swift-version", "5"]);
+        if is_debug_profile {
+            command.arg("-DDEBUG");
+        }
+        let status = command
+            .args(["-target", swift_target, "-o"])
             .arg(&compiled)
             .arg(&source_path)
             .status()

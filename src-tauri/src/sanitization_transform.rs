@@ -126,6 +126,34 @@ impl MutationEvidence {
         Ok(Some(crate::hex_lower(Sha256::digest(bytes))))
     }
 
+    fn fingerprint_thumbnail_payload(
+        &mut self,
+        document: &Document,
+        object: &Object,
+    ) -> Result<Option<String>, SessionJobOperationError> {
+        let resolved = resolve_object(document, object).ok_or_else(|| {
+            transform_error(
+                "SANITIZATION_TRANSFORM_FAILED",
+                "Thumbnail reference çözümlenemedi",
+            )
+        })?;
+        if let Object::Stream(stream) = resolved {
+            if stream_uses_passthrough_image_codec(stream) {
+                self.account_fingerprint_bytes(
+                    u64::try_from(stream.content.len()).map_err(|_| {
+                        transform_error(
+                            "SANITIZATION_DECODE_LIMIT_EXCEEDED",
+                            "Thumbnail payload byte count overflow",
+                        )
+                    })?,
+                    true,
+                )?;
+                return Ok(Some(crate::hex_lower(Sha256::digest(&stream.content))));
+            }
+        }
+        self.fingerprint_payload(document, object)
+    }
+
     // lopdf exposes decoded streams as whole buffers. This is therefore
     // post-decode enforcement: reject before accounting/fingerprinting, but do
     // not claim to prevent lopdf's initial allocation.
@@ -403,6 +431,16 @@ impl<'a> Mutator<'a> {
                     digest,
                 )?;
             }
+        }
+
+        if is_page && self.requested("page_thumbnails") && dictionary.has(b"Thumb") {
+            let thumb = dictionary.get(b"Thumb").unwrap().clone();
+            let digest = self
+                .evidence
+                .fingerprint_thumbnail_payload(self.document, &thumb)?;
+            dictionary.remove(b"Thumb");
+            self.evidence
+                .record(["page_thumbnails"], "Page/Thumb", object_id, digest)?;
         }
 
         if (self.requested("embedded_files") || self.requested("associated_files"))
@@ -876,6 +914,22 @@ fn reference_id(object: &Object) -> Option<ObjectId> {
         Some(*id)
     } else {
         None
+    }
+}
+
+fn stream_uses_passthrough_image_codec(stream: &lopdf::Stream) -> bool {
+    fn is_image_codec_name(name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"DCTDecode" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode"
+        )
+    }
+    match stream.dict.get(b"Filter").ok() {
+        Some(Object::Name(name)) => is_image_codec_name(name),
+        Some(Object::Array(filters)) if filters.len() == 1 => {
+            filters[0].as_name().ok().is_some_and(is_image_codec_name)
+        }
+        _ => false,
     }
 }
 
@@ -2749,5 +2803,114 @@ mod tests {
             has_benign_text_annot,
             "benign annotation in indirect /Annots should be preserved"
         );
+    }
+
+    #[test]
+    fn page_thumbnails_removes_thumb_stream_prunes_object_and_respects_policy_scope() {
+        for (label, filter, marker) in [
+            ("raw", None, b"THUMBNAIL_RAW_MARKER_001".as_slice()),
+            (
+                "dct",
+                Some("DCTDecode"),
+                b"THUMBNAIL_DCT_MARKER_002".as_slice(),
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let snapshot = dir.path().join(format!("thumb-{label}.pdf"));
+            let mut doc = Document::load(fixture("clean-minimal.pdf")).unwrap();
+            let page_id = doc.get_pages()[&1];
+            let mut thumb_dict = lopdf::dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            };
+            if let Some(filter_name) = filter {
+                thumb_dict.set("Filter", Object::Name(filter_name.as_bytes().to_vec()));
+            }
+            let thumb_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                thumb_dict,
+                marker.to_vec(),
+            )));
+            doc.get_dictionary_mut(page_id)
+                .unwrap()
+                .set("Thumb", Object::Reference(thumb_id));
+            doc.save(&snapshot).unwrap();
+
+            let inspection = crate::sanitization_inspection::inspect_snapshot(
+                &snapshot,
+                None,
+                SANITIZATION_REPORT_SCHEMA_VERSION,
+                SANITIZATION_POLICY_SCHEMA_VERSION,
+                SANITIZATION_INSPECTION_PROFILE,
+            )
+            .unwrap();
+            let report = execute_transform(SanitizationTransformExecutionArgs {
+                job_dir: dir.path(),
+                snapshot_path: &snapshot,
+                credential: None,
+                content_generation: 1,
+                policy: policy(&["page_thumbnails"], false),
+                expected_input_digest: &inspection.input_digest,
+                expected_inspection_digest: &inspection_digest(&inspection).unwrap(),
+                output_name: SANITIZATION_TRANSFORM_OUTPUT_NAME,
+                #[cfg(feature = "sanitization-test-support")]
+                test_behavior: SanitizationTransformTestBehavior::Real,
+            })
+            .unwrap();
+
+            let thumb_control = report
+                .controls
+                .iter()
+                .find(|control| control.control_id == "page_thumbnails")
+                .unwrap();
+            assert!(thumb_control.detected_before, "{label}");
+            assert_eq!(thumb_control.removed_count, 1, "{label}");
+            assert_eq!(
+                thumb_control.transform_status,
+                SanitizationTransformStatus::RemovedCandidate,
+                "{label}"
+            );
+            assert!(
+                thumb_control
+                    .evidence
+                    .iter()
+                    .any(|entry| entry.payload_sha256.is_some()),
+                "{label}"
+            );
+
+            let output_path = dir.path().join(SANITIZATION_TRANSFORM_OUTPUT_NAME);
+            let output_bytes = fs::read(&output_path).unwrap();
+            assert!(!bytes_contain(&output_bytes, marker), "{label}");
+            let sanitized = Document::load(&output_path).unwrap();
+            assert!(!sanitized
+                .get_dictionary(sanitized.get_pages()[&1])
+                .unwrap()
+                .has(b"Thumb"));
+
+            // When page_thumbnails is NOT requested, /Thumb is preserved untouched.
+            let keep_dir = tempdir().unwrap();
+            let _ = execute_transform(SanitizationTransformExecutionArgs {
+                job_dir: keep_dir.path(),
+                snapshot_path: &snapshot,
+                credential: None,
+                content_generation: 1,
+                policy: policy(&["document_info"], false),
+                expected_input_digest: &inspection.input_digest,
+                expected_inspection_digest: &inspection_digest(&inspection).unwrap(),
+                output_name: SANITIZATION_TRANSFORM_OUTPUT_NAME,
+                #[cfg(feature = "sanitization-test-support")]
+                test_behavior: SanitizationTransformTestBehavior::Real,
+            })
+            .unwrap();
+            let kept =
+                Document::load(keep_dir.path().join(SANITIZATION_TRANSFORM_OUTPUT_NAME)).unwrap();
+            assert!(kept
+                .get_dictionary(kept.get_pages()[&1])
+                .unwrap()
+                .has(b"Thumb"));
+        }
     }
 }

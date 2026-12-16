@@ -101,6 +101,18 @@ jobs:
         run: cargo test --locked --features plugin-test-support --test plugin_worker_supervisor
         working-directory: ./src-tauri
 
+      - name: Run sanitization acceptance tests
+        run: |
+          cargo build --locked --features sanitization-test-support --bin preview-alternative
+          cargo test --locked --features sanitization-test-support --test sanitization_inspection_acceptance --test sanitization_publication_acceptance
+        working-directory: ./src-tauri
+
+      - name: Run secure redaction acceptance tests
+        run: |
+          cargo build --locked --features secure-redaction-test-support --bin preview-alternative
+          cargo test --locked --features secure-redaction-test-support --test secure_redaction_execution_acceptance
+        working-directory: ./src-tauri
+
       - name: Enforce strict Rust lint gate
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
         working-directory: ./src-tauri

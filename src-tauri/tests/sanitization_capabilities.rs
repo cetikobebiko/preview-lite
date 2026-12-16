@@ -1551,3 +1551,60 @@ fn pdfium_reopens_renders_and_reports_basic_facts_without_object_mutation_author
         PdfSecurityHandlerRevision::Revision2
     );
 }
+
+#[test]
+fn page_thumbnails_thumb_stream_removes_cleanly_and_pdfium_reopens() {
+    let _guard = PDFIUM_TEST_MUTEX.lock();
+    let dir = tempdir().unwrap();
+    let input_path = dir.path().join("with-thumb.pdf");
+    let marker = b"SANITIZATION_PAGE_THUMBNAIL_001";
+
+    let mut document = load_fixture("clean-minimal.pdf");
+    let page_id = document.get_pages()[&1];
+    let thumb_id = document.add_object(Object::Stream(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => 2,
+            "Height" => 2,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+        },
+        marker.to_vec(),
+    )));
+    document
+        .get_dictionary_mut(page_id)
+        .unwrap()
+        .set("Thumb", Object::Reference(thumb_id));
+    document.save(&input_path).unwrap();
+
+    let mut sanitized = Document::load(&input_path).unwrap();
+    let page_id = sanitized.get_pages()[&1];
+    assert!(sanitized.get_dictionary(page_id).unwrap().has(b"Thumb"));
+    sanitized
+        .get_dictionary_mut(page_id)
+        .unwrap()
+        .remove(b"Thumb");
+    sanitized.prune_objects();
+
+    let output_path = dir.path().join("without-thumb.pdf");
+    sanitized.save(&output_path).unwrap();
+    let output_bytes = fs::read(&output_path).unwrap();
+    assert_eq!(count_occurrences(&output_bytes, marker), 0);
+
+    let reloaded = Document::load(&output_path).unwrap();
+    assert!(!reloaded
+        .get_dictionary(reloaded.get_pages()[&1])
+        .unwrap()
+        .has(b"Thumb"));
+
+    let pdfium = preview_alternative_lib::pdf_engine::get_pdfium().expect("initialize PDFium");
+    let rendered = pdfium.load_pdf_from_file(&output_path, None).unwrap();
+    assert_eq!(rendered.pages().len(), 1);
+    rendered
+        .pages()
+        .get(0)
+        .unwrap()
+        .render_with_config(&PdfRenderConfig::new().set_target_width(64))
+        .unwrap();
+}

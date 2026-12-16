@@ -1281,8 +1281,9 @@ mod tests {
         );
         assert!(xfa.blocking_for_minimum_profile);
         let supported = supported_transform_controls().unwrap();
-        assert_eq!(supported.len(), 16);
+        assert_eq!(supported.len(), 17);
         assert!(supported.contains("document_javascript"));
+        assert!(supported.contains("page_thumbnails"));
         assert!(supported.contains("incremental_revisions"));
         assert!(!supported.contains("document_identifier"));
         assert!(!supported.contains("optional_content"));
