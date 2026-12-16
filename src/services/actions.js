@@ -18,7 +18,6 @@ import {
   shareFileMacos,
   speakText,
   startContinuityCameraScan,
-  stopSpeaking,
 } from "./backend/platform.js";
 
 const runtimeContext = (context) => context ?? getRuntimeFeatureContext();
@@ -108,23 +107,6 @@ export const startPadesSigningAction = (
   );
 };
 
-export const scanSensitiveDataAction = (
-  sessionId,
-  expectedContentGeneration,
-  patterns,
-  context,
-) => {
-  try {
-    return startSensitiveDataScanAction(
-      sessionId,
-      expectedContentGeneration,
-      patterns,
-      context,
-    ).promise;
-  } catch (error) {
-    return Promise.reject(error);
-  }
-};
 export const startContinuityCameraScanAction = (
   sessionId,
   expectedContentGeneration,
@@ -146,13 +128,6 @@ export const speakTextAction = (text, voice, context) =>
     "text_to_speech",
     runtimeContext(context),
     () => speakText(text, voice),
-  );
-
-export const stopSpeakingAction = (context) =>
-  guardFeatureAction(
-    "text_to_speech",
-    runtimeContext(context),
-    () => stopSpeaking(),
   );
 
 export const shareFileMacosAction = (

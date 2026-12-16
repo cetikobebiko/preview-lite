@@ -10,7 +10,7 @@ import {
   renderPage,
   retryPage,
 } from "../services/backend/viewer.js";
-import { pageFailureRegistry } from "../services/pageFailureRegistry.js";
+import { pageFailureRegistry } from "../services/pageFailureRegistry.svelte.js";
 import PdfPage from "./PdfPage.svelte";
 
 const renderSessionMock = vi.hoisted(() => ({

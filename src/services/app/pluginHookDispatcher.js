@@ -4,7 +4,7 @@ import {
   checkPluginBackendGate,
   pluginExecutionHistory,
   refreshInstalledPlugins,
-} from "../../pluginStore.js";
+} from "../../pluginStore.svelte.js";
 import * as pluginBackend from "../backend/plugins.js";
 import {
   customCommandPayload,

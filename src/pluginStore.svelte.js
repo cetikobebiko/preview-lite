@@ -1,4 +1,3 @@
-import { writable } from 'svelte/store';
 import { guardFeatureAction } from './featureActionGuard.js';
 import { getRuntimeFeatureContext } from './featureRegistry.js';
 import {
@@ -14,15 +13,32 @@ import {
   uninstallPlugin as uninstallPluginBackend,
 } from './services/backend/plugins.js';
 
+function createRuneState(initial) {
+  let current = $state.raw(initial);
+  return {
+    get value() {
+      return current;
+    },
+    set value(next) {
+      current = next;
+    },
+    set(next) {
+      current = next;
+    },
+    update(updater) {
+      current = updater(current);
+    },
+  };
+}
+
 // Yüklü eklentilerin listesi
-export const installedPlugins = writable([]);
-export const activePlugins = installedPlugins; // Alias for backward compatibility
+export const installedPlugins = createRuneState([]);
 
 // En son incelenen aday paket (Inspect/Review)
-export const inspectionCandidate = writable(null);
+export const inspectionCandidate = createRuneState(null);
 
 // Aktif yürütmelerin durum haritası: { [executionId]: PluginExecutionStatus }
-export const activeExecutions = writable({});
+export const activeExecutions = createRuneState({});
 export const MAX_TERMINAL_ACTIVE_EXECUTIONS = 100;
 
 const TERMINAL_EXECUTION_STATES = new Set([
@@ -63,17 +79,11 @@ function upsertActiveExecution(prev, executionId, record) {
 // Son kanca yürütmeleri (en yeni başta), pluginHookDispatcher yazar, PluginManagerModal
 // gösterir: { execution_id, plugin_id, plugin_name, hook_name, origin: "auto"|"manual",
 // state, result, error, started_at }. state ayrıca "DISCARDED" olabilir (belge değişti).
-export const pluginExecutionHistory = writable([]);
-
-// Dinamik Slotlar (Eklentilerin UI enjeksiyonları)
-export const dynamicSlots = writable({
-  toolbar: [],
-  contextMenu: [],
-});
+export const pluginExecutionHistory = createRuneState([]);
 
 // Backend gate as last observed. `checked: false` until the first query; any
 // failure reads as closed (fail-closed).
-export const pluginBackendGate = writable({ checked: false, enabled: false, buildProfile: null });
+export const pluginBackendGate = createRuneState({ checked: false, enabled: false, buildProfile: null });
 
 export async function checkPluginBackendGate() {
   return await guardFeatureAction(

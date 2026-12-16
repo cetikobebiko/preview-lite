@@ -348,32 +348,8 @@ export async function importXfdf(sessionId, generation, sourcePath) {
   return await sessionBackend.importSessionXfdf(sessionId, generation, sourcePath);
 }
 
-export async function searchPdfText(sessionId, generation, query) {
-  return await sessionBackend.searchSessionPdfText(sessionId, generation, query);
-}
-
 import { getConfigRecentFiles } from "./configManager.js";
 
 export async function getRecentFiles() {
   return getConfigRecentFiles();
-}
-
-export function getBookSpreads(pageCount, coverMode = true) {
-  const pageOrder = Array.from({ length: pageCount }, (_, i) => i);
-  const spreads = [];
-  let i = 0;
-  if (coverMode && pageOrder.length > 0) {
-    spreads.push([pageOrder[0]]);
-    i = 1;
-  }
-  while (i < pageOrder.length) {
-    if (i + 1 < pageOrder.length) {
-      spreads.push([pageOrder[i], pageOrder[i + 1]]);
-      i += 2;
-    } else {
-      spreads.push([pageOrder[i]]);
-      i += 1;
-    }
-  }
-  return spreads;
 }

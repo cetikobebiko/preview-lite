@@ -37,7 +37,7 @@
   import {
     pageFailureMessage,
     pageFailureRegistry,
-  } from "../services/pageFailureRegistry.js";
+  } from "../services/pageFailureRegistry.svelte.js";
   import { pageMappingAfterDelete, pageMappingAfterImport, pageMappingAfterReorder } from "../services/app/pageIndexMapping.js";
   import FeatureNotice from "./FeatureNotice.svelte";
 

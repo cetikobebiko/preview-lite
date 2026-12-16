@@ -106,7 +106,7 @@ import AppToolbar from "./components/AppToolbar.svelte";
 import SearchHost from "./components/SearchHost.svelte";
 import ViewerShell from "./components/ViewerShell.svelte";
 import WorkspacePanels from "./components/WorkspacePanels.svelte";
-import { pageFailureRegistry } from "./services/pageFailureRegistry.js";
+import { pageFailureRegistry } from "./services/pageFailureRegistry.svelte.js";
 import { createDocumentSessionStore } from "./stores/documentSession.svelte.js";
 import { createUiState } from "./stores/uiState.svelte.js";
 

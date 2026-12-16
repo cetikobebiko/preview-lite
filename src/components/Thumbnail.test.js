@@ -5,7 +5,7 @@ import {
   renderThumbnail,
 } from "../services/backend/viewer.js";
 import { paintBufferToCanvas } from "../utils/canvasUtils.js";
-import { pageFailureRegistry } from "../services/pageFailureRegistry.js";
+import { pageFailureRegistry } from "../services/pageFailureRegistry.svelte.js";
 import Thumbnail from "./Thumbnail.svelte";
 
 const renderSessionMock = vi.hoisted(() => ({

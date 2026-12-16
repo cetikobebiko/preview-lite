@@ -6,7 +6,7 @@
     DOCUMENT_QUARANTINED,
     pageFailureMessage,
     pageFailureRegistry,
-  } from "../services/pageFailureRegistry.js";
+  } from "../services/pageFailureRegistry.svelte.js";
   import { imageCanvasStyle } from "../services/app/viewerController.js";
   import { selectCompareHighlights } from "../utils/documentCompare.js";
 
@@ -47,11 +47,11 @@
 
   // Set once any request of the active generation came back quarantined; no
   // page of it is requested again, so reopening is the way forward.
-  const documentQuarantined = $derived(($pageFailureRegistry, isPdf &&
+  const documentQuarantined = $derived(isPdf &&
     pageFailureRegistry.isDocumentQuarantined(
       documentSession.activeSessionId,
       documentSession.contentGeneration,
-    )));
+    ));
 </script>
 
 <div class="viewer-area" bind:this={viewerAreaRef}>

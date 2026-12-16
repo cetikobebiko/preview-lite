@@ -1,6 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
-import { get, writable } from "svelte/store";
 import { createNotificationLimiter, createPluginHookDispatcher } from "./pluginHookDispatcher.js";
+
+function createHistoryStore(initial = []) {
+  let value = initial;
+  return {
+    get value() {
+      return value;
+    },
+    set(next) {
+      value = next;
+    },
+    update(updater) {
+      value = updater(value);
+    },
+  };
+}
 
 const plugin = (id, hooks, extra = {}) => ({
   id, name: id.toUpperCase(), hooks, enabled: true, consent_granted: true, ...extra,
@@ -38,7 +52,7 @@ function fakeBackend({ plugins = [], gate = true, outcome = () => completed(), t
 
 function setup(options = {}) {
   const backend = fakeBackend(options);
-  const history = writable([]);
+  const history = createHistoryStore([]);
   const notify = vi.fn();
   let n = 0;
   let documentContext = options.documentContext ?? { sessionId: "s1", contentGeneration: 1 };
@@ -99,7 +113,7 @@ describe("pluginHookDispatcher", () => {
       });
       expect(backend.startPluginExecution).not.toHaveBeenCalled();
       expect(backend.listInstalledPlugins).not.toHaveBeenCalled();
-      expect(get(history)).toEqual([]);
+      expect(history.value).toEqual([]);
       expect(notify).not.toHaveBeenCalled();
     }
     // A failing gate query also counts as closed, silently.
@@ -126,7 +140,7 @@ describe("pluginHookDispatcher", () => {
       documentContext: { sessionId: "s1", contentGeneration: 1 },
     });
     expect(notify).toHaveBeenCalledWith("Eklenti (HELLO): belge açıldı, 7 sayfa.");
-    const [entry] = get(history);
+    const [entry] = history.value;
     expect(entry).toMatchObject({ plugin_id: "hello", hook_name: "on_document_open", origin: "auto", state: "COMPLETED" });
     expect(entry.result.logs).toEqual(["log line"]);
   });
@@ -145,7 +159,7 @@ describe("pluginHookDispatcher", () => {
       documentContext: { sessionId: "s1", contentGeneration: 1 },
     });
     expect(notify).not.toHaveBeenCalled();
-    expect(get(history)[0]).toMatchObject({ state: "DISCARDED", result: null });
+    expect(history.value[0]).toMatchObject({ state: "DISCARDED", result: null });
     expect(backend.cancelPluginExecution).toHaveBeenCalledWith("e1");
   });
 
@@ -166,7 +180,7 @@ describe("pluginHookDispatcher", () => {
     await dispatcher.dispatch("on_custom_command", { schema_version: 1 }, { onError: autoError });
     expect(autoError).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
-    expect(get(history)[0]).toMatchObject({ state: "FAILED", origin: "auto" });
+    expect(history.value[0]).toMatchObject({ state: "FAILED", origin: "auto" });
     expect(onPluginsChanged).toHaveBeenCalled();
 
     const manualError = vi.fn();
@@ -180,7 +194,7 @@ describe("pluginHookDispatcher", () => {
     const onError = vi.fn();
     await dispatcher.dispatch("on_custom_command", { schema_version: 1 }, { onError });
     expect(onError).not.toHaveBeenCalled();
-    expect(get(history)[0]).toMatchObject({ state: "FAILED", error: { code: "PLUGIN_EXECUTION_BUSY" } });
+    expect(history.value[0]).toMatchObject({ state: "FAILED", error: { code: "PLUGIN_EXECUTION_BUSY" } });
     await dispatcher.dispatch("on_custom_command", { schema_version: 1 }, { origin: "manual", onError });
     expect(onError).toHaveBeenCalledTimes(1);
   });

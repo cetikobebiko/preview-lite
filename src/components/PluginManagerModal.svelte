@@ -14,7 +14,7 @@
     uninstallPlugin,
     togglePluginEnabled,
     cancelPlugin,
-  } from "../pluginStore.js";
+  } from "../pluginStore.svelte.js";
   import { pluginHookDispatcher } from "../services/app/pluginHookDispatcher.js";
   import {
     PLUGIN_HOOK_PAYLOAD_SCHEMAS,
@@ -43,10 +43,10 @@
 
   // Privilege-increasing actions need both gates; disable/uninstall only the frontend one.
   const canIncreasePrivilege = $derived(
-    featurePresentation.runnable && $pluginBackendGate.checked && $pluginBackendGate.enabled,
+    featurePresentation.runnable && pluginBackendGate.value.checked && pluginBackendGate.value.enabled,
   );
   const backendGateMismatch = $derived(
-    featurePresentation.runnable && $pluginBackendGate.checked && !$pluginBackendGate.enabled,
+    featurePresentation.runnable && pluginBackendGate.value.checked && !pluginBackendGate.value.enabled,
   );
 
   const PERMISSION_EXPLANATIONS = {
@@ -116,13 +116,13 @@
   }
 
   async function handleConfirmInstall() {
-    if (!$inspectionCandidate || !consentAcknowledged) return;
+    if (!inspectionCandidate.value || !consentAcknowledged) return;
     errorMessage = "";
     statusMessage = "";
     isLoading = true;
     try {
       await guardFeatureAction("plugin_system", featureContext, async () => {
-        const candidate = $inspectionCandidate;
+        const candidate = inspectionCandidate.value;
         const targetPath = candidate.package_path || candidate.manifest.id;
 
         // 1. Install & Stage
@@ -226,7 +226,8 @@
       {/if}
 
       <!-- Candidate Inspection & Consent Review -->
-      {#if $inspectionCandidate}
+      {#if inspectionCandidate.value}
+        {@const candidate = inspectionCandidate.value}
         <div class="inspection-card">
           <div class="inspection-header">
             <h4>Eklenti İnceleme & Güvenlik Onayı</h4>
@@ -238,20 +239,20 @@
           </div>
 
           <div class="inspection-details">
-            <p><strong>Ad:</strong> {$inspectionCandidate.manifest.name} (v{$inspectionCandidate.manifest.version})</p>
-            <p><strong>ID:</strong> <code>{$inspectionCandidate.manifest.id}</code></p>
-            {#if $inspectionCandidate.manifest.description}
-              <p><strong>Açıklama:</strong> {$inspectionCandidate.manifest.description}</p>
+            <p><strong>Ad:</strong> {candidate.manifest.name} (v{candidate.manifest.version})</p>
+            <p><strong>ID:</strong> <code>{candidate.manifest.id}</code></p>
+            {#if candidate.manifest.description}
+              <p><strong>Açıklama:</strong> {candidate.manifest.description}</p>
             {/if}
-            <p><strong>Paket Özeti (SHA256):</strong> <code class="digest">{$inspectionCandidate.package_digest}</code></p>
+            <p><strong>Paket Özeti (SHA256):</strong> <code class="digest">{candidate.package_digest}</code></p>
             
             <div class="perms-section">
               <strong>İstenen İzinler ve Veri Etkisi:</strong>
-              {#if $inspectionCandidate.manifest.permissions.length === 0}
+              {#if candidate.manifest.permissions.length === 0}
                 <p class="perm-desc">Hiçbir ek izin talep edilmiyor.</p>
               {:else}
                 <ul class="permission-explanation-list">
-                  {#each $inspectionCandidate.manifest.permissions as perm}
+                  {#each candidate.manifest.permissions as perm}
                     <li>
                       <span class="badge permission">{perm}</span>:
                       <span class="perm-desc">{PERMISSION_EXPLANATIONS[perm] || "Belirtilmemiş izin etkisi."}</span>
@@ -263,11 +264,11 @@
 
             <div class="perms-section">
               <strong>Bildirilen Kancalar:</strong>
-              {#if $inspectionCandidate.manifest.hooks.length === 0}
+              {#if candidate.manifest.hooks.length === 0}
                 <span class="dim">Kanca bildirilmemiş</span>
               {:else}
                 <div class="badge-list">
-                  {#each $inspectionCandidate.manifest.hooks as hook}
+                  {#each candidate.manifest.hooks as hook}
                     <span class="badge hook">{hook}</span>
                   {/each}
                 </div>
@@ -301,11 +302,11 @@
 
       <!-- Installed Plugins List -->
       <div class="plugin-list">
-        {#if $installedPlugins.length === 0}
+        {#if installedPlugins.value.length === 0}
           <div class="empty-state">Henüz yüklü eklenti bulunmuyor.</div>
         {/if}
 
-        {#each $installedPlugins as plugin (plugin.id)}
+        {#each installedPlugins.value as plugin (plugin.id)}
           {@const lifecycle = pluginLifecycleState(plugin)}
           <div class="plugin-card {lifecycle}">
             <div class="plugin-info">
@@ -419,10 +420,10 @@
       <!-- Recent hook executions (automatic and manual), newest first -->
       <div class="history" data-testid="plugin-execution-history">
         <h4>Son yürütmeler</h4>
-        {#if $pluginExecutionHistory.length === 0}
+        {#if pluginExecutionHistory.value.length === 0}
           <div class="dim">Henüz kanca yürütmesi yok.</div>
         {/if}
-        {#each $pluginExecutionHistory as exec (exec.execution_id)}
+        {#each pluginExecutionHistory.value as exec (exec.execution_id)}
           <div class="execution-box state-{exec.state.toLowerCase()}">
             <div class="exec-info">
               <span><strong>{exec.plugin_name}</strong> · <code>{exec.hook_name}</code> · {ORIGIN_LABELS[exec.origin] ?? exec.origin}</span>

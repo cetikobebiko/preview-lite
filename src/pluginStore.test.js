@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { get } from 'svelte/store';
 import {
   installedPlugins,
   inspectionCandidate,
@@ -16,7 +15,7 @@ import {
   startPluginHook,
   cancelPlugin,
   pollExecutionStatus,
-} from './pluginStore.js';
+} from './pluginStore.svelte.js';
 import * as pluginBackend from './services/backend/plugins.js';
 import * as featureRegistry from './featureRegistry.js';
 import { FeatureUnavailableError } from './featureActionGuard.js';
@@ -79,23 +78,23 @@ describe('pluginStore & frontend actions', () => {
     it('records an open backend gate', async () => {
       pluginBackend.getPluginFeatureStatus.mockResolvedValue({ enabled: true, build_profile: 'development' });
       await checkPluginBackendGate();
-      expect(get(pluginBackendGate)).toEqual({ checked: true, enabled: true, buildProfile: 'development' });
+      expect(pluginBackendGate.value).toEqual({ checked: true, enabled: true, buildProfile: 'development' });
     });
 
     it('records a closed backend gate when the frontend is open (mismatch)', async () => {
       pluginBackend.getPluginFeatureStatus.mockResolvedValue({ enabled: false, build_profile: 'production' });
       await checkPluginBackendGate();
-      expect(get(pluginBackendGate)).toEqual({ checked: true, enabled: false, buildProfile: 'production' });
+      expect(pluginBackendGate.value).toEqual({ checked: true, enabled: false, buildProfile: 'production' });
     });
 
     it('fails closed when the status query fails or returns garbage', async () => {
       pluginBackend.getPluginFeatureStatus.mockRejectedValue(new Error('no command'));
       await checkPluginBackendGate();
-      expect(get(pluginBackendGate)).toMatchObject({ checked: true, enabled: false });
+      expect(pluginBackendGate.value).toMatchObject({ checked: true, enabled: false });
 
       pluginBackend.getPluginFeatureStatus.mockResolvedValue({ enabled: 'yes' });
       await checkPluginBackendGate();
-      expect(get(pluginBackendGate)).toMatchObject({ checked: true, enabled: false });
+      expect(pluginBackendGate.value).toMatchObject({ checked: true, enabled: false });
     });
   });
 
@@ -126,7 +125,7 @@ describe('pluginStore & frontend actions', () => {
 
       const res = await inspectPlugin('/path/to/my-plugin');
       expect(res.package_path).toBe('/path/to/my-plugin');
-      expect(get(inspectionCandidate)).toEqual({
+      expect(inspectionCandidate.value).toEqual({
         manifest: {
           id: 'test-plugin',
           name: 'Test Plugin',
@@ -158,8 +157,8 @@ describe('pluginStore & frontend actions', () => {
       await installPlugin('/path/to/my-plugin', 'abcd1234efgh');
 
       expect(pluginBackend.installPluginPackage).toHaveBeenCalledWith('/path/to/my-plugin', 'abcd1234efgh');
-      expect(get(inspectionCandidate)).toBeNull();
-      expect(get(installedPlugins)).toHaveLength(1);
+      expect(inspectionCandidate.value).toBeNull();
+      expect(installedPlugins.value).toHaveLength(1);
     });
 
     it('grantConsent invokes grant consent backend and refreshes list', async () => {
@@ -179,7 +178,7 @@ describe('pluginStore & frontend actions', () => {
 
       await grantConsent('test-plugin', 'abcd1234efgh', ['plugin:log']);
       expect(pluginBackend.grantPluginConsent).toHaveBeenCalledWith('test-plugin', 'abcd1234efgh', ['plugin:log']);
-      expect(get(installedPlugins)).toHaveLength(1);
+      expect(installedPlugins.value).toHaveLength(1);
     });
 
     it('startPluginHook generates UUID executionId, invokes backend, and tracks active executions', async () => {
@@ -197,7 +196,7 @@ describe('pluginStore & frontend actions', () => {
         '{"test":true}',
         expect.any(String),
       );
-      const executions = get(activeExecutions);
+      const executions = activeExecutions.value;
       expect(Object.keys(executions)).toHaveLength(1);
       const firstExec = Object.values(executions)[0];
       expect(firstExec.plugin_id).toBe('test-plugin');
@@ -224,7 +223,7 @@ describe('pluginStore & frontend actions', () => {
 
       await pollExecutionStatus('term-newest');
 
-      const executions = get(activeExecutions);
+      const executions = activeExecutions.value;
       expect(executions['running-1']).toEqual({ execution_id: 'running-1', state: 'RUNNING' });
       expect(executions['term-newest']).toEqual({ execution_id: 'term-newest', state: 'COMPLETED' });
       expect(executions['term-0']).toBeUndefined();

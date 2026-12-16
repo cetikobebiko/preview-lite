@@ -34,7 +34,7 @@ import { resolveBlankPageSize } from "./blankPageSize.js";
 import { pageMappingAfterImport } from "./pageIndexMapping.js";
 import { toPhysicalPageIndex } from "./viewerNavigationModel.js";
 import { createCommandActionRouter } from "./commandActionRouter.js";
-import { pluginIdFromCommandId } from "./pluginCommands.js";
+import { pluginIdFromCommandId } from "./pluginCommands.svelte.js";
 import { notifyPluginExportCompleted, runPluginCustomCommand } from "./pluginHookDispatcher.js";
 import { describePluginError } from "../../pluginErrors.js";
 import { createDocumentExportController } from "./documentExportController.js";

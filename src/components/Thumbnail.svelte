@@ -14,7 +14,7 @@
   import {
     pageFailureMessage,
     pageFailureRegistry,
-  } from "../services/pageFailureRegistry.js";
+  } from "../services/pageFailureRegistry.svelte.js";
   import {
     createRenderRequestCoordinator,
     isExpectedRenderCancellation,
@@ -60,12 +60,12 @@
   let activeLoadToken = 0;
   // A worker-safety failure keeps the page from being requested again until
   // a retry in the viewer clears it or the generation changes.
-  const failureCode = $derived(($pageFailureRegistry, pageFailureRegistry.failure({
+  const failureCode = $derived(pageFailureRegistry.failure({
     sessionId,
     contentGeneration,
     pageIndex,
     surface: "thumbnail",
-  })));
+  }));
   let wasBlocked = false;
   $effect(() => {
     const blocked = Boolean(failureCode);

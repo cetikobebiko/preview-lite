@@ -1,5 +1,4 @@
-import { derived } from "svelte/store";
-import { installedPlugins, pluginBackendGate } from "../../pluginStore.js";
+import { installedPlugins, pluginBackendGate } from "../../pluginStore.svelte.js";
 
 // Command palette entries for plugins: one "Eklenti: <ad>" command per enabled,
 // consented plugin whose manifest declares on_custom_command. Ids carry the plugin id
@@ -31,8 +30,13 @@ export function pluginIdFromCommandId(commandId) {
     : null;
 }
 
-/** Palette commands, updated whenever the installed list or the backend gate changes. */
-export const pluginPaletteCommands = derived(
-  [installedPlugins, pluginBackendGate],
-  ([$plugins, $gate]) => pluginCommandsFor($plugins, $gate),
+const paletteCommands = $derived(
+  pluginCommandsFor(installedPlugins.value, pluginBackendGate.value),
 );
+
+/** Palette commands, updated whenever the installed list or the backend gate changes. */
+export const pluginPaletteCommands = Object.freeze({
+  get value() {
+    return paletteCommands;
+  },
+});

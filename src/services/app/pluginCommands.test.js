@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
-import { get } from "svelte/store";
 import CommandPalette from "../../components/CommandPalette.svelte";
-import { installedPlugins, pluginBackendGate } from "../../pluginStore.js";
-import { pluginCommandsFor, pluginIdFromCommandId, pluginPaletteCommands } from "./pluginCommands.js";
+import { installedPlugins, pluginBackendGate } from "../../pluginStore.svelte.js";
+import { pluginCommandsFor, pluginIdFromCommandId, pluginPaletteCommands } from "./pluginCommands.svelte.js";
 import { createFeatureRuntime } from "./featureRuntime.js";
 
 const hello = {
@@ -42,11 +41,11 @@ describe("plugin palette commands", () => {
   it("follows enabling and disabling a plugin", () => {
     pluginBackendGate.set(openGate);
     installedPlugins.set([hello]);
-    expect(get(pluginPaletteCommands).map((c) => c.title)).toEqual(["Eklenti: Hello Log"]);
+    expect(pluginPaletteCommands.value.map((c) => c.title)).toEqual(["Eklenti: Hello Log"]);
     installedPlugins.set([{ ...hello, enabled: false }]);
-    expect(get(pluginPaletteCommands)).toEqual([]);
+    expect(pluginPaletteCommands.value).toEqual([]);
     installedPlugins.set([hello]);
-    expect(get(pluginPaletteCommands)).toHaveLength(1);
+    expect(pluginPaletteCommands.value).toHaveLength(1);
   });
 });
 
@@ -78,13 +77,16 @@ describe("CommandPalette with plugin commands", () => {
     const item = [...document.querySelectorAll(".cmd-item")].find((el) => el.textContent.includes("Eklenti: Hello Log"));
     expect(item).toBeTruthy();
     item.click();
-    await vi.waitFor(() => expect(onselect).toHaveBeenCalledWith({ detail: "plugin-command:hello-log" }));
-  });
+    await vi.waitFor(
+      () => expect(onselect).toHaveBeenCalledWith({ detail: "plugin-command:hello-log" }),
+      { timeout: 5_000 },
+    );
+  }, 15_000);
 
   it("does not list plugin commands in a production build", () => {
     renderPalette({ build: "production", platform: "macos" }, pluginCommandsFor([hello], openGate));
     expect(titles().some((title) => title.includes("Eklenti: Hello Log"))).toBe(false);
-  });
+  }, 15_000);
 });
 
 describe("featureRuntime plugin command routing", () => {

@@ -1,5 +1,3 @@
-import { writable } from "svelte/store";
-
 export const DOCUMENT_QUARANTINED = "PDFIUM_DOCUMENT_QUARANTINED";
 export const PAGE_QUARANTINED = "PDFIUM_PAGE_QUARANTINED";
 export const PAGE_SURFACES = Object.freeze(["render", "thumbnail", "textLayout"]);
@@ -24,12 +22,15 @@ const MAX_DOCUMENTS = 8;
  * worker-safety error, so scrolling, zooming or re-mounting does not send the
  * same request again. Entries end with the generation or the session (a
  * reopened document is a new session); an explicit retry clears a page.
- * The registry is a Svelte store whose value changes on every update.
+ * Reads (`failure`, `isDocumentQuarantined`, `version`) track a reactive `$state`
+ * version counter so Svelte 5 `$derived` and `$effect` blocks re-run on updates.
  */
 export function createPageFailureRegistry() {
   const documents = new Map();
-  const version = writable(0);
-  const bump = () => version.update((value) => value + 1);
+  let version = $state(0);
+  const bump = () => {
+    version += 1;
+  };
 
   function documentEntry(sessionId, contentGeneration, create) {
     if (!sessionId) return null;
@@ -66,6 +67,7 @@ export function createPageFailureRegistry() {
 
   /** The failure code that blocks this surface, or null. */
   function failure({ sessionId, contentGeneration, pageIndex, surface }) {
+    void version;
     const entry = documentEntry(sessionId, contentGeneration, false);
     if (!entry) return null;
     if (entry.quarantined) return DOCUMENT_QUARANTINED;
@@ -73,6 +75,7 @@ export function createPageFailureRegistry() {
   }
 
   function isDocumentQuarantined(sessionId, contentGeneration) {
+    void version;
     return documentEntry(sessionId, contentGeneration, false)?.quarantined === true;
   }
 
@@ -97,7 +100,9 @@ export function createPageFailureRegistry() {
   }
 
   return Object.freeze({
-    subscribe: version.subscribe,
+    get version() {
+      return version;
+    },
     record,
     failure,
     isDocumentQuarantined,

@@ -6,7 +6,7 @@ import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { getPageSizes, renderThumbnail } from "../services/backend/viewer.js";
 import { getSessionPageCount } from "../services/backend/session.js";
 import { paintBufferToCanvas } from "../utils/canvasUtils.js";
-import { pageFailureRegistry } from "../services/pageFailureRegistry.js";
+import { pageFailureRegistry } from "../services/pageFailureRegistry.svelte.js";
 import PageOrganizer from "./PageOrganizer.svelte";
 import { SignatureLossDeclinedError } from "../services/signatureLossGuard.js";
 

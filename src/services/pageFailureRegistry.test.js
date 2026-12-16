@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { get } from "svelte/store";
 import {
   createPageFailureRegistry,
   pageFailureMessage,
-} from "./pageFailureRegistry.js";
+} from "./pageFailureRegistry.svelte.js";
 
 const page = { sessionId: "s1", contentGeneration: 2, pageIndex: 4 };
 const failure = (code) => ({ code, message: "detail" });
@@ -58,14 +57,14 @@ describe("pageFailureRegistry", () => {
     );
   });
 
-  it("clears selected surfaces of a page and notifies subscribers", () => {
+  it("clears selected surfaces of a page and advances reactive version", () => {
     const registry = createPageFailureRegistry();
     registry.record({ ...page, surface: "render" }, failure("PDFIUM_WORKER_TIMEOUT"));
     registry.record({ ...page, surface: "textLayout" }, failure("PDFIUM_WORKER_TIMEOUT"));
-    const before = get(registry);
+    const before = registry.version;
 
     expect(registry.clearPage(page, ["render"])).toBe(true);
-    expect(get(registry)).toBeGreaterThan(before);
+    expect(registry.version).toBeGreaterThan(before);
     expect(registry.failure({ ...page, surface: "render" })).toBeNull();
     expect(registry.failure({ ...page, surface: "textLayout" })).toBe("PDFIUM_WORKER_TIMEOUT");
 

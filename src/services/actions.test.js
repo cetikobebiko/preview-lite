@@ -3,28 +3,23 @@ import { FeatureUnavailableError } from "../featureActionGuard.js";
 import * as actions from "./actions.js";
 import {
   performOcrOnPageAction,
-  scanSensitiveDataAction,
   shareExternalFileMacosAction,
   shareFileMacosAction,
   speakTextAction,
   startContinuityCameraScanAction,
   startSensitiveDataScanAction,
-  stopSpeakingAction,
 } from "./actions.js";
 
 const backend = vi.hoisted(() => ({
-  scanSensitiveData: vi.fn(),
   startSensitiveDataScan: vi.fn(),
   startContinuityCameraScan: vi.fn(),
   performOcrOnPage: vi.fn(),
   shareExternalFileMacos: vi.fn(),
   shareFileMacos: vi.fn(),
   speakText: vi.fn(),
-  stopSpeaking: vi.fn(),
 }));
 
 vi.mock("./backend/redaction.js", () => ({
-  scanSensitiveData: backend.scanSensitiveData,
   startSensitiveDataScan: backend.startSensitiveDataScan,
 }));
 vi.mock("./backend/platform.js", () => ({
@@ -33,7 +28,6 @@ vi.mock("./backend/platform.js", () => ({
   shareFileMacos: backend.shareFileMacos,
   speakText: backend.speakText,
   startContinuityCameraScan: backend.startContinuityCameraScan,
-  stopSpeaking: backend.stopSpeaking,
 }));
 
 const productionMac = { build: "production", platform: "macos" };
@@ -65,20 +59,6 @@ describe("feature-aware backend actions", () => {
     );
   });
 
-  it("allows enabled sensitive-data scanning and preserves arguments", async () => {
-    const report = { schemaVersion: 2, items: [], warnings: [], truncated: false };
-    const handle = { jobId: "job-1", promise: Promise.resolve(report), cancel: vi.fn() };
-    backend.startSensitiveDataScan.mockReturnValueOnce(handle);
-    await expect(
-      scanSensitiveDataAction("sid", 4, ["secret"], productionMac),
-    ).resolves.toEqual(report);
-    expect(backend.startSensitiveDataScan).toHaveBeenCalledWith(
-      "sid",
-      4,
-      ["secret"],
-    );
-  });
-
   it("starts a Continuity Camera scan only where the macOS feature is runnable", () => {
     const handle = { jobId: "job-1", promise: Promise.resolve({}), cancel: vi.fn() };
     backend.startContinuityCameraScan.mockReturnValueOnce(handle);
@@ -103,17 +83,8 @@ describe("feature-aware backend actions", () => {
     expect(backend.startSensitiveDataScan).not.toHaveBeenCalled();
   });
 
-  it("returns rejected Promise with FeatureUnavailableError when scanSensitiveDataAction runs on unavailable feature", async () => {
-    const disabledContext = { build: "production", platform: "unsupported_os" };
-    await expect(
-      scanSensitiveDataAction("sid", 1, ["pattern"], disabledContext)
-    ).rejects.toBeInstanceOf(FeatureUnavailableError);
-    expect(backend.startSensitiveDataScan).not.toHaveBeenCalled();
-  });
-
   it.each([
     ["speech", () => speakTextAction("hello", "Yelda", productionMac), backend.speakText, ["hello", "Yelda"]],
-    ["stop speech", () => stopSpeakingAction(productionMac), backend.stopSpeaking, []],
     ["PDF share", () => shareFileMacosAction("sid", 3, productionMac), backend.shareFileMacos, ["sid", 3]],
     ["external-file share", () => shareExternalFileMacosAction("/a.png", productionMac), backend.shareExternalFileMacos, ["/a.png"]],
     ["Vision OCR", () => performOcrOnPageAction("sid", 3, 2, productionMac), backend.performOcrOnPage, ["sid", 3, 2]],

@@ -23,7 +23,7 @@
     DOCUMENT_QUARANTINED,
     pageFailureMessage,
     pageFailureRegistry,
-  } from "../services/pageFailureRegistry.js";
+  } from "../services/pageFailureRegistry.svelte.js";
   import {
     RENDER_SESSION_CONTEXT,
     requireActiveRenderSession,
@@ -254,9 +254,9 @@
 
   // Worker-safety failures survive scrolling and zooming: the page is not
   // requested again until the user retries it or the generation changes.
-  // Callers pass `$pageFailureRegistry` and the identity explicitly so the
+  // `pageFailureRegistry.failure` tracks its `$state` version counter so the
   // surrounding effect or template expression re-runs on change.
-  function pageFailure(_registryVersion, session, generation, page, surface) {
+  function pageFailure(session, generation, page, surface) {
     return pageFailureRegistry.failure({
       sessionId: session,
       contentGeneration: generation,
@@ -293,7 +293,7 @@
     if (
       shouldRender &&
       desiredTextLayoutKey &&
-      !pageFailure($pageFailureRegistry, sessionId, documentGenerationId, pageIndex, "textLayout") &&
+      !pageFailure(sessionId, documentGenerationId, pageIndex, "textLayout") &&
       desiredTextLayoutKey !== loadedTextLayoutKey &&
       desiredTextLayoutKey !== pendingTextLayoutKey &&
       desiredTextLayoutKey !== failedTextLayoutKey
@@ -342,7 +342,7 @@
       shouldRender &&
       !isZooming &&
       desiredRenderKey &&
-      !pageFailure($pageFailureRegistry, sessionId, documentGenerationId, pageIndex, "render") &&
+      !pageFailure(sessionId, documentGenerationId, pageIndex, "render") &&
       desiredRenderKey !== paintedRenderKey &&
       desiredRenderKey !== pendingRenderKey &&
       desiredRenderKey !== failedRenderKey
@@ -1010,7 +1010,7 @@
       </div>
 
       {#if !paintedRenderKey}
-        {@const renderFailure = pageFailure($pageFailureRegistry, sessionId, documentGenerationId, pageIndex, "render")}
+        {@const renderFailure = pageFailure(sessionId, documentGenerationId, pageIndex, "render")}
         <div class="loading-skeleton page-loading-state">
           {#if renderErrorMsg || renderFailure}
             <span class="page-error">⚠️ {renderErrorMsg || pageFailureMessage(renderFailure, pageIndex)}</span>

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import PluginManagerModal from './PluginManagerModal.svelte';
-import * as pluginStore from '../pluginStore.js';
+import * as pluginStore from '../pluginStore.svelte.js';
 import * as pluginBackend from '../services/backend/plugins.js';
 
 vi.mock('../services/backend/plugins.js', () => ({
