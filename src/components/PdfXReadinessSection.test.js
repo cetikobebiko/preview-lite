@@ -56,4 +56,30 @@ describe("PdfXReadinessSection", () => {
     await rerender({ sessionId: "", contentGeneration: 0, isDocumentReady: false });
     expect(screen.getByRole("button", { name: "PDF/X-4 hazırlık denetimini çalıştır" }).disabled).toBe(true);
   });
+
+  it("shows empty observation state for SOURCE_REQUIRED rules and cancels on unmount", async () => {
+    const emptyReport = readinessReport();
+    emptyReport.checks[2].evidence = [];
+    prepressMocks.runSessionPdfXReadinessCheck.mockReturnValueOnce({
+      promise: Promise.resolve(emptyReport),
+      cancel: vi.fn(async () => {}),
+    });
+    const { container, unmount } = render(PdfXReadinessSection, {
+      props: { sessionId: "sid", contentGeneration: 2, isDocumentReady: true },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "PDF/X-4 hazırlık denetimini çalıştır" }));
+    await screen.findByTestId("readiness-summary");
+    const required = container.querySelector('[data-rule="PDFX4-TRIM-ART-EXCLUSIVE"]');
+    expect(required.textContent).toContain("Gözlem kaydı yok.");
+    expect(FORBIDDEN.test(container.textContent)).toBe(false);
+
+    const cancel = vi.fn(async () => {});
+    prepressMocks.runSessionPdfXReadinessCheck.mockReturnValueOnce({
+      promise: new Promise(() => {}),
+      cancel,
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "PDF/X-4 hazırlık denetimini çalıştır" }));
+    unmount();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
 });

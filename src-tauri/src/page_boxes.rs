@@ -911,7 +911,9 @@ fn plan_page(
             ));
         }
     }
-    if overrides[PageBoxKind::Crop.slot()].is_none() && model.own[0].is_none() {
+    if (overrides[PageBoxKind::Crop.slot()].is_none() && model.own[0].is_none())
+        || overrides[PageBoxKind::Crop.slot()] == Some(None)
+    {
         if let Some(None) = model.inherited_crop {
             errors.push("Kalıtılan CropBox bozuk; CropBox'a yeni bir değer verin".to_string());
         }

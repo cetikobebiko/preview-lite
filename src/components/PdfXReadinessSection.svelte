@@ -87,7 +87,7 @@
     Bu bir uygunluk sonucu değildir. Kurallar lisanslı ISO 15930-7 metninden değil, herkese açık ikincil kaynaklardan
     alınmıştır; kaynağı olmayan kurallar sonuç üretmez. Bağımsız bir PDF/X doğrulayıcısı çalıştırılmaz.
   </p>
-  <button onclick={run} disabled={!canRun || handle}>{handle ? "Denetleniyor..." : "PDF/X-4 hazırlık denetimini çalıştır"}</button>
+  <button type="button" onclick={run} disabled={!canRun || Boolean(handle)}>{handle ? "Denetleniyor..." : "PDF/X-4 hazırlık denetimini çalıştır"}</button>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if report}
     <div class="summary" data-testid="readiness-summary">
@@ -102,7 +102,7 @@
       {#each report.checks as item (item.ruleId)}
         <li data-rule={item.ruleId} data-status={item.status}>
           <div class="row">
-            <span class="status {item.status}">{STATUS_LABELS[item.status]}</span>
+            <span class="status {item.status}">{STATUS_LABELS[item.status] ?? item.status}</span>
             {#if item.sourceStatus === "SOURCE_REQUIRED"}<span class="status required">Kaynak gerekli</span>{/if}
             <strong>{item.title}</strong>
           </div>
@@ -112,6 +112,8 @@
           {/if}
           {#if item.evidence.length}
             <ul class="evidence">{#each item.evidence as line, index (index)}<li>{line}</li>{/each}</ul>
+          {:else if item.sourceStatus === "SOURCE_REQUIRED"}
+            <p class="evidence-empty">Gözlem kaydı yok.</p>
           {/if}
         </li>
       {/each}
@@ -145,4 +147,5 @@
   .source { color: var(--muted-foreground); font-size: 11px; }
   ul { padding-left: 18px; list-style: disc; }
   .evidence { font-size: 11px; }
+  .evidence-empty { color: var(--muted-foreground); font-size: 11px; }
 </style>

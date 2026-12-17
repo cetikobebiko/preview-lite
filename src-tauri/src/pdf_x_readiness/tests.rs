@@ -471,3 +471,134 @@ fn readiness_does_not_change_the_snapshot() {
     run(&path, None);
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn inline_direct_actions_annotations_and_fonts_are_detected() {
+    let (_dir, path) = edited(|document| {
+        let page_id = *document.get_pages().values().next().unwrap();
+        let page = document.get_object_mut(page_id).unwrap().as_dict_mut().unwrap();
+        // Direct inline JavaScript action inside page /AA (not an indirect object).
+        page.set(
+            "AA",
+            dictionary! {
+                "O" => dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::string_literal("app.alert(1)"),
+                },
+            },
+        );
+        // Direct inline multimedia + file attachment annotations in /Annots.
+        page.set(
+            "Annots",
+            vec![
+                Object::Dictionary(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "RichMedia",
+                    "Rect" => vec![20.into(), 20.into(), 80.into(), 80.into()],
+                }),
+                Object::Dictionary(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "FileAttachment",
+                    "Rect" => vec![90.into(), 90.into(), 110.into(), 110.into()],
+                }),
+            ],
+        );
+        // Direct inline unembedded font dictionary inside page /Resources.
+        page.set(
+            "Resources",
+            dictionary! {
+                "Font" => dictionary! {
+                    "FInline" => dictionary! {
+                        "Type" => "Font",
+                        "Subtype" => "Type1",
+                        "BaseFont" => "InlineHelvetica",
+                    },
+                },
+            },
+        );
+    });
+    let report = run(&path, None);
+    assert_eq!(status(&report, "PDFX4-NO-SCRIPTING"), CheckStatus::Failed);
+    assert_eq!(status(&report, "PDFX4-NO-MULTIMEDIA"), CheckStatus::Failed);
+    assert!(
+        check(&report, "PDFX4-NO-MULTIMEDIA")
+            .evidence
+            .iter()
+            .any(|line| line.contains("RichMedia")),
+        "{:?}",
+        check(&report, "PDFX4-NO-MULTIMEDIA").evidence
+    );
+    assert_eq!(status(&report, "PDFX4-FONTS-EMBEDDED"), CheckStatus::Failed);
+    assert!(
+        check(&report, "PDFX4-FONTS-EMBEDDED")
+            .evidence
+            .iter()
+            .any(|line| line.contains("InlineHelvetica")),
+        "{:?}",
+        check(&report, "PDFX4-FONTS-EMBEDDED").evidence
+    );
+    assert_eq!(
+        status(&report, "PDFX4-EMBEDDED-FILES"),
+        CheckStatus::NotChecked
+    );
+    assert!(
+        check(&report, "PDFX4-EMBEDDED-FILES")
+            .evidence
+            .iter()
+            .any(|line| line.contains("1 dosya eki")),
+        "{:?}",
+        check(&report, "PDFX4-EMBEDDED-FILES").evidence
+    );
+}
+
+#[test]
+fn truncated_print_inspection_marks_both_output_intent_rules_not_checked() {
+    let policy = policy_for("PDF/X-4").unwrap();
+    let document = Document::load(fixture("pdfx4-readiness-marked.pdf")).unwrap();
+    let mut print = crate::prepress::inspect_print_resources(
+        fixture("pdfx4-readiness-marked.pdf")
+            .to_string_lossy()
+            .to_string(),
+        None,
+        PrepressResultIdentity {
+            session_id: "session".to_string(),
+            content_generation: 3,
+            physical_page_index: 0,
+            request_id: "request-1".to_string(),
+            methodology_version: crate::prepress::PRINT_INSPECTION_VERSION.to_string(),
+        },
+        PrepressCancellation::none(),
+    )
+    .unwrap();
+    print.output_intents.clear();
+    print.truncated = true;
+    let inputs = Inputs {
+        document: &document,
+        encrypted: false,
+        print: Some(&print),
+        xmp: read_xmp(&document),
+        objects: scan_objects(&document),
+        pages: scan_pages(&document),
+    };
+    let report = build_report(&policy, identity(), "sha256:00".to_string(), &inputs);
+    assert_eq!(
+        status(&report, "PDFX4-OUTPUT-INTENT"),
+        CheckStatus::NotChecked
+    );
+    assert_eq!(
+        status(&report, "PDFX4-OUTPUT-PROFILE-EMBEDDED"),
+        CheckStatus::NotChecked
+    );
+}
+
+#[test]
+fn xmp_reader_skips_self_closing_rdf_li() {
+    let xmp = XmpPacket::parse(
+        br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <dc:title><rdf:Alt><rdf:li xml:lang="de"/><rdf:li xml:lang="x-default">Real Title</rdf:li></rdf:Alt></dc:title>
+        </rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    assert_eq!(xmp.get(XMP_NS_DC, "title").as_deref(), Some("Real Title"));
+}

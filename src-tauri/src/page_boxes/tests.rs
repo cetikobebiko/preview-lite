@@ -701,3 +701,154 @@ fn verification_fails_when_pdfium_reads_another_box() {
     })
     .unwrap();
 }
+
+#[test]
+fn clearing_crop_box_onto_malformed_or_oversized_inherited_crop_is_refused() {
+    // Parent has a malformed CropBox while the page itself has a valid own CropBox:
+    // clearing the page's CropBox would expose the malformed inherited value and must be refused.
+    let bytes = crate::document_structure::test_support::pdf_with(1, |document, catalog, kids| {
+        let pages = document
+            .get_object(catalog)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Pages")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        document
+            .get_object_mut(pages)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("CropBox", vec![Object::Name(b"broken".to_vec())]);
+        document
+            .get_object_mut(kids[0])
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("CropBox", vec![10.into(), 10.into(), 290.into(), 390.into()]);
+    });
+    let (_dir, path) = crate::document_structure::test_support::write_temp(&bytes);
+    let original = std::fs::read(&path).unwrap();
+    let error = apply(&path, edit(vec![0], vec![(PageBoxKind::Crop, BoxSpec::Clear)])).unwrap_err();
+    assert!(error.contains("Kalıtılan CropBox bozuk"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // Parent's inherited CropBox extends beyond the page's smaller own MediaBox.
+    let oversized =
+        crate::document_structure::test_support::pdf_with(1, |document, catalog, kids| {
+            let pages = document
+                .get_object(catalog)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"Pages")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            document
+                .get_object_mut(pages)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("CropBox", vec![0.into(), 0.into(), 600.into(), 800.into()]);
+            let page = document.get_object_mut(kids[0]).unwrap().as_dict_mut().unwrap();
+            page.set("MediaBox", vec![0.into(), 0.into(), 300.into(), 400.into()]);
+            page.set("CropBox", vec![10.into(), 10.into(), 290.into(), 390.into()]);
+        });
+    let (_dir2, path2) = crate::document_structure::test_support::write_temp(&oversized);
+    let original2 = std::fs::read(&path2).unwrap();
+    let error2 =
+        apply(&path2, edit(vec![0], vec![(PageBoxKind::Crop, BoxSpec::Clear)])).unwrap_err();
+    assert!(error2.contains("MediaBox"), "{error2}");
+    assert_eq!(std::fs::read(&path2).unwrap(), original2);
+}
+
+#[test]
+fn negative_and_inverted_coordinates_round_trip_with_pdfium() {
+    let bytes = crate::document_structure::test_support::pdf_with(1, |document, _, kids| {
+        let page = document.get_object_mut(kids[0]).unwrap().as_dict_mut().unwrap();
+        page.set(
+            "MediaBox",
+            vec![(-100).into(), (-50).into(), 500.into(), 750.into()],
+        );
+        // Inverted corners: [urx ury llx lly].
+        page.set(
+            "CropBox",
+            vec![480.into(), 720.into(), (-80).into(), (-30).into()],
+        );
+    });
+    let (_dir, path) = crate::document_structure::test_support::write_temp(&bytes);
+    let layout = inspect(&path, vec![0], None);
+    assert_rect(layout.pages[0].media.rect, [-100.0, -50.0, 500.0, 750.0]);
+    assert_rect(layout.pages[0].crop.rect, [-80.0, -30.0, 480.0, 720.0]);
+    assert_eq!(layout.pages[0].display_size, [560.0, 750.0]);
+
+    apply(
+        &path,
+        edit(vec![0], vec![(PageBoxKind::Crop, margins(10.0, 20.0, 15.0, 25.0))]),
+    )
+    .unwrap();
+    let after = pdfium_boxes(&path);
+    assert_rect(after[0].raw[1], [-55.0, -15.0, 460.0, 710.0]);
+    assert_rect(after[0].bbox, [-55.0, -15.0, 460.0, 710.0]);
+}
+
+#[test]
+fn mixed_rotations_0_90_180_270_batch_edit_maps_each_page_frame() {
+    let bytes = crate::document_structure::test_support::pdf_with(4, |document, _, kids| {
+        for (index, &kid) in kids.iter().enumerate() {
+            let page = document.get_object_mut(kid).unwrap().as_dict_mut().unwrap();
+            page.set("MediaBox", vec![0.into(), 0.into(), 400.into(), 600.into()]);
+            page.set("Rotate", Object::Integer((index as i64) * 90));
+        }
+    });
+    let (_dir, path) = crate::document_structure::test_support::write_temp(&bytes);
+    apply(
+        &path,
+        edit(
+            vec![0, 1, 2, 3],
+            vec![(PageBoxKind::Crop, margins(10.0, 20.0, 30.0, 40.0))],
+        ),
+    )
+    .unwrap();
+    let after = pdfium_boxes(&path);
+    assert_rect(after[0].bbox, [40.0, 30.0, 380.0, 590.0]);
+    assert_eq!(after[0].rotation, 0);
+    assert_rect(after[1].bbox, [10.0, 40.0, 370.0, 580.0]);
+    assert_eq!(after[1].rotation, 1);
+    assert_rect(after[2].bbox, [20.0, 10.0, 360.0, 570.0]);
+    assert_eq!(after[2].rotation, 2);
+    assert_rect(after[3].bbox, [30.0, 20.0, 390.0, 560.0]);
+    assert_eq!(after[3].rotation, 3);
+}
+
+#[test]
+fn signed_document_page_box_edit_preserves_original_signed_bytes() {
+    let signed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/signature/sig-09-rsa-pkcs1-sha256.pdf");
+    let (_dir, path) = copy(&signed);
+    let original = std::fs::read(&path).unwrap();
+    let before = pdfium_boxes(&path);
+    apply(
+        &path,
+        edit(
+            vec![0],
+            vec![(PageBoxKind::Trim, margins(10.0, 10.0, 10.0, 10.0))],
+        ),
+    )
+    .unwrap();
+    let edited = std::fs::read(&path).unwrap();
+    assert!(
+        edited.starts_with(&original),
+        "page-box edit on a signed PDF must append an incremental update preserving original signed bytes"
+    );
+    let after = pdfium_boxes(&path);
+    let media = before[0].bbox.expect("signed page bbox");
+    assert_rect(
+        after[0].raw[3],
+        [media[0] + 10.0, media[1] + 10.0, media[2] - 10.0, media[3] - 10.0],
+    );
+    assert_eq!(after[0].bbox, before[0].bbox);
+}

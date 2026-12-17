@@ -59,7 +59,8 @@ An encrypted document fails `PDFX4-ENCRYPTION`; every other rule is `not_checked
 
 Snapshot bytes (256 MiB bound, SHA-256), lopdf (opened with the session credential),
 `print-resource-inspection/1` for OutputIntents, ICC headers and spot colours, and the Prompt 14A
-page-box model. The object scan counts every object in the file, including unused ones. The XMP
+page-box model. The object scan walks indirect objects and nested direct dictionaries/arrays
+(bounded depth), including unused objects. The XMP
 reader is bounded and finds simple element and attribute properties by namespace; it is not a full
 XML parser. No independent PDF/X validator is run (`EXTERNAL PDF/X VALIDATION: NOT RUN`); see
 `pdf-x-conversion-and-validation-design.md`.

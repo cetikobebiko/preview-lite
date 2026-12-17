@@ -48,4 +48,21 @@ describe("PageBoxPreview", () => {
     expect(rect.width).toBeCloseTo(0.5);
     expect(rect.height).toBeCloseTo(0.5);
   });
+
+  it("discards a cancelled drag and ignores non-primary pointer buttons", async () => {
+    const ondraw = vi.fn();
+    render(PageBoxPreview, { props: { sessionId: "s", drawEnabled: true, ondraw } });
+    const surface = screen.getByTestId("page-box-preview");
+    surface.getBoundingClientRect = () => ({ left: 100, top: 50, width: 200, height: 400, right: 300, bottom: 450 });
+
+    await fireEvent.pointerDown(surface, { clientX: 120, clientY: 90, pointerId: 1, button: 2 });
+    await fireEvent.pointerMove(surface, { clientX: 220, clientY: 290, pointerId: 1, button: 2 });
+    await fireEvent.pointerUp(surface, { clientX: 220, clientY: 290, pointerId: 1, button: 2 });
+    expect(ondraw).not.toHaveBeenCalled();
+
+    await fireEvent.pointerDown(surface, { clientX: 120, clientY: 90, pointerId: 1, button: 0 });
+    await fireEvent.pointerMove(surface, { clientX: 220, clientY: 290, pointerId: 1, button: 0 });
+    await fireEvent.pointerCancel(surface, { clientX: 220, clientY: 290, pointerId: 1 });
+    expect(ondraw).not.toHaveBeenCalled();
+  });
 });

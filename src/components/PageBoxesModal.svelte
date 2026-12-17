@@ -87,7 +87,7 @@
   const proposed = $derived(previewPlan?.[box]?.normalized ?? (mode === "draw" && drawnRect ? [drawnRect.x, drawnRect.y, drawnRect.width, drawnRect.height] : null));
   const warnings = $derived([...new Set((plan?.pages ?? []).flatMap((page) => page.warnings.map((warning) => `Sayfa ${page.pageIndex + 1}: ${warning}`)))]);
   const planLimited = $derived(mode === "content" && selection.ok && selection.pages.length > CONTENT_PLAN_PAGE_LIMIT);
-  const documentEditable = $derived(editable && layout?.editable !== false);
+  const documentEditable = $derived(editable && layout?.editable === true);
   const canApply = $derived(
     documentEditable && Boolean(sessionId) && built.ok && !saving && !planning && plan?.accepted === true,
   );
@@ -95,12 +95,18 @@
   // The preview page's boxes.
   $effect(() => {
     const request = { sessionId, contentGeneration, page: previewPage };
+    layout = null;
     if (!request.sessionId || !Number.isInteger(request.page)) return;
     let cancelled = false;
     loadError = "";
     getSessionPageBoxes(request.sessionId, request.contentGeneration, { pages: [request.page] })
       .then((result) => { if (!cancelled) layout = result; })
-      .catch((e) => { if (!cancelled) loadError = `Sayfa kutuları okunamadı: ${e?.message ?? e}`; });
+      .catch((e) => {
+        if (!cancelled) {
+          layout = null;
+          loadError = `Sayfa kutuları okunamadı: ${e?.message ?? e}`;
+        }
+      });
     return () => { cancelled = true; };
   });
 

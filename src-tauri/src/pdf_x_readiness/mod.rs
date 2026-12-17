@@ -373,6 +373,10 @@ impl XmpPacket {
                     rest = &rest[index + li.len()..];
                     let Some(tag_end) = rest.find('>') else { break };
                     let attributes = &rest[..tag_end];
+                    if attributes.ends_with('/') {
+                        rest = &rest[tag_end + 1..];
+                        continue;
+                    }
                     let Some(end) = rest[tag_end + 1..].find(&format!("</{rdf}:li>")) else {
                         break;
                     };
@@ -501,96 +505,156 @@ fn font_embedded(document: &Document, font: &Dictionary) -> bool {
     }
 }
 
+fn scan_dict(
+    document: &Document,
+    id: ObjectId,
+    dict: &Dictionary,
+    is_stream: bool,
+    scan: &mut ObjectScan,
+) {
+    let type_name = name_of(document, dict.get(b"Type").ok());
+    let subtype = name_of(document, dict.get(b"Subtype").ok());
+    let action = name_of(document, dict.get(b"S").ok());
+    if action.as_deref() == Some("JavaScript") || dict.has(b"JS") {
+        push_limited(
+            &mut scan.scripting,
+            format!("{}: JavaScript eylemi", id_label(id)),
+        );
+    }
+    if matches!(
+        action.as_deref(),
+        Some("Rendition" | "Movie" | "Sound" | "RichMediaExecute")
+    ) {
+        push_limited(
+            &mut scan.multimedia,
+            format!(
+                "{}: /{} eylemi",
+                id_label(id),
+                action.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    let is_annotation =
+        type_name.as_deref() == Some("Annot") || (dict.has(b"Rect") && dict.has(b"Subtype"));
+    if is_annotation
+        && matches!(
+            subtype.as_deref(),
+            Some("Screen" | "Movie" | "Sound" | "RichMedia" | "3D")
+        )
+    {
+        push_limited(
+            &mut scan.multimedia,
+            format!(
+                "{}: /{} açıklaması",
+                id_label(id),
+                subtype.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    if is_stream && type_name.as_deref() == Some("Sound") {
+        push_limited(
+            &mut scan.multimedia,
+            format!("{}: ses nesnesi", id_label(id)),
+        );
+    }
+    if is_annotation && subtype.as_deref() == Some("FileAttachment") {
+        scan.file_attachments += 1;
+    }
+    if is_stream && dict.has(b"F") {
+        push_limited(
+            &mut scan.external,
+            format!("{}: verisi dış dosyada (/F)", id_label(id)),
+        );
+    }
+    if subtype.as_deref() == Some("Form") && dict.has(b"Ref") {
+        push_limited(
+            &mut scan.external,
+            format!("{}: referans XObject (/Ref)", id_label(id)),
+        );
+    }
+    if dict.has(b"OPI") {
+        push_limited(
+            &mut scan.external,
+            format!("{}: OPI sözlüğü", id_label(id)),
+        );
+    }
+    if type_name.as_deref() == Some("Font")
+        && !matches!(subtype.as_deref(), Some("CIDFontType0" | "CIDFontType2"))
+    {
+        scan.font_count += 1;
+        if !font_embedded(document, dict) {
+            let base = name_of(document, dict.get(b"BaseFont").ok())
+                .unwrap_or_else(|| "(adsız)".to_string());
+            push_limited(
+                &mut scan.fonts_not_embedded,
+                format!(
+                    "{base} ({}, {})",
+                    subtype.as_deref().unwrap_or("?"),
+                    id_label(id)
+                ),
+            );
+        }
+    }
+}
+
+fn scan_direct_children(
+    document: &Document,
+    id: ObjectId,
+    object: &Object,
+    depth: usize,
+    scan: &mut ObjectScan,
+) {
+    if depth >= MAX_REFERENCE_DEPTH {
+        return;
+    }
+    match object {
+        Object::Dictionary(dict) => {
+            scan_dict(document, id, dict, false, scan);
+            for (_, value) in dict.iter() {
+                if matches!(value, Object::Dictionary(_) | Object::Array(_)) {
+                    scan_direct_children(document, id, value, depth + 1, scan);
+                }
+            }
+        }
+        Object::Array(items) => {
+            for item in items {
+                if matches!(item, Object::Dictionary(_) | Object::Array(_)) {
+                    scan_direct_children(document, id, item, depth + 1, scan);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn scan_objects(document: &Document) -> ObjectScan {
     let mut scan = ObjectScan::default();
     for (id, object) in &document.objects {
-        let (dict, is_stream) = match object {
-            Object::Dictionary(dict) => (dict, false),
-            Object::Stream(stream) => (&stream.dict, true),
-            _ => continue,
-        };
-        let type_name = name_of(document, dict.get(b"Type").ok());
-        let subtype = name_of(document, dict.get(b"Subtype").ok());
-        let action = name_of(document, dict.get(b"S").ok());
-        if action.as_deref() == Some("JavaScript") || dict.has(b"JS") {
-            push_limited(
-                &mut scan.scripting,
-                format!("{}: JavaScript eylemi", id_label(*id)),
-            );
-        }
-        if matches!(
-            action.as_deref(),
-            Some("Rendition" | "Movie" | "Sound" | "RichMediaExecute")
-        ) {
-            push_limited(
-                &mut scan.multimedia,
-                format!(
-                    "{}: /{} eylemi",
-                    id_label(*id),
-                    action.as_deref().unwrap_or("")
-                ),
-            );
-        }
-        let is_annotation =
-            type_name.as_deref() == Some("Annot") || (dict.has(b"Rect") && dict.has(b"Subtype"));
-        if is_annotation
-            && matches!(
-                subtype.as_deref(),
-                Some("Screen" | "Movie" | "Sound" | "RichMedia" | "3D")
-            )
-        {
-            push_limited(
-                &mut scan.multimedia,
-                format!(
-                    "{}: /{} açıklaması",
-                    id_label(*id),
-                    subtype.as_deref().unwrap_or("")
-                ),
-            );
-        }
-        if is_stream && type_name.as_deref() == Some("Sound") {
-            push_limited(
-                &mut scan.multimedia,
-                format!("{}: ses nesnesi", id_label(*id)),
-            );
-        }
-        if is_annotation && subtype.as_deref() == Some("FileAttachment") {
-            scan.file_attachments += 1;
-        }
-        if is_stream && dict.has(b"F") {
-            push_limited(
-                &mut scan.external,
-                format!("{}: verisi dış dosyada (/F)", id_label(*id)),
-            );
-        }
-        if subtype.as_deref() == Some("Form") && dict.has(b"Ref") {
-            push_limited(
-                &mut scan.external,
-                format!("{}: referans XObject (/Ref)", id_label(*id)),
-            );
-        }
-        if dict.has(b"OPI") {
-            push_limited(
-                &mut scan.external,
-                format!("{}: OPI sözlüğü", id_label(*id)),
-            );
-        }
-        if type_name.as_deref() == Some("Font")
-            && !matches!(subtype.as_deref(), Some("CIDFontType0" | "CIDFontType2"))
-        {
-            scan.font_count += 1;
-            if !font_embedded(document, dict) {
-                let base = name_of(document, dict.get(b"BaseFont").ok())
-                    .unwrap_or_else(|| "(adsız)".to_string());
-                push_limited(
-                    &mut scan.fonts_not_embedded,
-                    format!(
-                        "{base} ({}, {})",
-                        subtype.as_deref().unwrap_or("?"),
-                        id_label(*id)
-                    ),
-                );
+        match object {
+            Object::Dictionary(dict) => {
+                scan_dict(document, *id, dict, false, &mut scan);
+                for (_, value) in dict.iter() {
+                    if matches!(value, Object::Dictionary(_) | Object::Array(_)) {
+                        scan_direct_children(document, *id, value, 1, &mut scan);
+                    }
+                }
             }
+            Object::Stream(stream) => {
+                scan_dict(document, *id, &stream.dict, true, &mut scan);
+                for (_, value) in stream.dict.iter() {
+                    if matches!(value, Object::Dictionary(_) | Object::Array(_)) {
+                        scan_direct_children(document, *id, value, 1, &mut scan);
+                    }
+                }
+            }
+            Object::Array(items) => {
+                for item in items {
+                    if matches!(item, Object::Dictionary(_) | Object::Array(_)) {
+                        scan_direct_children(document, *id, item, 1, &mut scan);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if let Ok(catalog) = document.catalog() {
@@ -708,7 +772,9 @@ fn scan_pages(document: &Document) -> PageScan {
             let Some(annot) = resolve_dict(document, annot) else {
                 continue;
             };
-            let subtype = name_of(document, annot.get(b"Subtype").ok()).unwrap_or_default();
+            let subtype = name_of(document, annot.get(b"Subtype").ok())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "?".to_string());
             if subtype == "TrapNet" {
                 continue;
             }
@@ -831,17 +897,18 @@ fn evaluate(rule: &PolicyRule, inputs: &Inputs<'_>) -> Outcome {
                     )
                 };
             }
-            if intents.is_empty() {
-                return outcome(
-                    CheckStatus::Failed,
-                    "Gömülü profil taşıyan OutputIntent yok (OutputIntent yok)",
-                    Vec::new(),
-                );
-            }
             if intents.iter().any(|intent| intent.has_dest_output_profile) {
                 outcome(
                     CheckStatus::PassedMachineCheck,
                     "Bir OutputIntent gömülü DestOutputProfile taşıyor",
+                    Vec::new(),
+                )
+            } else if print.truncated {
+                not_checked("Kaynak incelemesi sınırda kesildi")
+            } else if intents.is_empty() {
+                outcome(
+                    CheckStatus::Failed,
+                    "Gömülü profil taşıyan OutputIntent yok (OutputIntent yok)",
                     Vec::new(),
                 )
             } else if intents
@@ -1022,6 +1089,9 @@ fn evaluate(rule: &PolicyRule, inputs: &Inputs<'_>) -> Outcome {
                     "Bazı sayfaların kutuları okunamadı",
                     scan.unreadable.clone(),
                 );
+            }
+            if scan.pages == 0 {
+                return not_checked("Belgede sayfa bulunamadı");
             }
             pass_or_fail(
                 scan.without_trim_or_art.clone(),

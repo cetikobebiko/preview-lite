@@ -128,4 +128,29 @@ describe("PageBoxesModal", () => {
     expect(lastPlanRequest()).toBeUndefined();
     expect(screen.getByRole("button", { name: "Uygula" }).disabled).toBe(true);
   });
+
+  it("shows load errors without scheduling a plan request", async () => {
+    sessionMocks.getSessionPageBoxes.mockRejectedValueOnce(new Error("worker unavailable"));
+    render(PageBoxesModal, { props: { sessionId: "s", contentGeneration: 1, pageCount: 3, currentPageIndex: 0 } });
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("worker unavailable");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(lastPlanRequest()).toBeUndefined();
+    expect(screen.getByRole("button", { name: "Uygula" }).disabled).toBe(true);
+  });
+
+  it("drops stale layout responses when contentGeneration changes", async () => {
+    let resolveFirst;
+    const secondPage = { ...page, media: box([0, 0, 300, 400], "page", [0, 0, 1, 1]) };
+    sessionMocks.getSessionPageBoxes
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(layout({ pages: [secondPage] }));
+    const { rerender } = render(PageBoxesModal, { props: { sessionId: "s", contentGeneration: 1, pageCount: 3, currentPageIndex: 0 } });
+    await rerender({ sessionId: "s", contentGeneration: 2, pageCount: 3, currentPageIndex: 0 });
+    expect(await screen.findByText("0, 0 – 300, 400 (300 × 400 pt)")).toBeTruthy();
+    resolveFirst(layout());
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("0, 0 – 612, 792 (612 × 792 pt)")).toBeNull();
+    expect(screen.getByText("0, 0 – 300, 400 (300 × 400 pt)")).toBeTruthy();
+  });
 });

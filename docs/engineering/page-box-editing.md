@@ -44,7 +44,7 @@ marked `SOURCE_REQUIRED` until checked against that copy. Nothing here comes fro
 | Boxes outside the MediaBox are effectively reduced to the intersection | **Rejected** instead (no silent clipping) | ISO 32000-1 §14.11.2 (`SOURCE_REQUIRED`) |
 | Non-finite values, zero or negative size | Rejected | Implementation rule |
 | Bleed/Trim/Art on a page-tree node (not inheritable; PDFium reading unclear) | Edit of that page rejected | Implementation rule |
-| A malformed box that the edit does not replace or clear | Rejected | Implementation rule |
+| A malformed box that the edit does not replace or clear (including clearing CropBox onto a malformed inherited CropBox) | Rejected | Implementation rule |
 | Displayed area (CropBox ∩ MediaBox) empty | Rejected | Implementation rule |
 | TrimBox outside BleedBox; Bleed/Trim/Art outside CropBox | Warning | Print-production practice; no normative claim |
 | Box smaller than 3 or larger than 14 400 units | Warning | ISO 32000-1 Annex C (informative; `SOURCE_REQUIRED`) |

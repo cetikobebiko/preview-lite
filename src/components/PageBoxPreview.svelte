@@ -84,7 +84,7 @@
   }
 
   function pointerDown(event) {
-    if (!drawEnabled) return;
+    if (!drawEnabled || (typeof event.button === "number" && event.button !== 0)) return;
     const point = pointFrom(event);
     if (!point) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -105,6 +105,18 @@
     dragRect = null;
     if (rect && rect.width > 0.005 && rect.height > 0.005) ondraw?.(rect);
   }
+
+  function pointerCancel() {
+    dragStart = null;
+    dragRect = null;
+  }
+
+  $effect(() => {
+    if (!drawEnabled) {
+      dragStart = null;
+      dragRect = null;
+    }
+  });
 </script>
 
 <div class="grid gap-1.5">
@@ -112,13 +124,14 @@
     bind:this={surface}
     class="relative w-full overflow-visible rounded border border-border bg-white"
     class:cursor-crosshair={drawEnabled}
+    class:touch-none={drawEnabled}
     role="img"
     aria-label="Sayfa kutusu önizlemesi"
     data-testid="page-box-preview"
     onpointerdown={pointerDown}
     onpointermove={pointerMove}
     onpointerup={pointerUp}
-    onpointercancel={pointerUp}
+    onpointercancel={pointerCancel}
   >
     <canvas bind:this={canvas} class="block h-auto w-full"></canvas>
     <svg class="pointer-events-none absolute inset-0 h-full w-full overflow-visible" viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true">
