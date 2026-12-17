@@ -40,6 +40,23 @@ describe("exportErrorMessage", () => {
     );
   });
 
+  it("explains backend merge target conflicts with or without detail", () => {
+    const commandError = new BackendCommandError(
+      "mergeSessionPdfs",
+      "Açık belgenin kendi dosyası üzerine yazılamaz; farklı bir dosya adı seçin.",
+      {
+        code: "SESSION_JOB_MERGE_TARGET_CONFLICT",
+        message: "Açık belgenin kendi dosyası üzerine yazılamaz; farklı bir dosya adı seçin.",
+      },
+    );
+    expect(exportErrorMessage(commandError)).toBe(
+      "Birleştirme hedefi kaynak dosyalardan biri olamaz. Açık belgenin kendi dosyası üzerine yazılamaz; farklı bir dosya adı seçin.",
+    );
+    expect(exportErrorMessage(jobError("SESSION_JOB_MERGE_TARGET_CONFLICT", ""))).toBe(
+      "Birleştirme hedefi kaynak dosyalardan biri olamaz.",
+    );
+  });
+
   it("falls back to the raw message without an Error: prefix", () => {
     expect(exportErrorMessage(jobError("SESSION_JOB_WORKER_CRASHED", "Worker çöktü"))).toBe(
       "Worker çöktü",

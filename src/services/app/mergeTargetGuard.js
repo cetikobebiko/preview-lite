@@ -1,8 +1,8 @@
-// Birleştirme hedefinin girdi dosyalarından biri olmasını engeller.
-// `merge_session_pdfs` yalnız oturumun özel temp kökünü reddeder; hedef açık
-// belgenin diskteki yolu ya da bir ek PDF ise sonuç o dosyanın üzerine atomik
-// olarak yazılır. Frontend sembolik bağları çözemez; karşılaştırma yalnız
-// sözdizimsel normalizasyonla yapılır (bkz. ipc-inventory.md).
+// Birleştirme hedefinin girdi dosyalarından biri olmasını erken aşamada engeller.
+// Otoritatif koruma backend'deki `merge_session_pdfs` komutunda uygulanır
+// (canonical yol, sembolik bağ ve hardlink/dosya kimliği denetimi;
+// `SESSION_JOB_MERGE_TARGET_CONFLICT`, bkz. ipc-inventory.md). Frontend sembolik
+// bağları çözemez; bu hızlı ön kontrol yalnız sözdizimsel normalizasyonla çalışır.
 
 const CASE_INSENSITIVE_PLATFORMS = new Set(["macos", "windows"]);
 

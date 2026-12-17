@@ -9283,6 +9283,8 @@ pub async fn split_session_pdf(
         .await
 }
 
+const SESSION_JOB_MERGE_TARGET_CONFLICT_CODE: &str = "SESSION_JOB_MERGE_TARGET_CONFLICT";
+
 fn validate_merge_additional_paths(
     additional_paths: &[String],
 ) -> Result<(), DocumentSessionError> {
@@ -9290,6 +9292,108 @@ fn validate_merge_additional_paths(
         return Err(DocumentSessionError::new(
             "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
             "Merge girdi limiti aşıldı",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves `path` for merge target-conflict comparison: follows symlinks
+/// (including dangling symlink chains) and canonicalizes the longest existing
+/// prefix so non-existent targets and symlinked parent directories compare in
+/// the same resolved namespace.
+fn resolve_merge_comparison_path(path: &Path) -> PathBuf {
+    let mut candidate = path.to_path_buf();
+    for _ in 0..16 {
+        if let Ok(resolved) = candidate.canonicalize() {
+            return resolved;
+        }
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let Ok(link_target) = fs::read_link(&candidate) else {
+                    break;
+                };
+                candidate = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    candidate
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            _ => break,
+        }
+    }
+    resolve_existing_prefix(&candidate)
+}
+
+#[cfg(windows)]
+fn merge_comparison_key(path: &Path) -> PathBuf {
+    PathBuf::from(
+        resolve_merge_comparison_path(path)
+            .to_string_lossy()
+            .to_lowercase(),
+    )
+}
+
+#[cfg(not(windows))]
+fn merge_comparison_key(path: &Path) -> PathBuf {
+    resolve_merge_comparison_path(path)
+}
+
+struct MergePathIdentity {
+    file_identity: Option<String>,
+    comparison_key: PathBuf,
+}
+
+impl MergePathIdentity {
+    fn of(path: &Path) -> Option<Self> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        Some(Self {
+            file_identity: source_identity(path).ok(),
+            comparison_key: merge_comparison_key(path),
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        if let (Some(left), Some(right)) = (&self.file_identity, &other.file_identity) {
+            if left == right {
+                return true;
+            }
+        }
+        self.comparison_key == other.comparison_key
+    }
+}
+
+/// Refuses `target_path` when it resolves to the open session's `display_path`
+/// or any file in `additional_paths` (directly, through symlinks, or via
+/// hardlink / same-file identity).
+fn validate_merge_target(
+    target_path: &Path,
+    session_display_path: &Path,
+    additional_paths: &[String],
+) -> Result<(), DocumentSessionError> {
+    let Some(target) = MergePathIdentity::of(target_path) else {
+        return Ok(());
+    };
+    if MergePathIdentity::of(session_display_path)
+        .is_some_and(|session_source| target.matches(&session_source))
+    {
+        return Err(DocumentSessionError::new(
+            SESSION_JOB_MERGE_TARGET_CONFLICT_CODE,
+            "Açık belgenin kendi dosyası üzerine yazılamaz; farklı bir dosya adı seçin.",
+        ));
+    }
+    if additional_paths.iter().any(|additional| {
+        MergePathIdentity::of(Path::new(additional))
+            .is_some_and(|input| target.matches(&input))
+    }) {
+        return Err(DocumentSessionError::new(
+            SESSION_JOB_MERGE_TARGET_CONFLICT_CODE,
+            "Birleştirilen PDF dosyalarından birinin üzerine yazılamaz; farklı bir dosya adı seçin.",
         ));
     }
     Ok(())
@@ -9306,6 +9410,12 @@ pub async fn merge_session_pdfs(
 ) -> Result<SessionJobOutcome<crate::copy_jobs::CopySignatureReport>, DocumentSessionError> {
     reject_private_target(Path::new(&target_path), &store.temp_root)?;
     validate_merge_additional_paths(&additional_paths)?;
+    let session_display_path = store.session_snapshot(&session_id).await?.display_path;
+    validate_merge_target(
+        Path::new(&target_path),
+        Path::new(&session_display_path),
+        &additional_paths,
+    )?;
     store
         .run_snapshot_job(
             &job_id,
@@ -9344,6 +9454,14 @@ pub async fn merge_session_pdfs(
                     ));
                 };
                 let source = validate_job_pdf_output(&context, &path)?;
+                validate_merge_target(
+                    Path::new(&target_path),
+                    Path::new(&session_display_path),
+                    &additional_paths,
+                )
+                .map_err(|error| {
+                    SessionJobOperationError::failed_with_code(error.code, error.message)
+                })?;
                 accept_job_output_file(&context, &source, Path::new(&target_path))?;
                 Ok(report)
             },
@@ -13652,7 +13770,11 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
         match (current.parent(), current.file_name()) {
             (Some(parent), Some(name)) => {
                 missing.push(name.to_os_string());
-                current = parent;
+                current = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
             }
             _ => return path.to_path_buf(),
         }
@@ -22763,6 +22885,196 @@ mod tests {
         let at_limit = vec!["a.pdf".to_string(); crate::job_worker::MAX_JOB_PAGES];
         let err = validate_merge_additional_paths(&at_limit).unwrap_err();
         assert_eq!(err.code, "SESSION_JOB_INPUT_LIMIT_EXCEEDED");
+    }
+
+    #[test]
+    fn validate_merge_target_rejects_direct_hardlink_symlink_and_additional_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_file = dir.path().join("open.pdf");
+        let additional_file = dir.path().join("extra.pdf");
+        fs::write(&session_file, b"%PDF-1.4\n%open\n").unwrap();
+        fs::write(&additional_file, b"%PDF-1.4\n%extra\n").unwrap();
+        let additionals = vec![additional_file.to_string_lossy().to_string()];
+
+        // Direct match against open session display_path and via `.`/`..`.
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        for target in [session_file.clone(), sub.join("..").join("open.pdf")] {
+            let err = validate_merge_target(&target, &session_file, &additionals).unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+            assert!(err.message.contains("Açık belgenin"));
+        }
+
+        // Direct match against an additional input file.
+        let err = validate_merge_target(&additional_file, &session_file, &additionals).unwrap_err();
+        assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+        assert!(err.message.contains("Birleştirilen PDF"));
+
+        // Hardlink to open session file and hardlink to additional input file.
+        let session_hardlink = dir.path().join("open-hardlink.pdf");
+        fs::hard_link(&session_file, &session_hardlink).unwrap();
+        let err =
+            validate_merge_target(&session_hardlink, &session_file, &additionals).unwrap_err();
+        assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+        assert!(err.message.contains("Açık belgenin"));
+
+        let additional_hardlink = dir.path().join("extra-hardlink.pdf");
+        fs::hard_link(&additional_file, &additional_hardlink).unwrap();
+        let err =
+            validate_merge_target(&additional_hardlink, &session_file, &additionals).unwrap_err();
+        assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+        assert!(err.message.contains("Birleştirilen PDF"));
+
+        // Distinct targets (including inside a non-existent parent dir) still succeed
+        // even while source files have hardlinks elsewhere.
+        validate_merge_target(
+            &dir.path().join("merged.pdf"),
+            &session_file,
+            &additionals,
+        )
+        .unwrap();
+        validate_merge_target(
+            &dir.path().join("missing-parent").join("merged.pdf"),
+            &session_file,
+            &additionals,
+        )
+        .unwrap();
+
+        // Deleted session file: target matching the missing display_path is still rejected.
+        let missing_session = dir.path().join("deleted-open.pdf");
+        let err = validate_merge_target(
+            &sub.join("..").join("deleted-open.pdf"),
+            &missing_session,
+            &additionals,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+
+        #[cfg(unix)]
+        {
+            // Symlink to open session file and symlink to additional input file.
+            let session_symlink = dir.path().join("open-link.pdf");
+            std::os::unix::fs::symlink(&session_file, &session_symlink).unwrap();
+            let err = validate_merge_target(&session_symlink, &session_file, &additionals)
+                .unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+            assert!(err.message.contains("Açık belgenin"));
+
+            let additional_symlink = dir.path().join("extra-link.pdf");
+            std::os::unix::fs::symlink(&additional_file, &additional_symlink).unwrap();
+            let err = validate_merge_target(&additional_symlink, &session_file, &additionals)
+                .unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+            assert!(err.message.contains("Birleştirilen PDF"));
+
+            // Symlink to hardlink of open session file.
+            let sym_to_hl = dir.path().join("sym-to-hl.pdf");
+            std::os::unix::fs::symlink(&session_hardlink, &sym_to_hl).unwrap();
+            let err = validate_merge_target(&sym_to_hl, &session_file, &additionals).unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+
+            // Symlinked parent directory resolving to the open session file.
+            let dir_link = dir.path().join("dir-alias");
+            std::os::unix::fs::symlink(dir.path(), &dir_link).unwrap();
+            let err =
+                validate_merge_target(&dir_link.join("open.pdf"), &session_file, &additionals)
+                    .unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+
+            // Dangling symlink pointing to a deleted session display_path.
+            let dangling = dir.path().join("dangling-open.pdf");
+            std::os::unix::fs::symlink(&missing_session, &dangling).unwrap();
+            let err = validate_merge_target(&dangling, &missing_session, &additionals).unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+
+            // Source opened through a symlink: targeting the underlying real file is rejected,
+            // while a distinct target succeeds.
+            let err = validate_merge_target(&session_file, &session_symlink, &additionals)
+                .unwrap_err();
+            assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
+            validate_merge_target(
+                &dir.path().join("distinct-out.pdf"),
+                &session_symlink,
+                &[additional_symlink.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_session_pdfs_refuses_source_and_additional_targets_before_worker() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("open.pdf");
+        let additional = documents.path().join("extra.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+        fs::copy(fixture_path("minimal.pdf"), &additional).unwrap();
+        let original_bytes = fs::read(&original).unwrap();
+        let additional_bytes = fs::read(&additional).unwrap();
+
+        let original_hardlink = documents.path().join("open-hl.pdf");
+        fs::hard_link(&original, &original_hardlink).unwrap();
+        let additional_hardlink = documents.path().join("extra-hl.pdf");
+        fs::hard_link(&additional, &additional_hardlink).unwrap();
+
+        let mut conflicting_targets = vec![
+            original.clone(),
+            additional.clone(),
+            original_hardlink,
+            additional_hardlink,
+        ];
+        #[cfg(unix)]
+        {
+            let original_symlink = documents.path().join("open-sym.pdf");
+            std::os::unix::fs::symlink(&original, &original_symlink).unwrap();
+            let additional_symlink = documents.path().join("extra-sym.pdf");
+            std::os::unix::fs::symlink(&additional, &additional_symlink).unwrap();
+            conflicting_targets.push(original_symlink);
+            conflicting_targets.push(additional_symlink);
+        }
+
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &original);
+
+        for target in &conflicting_targets {
+            let err = merge_session_pdfs(
+                Uuid::new_v4().to_string(),
+                session_id.clone(),
+                1,
+                vec![additional.to_string_lossy().to_string()],
+                target.to_string_lossy().to_string(),
+                app.state(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                SESSION_JOB_MERGE_TARGET_CONFLICT_CODE,
+                "target should be refused: {}",
+                target.display()
+            );
+            assert!(store.job_registry.lock().active.is_empty());
+        }
+
+        // Source and additional input files remain untouched on disk.
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(fs::read(&additional).unwrap(), additional_bytes);
+
+        // Clean distinct target succeeds.
+        let clean_output = documents.path().join("merged-clean.pdf");
+        let outcome = merge_session_pdfs(
+            Uuid::new_v4().to_string(),
+            session_id,
+            1,
+            vec![additional.to_string_lossy().to_string()],
+            clean_output.to_string_lossy().to_string(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, SessionJobOutcome::Completed { .. }));
+        assert!(clean_output.is_file());
+        assert!(store.job_registry.lock().active.is_empty());
     }
 
     #[cfg(unix)]
