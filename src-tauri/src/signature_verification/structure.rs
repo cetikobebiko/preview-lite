@@ -399,7 +399,20 @@ fn duplicate_signature_keys(bytes: &[u8], document: &Document, id: ObjectId) -> 
 fn find_object_dictionary_start(slice: &[u8]) -> Option<usize> {
     let limit = slice.len().min(512);
     let head = &slice[..limit];
-    head.windows(2).position(|window| window == b"<<")
+    let mut index = 0usize;
+    while index < head.len() {
+        if head[index] == b'%' {
+            while index < head.len() && !matches!(head[index], b'\r' | b'\n') {
+                index += 1;
+            }
+            continue;
+        }
+        if head[index] == b'<' && head.get(index + 1) == Some(&b'<') {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
 }
 
 fn is_pdf_ws(byte: u8) -> bool {
@@ -545,8 +558,13 @@ fn count_duplicate_sig_keys(dict: &[u8]) -> (bool, bool) {
             index = end;
             continue;
         }
-        // Scalar token (number, bool, null, indirect reference part).
+        // Scalar token (number, bool, null, indirect reference part), or any stray
+        // delimiter such as `)`, single `>`, `{`, `}` — always advance to guarantee progress.
+        let start = index;
         while index < dict.len() && !is_pdf_ws(dict[index]) && !is_pdf_delim(dict[index]) {
+            index += 1;
+        }
+        if index == start {
             index += 1;
         }
         if dict_depth == 1 && array_depth == 0 {
@@ -586,5 +604,26 @@ mod tests {
             ),
             (false, false)
         );
+    }
+
+    #[test]
+    fn duplicate_signature_key_scanner_handles_stray_delimiters_and_header_comments() {
+        // Stray delimiters `)`, single `>`, `{`, `}` must terminate cleanly without hanging.
+        assert_eq!(
+            count_duplicate_sig_keys(
+                b"<< /Type /Sig ) > { } /ByteRange [0 1 2 3] /Contents <AABB> >>"
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            count_duplicate_sig_keys(
+                b"<< /Type /Sig ) > { } /ByteRange [0 1 2 3] /ByteRange [0 4 5 6] /Contents <AABB> >>"
+            ),
+            (true, false)
+        );
+        // `% <<` comment in the indirect object header must be skipped before the real dict.
+        let obj = b"5 0 obj % << decoy\n<< /Type /Sig /ByteRange [0 1 2 3] /ByteRange [0 4 5 6] >>";
+        let start = find_object_dictionary_start(obj).expect("real dictionary start");
+        assert_eq!(count_duplicate_sig_keys(&obj[start..]), (true, false));
     }
 }
