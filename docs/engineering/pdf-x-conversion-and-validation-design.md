@@ -8,6 +8,10 @@ The normative baseline must be selected per target, not treated as one generic â
 
 ICC profile parsing, transformation, and output-profile acceptance must use a selected ICC specification and an implementation that can enforce it. The current basic-header observation is not validation. Baseline reference: [ICC.1:2022 specification](https://www.color.org/specifications/ICC.1-2022-05.pdf).
 
+Prompt 14B (2026-12-15) added a read-only PDF/X-4 readiness checklist (`pdf-x-readiness-check.md`)
+whose rules cite public secondary sources or are `SOURCE_REQUIRED`. It is not the X2 independent
+validation phase and does not change any phase below.
+
 ## Target profile comparison gate
 
 Before implementation, X2 must define a machine-readable target profile for each supported variant:

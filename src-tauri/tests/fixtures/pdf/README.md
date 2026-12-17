@@ -48,6 +48,11 @@ are released under the repository license.
   `/Rotate 90` page with an offset CropBox, and a `/UserUnit 2` page with a smaller MediaBox; text,
   vector fills and one text annotation. Written by `generate_page_box_fixtures.py` (Python
   standard library only; `--check` compares with the committed file).
+- `pdfx4-readiness-marked.pdf` and `pdfx4-readiness-gaps.pdf`: PDF/X-4 readiness checklist
+  inputs (Prompt 14B). The first is marked the way the public secondary sources describe PDF/X-4
+  (its ICC stream is a synthetic 128-byte header, not a usable profile); the second has deliberate
+  gaps. Neither is a PDF/X file. Written by `generate_pdf_x_readiness_fixtures.py` (Python
+  standard library only; `--check` compares with the committed files).
 
 `generate_reorder_fixtures.py` is the deterministic, project-authored generator
 for the reorder fixtures.
@@ -75,3 +80,5 @@ SHA-256:
 - `a11y-untagged-mixed.pdf`: `d10fb1c575295b818be0669c9be37575f99c0ff98bbc4e942332c0f2faa3a563`
 - `a11y-tagged-simple.pdf`: `77ca4e6b5b450a341f174bcb062d715623eb1e55b89b53f50f4487408def13bf`
 - `page-boxes.pdf`: `d4ed1ef94d7f467292615de3cc73ae491ea171b9e6d4aa6ec5346fd58d5779c6`
+- `pdfx4-readiness-marked.pdf`: `6563490fd494bf2f2b3696032b105a83edf85153f58785dcc253a7410070679a`
+- `pdfx4-readiness-gaps.pdf`: `17a5ce8692c9525502f9c9e35ed43477f9a8906ceedd55a80df0c272c1d4c99d`

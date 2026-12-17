@@ -259,3 +259,63 @@ export function validateRgbDerivedProcessPreview(value, expected) {
   if (integer(value.totalEncodedPngBytes, "totalEncodedPngBytes", 1, MAX_TOTAL_BYTES) !== total) fail("totalEncodedPngBytes eşleşmiyor");
   return value;
 }
+
+// Prompt 14B: `pdf_x_readiness::PdfXReadinessReport`. Not a conformance result: the claim is
+// always false, a SOURCE_REQUIRED rule never carries a machine result, and conformance wording
+// is refused.
+const READINESS_SCHEMA = "pdf-x-readiness/1";
+const READINESS_STATUSES = new Set(["passed_machine_check", "failed", "not_checked"]);
+const READINESS_SOURCE_STATUSES = new Set(["public_secondary", "SOURCE_REQUIRED"]);
+const READINESS_TARGETS = new Set(["PDF/X-4"]);
+const MAX_READINESS_CHECKS = 64;
+export const READINESS_FORBIDDEN_PHRASES = Object.freeze(["pdf/x uyumlu", "baskıya hazır", "compliant", "conformant"]);
+
+export function validatePdfXReadinessReport(value, expected) {
+  object(value, "report");
+  if (value.schemaVersion !== READINESS_SCHEMA) fail(`bilinmeyen readiness schema: ${value.schemaVersion}`);
+  string(value.methodologyVersion, "methodologyVersion");
+  string(value.policyId, "policyId");
+  string(value.policyVersion, "policyVersion");
+  if (!READINESS_TARGETS.has(value.target)) fail("target desteklenmiyor");
+  object(value.identity, "identity");
+  if (value.identity.sessionId !== expected.sessionId) fail("identity sessionId eşleşmiyor");
+  if (value.identity.contentGeneration !== expected.contentGeneration) fail("identity contentGeneration eşleşmiyor");
+  if (value.identity.requestId !== expected.requestId) fail("identity requestId eşleşmiyor");
+  if (!/^sha256:[0-9a-f]{64}$/.test(string(value.documentSha256, "documentSha256"))) fail("documentSha256 biçimi geçersiz");
+  if (bool(value.conformanceClaim, "conformanceClaim") !== false) fail("conformanceClaim false olmalıdır");
+  const counts = { passed_machine_check: 0, failed: 0, not_checked: 0 };
+  let sourceRequired = 0;
+  const checks = array(value.checks, "checks");
+  if (checks.length === 0 || checks.length > MAX_READINESS_CHECKS) fail("checks sayısı geçersiz");
+  checks.forEach((entry, index) => {
+    const name = `checks[${index}]`;
+    object(entry, name);
+    string(entry.ruleId, `${name}.ruleId`);
+    string(entry.title, `${name}.title`);
+    if (!READINESS_STATUSES.has(entry.status)) fail(`${name}.status bilinmiyor`);
+    if (!READINESS_SOURCE_STATUSES.has(entry.sourceStatus)) fail(`${name}.sourceStatus bilinmiyor`);
+    if (entry.sourceStatus === "SOURCE_REQUIRED") {
+      sourceRequired += 1;
+      if (entry.status !== "not_checked") fail(`${name}: SOURCE_REQUIRED kural sonuç üretemez`);
+      if (entry.source !== null) fail(`${name}: SOURCE_REQUIRED kuralın kaynağı olamaz`);
+    } else {
+      object(entry.source, `${name}.source`);
+      for (const key of ["name", "publisher", "url", "section", "quote"]) string(entry.source[key], `${name}.source.${key}`);
+      if (!entry.source.url.startsWith("https://")) fail(`${name}.source.url https olmalıdır`);
+    }
+    string(entry.reason, `${name}.reason`);
+    stringArray(entry.evidence, `${name}.evidence`);
+    counts[entry.status] += 1;
+  });
+  object(value.summary, "summary");
+  if (integer(value.summary.passedMachineCheck, "summary.passedMachineCheck") !== counts.passed_machine_check
+    || integer(value.summary.failed, "summary.failed") !== counts.failed
+    || integer(value.summary.notChecked, "summary.notChecked") !== counts.not_checked
+    || integer(value.summary.sourceRequired, "summary.sourceRequired") !== sourceRequired) fail("summary sayıları kontrollerle eşleşmiyor");
+  stringArray(value.limitations, "limitations");
+  const text = JSON.stringify(value).toLowerCase();
+  for (const phrase of READINESS_FORBIDDEN_PHRASES) {
+    if (text.includes(phrase)) fail(`rapor yasak bir ifade içeriyor: ${phrase}`);
+  }
+  return value;
+}

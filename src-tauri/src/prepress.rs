@@ -1012,18 +1012,37 @@ impl<'a> InspectionScanner<'a> {
         };
         let subtype = dictionary.get(b"Subtype").ok().and_then(object_name);
         let base_font = dictionary.get(b"BaseFont").ok().and_then(object_name);
-        let embedded = dictionary
-            .get(b"FontDescriptor")
-            .ok()
-            .and_then(|value| self.resolve_object(value).ok())
-            .and_then(|(value, _)| {
-                value.as_dict().ok().map(|descriptor| {
-                    descriptor.has(b"FontFile")
-                        || descriptor.has(b"FontFile2")
-                        || descriptor.has(b"FontFile3")
+        // Type0: the font program is in the descendant CIDFont's descriptor. Type3: glyphs are
+        // content streams, there is no separate font program to embed.
+        let descriptor_holder: Option<Dictionary> = if subtype.as_deref() == Some("Type0") {
+            dictionary
+                .get(b"DescendantFonts")
+                .ok()
+                .and_then(|value| self.resolve_object(value).ok())
+                .and_then(|(value, _)| {
+                    value
+                        .as_array()
+                        .ok()
+                        .and_then(|array| array.first().cloned())
                 })
-            })
-            .unwrap_or(false);
+                .and_then(|value| self.resolve_object(&value).ok())
+                .and_then(|(value, _)| value.as_dict().ok().cloned())
+        } else {
+            Some(dictionary.clone())
+        };
+        let embedded = subtype.as_deref() == Some("Type3")
+            || descriptor_holder
+                .as_ref()
+                .and_then(|holder| holder.get(b"FontDescriptor").ok())
+                .and_then(|value| self.resolve_object(value).ok())
+                .and_then(|(value, _)| {
+                    value.as_dict().ok().map(|descriptor| {
+                        descriptor.has(b"FontFile")
+                            || descriptor.has(b"FontFile2")
+                            || descriptor.has(b"FontFile3")
+                    })
+                })
+                .unwrap_or(false);
         let subset = base_font.as_deref().is_some_and(is_subset_name);
         self.fonts.push(FontObservation { object_id: object_id.map(object_id_string), resource_name, subtype, base_font, embedded_stream_present: embedded, subset_name_indication: subset, affected_pages: vec![page_index], usage_status: "usage_not_checked".to_string(), warnings: vec!["Resource definition observed; glyph usage and embedding completeness were not checked".to_string()] });
     }
@@ -1922,6 +1941,8 @@ fn is_subset_name(name: &str) -> bool {
         .is_some_and(|value| value[0..6].iter().all(u8::is_ascii_uppercase) && value[6] == b'+')
 }
 
+/// A box array; any two opposite corners are allowed (ISO 32000-1 §7.9.5), so the result is
+/// normalized to `[llx, lly, urx, ury]`.
 fn parse_box(object: &Object) -> Option<[f32; 4]> {
     let values = object.as_array().ok()?;
     if values.len() != 4 {
@@ -1935,7 +1956,12 @@ fn parse_box(object: &Object) -> Option<[f32; 4]> {
             _ => return None,
         };
     }
-    Some(coords)
+    Some([
+        coords[0].min(coords[2]),
+        coords[1].min(coords[3]),
+        coords[0].max(coords[2]),
+        coords[1].max(coords[3]),
+    ])
 }
 
 fn box_observation(coordinates: Option<[f32; 4]>, source: String) -> PageBoxObservation {
@@ -2068,6 +2094,60 @@ mod tests {
         assert!(valid_box([-10.0, -20.0, 100.0, 200.0]));
         assert!(!valid_box([0.0, 0.0, 0.0, 100.0]));
         assert!(!contains_box([0.0, 0.0, 10.0, 10.0], [-1.0, 0.0, 5.0, 5.0]));
+    }
+
+    /// Prompt 14B: inverted corners are a valid rectangle and are observed normalized.
+    #[test]
+    fn inverted_box_arrays_are_normalized() {
+        let inverted = Object::Array(vec![560.into(), 750.into(), 40.into(), 30.into()]);
+        assert_eq!(parse_box(&inverted), Some([40.0, 30.0, 560.0, 750.0]));
+        let observation = box_observation(parse_box(&inverted), "direct".to_string());
+        assert!(observation.valid_geometry);
+        assert!(contains_box(
+            [0.0, 0.0, 612.0, 792.0],
+            parse_box(&inverted).unwrap()
+        ));
+    }
+
+    /// Prompt 14B: a Type0 font's program is in its descendant; Type3 glyphs are content.
+    #[test]
+    fn type0_and_type3_fonts_are_observed_as_embedded() {
+        let program = || Object::Stream(Stream::new(Dictionary::new(), vec![1, 2, 3]));
+        let type0 = Object::Dictionary(lopdf::dictionary! {
+            "Subtype" => "Type0",
+            "BaseFont" => "CidFixture",
+            "DescendantFonts" => vec![Object::Dictionary(lopdf::dictionary! {
+                "Subtype" => "CIDFontType2",
+                "FontDescriptor" => Object::Dictionary(lopdf::dictionary! { "FontFile2" => program() }),
+            })],
+        });
+        let bare_type0 = Object::Dictionary(lopdf::dictionary! {
+            "Subtype" => "Type0",
+            "BaseFont" => "BareCid",
+            "DescendantFonts" => vec![Object::Dictionary(lopdf::dictionary! {
+                "Subtype" => "CIDFontType0",
+                "FontDescriptor" => Object::Dictionary(Dictionary::new()),
+            })],
+        });
+        let type3 = Object::Dictionary(lopdf::dictionary! { "Subtype" => "Type3" });
+        let resources = Object::Dictionary(lopdf::dictionary! {
+            "Font" => lopdf::dictionary! { "F0" => type0, "F1" => bare_type0, "F3" => type3 },
+        });
+        let (document, _, _) = document_with_resources(resources);
+        let scanner = InspectionScanner::new(&document, PrepressCancellation::none())
+            .scan()
+            .unwrap();
+        let embedded = |name: &str| {
+            scanner
+                .fonts
+                .iter()
+                .find(|font| font.resource_name == name)
+                .unwrap()
+                .embedded_stream_present
+        };
+        assert!(embedded("F0"));
+        assert!(!embedded("F1"));
+        assert!(embedded("F3"));
     }
 
     #[test]

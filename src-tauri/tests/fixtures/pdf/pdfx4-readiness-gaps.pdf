@@ -1,0 +1,82 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /OpenAction 6 0 R /Names 11 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 7 0 R] /Count 2 /MediaBox [0 0 612 792] >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>
+endobj
+5 0 obj
+<<  /Length 45 >>
+stream
+BT /F1 24 Tf 72 700 Td (Readiness gaps) Tj ET
+endstream
+endobj
+6 0 obj
+<< /Type /Action /S /JavaScript /JS (app.alert\('x'\);) >>
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /Contents 8 0 R /Resources << /XObject << /Ext 10 0 R >> >> /TrimBox [50 50 562 742] /ArtBox [60 60 552 732] /BleedBox [100 100 500 700] /Annots [9 0 R] >>
+endobj
+8 0 obj
+<<  /Length 33 >>
+stream
+q 1 0 0 rg 100 100 100 100 re f Q
+endstream
+endobj
+9 0 obj
+<< /Type /Annot /Subtype /Screen /Rect [200 200 300 300] /P 7 0 R >>
+endobj
+10 0 obj
+<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /F (external-image.raw) /Length 0 >>
+stream
+
+endstream
+endobj
+11 0 obj
+<< /EmbeddedFiles 12 0 R >>
+endobj
+12 0 obj
+<< /Names [(note.txt) 13 0 R] >>
+endobj
+13 0 obj
+<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F 14 0 R >> >>
+endobj
+14 0 obj
+<< /Type /EmbeddedFile /Length 13 >>
+stream
+attached text
+endstream
+endobj
+15 0 obj
+<< /Title (Readiness gaps) >>
+endobj
+xref
+0 16
+0000000000 65535 f 
+0000000015 00000 n 
+0000000096 00000 n 
+0000000183 00000 n 
+0000000280 00000 n 
+0000000382 00000 n 
+0000000478 00000 n 
+0000000552 00000 n 
+0000000752 00000 n 
+0000000836 00000 n 
+0000000920 00000 n 
+0000001088 00000 n 
+0000001132 00000 n 
+0000001181 00000 n 
+0000001268 00000 n 
+0000001352 00000 n 
+trailer
+<< /Size 16 /Root 1 0 R /Info 15 0 R /ID [<00112233445566778899aabbccddeeff> <00112233445566778899aabbccddeeff>] >>
+startxref
+1398
+%%EOF

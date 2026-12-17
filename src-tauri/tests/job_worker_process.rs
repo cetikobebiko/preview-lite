@@ -3178,3 +3178,69 @@ fn page_box_worker_refuses_a_crop_box_outside_the_media_box() {
     let unchanged = !output.exists() || fs::read(&output).unwrap() == fs::read(&snapshot).unwrap();
     assert!(unchanged, "a refused job must not produce an edited output");
 }
+
+/// Prompt 14B: the real job worker runs the PDF/X-4 readiness checklist on a snapshot; the report
+/// is digest-bound, makes no conformance claim and the snapshot does not change.
+#[test]
+fn pdf_x_readiness_worker_checks_a_snapshot_without_changing_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/pdfx4-readiness-marked.pdf");
+    let original = fs::read(&snapshot).unwrap();
+    let response = run_worker(
+        directory.path(),
+        160,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "CheckPdfXReadiness": {
+                "content_generation": 4, "request_id": "readiness-1", "target": "PDF/X-4"
+            } }
+        }),
+    );
+    let report = &response["result"]["Ok"]["PdfXReadiness"];
+    assert_eq!(report["schemaVersion"], "pdf-x-readiness/1", "{response}");
+    assert_eq!(report["conformanceClaim"], false);
+    assert_eq!(report["target"], "PDF/X-4");
+    assert_eq!(report["identity"]["contentGeneration"], 4);
+    assert_eq!(report["identity"]["requestId"], "readiness-1");
+    assert!(report["documentSha256"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert_eq!(report["summary"]["passedMachineCheck"], 13, "{response}");
+    assert_eq!(report["summary"]["failed"], 0);
+    assert_eq!(report["summary"]["sourceRequired"], 8);
+    assert_eq!(
+        fs::read(&snapshot).unwrap(),
+        original,
+        "the snapshot is immutable"
+    );
+}
+
+/// Prompt 14B: only PDF/X-4 is a readiness target; others are refused by the worker.
+#[test]
+fn pdf_x_readiness_worker_refuses_an_unsupported_target() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/pdfx4-readiness-gaps.pdf");
+    let response = run_worker(
+        directory.path(),
+        161,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "CheckPdfXReadiness": {
+                "content_generation": 1, "request_id": "readiness-2", "target": "PDF/X-1a"
+            } }
+        }),
+    );
+    let error = &response["result"]["Err"];
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("Desteklenmeyen hedef"),
+        "{response}"
+    );
+}

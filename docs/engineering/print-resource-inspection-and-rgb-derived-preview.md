@@ -8,9 +8,11 @@
 
 Page boxes are observations here; editing them is a separate experimental feature
 (`page_box_editing`, `PageBoxesModal.svelte`, see `page-box-editing.md`) and the inspection panel
-has no box controls. Known limitation: this inspection does not normalize box arrays written with
-inverted corners (ISO 32000-1 §7.9.5 allows any two opposite corners), so such a box is observed as
-`validGeometry: false` and its containment observation is unreliable.
+has no box controls. Box arrays written with inverted corners (ISO 32000-1 §7.9.5 allows any two
+opposite corners) are normalized before observation (Prompt 14B). Font embedding is observed in the
+descendant CIDFont of a Type0 font, and Type3 fonts count as embedded (Prompt 14B). The PDF/X-4
+readiness checklist (`pdf-x-readiness-check.md`) builds on this inspection and stays separate from
+it.
 
 ## Session and worker lifecycle
 
