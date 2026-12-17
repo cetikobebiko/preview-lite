@@ -574,7 +574,7 @@
       "syntheticInputs": [],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 6,
+      "expectedTestCount": 7,
       "expectedTestPresence": "exact",
       "notes": "G3/G3b/G7: private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing/signature fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker; key export, import, item add/delete, keychain create/unlock and SecTrust forbidden inside it. G7: zero network APIs, logging macros, or embedded cert/key PEM bundles in production signature modules."
     },
