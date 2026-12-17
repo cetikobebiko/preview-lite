@@ -55,6 +55,324 @@ fn collect_rs_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// Strips line/block comments and masks string/char literal contents so top-level
+/// syntax scanning cannot be confused by comments, strings, or character literals.
+fn strip_comments_and_mask_literals(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+
+    while i < chars.len() {
+        // Line comment
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Nested block comment
+        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#
+        let prev_is_ident = i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
+        if !prev_is_ident {
+            let prefix_len = if chars[i] == 'r' {
+                Some(1)
+            } else if matches!(chars[i], 'b' | 'c') && chars.get(i + 1) == Some(&'r') {
+                Some(2)
+            } else {
+                None
+            };
+            if let Some(prefix_len) = prefix_len {
+                let mut j = i + prefix_len;
+                let mut hashes = 0usize;
+                while chars.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'"') {
+                    j += 1;
+                    while j < chars.len() {
+                        if chars[j] == '"'
+                            && (0..hashes).all(|offset| chars.get(j + 1 + offset) == Some(&'#'))
+                        {
+                            j += 1 + hashes;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    out.push_str("\"\"");
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Standard / byte / C string literal
+        if chars[i] == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i = (i + 2).min(chars.len());
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str("\"\"");
+            continue;
+        }
+        // Char / byte-char literal (distinguished from lifetimes like 'a or 'static)
+        if chars[i] == '\'' {
+            if chars.get(i + 1) == Some(&'\\') {
+                i += 2;
+                if i < chars.len() {
+                    i += 1;
+                }
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+                out.push_str("''");
+                continue;
+            }
+            if chars.get(i + 1).is_some_and(|&c| c != '\'') && chars.get(i + 2) == Some(&'\'') {
+                i += 3;
+                out.push_str("''");
+                continue;
+            }
+        }
+
+        out.push(chars[i]);
+        i += 1;
+    }
+
+    out
+}
+
+fn is_cfg_test_attr(normalized_attr: &str) -> bool {
+    if normalized_attr == "cfg(test)" {
+        return true;
+    }
+    let Some(inner) = normalized_attr
+        .strip_prefix("cfg(all(")
+        .and_then(|s| s.strip_suffix("))"))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut found_test = false;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                if &inner[start..idx] == "test" {
+                    found_test = true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && (found_test || &inner[start..] == "test")
+}
+
+fn is_external_mod_decl(tokens: &[String], module_name: &str) -> bool {
+    match tokens {
+        [m, name] if m == "mod" && name == module_name => true,
+        [p, m, name] if p == "pub" && m == "mod" && name == module_name => true,
+        [p, vis, m, name] if p == "pub" && vis == "(...)" && m == "mod" && name == module_name => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn skip_balanced(chars: &[char], start: usize, open: char, close: char) -> (usize, String) {
+    debug_assert_eq!(chars.get(start), Some(&open));
+    let mut depth = 1usize;
+    let mut i = start + 1;
+    let mut inner = String::new();
+    while i < chars.len() && depth > 0 {
+        let ch = chars[i];
+        if ch == open {
+            depth += 1;
+            inner.push(ch);
+        } else if ch == close {
+            depth -= 1;
+            if depth > 0 {
+                inner.push(ch);
+            }
+        } else {
+            inner.push(ch);
+        }
+        i += 1;
+    }
+    (i, inner)
+}
+
+/// Returns `true` iff `parent_source` contains at least one top-level external
+/// `mod <module_name>;` declaration gated by `#[cfg(test)]` (without `#[path = ...]`)
+/// and zero ungated declarations of `mod <module_name>;`.
+fn parent_gates_test_submodule(parent_source: &str, module_name: &str) -> bool {
+    let cleaned = strip_comments_and_mask_literals(parent_source);
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut i = 0;
+    let mut pending_attrs: Vec<String> = Vec::new();
+    let mut item_tokens: Vec<String> = Vec::new();
+    let mut saw_gated = false;
+    let mut saw_ungated = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Inner attribute `#![...]` applies to the enclosing module, not the next item.
+        if ch == '#' && chars.get(i + 1) == Some(&'!') && chars.get(i + 2) == Some(&'[') {
+            let (next_i, _) = skip_balanced(&chars, i + 2, '[', ']');
+            i = next_i;
+            continue;
+        }
+        // Outer attribute `#[...]`
+        if ch == '#' && chars.get(i + 1) == Some(&'[') {
+            let (next_i, inner) = skip_balanced(&chars, i + 1, '[', ']');
+            if item_tokens.is_empty() {
+                let normalized: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+                pending_attrs.push(normalized);
+            }
+            i = next_i;
+            continue;
+        }
+        // Block body `{ ... }` finishes a top-level item (e.g. fn, struct, inline mod).
+        if ch == '{' {
+            let (next_i, _) = skip_balanced(&chars, i, '{', '}');
+            pending_attrs.clear();
+            item_tokens.clear();
+            i = next_i;
+            continue;
+        }
+        // Semicolon finishes a top-level item declaration.
+        if ch == ';' {
+            if is_external_mod_decl(&item_tokens, module_name) {
+                let has_cfg_test = pending_attrs.iter().any(|attr| is_cfg_test_attr(attr));
+                let has_path_attr = pending_attrs
+                    .iter()
+                    .any(|attr| attr == "path" || attr.starts_with("path="));
+                if has_cfg_test && !has_path_attr {
+                    saw_gated = true;
+                } else {
+                    saw_ungated = true;
+                }
+            }
+            pending_attrs.clear();
+            item_tokens.clear();
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            let (next_i, _) = skip_balanced(&chars, i, '(', ')');
+            item_tokens.push("(...)".to_string());
+            i = next_i;
+            continue;
+        }
+        if ch == '[' {
+            let (next_i, _) = skip_balanced(&chars, i, '[', ']');
+            item_tokens.push("[...]".to_string());
+            i = next_i;
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            item_tokens.push(chars[start..i].iter().collect());
+            continue;
+        }
+
+        item_tokens.push(ch.to_string());
+        i += 1;
+    }
+
+    saw_gated && !saw_ungated
+}
+
+/// Returns `true` only when `path` is a dedicated external test module file
+/// (`tests.rs` or `test_support.rs`) whose parent module (`<dir>.rs` or `<dir>/mod.rs`)
+/// explicitly gates `mod <stem>;` with `#[cfg(test)]`.
+fn is_cfg_test_submodule(path: &Path) -> bool {
+    let module_name = match path.file_name().and_then(|name| name.to_str()) {
+        Some("tests.rs") => "tests",
+        Some("test_support.rs") => "test_support",
+        _ => return false,
+    };
+    let Some(parent_dir) = path.parent() else {
+        return false;
+    };
+    let mut candidates = Vec::new();
+    let mod_rs = parent_dir.join("mod.rs");
+    if mod_rs.is_file() {
+        candidates.push(mod_rs);
+    }
+    if let (Some(grandparent), Some(dir_name)) = (parent_dir.parent(), parent_dir.file_name()) {
+        let sibling_rs = grandparent.join(format!("{}.rs", dir_name.to_string_lossy()));
+        if sibling_rs.is_file() {
+            candidates.push(sibling_rs);
+        }
+    }
+    if candidates.len() != 1 {
+        return false;
+    }
+    let Ok(parent_source) = fs::read_to_string(&candidates[0]) else {
+        return false;
+    };
+    parent_gates_test_submodule(&parent_source, module_name)
+}
+
+/// Returns the production portion of `path`: empty for a dedicated `tests.rs` /
+/// `test_support.rs` submodule verified to be `#[cfg(test)]`-gated in its parent
+/// module, otherwise the prefix before inline `#[cfg(test)]`.
+fn production_source(path: &Path) -> String {
+    if is_cfg_test_submodule(path) {
+        return String::new();
+    }
+    let full = fs::read_to_string(path).unwrap_or_else(|e| panic!("Failed to read {path:?}: {e}"));
+    full.split("#[cfg(test)]")
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
 #[test]
 fn test_no_mock_signature_dtos_or_synthetic_validity_in_production_rust() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -180,12 +498,7 @@ fn private_key_and_signing_apis_live_only_in_the_signing_broker() {
     collect_rs_files(&broker, &mut broker_rs);
     for path in &broker_rs {
         // Production part only: each broker file keeps its unit tests at the end.
-        let full = fs::read_to_string(path).unwrap();
-        let content = full
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or_default()
-            .to_string();
+        let content = production_source(path);
         for identifier in [
             // Unblinded RSA: the implicit-RNG paths and the prehash signer without an RNG.
             "sign_with_default_rng",
@@ -322,9 +635,9 @@ fn test_only_signing_credentials_are_not_bundled_or_referenced() {
     let mut rs_files = Vec::new();
     collect_rs_files(&manifest_dir.join("src"), &mut rs_files);
     for path in rs_files {
-        let content = fs::read_to_string(&path).unwrap();
-        // Production code only: unit tests at the end of a file may read the fixtures.
-        let production = content.split("#[cfg(test)]").next().unwrap_or_default();
+        // Production code only: inline `#[cfg(test)]` sections and parent-gated
+        // `tests.rs`/`test_support.rs` submodules may read the fixtures.
+        let production = production_source(&path);
         for forbidden in [
             "fixtures/signing",
             "fixtures/signature",
@@ -355,8 +668,7 @@ fn signature_modules_have_no_network_logging_or_embedded_cert_bundles() {
     }
     assert!(files.len() >= 20, "signature modules were not scanned");
     for path in files {
-        let full = fs::read_to_string(&path).unwrap();
-        let production = full.split("#[cfg(test)]").next().unwrap_or_default();
+        let production = production_source(&path);
         for forbidden in [
             "reqwest",
             "std::net",
@@ -379,4 +691,73 @@ fn signature_modules_have_no_network_logging_or_embedded_cert_bundles() {
             );
         }
     }
+}
+
+#[test]
+fn cfg_test_submodule_isolation_requires_explicit_parent_gate() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest_dir.join("src");
+
+    // Real dedicated test submodules in this crate whose parents gate them with #[cfg(test)].
+    assert!(is_cfg_test_submodule(
+        &src.join("page_boxes").join("tests.rs")
+    ));
+    assert!(is_cfg_test_submodule(
+        &src.join("pdf_x_readiness").join("tests.rs")
+    ));
+    assert!(is_cfg_test_submodule(
+        &src.join("forms").join("test_support.rs")
+    ));
+    // Non-test production files are never skipped.
+    assert!(!is_cfg_test_submodule(&src.join("page_boxes.rs")));
+
+    // Positive cases for parent module gating.
+    assert!(parent_gates_test_submodule(
+        "fn prod() {}\n#[cfg(test)]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(parent_gates_test_submodule(
+        "#[cfg(test)]\npub(crate) mod test_support;\n",
+        "test_support"
+    ));
+    assert!(parent_gates_test_submodule(
+        "#[cfg(test)]\n#[allow(dead_code)]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(parent_gates_test_submodule(
+        "#[cfg(all(test, target_os = \"macos\"))]\nmod tests;\n",
+        "tests"
+    ));
+
+    // Negative cases: ungated, commented out, misplaced attribute, overly broad cfg,
+    // inline module, #[path], or dual gated+ungated declarations must NOT be skipped.
+    assert!(!parent_gates_test_submodule("mod tests;\n", "tests"));
+    assert!(!parent_gates_test_submodule(
+        "// #[cfg(test)]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(!parent_gates_test_submodule(
+        "/* #[cfg(test)] */\nmod tests;\n",
+        "tests"
+    ));
+    assert!(!parent_gates_test_submodule(
+        "#[cfg(test)]\nfn helper() {}\nmod tests;\n",
+        "tests"
+    ));
+    assert!(!parent_gates_test_submodule(
+        "#[cfg(any(test, debug_assertions))]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(!parent_gates_test_submodule(
+        "#[cfg(test)]\nmod tests { fn t() {} }\n",
+        "tests"
+    ));
+    assert!(!parent_gates_test_submodule(
+        "#[cfg(test)]\n#[path = \"other.rs\"]\nmod tests;\n",
+        "tests"
+    ));
+    assert!(!parent_gates_test_submodule(
+        "#[cfg(test)]\nmod tests;\n#[cfg(not(test))]\nmod tests;\n",
+        "tests"
+    ));
 }
