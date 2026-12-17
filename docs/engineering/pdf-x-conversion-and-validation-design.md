@@ -12,6 +12,9 @@ Prompt 14B (2026-12-15) added a read-only PDF/X-4 readiness checklist (`pdf-x-re
 whose rules cite public secondary sources or are `SOURCE_REQUIRED`. It is not the X2 independent
 validation phase and does not change any phase below.
 
+The evidence-based comparison of CMM, ICC profile and validator candidates, with the approvals each
+phase needs, is in `pdf-x-conversion-decision-record.md` (Prompt 14C, status PROPOSED, 2026-12-15).
+
 ## Target profile comparison gate
 
 Before implementation, X2 must define a machine-readable target profile for each supported variant:
