@@ -10,6 +10,7 @@ export const COMMANDS = Object.freeze([
   { id: "open-xfdf", title: "Açıklamaları ve Form Verisini Dışa / İçe Aktar (XFDF)", icon: "💬", category: "Dışa Aktar", featureId: null, requiresPdf: true },
   { id: "open-page-labels", title: "Sayfa Etiketlerini Düzenle (i, ii, 1, 2…)", icon: "🔢", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
   { id: "open-outline-editor", title: "Yer İmlerini Düzenle", icon: "🔖", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
+  { id: "open-page-boxes", title: "Sayfa Kutularını Düzenle (Kırp, Trim, Bleed, Art)", icon: "📐", category: "Düzenleme", featureId: "page_box_editing", requiresPdf: true },
   { id: "open-page-marks", title: "Üstbilgi / Altbilgi, Bates, Filigran ve Arka Plan", icon: "🖋️", category: "Düzenleme", featureId: "page_manipulation", requiresPdf: true },
   { id: "export-page-image", title: "Aktif Sayfayı Yüksek Çözünürlüklü Görsel (PNG / JPEG) Olarak Aktar", icon: "🎨", category: "Dışa Aktar", featureId: null, requiresPdf: true },
   { id: "open-bionic", title: "Biyonik Okuma Katmanı (Bionic Reading)", icon: "🧠", category: "Okuma Modları", featureId: null },

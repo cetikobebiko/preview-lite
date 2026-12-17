@@ -6,6 +6,12 @@
 
 `rgb_derived_print_preview` is an experimental display aid. PDFium renders display RGB pixels; the worker then applies deterministic naive RGB-to-C/M/Y/K math. Metadata always states `approximate: true`, `colorManaged: false`, `outputIntentApplied: false`, `spotColorsPreserved: false`, and `overprintSimulated: false`. It is not a plate, real separation, RIP simulation, Total Area Coverage measurement, or ink-consumption estimate.
 
+Page boxes are observations here; editing them is a separate experimental feature
+(`page_box_editing`, `PageBoxesModal.svelte`, see `page-box-editing.md`) and the inspection panel
+has no box controls. Known limitation: this inspection does not normalize box arrays written with
+inverted corners (ISO 32000-1 §7.9.5 allows any two opposite corners), so such a box is observed as
+`validGeometry: false` and its containment observation is unreliable.
+
 ## Session and worker lifecycle
 
 Both operations require `jobId`, `sessionId`, `expectedContentGeneration`, `physicalPageIndex`, and `requestId`. The main process creates an immutable private snapshot and launches the existing isolated job worker. The worker constructs result identity from the authoritative session context. Frontend runtime validation rejects unknown schemas, malformed arrays/numbers/base64 sizes, unsupported methodology metadata, and stale identity.

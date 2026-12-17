@@ -89,7 +89,7 @@ const-oid = "=0.10.2"
 # signing broker (G3) uses SigningKey through `try_sign_with_rng` only: `getrandom` stays off
 # here so the implicit RNG path is unavailable and blinding always uses the explicit SysRng.
 rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
-ecdsa = { version = "=0.17.0", default-features = false, features = ["algorithm", "der"] }
+ecdsa = { version = "=0.17.1", default-features = false, features = ["algorithm", "der"] }
 # G3: `sha256`/`sha384` for RFC 6979 prehash signing and `pkcs8` for the PKCS#12 key bag,
 # both used only in the signing broker (tests/signature_surface.rs draws the boundary).
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "ecdsa-core", "sha256", "pkcs8"] }

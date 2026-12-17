@@ -3021,3 +3021,160 @@ fn reading_order_worker_refuses_an_untagged_snapshot() {
         "{response}"
     );
 }
+
+/// Prompt 14A: the real job worker lists page boxes and plans an edit without applying it, then
+/// writes one CropBox in a `MutatePdf` job as one incremental update; the other pages, the
+/// content streams and the snapshot stay as they were, and a separate worker reopen-validates.
+#[test]
+fn page_box_worker_inspects_plans_and_writes_a_crop_box() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/page-boxes.pdf");
+    let original = fs::read(&snapshot).unwrap();
+    let crop_edit = json!({
+        "pages": [0],
+        "changes": [{ "box": "crop", "spec": { "kind": "margins", "top": 52, "right": 72, "bottom": 20, "left": 80 } }]
+    });
+    let inspected = run_worker(
+        directory.path(),
+        150,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "InspectPageBoxes": { "request": { "pages": [0, 2], "edit": crop_edit } } }
+        }),
+    );
+    let layout = &inspected["result"]["Ok"]["PageBoxes"];
+    assert_eq!(layout["editable"], true, "{inspected}");
+    assert_eq!(layout["pageCount"], 4);
+    assert_eq!(layout["pages"][0]["crop"]["source"], "inherited");
+    assert_eq!(layout["pages"][1]["rotationDegrees"], 90);
+    assert_eq!(layout["plan"]["accepted"], true, "{inspected}");
+    assert_eq!(
+        layout["plan"]["pages"][0]["crop"]["rect"],
+        json!([100.0, 40.0, 520.0, 720.0])
+    );
+    assert_eq!(
+        fs::read(&snapshot).unwrap(),
+        original,
+        "inspection is read-only"
+    );
+
+    let response = run_worker(
+        directory.path(),
+        151,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": { "SetPageBoxes": { "edit": crop_edit } },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let output = directory.path().join("mutation-output.pdf");
+    assert_eq!(
+        response["result"]["Ok"]["File"],
+        output.to_string_lossy().as_ref(),
+        "{response}"
+    );
+    assert_eq!(
+        fs::read(&snapshot).unwrap(),
+        original,
+        "the snapshot is immutable"
+    );
+    assert!(
+        fs::read(&output).unwrap().starts_with(&original),
+        "one incremental update"
+    );
+    let validation = run_worker(
+        directory.path(),
+        152,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ValidateMutationOutput": { "output_name": "mutation-output.pdf" } }
+        }),
+    );
+    assert_eq!(
+        validation["result"]["Ok"], "MutationValidated",
+        "{validation}"
+    );
+
+    let (old, new) = (
+        lopdf::Document::load(&snapshot).unwrap(),
+        lopdf::Document::load(&output).unwrap(),
+    );
+    let contents = |document: &lopdf::Document| -> Vec<Vec<u8>> {
+        document
+            .get_pages()
+            .values()
+            .map(|page| document.get_page_content(*page))
+            .collect()
+    };
+    assert_eq!(
+        contents(&old),
+        contents(&new),
+        "content streams are unchanged"
+    );
+
+    let edited_dir = tempfile::tempdir().unwrap();
+    let edited = edited_dir.path().join("snapshot.pdf");
+    fs::copy(&output, &edited).unwrap();
+    let after = run_worker(
+        edited_dir.path(),
+        153,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": edited,
+            "credential": null,
+            "command": { "InspectPageBoxes": { "request": { "pages": [0, 1] } } }
+        }),
+    );
+    let pages = &after["result"]["Ok"]["PageBoxes"]["pages"];
+    assert_eq!(pages[0]["crop"]["source"], "page", "{after}");
+    assert_eq!(pages[0]["crop"]["rect"], json!([100.0, 40.0, 520.0, 720.0]));
+    assert_eq!(pages[1]["crop"]["rect"], json!([40.0, 30.0, 560.0, 750.0]));
+}
+
+/// Prompt 14A: a CropBox outside the MediaBox is refused by the worker and no output is
+/// published.
+#[test]
+fn page_box_worker_refuses_a_crop_box_outside_the_media_box() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/page-boxes.pdf");
+    let response = run_worker(
+        directory.path(),
+        154,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": { "SetPageBoxes": { "edit": {
+                        "pages": [0],
+                        "changes": [{ "box": "crop", "spec": { "kind": "margins", "top": -40, "right": 0, "bottom": 0, "left": 0 } }]
+                    } } },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let error = &response["result"]["Err"];
+    assert_eq!(
+        error["code"], "SESSION_MUTATION_WORKER_FAILED",
+        "{response}"
+    );
+    assert!(
+        error["message"].as_str().unwrap().contains("MediaBox"),
+        "{response}"
+    );
+    let output = directory.path().join("mutation-output.pdf");
+    let unchanged = !output.exists() || fs::read(&output).unwrap() == fs::read(&snapshot).unwrap();
+    assert!(unchanged, "a refused job must not produce an edited output");
+}

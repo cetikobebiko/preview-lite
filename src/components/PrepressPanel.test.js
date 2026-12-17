@@ -38,7 +38,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("Print inspection and approximate preview panel", () => {
-  it("uses honest permanent terminology and has no editable page-box controls", () => {
+  it("uses honest permanent terminology; the inspection panel has no page-box controls (editing lives in PageBoxesModal)", () => {
     const { getByText, queryByText, queryByLabelText } = renderReady();
     expect(getByText(/Gerçek separasyon, spot plate, ICC transform veya RIP çıktısı değildir/)).toBeTruthy();
     expect(getByText(/gerçek Total Area Coverage veya mürekkep tüketimi değildir/)).toBeTruthy();

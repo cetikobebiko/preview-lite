@@ -202,8 +202,13 @@ fn failure(message: impl Into<String>) -> JobFailure {
     JobFailure::new("SESSION_JOB_PRINT_PREPARATION_FAILED", message)
 }
 
-/// The page's size as it displays: its crop box (media box without one), turned by `/Rotate`.
+/// The page's size as it displays: the box PDFium renders (CropBox ∩ MediaBox, inherited
+/// boxes included), turned by `/Rotate`. `FPDFPage_GetCropBox`/`GetMediaBox` read only the
+/// page's own dictionary, so they are the fallback when that frame is unusable.
 fn display_size(bindings: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> (f64, f64) {
+    if let Some(frame) = crate::page_geometry::PageFrame::of_page(bindings, page) {
+        return frame.display_size();
+    }
     let (mut l, mut b, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     let has_crop =
         bindings.is_true(bindings.FPDFPage_GetCropBox(page, &mut l, &mut b, &mut r, &mut t));
@@ -616,6 +621,33 @@ mod tests {
     const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
     const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
     const BLACK: [f32; 3] = [0.0, 0.0, 0.0];
+
+    /// Prompt 14A: the measured size is the box PDFium displays (CropBox ∩ MediaBox, `/Rotate`),
+    /// also when the boxes are inherited from the page tree or written inverted.
+    #[test]
+    fn display_size_is_the_displayed_box_with_inherited_and_inverted_boxes() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pdf/page-boxes.pdf");
+        let sizes = crate::pdf_engine::with_pdfium(|pdfium| -> Result<Vec<(f64, f64)>, String> {
+            let document = pdfium.load_pdf_from_file(&path, None).unwrap();
+            let bindings = pdfium.bindings();
+            Ok(document
+                .pages()
+                .iter()
+                .map(|page| display_size(bindings, bindings.get_handle_from_page(&page)))
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(
+            sizes,
+            vec![
+                (572.0, 752.0),
+                (520.0, 720.0),
+                (650.0, 500.0),
+                (280.0, 380.0)
+            ]
+        );
+    }
 
     #[test]
     fn two_up_sheets_show_each_page_inside_its_crop_box() {

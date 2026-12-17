@@ -23,6 +23,7 @@ App doğrudan backend, feature action, config manager, Tauri dialog/window API v
 | Viewer presentation | `viewerState` | Render request ID, RAF, debounce timer, resize observer, activation promise queue |
 | Search | `searchState` | Debounce coordinator ve request ownership |
 | Prepress | `prepressState` | Async request identity |
+| Page boxes | `PageBoxesModal.svelte` local state | Generation-keyed inspection and plan; one `set_session_page_boxes` mutation |
 | Annotation | `annotationState` | Pointer interaction lifecycle |
 | Modal, panel, toast ve error | `uiState` | Toast timer ve doğrulanmış presentation forwarding |
 | Sensitive Data Scan | `sensitiveDataScanState` | Request token, canonical job ID, active cancel handle, captured context, mounted state |
