@@ -18,7 +18,7 @@ pub fn verify_signed_output(
     session_id: &str,
     content_generation: u64,
 ) -> Result<SignedOutputVerification, Failure> {
-    let (mut file, _) = open_job_file(job_dir, output_name, FINAL_PREFIX)
+    let (file, _) = open_job_file(job_dir, output_name, FINAL_PREFIX)
         .map_err(|error| (error.code.to_string(), error.message.to_string()))?;
     let snapshot_len = std::fs::metadata(snapshot)
         .map_err(|_| {
@@ -34,11 +34,27 @@ pub fn verify_signed_output(
             "Snapshot okunamadı".to_string(),
         )
     })?;
-    let mut prefix = vec![0u8; usize::try_from(snapshot_len).unwrap_or(0)];
-    let prefix_matches_snapshot = file.read_exact(&mut prefix).is_ok()
-        && crate::hex_lower(sha2::Sha256::digest(&prefix)) == snapshot_digest;
-    drop(prefix);
-    drop(file);
+    let mut hasher = sha2::Sha256::new();
+    let mut reader = file.take(snapshot_len);
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    let mut read_ok = true;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+                total = total.saturating_add(read as u64);
+            }
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
+        }
+    }
+    let prefix_matches_snapshot =
+        read_ok && total == snapshot_len && crate::hex_lower(hasher.finalize()) == snapshot_digest;
+    drop(reader);
     let path = job_dir.join(output_name);
     let output_sha256 = crate::document_io::sha256_file(&path).map_err(|_| {
         (

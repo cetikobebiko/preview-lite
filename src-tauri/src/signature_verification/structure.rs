@@ -26,6 +26,10 @@ pub struct StructuralSignature {
     /// `/Reference` DocMDP transform `/P` (spec default 2 when `/P` is missing).
     pub docmdp_p: Option<i64>,
     pub field_mdp: Option<FieldMdpReport>,
+    /// Raw signature dictionary contained more than one `/ByteRange` key (class 56).
+    pub has_duplicate_byte_range: bool,
+    /// Raw signature dictionary contained more than one `/Contents` key.
+    pub has_duplicate_contents: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -67,10 +71,10 @@ pub fn read_structure(bytes: &[u8], credential: Option<&str>) -> Result<Structur
                 }
             }
         })?;
-    walk(&document)
+    walk(bytes, &document)
 }
 
-fn walk(document: &Document) -> Result<Structure, StructureError> {
+fn walk(bytes: &[u8], document: &Document) -> Result<Structure, StructureError> {
     let mut structure = Structure::default();
     let catalog = document.catalog().ok();
     let mut referenced: HashSet<ObjectId> = HashSet::new();
@@ -91,6 +95,7 @@ fn walk(document: &Document) -> Result<Structure, StructureError> {
             .and_then(|fields| resolve(document, fields).as_array().ok().cloned())
             .unwrap_or_default();
         let mut walker = FieldWalker {
+            bytes,
             document,
             visited: HashSet::new(),
             referenced: &mut referenced,
@@ -109,7 +114,7 @@ fn walk(document: &Document) -> Result<Structure, StructureError> {
             if is_signature_dictionary(dictionary) {
                 structure
                     .unreferenced
-                    .push(signature_from(document, None, dictionary));
+                    .push(signature_from(bytes, document, None, Some(*id), dictionary));
                 if structure.unreferenced.len() + structure.signed.len() > MAX_SIGNATURES {
                     return Err(StructureError::TooManySignatures);
                 }
@@ -120,6 +125,7 @@ fn walk(document: &Document) -> Result<Structure, StructureError> {
 }
 
 struct FieldWalker<'a> {
+    bytes: &'a [u8],
     document: &'a Document,
     visited: HashSet<ObjectId>,
     referenced: &'a mut HashSet<ObjectId>,
@@ -178,15 +184,23 @@ impl FieldWalker<'_> {
         if field_type == Some(b"Sig") {
             if let Ok(value) = dictionary.get(b"V") {
                 if let Some(signature) = resolve_dict(self.document, value) {
-                    if let Object::Reference(id) = value {
-                        self.referenced.insert(*id);
-                    }
+                    let sig_id = match value {
+                        Object::Reference(id) => {
+                            self.referenced.insert(*id);
+                            Some(*id)
+                        }
+                        _ => None,
+                    };
                     let name = name
                         .as_deref()
                         .map(|value| limits::trim(value, limits::MAX_FIELD_NAME_CHARS));
-                    self.structure
-                        .signed
-                        .push(signature_from(self.document, name, signature));
+                    self.structure.signed.push(signature_from(
+                        self.bytes,
+                        self.document,
+                        name,
+                        sig_id,
+                        signature,
+                    ));
                     if self.structure.signed.len() > MAX_SIGNATURES {
                         return Err(StructureError::TooManySignatures);
                     }
@@ -211,10 +225,15 @@ fn is_signature_dictionary(dictionary: &Dictionary) -> bool {
 }
 
 fn signature_from(
+    bytes: &[u8],
     document: &Document,
     field_name: Option<String>,
+    object_id: Option<ObjectId>,
     dictionary: &Dictionary,
 ) -> StructuralSignature {
+    let (has_duplicate_byte_range, has_duplicate_contents) = object_id
+        .map(|id| duplicate_signature_keys(bytes, document, id))
+        .unwrap_or((false, false));
     let sub_filter = dictionary
         .get(b"SubFilter")
         .ok()
@@ -253,6 +272,8 @@ fn signature_from(
             .map(|value| limits::trim(&value, limits::MAX_REASON_CHARS)),
         docmdp_p: None,
         field_mdp: None,
+        has_duplicate_byte_range,
+        has_duplicate_contents,
     };
     let references = dictionary
         .get(b"Reference")
@@ -353,4 +374,217 @@ pub fn decode_text_string(bytes: &[u8]) -> String {
         return String::from_utf8_lossy(utf8).into_owned();
     }
     bytes.iter().map(|byte| char::from(*byte)).collect()
+}
+
+/// Checks whether the raw indirect object dictionary for `id` defines `/ByteRange` or
+/// `/Contents` more than once (duplicate dictionary keys are undefined in ISO 32000-1 §7.3.7
+/// and cause parser differentials between PDFium and lopdf).
+fn duplicate_signature_keys(bytes: &[u8], document: &Document, id: ObjectId) -> (bool, bool) {
+    let Some(lopdf::xref::XrefEntry::Normal { offset, .. }) = document.reference_table.get(id.0)
+    else {
+        return (false, false);
+    };
+    let Ok(offset) = usize::try_from(*offset) else {
+        return (false, false);
+    };
+    let Some(slice) = bytes.get(offset..) else {
+        return (false, false);
+    };
+    let Some(open) = find_object_dictionary_start(slice) else {
+        return (false, false);
+    };
+    count_duplicate_sig_keys(&slice[open..])
+}
+
+fn find_object_dictionary_start(slice: &[u8]) -> Option<usize> {
+    let limit = slice.len().min(512);
+    let head = &slice[..limit];
+    head.windows(2).position(|window| window == b"<<")
+}
+
+fn is_pdf_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\0')
+}
+
+fn is_pdf_delim(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn decode_pdf_name(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'#' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn count_duplicate_sig_keys(dict: &[u8]) -> (bool, bool) {
+    if !dict.starts_with(b"<<") {
+        return (false, false);
+    }
+    let mut index = 2usize;
+    let mut dict_depth = 1usize;
+    let mut array_depth = 0usize;
+    let mut expecting_key = true;
+    let mut byte_range_count = 0usize;
+    let mut contents_count = 0usize;
+
+    while index < dict.len() && dict_depth > 0 {
+        let byte = dict[index];
+        if is_pdf_ws(byte) {
+            index += 1;
+            continue;
+        }
+        if byte == b'%' {
+            while index < dict.len() && !matches!(dict[index], b'\r' | b'\n') {
+                index += 1;
+            }
+            continue;
+        }
+        if byte == b'<' && dict.get(index + 1) == Some(&b'<') {
+            dict_depth = dict_depth.saturating_add(1);
+            index += 2;
+            continue;
+        }
+        if byte == b'>' && dict.get(index + 1) == Some(&b'>') {
+            dict_depth -= 1;
+            index += 2;
+            if dict_depth == 1 && array_depth == 0 {
+                expecting_key = true;
+            }
+            continue;
+        }
+        if byte == b'<' {
+            index += 1;
+            while index < dict.len() && dict[index] != b'>' {
+                index += 1;
+            }
+            if index < dict.len() {
+                index += 1;
+            }
+            if dict_depth == 1 && array_depth == 0 {
+                expecting_key = true;
+            }
+            continue;
+        }
+        if byte == b'(' {
+            index += 1;
+            let mut paren_depth = 1usize;
+            while index < dict.len() && paren_depth > 0 {
+                match dict[index] {
+                    b'\\' => index = index.saturating_add(2),
+                    b'(' => {
+                        paren_depth = paren_depth.saturating_add(1);
+                        index += 1;
+                    }
+                    b')' => {
+                        paren_depth -= 1;
+                        index += 1;
+                    }
+                    _ => index += 1,
+                }
+            }
+            if dict_depth == 1 && array_depth == 0 {
+                expecting_key = true;
+            }
+            continue;
+        }
+        if byte == b'[' {
+            array_depth = array_depth.saturating_add(1);
+            index += 1;
+            continue;
+        }
+        if byte == b']' {
+            array_depth = array_depth.saturating_sub(1);
+            index += 1;
+            if dict_depth == 1 && array_depth == 0 {
+                expecting_key = true;
+            }
+            continue;
+        }
+        if byte == b'/' {
+            let start = index + 1;
+            let mut end = start;
+            while end < dict.len() && !is_pdf_ws(dict[end]) && !is_pdf_delim(dict[end]) {
+                end += 1;
+            }
+            if dict_depth == 1 && array_depth == 0 {
+                if expecting_key {
+                    let name = decode_pdf_name(&dict[start..end]);
+                    if name == b"ByteRange" {
+                        byte_range_count = byte_range_count.saturating_add(1);
+                    } else if name == b"Contents" {
+                        contents_count = contents_count.saturating_add(1);
+                    }
+                    expecting_key = false;
+                } else {
+                    expecting_key = true;
+                }
+            }
+            index = end;
+            continue;
+        }
+        // Scalar token (number, bool, null, indirect reference part).
+        while index < dict.len() && !is_pdf_ws(dict[index]) && !is_pdf_delim(dict[index]) {
+            index += 1;
+        }
+        if dict_depth == 1 && array_depth == 0 {
+            expecting_key = true;
+        }
+    }
+    (byte_range_count > 1, contents_count > 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_signature_key_scanner_catches_duplicates_and_ignores_values() {
+        assert_eq!(
+            count_duplicate_sig_keys(
+                b"<< /Type /Sig /ByteRange [0 1 2 3] /Contents <AABB> /Custom /ByteRange >>"
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            count_duplicate_sig_keys(
+                b"<< /Type /Sig /ByteRange [0 1 2 3] /ByteRange [0 4 5 6] /Contents <AABB> >>"
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            count_duplicate_sig_keys(
+                b"<< /Type /Sig /Byte#52ange [0 1 2 3] /ByteRange [0 4 5 6] /Contents <AA> /Contents <BB> >>"
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            count_duplicate_sig_keys(
+                b"<< /Type /Sig /Sub << /ByteRange [0 1 2 3] /Contents <AA> >> /Note (/ByteRange) % /ByteRange\n /ByteRange [0 4 5 6] /Contents <BB> >>"
+            ),
+            (false, false)
+        );
+    }
 }

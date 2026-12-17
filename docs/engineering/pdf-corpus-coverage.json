@@ -7761,7 +7761,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "[G3 · OPTION 2 IMPLEMENTED 2026-11-29: PAdES B-B invisible approval signature, PKCS#12 key source; open until the G6 signing corpus and external oracles (pdfsig/pyHanko/EU DSS NOT RUN; openssl cms -verify PASS locally); Keychain = G3b, CNG/PKCS#11 = P9] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
+      "description": "[G3+G3b+G6+G7 · OPTION 2 IMPLEMENTED: PAdES B-B invisible approval signature (PKCS#12 + macOS Keychain); G6/G7 adversarial/security checks + OpenSSL 4.1.0 cms -verify PASS locally; open until external oracles (pdfsig/pyHanko/EU DSS NOT RUN) and 3-platform CI native certification (11V/11R); CNG/PKCS#11/visible = P9] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-verification-crypto",
@@ -7771,7 +7771,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "[G2 · OPTION 1 IMPLEMENTED 2026-11-24; open until G6 corpus and external oracle cross-tests (pdfsig/pyHanko NOT RUN)] Offline structural and cryptographic signature validation (trust NOT_EVALUATED; certificate trust checks tracked by gap-signature-settings-trust-store). See docs/engineering/signature-capabilities.json"
+      "description": "[G2+G6+G7 · OPTION 2 IMPLEMENTED: offline structural and cryptographic signature validation with §15 programmatic/adversarial coverage and OpenSSL 4.1.0 cms -verify local cross-check PASS; open until external oracles (pdfsig/pyHanko NOT RUN) and 3-platform CI native certification (11V/11R)] Offline structural and cryptographic signature validation (trust NOT_EVALUATED; certificate trust checks tracked by gap-signature-settings-trust-store). See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-ltv-timestamp-dss",
@@ -7781,7 +7781,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": false,
-      "description": "[G5 · OUT_OF_SCOPE for OPTION 1] Implement LTV DSS/VRI timestamp embedding. See docs/engineering/signature-capabilities.json"
+      "description": "[G5 · OUT_OF_SCOPE for OPTION 2] Implement LTV DSS/VRI timestamp embedding. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-settings-trust-store",
@@ -7791,7 +7791,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": false,
-      "description": "[G4 · OUT_OF_SCOPE for OPTION 1] Implement offline trust store, certificate path validation and signature certificate management. See docs/engineering/signature-capabilities.json"
+      "description": "[G4 · OUT_OF_SCOPE for OPTION 2] Implement offline trust store, certificate path validation and signature certificate management. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-redaction-release-certification",

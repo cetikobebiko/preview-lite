@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.3.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
+  "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.6.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
   "designDoc": "docs/engineering/pades-architecture-design.md",
-  "designDocVersion": "1.5.0",
-  "reconciledAgainst": "origin/main 267027b + feat/pades-keychain-signing (G3b, 2026-12-01)",
+  "designDocVersion": "1.6.0",
+  "reconciledAgainst": "origin/main 267027b + G3b + G6/G7 closure under OPTION_2 (2026-12-17)",
   "targetProfile": {
     "id": "OPTION_2",
     "label": "Çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4)",
@@ -17,7 +17,7 @@
       "G2",
       "G3 (PKCS#12)",
       "G3b (macOS Keychain)",
-      "G6 (doğrulama)",
+      "G6 (doğrulama + imzalama corpus ve adversarial testler)",
       "G7"
     ],
     "outOfScope": [
@@ -79,7 +79,7 @@
         "src-tauri/tests/job_worker_process.rs",
         "G2: security copy, split, merge, searchable copy and optimizer use CAP-01 copy_loses_signatures; G2b: sanitization and secure redaction decide from CAP-01 (conservative union)"
       ],
-      "rationale": "PR #34 (e29a76c) güvenlik kopyası, bölme, birleştirme ve toplu işlemi ekledi; uygulama içi test NOT RUN. Optimizer, sanitization ve güvenli redaksiyon hâlâ lopdf tabanlı tespit kullanıyor; tek kanonik fonksiyon CAP-01 (G2)."
+      "rationale": "PR #34 (e29a76c) güvenlik kopyası, bölme, birleştirme ve toplu işlemi ekledi; G2 ve G2b ile optimizer, sanitization ve güvenli redaksiyon da tek kanonik fonksiyon CAP-01'e (copy_loses_signatures / signature_material_at) taşındı."
     },
     {
       "id": "CAP-01",
@@ -108,8 +108,10 @@
       "designSection": "§7",
       "evidence": [
         "src-tauri/src/signature_verification/byte_range.rs",
+        "src-tauri/src/signature_verification/structure.rs (duplicate /ByteRange and /Contents raw-dictionary detection, G6)",
         "src-tauri/tests/signature_verification_native.rs hostile_byte_ranges_are_invalid",
-        "src-tauri/tests/signature_verification_native.rs existing_signature_marked_fixtures_have_an_uncovered_gap"
+        "src-tauri/tests/signature_verification_native.rs existing_signature_marked_fixtures_have_an_uncovered_gap",
+        "src-tauri/tests/signature_verification_native.rs duplicate_byte_range_or_contents_keys_are_rejected"
       ]
     },
     {
@@ -122,7 +124,10 @@
       "evidence": [
         "src-tauri/src/signature_verification/revisions.rs",
         "src-tauri/tests/signature_verification_native.rs later_revisions_and_trailing_bytes_do_not_break_the_signature",
-        "src-tauri/tests/signature_verification_native.rs two_signatures_are_verified_independently"
+        "src-tauri/tests/signature_verification_native.rs two_signatures_are_verified_independently",
+        "src-tauri/tests/signature_verification_native.rs three_sequential_signatures_and_mixed_validity_are_independent",
+        "src-tauri/tests/signature_verification_native.rs signed_linearized_and_objstm_pdfs_verify",
+        "src-tauri/tests/signature_verification_native.rs encrypted_signed_pdf_verifies_only_with_credential"
       ]
     },
     {
@@ -146,7 +151,9 @@
       "designSection": "§6.1, §8",
       "evidence": [
         "src-tauri/src/signature_verification/cms_verify.rs (prescan, verify_cms; job worker only)",
+        "src-tauri/src/signature_verification/cms_verify.rs adversarial_cms_limits_detached_and_signer_counts_fail_closed",
         "src-tauri/tests/signature_verification_native.rs hostile_contents_are_malformed",
+        "src-tauri/tests/signature_verification_native.rs cms_attribute_and_replay_attacks_are_invalid_or_malformed",
         "src-tauri/tests/job_worker_process.rs signature_inspection_worker_returns_a_typed_read_only_report"
       ]
     },
@@ -159,7 +166,8 @@
       "designSection": "§8",
       "evidence": [
         "src-tauri/src/signature_verification/cms_verify.rs signed_attributes (raw DER, canonical check, ESS v2)",
-        "src-tauri/tests/signature_verification_native.rs tampering_is_invalid"
+        "src-tauri/tests/signature_verification_native.rs tampering_is_invalid",
+        "src-tauri/tests/signature_verification_native.rs cms_attribute_and_replay_attacks_are_invalid_or_malformed"
       ]
     },
     {
@@ -173,7 +181,8 @@
         "src-tauri/src/signature_verification/cms_verify.rs Scheme::verify (RSA PKCS#1 v1.5 / PSS, ECDSA P-256/P-384)",
         "src-tauri/tests/signature_verification_native.rs valid_signatures_of_every_supported_algorithm_verify",
         "src-tauri/tests/signature_verification_native.rs weak_algorithms_are_reported_not_verified",
-        "OpenSSL 4.1.0 cms -verify cross-check of sig-09/10/11/12/09b (valid) and sig-19/21/wrong-key (invalid), 2026-11-24 local"
+        "src-tauri/tests/signature_verification_native.rs disallowed_md5_and_unsupported_subfilters_are_not_verified",
+        "OpenSSL 4.1.0 cms -verify cross-check of sig-09/10/11/12/09b (valid) and sig-19/21/wrong-key (invalid): signature_verification_native::openssl_cms_verify_cross_checks_g2_fixtures (--ignored, run locally)"
       ]
     },
     {
@@ -195,7 +204,7 @@
       "ownerPhase": "G4",
       "corpusGap": "gap-signature-settings-trust-store",
       "designSection": "§17.1 (P6a)",
-      "rationale": "OPTION 1 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır."
+      "rationale": "OPTION 2 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır (G4 için kullanıcı onayı + platform trust API gerekir)."
     },
     {
       "id": "CAP-10",
@@ -204,7 +213,7 @@
       "ownerPhase": "G5",
       "corpusGap": "gap-ltv-timestamp-dss",
       "designSection": "§17.1 (P6b)",
-      "rationale": "OPTION 1 ağsızdır; TSA/OCSP/CRL ve LTV ağ gerektirir."
+      "rationale": "OPTION 2 ağsızdır; TSA/OCSP/CRL ve LTV ağ politikası + kullanıcı onayı gerektirir."
     },
     {
       "id": "CAP-11",
@@ -213,7 +222,7 @@
       "ownerPhase": "G5",
       "corpusGap": "gap-ltv-timestamp-dss",
       "designSection": "§9",
-      "rationale": "OPTION 1 ağsızdır; TSA/OCSP/CRL ve LTV ağ gerektirir."
+      "rationale": "OPTION 2 ağsızdır; TSA/OCSP/CRL ve LTV ağ politikası + kullanıcı onayı gerektirir."
     },
     {
       "id": "CAP-12",
@@ -224,7 +233,8 @@
       "designSection": "§2.3",
       "evidence": [
         "src-tauri/src/signature_verification/inspect.rs docmdp_report",
-        "src-tauri/tests/signature_verification_native.rs docmdp_is_reported_and_later_changes_are_not_classified"
+        "src-tauri/tests/signature_verification_native.rs docmdp_is_reported_and_later_changes_are_not_classified",
+        "src-tauri/tests/signature_verification_native.rs docmdp_p2_p3_and_fieldmdp_are_reported_fail_closed"
       ]
     },
     {
@@ -294,7 +304,7 @@
       "ownerPhase": "G5",
       "corpusGap": "gap-ltv-timestamp-dss",
       "designSection": "§9",
-      "rationale": "OPTION 1 ağsızdır; TSA/OCSP/CRL ve LTV ağ gerektirir."
+      "rationale": "OPTION 2 ağsızdır; TSA/OCSP/CRL ve LTV ağ politikası + kullanıcı onayı gerektirir."
     },
     {
       "id": "CAP-18",
@@ -334,7 +344,7 @@
       "ownerPhase": "G4",
       "corpusGap": "gap-signature-settings-trust-store",
       "designSection": "§19",
-      "rationale": "OPTION 1 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır."
+      "rationale": "OPTION 2 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır (G4 için kullanıcı onayı + platform trust API gerekir)."
     }
   ],
   "corpusGapBindings": [
@@ -342,28 +352,28 @@
       "gapId": "gap-signature-verification-crypto",
       "signaturePhase": "G2",
       "targetProfileStatus": "IMPLEMENTED",
-      "scopeRationale": "OPTION 1 hedef profili (2026-11-24): çevrimdışı yapı ve kripto doğrulama; trust = NotChecked. Sertifika güven kontrolleri gap-signature-settings-trust-store'a (G4) taşındı. G2 2026-11-24: uygulandi; gap G6 corpus ve harici oracle (pdfsig/pyHanko NOT RUN) capraz testlerine kadar acik.",
+      "scopeRationale": "OPTION 2 hedef profili: çevrimdışı yapı ve kripto doğrulama (trust = NotChecked). G2 + G6 (56 sınıf eşlemesi, programatik/adversarial §15 testleri, OpenSSL 4.1.0 yerel çapraz kontrolü) tamamlandı; harici oracle (pdfsig/pyHanko NOT RUN) ve 3 platform CI native doğrulaması (11V/11R) beklenene kadar gap açık kalır.",
       "plannedPrompt": "11I-G"
     },
     {
       "gapId": "gap-pades-cryptographic-signing",
       "signaturePhase": "G3",
       "targetProfileStatus": "IMPLEMENTED",
-      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1) ve PKCS#12 anahtar kaynağı uygulandı. Kapsam değişikliği: Keychain G3b'de eklendi (2026-12-01, kullanıcı kararı), CNG/PKCS#11 P9'a; sertifikasyon (DocMDP) imzası oluşturma kapsam dışı. Gap G6 imzalama corpus'u ve harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) çapraz testlerine kadar açık.",
+      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1), PKCS#12 + macOS Keychain (G3b, 2026-12-01) uygulandı; CNG/PKCS#11 ve görünür imza P9'a, sertifikasyon imzası oluşturma kapsam dışı. G6/G7 (güvenlik denetimi, adversarial/corpus testleri, OpenSSL 4.1.0 yerel çapraz kontrolü) tamamlandı; harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) ve 3 platform CI native doğrulaması (11V/11R) beklenene kadar gap açık kalır.",
       "plannedPrompt": "11I-G"
     },
     {
       "gapId": "gap-signature-settings-trust-store",
       "signaturePhase": "G4",
       "targetProfileStatus": "OUT_OF_SCOPE",
-      "scopeRationale": "OPTION 1 güven değerlendirmesini kapsamıyor (trust = NotChecked); çevrimdışı güven deposu P6a/G4.",
+      "scopeRationale": "OPTION 2 güven değerlendirmesini kapsamıyor (trust = NotChecked); çevrimdışı güven deposu P6a/G4 ayrı profil onayı gerektirir.",
       "plannedPrompt": "11I-G"
     },
     {
       "gapId": "gap-ltv-timestamp-dss",
       "signaturePhase": "G5",
       "targetProfileStatus": "OUT_OF_SCOPE",
-      "scopeRationale": "OPTION 1 ağsızdır; TSA, OCSP/CRL ve DSS/VRI/LTA ağ gerektirir (P5, P6b, P7, P8).",
+      "scopeRationale": "OPTION 2 ağsızdır; TSA, OCSP/CRL ve DSS/VRI/LTA ağ politikası ve ayrı profil onayı gerektirir (P5, P6b, P7, P8).",
       "plannedPrompt": "11I-G"
     }
   ],

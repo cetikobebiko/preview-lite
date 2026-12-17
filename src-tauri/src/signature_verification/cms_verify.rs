@@ -1258,4 +1258,219 @@ mod tests {
             AlgorithmPolicyStatus::Allowed
         );
     }
+
+    fn minimal_test_certificate(serial: u8) -> Certificate {
+        // Re-encode the TEST ONLY cert with a distinct serial number using raw TBS DER mutation
+        // via der::Sequence so we do not depend on private fields of x509_cert::Certificate.
+        let pem = include_str!("../../tests/fixtures/signing/TEST-ONLY-signer-rsa.crt");
+        let b64: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let base = Certificate::from_der(&raw).unwrap();
+        let tbs_base = base.tbs_certificate();
+
+        #[derive(der::Sequence)]
+        struct TestTbs {
+            #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
+            version: u8,
+            serial: der::asn1::Uint,
+            signature: spki::AlgorithmIdentifierOwned,
+            issuer: x509_cert::name::Name,
+            validity: TestValidity,
+            subject: x509_cert::name::Name,
+            spki: spki::SubjectPublicKeyInfoOwned,
+        }
+        #[derive(der::Sequence)]
+        struct TestValidity {
+            not_before: x509_cert::time::Time,
+            not_after: x509_cert::time::Time,
+        }
+        #[derive(der::Sequence)]
+        struct TestCert {
+            tbs: Any,
+            sig_alg: spki::AlgorithmIdentifierOwned,
+            sig: der::asn1::BitString,
+        }
+
+        let tbs_der = TestTbs {
+            version: 2,
+            serial: der::asn1::Uint::new(&[serial]).unwrap(),
+            signature: tbs_base.signature().clone(),
+            issuer: tbs_base.issuer().clone(),
+            validity: TestValidity {
+                not_before: tbs_base.validity().not_before,
+                not_after: tbs_base.validity().not_after,
+            },
+            subject: tbs_base.subject().clone(),
+            spki: tbs_base.subject_public_key_info().clone(),
+        }
+        .to_der()
+        .unwrap();
+        let cert_der = TestCert {
+            tbs: Any::from_der(&tbs_der).unwrap(),
+            sig_alg: base.signature_algorithm().clone(),
+            sig: base.signature().clone(),
+        }
+        .to_der()
+        .unwrap();
+        Certificate::from_der(&cert_der).unwrap()
+    }
+
+    fn dummy_signer_info(cert: &Certificate) -> SignerInfo {
+        use cms::cert::IssuerAndSerialNumber;
+        use cms::content_info::CmsVersion;
+        use spki::AlgorithmIdentifierOwned;
+        SignerInfo {
+            version: CmsVersion::V1,
+            sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                issuer: cert.tbs_certificate().issuer().clone(),
+                serial_number: cert.tbs_certificate().serial_number().clone(),
+            }),
+            digest_alg: AlgorithmIdentifierOwned {
+                oid: ID_SHA256,
+                parameters: None,
+            },
+            signed_attrs: None,
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: RSA_ENCRYPTION,
+                parameters: Some(Any::null()),
+            },
+            signature: OctetString::new(vec![0x11; 32]).unwrap(),
+            unsigned_attrs: None,
+        }
+    }
+
+    #[test]
+    fn adversarial_cms_limits_detached_and_signer_counts_fail_closed() {
+        use cms::content_info::CmsVersion;
+        use cms::signed_data::{CertificateSet, EncapsulatedContentInfo, SignerInfos};
+        use der::asn1::SetOfVec;
+        use spki::AlgorithmIdentifierOwned;
+
+        let mut never = |_: DigestAlgorithm| -> Result<Vec<u8>, DigestUnavailable> {
+            Err(DigestUnavailable::ByteRangeUnusable)
+        };
+        let cert = minimal_test_certificate(1);
+
+        // 1. Excessive certificates (> MAX_CMS_CERTIFICATES = 32).
+        let certs: Vec<CertificateChoices> = (1..=(MAX_CMS_CERTIFICATES as u8 + 1))
+            .map(|serial| CertificateChoices::Certificate(minimal_test_certificate(serial)))
+            .collect();
+        let too_many_certs = ContentInfo {
+            content_type: ID_SIGNED_DATA,
+            content: Any::encode_from(&SignedData {
+                version: CmsVersion::V1,
+                digest_algorithms: SetOfVec::try_from(vec![AlgorithmIdentifierOwned {
+                    oid: ID_SHA256,
+                    parameters: None,
+                }])
+                .unwrap(),
+                encap_content_info: EncapsulatedContentInfo {
+                    econtent_type: ID_DATA,
+                    econtent: None,
+                },
+                certificates: Some(CertificateSet(SetOfVec::try_from(certs).unwrap())),
+                crls: None,
+                signer_infos: SignerInfos(
+                    SetOfVec::try_from(vec![dummy_signer_info(&cert)]).unwrap(),
+                ),
+            })
+            .unwrap(),
+        }
+        .to_der()
+        .unwrap();
+        let outcome = verify_cms(&too_many_certs, &mut never);
+        assert_eq!(outcome.integrity, CryptographicIntegrityStatus::Indeterminate);
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|f| f.code == limits::SIGNATURE_RESOURCE_LIMIT_EXCEEDED));
+
+        // 2. Non-detached CMS (econtent is Some).
+        let non_detached = ContentInfo {
+            content_type: ID_SIGNED_DATA,
+            content: Any::encode_from(&SignedData {
+                version: CmsVersion::V1,
+                digest_algorithms: SetOfVec::try_from(vec![AlgorithmIdentifierOwned {
+                    oid: ID_SHA256,
+                    parameters: None,
+                }])
+                .unwrap(),
+                encap_content_info: EncapsulatedContentInfo {
+                    econtent_type: ID_DATA,
+                    econtent: Some(Any::encode_from(&OctetString::new(b"inline".to_vec()).unwrap()).unwrap()),
+                },
+                certificates: Some(CertificateSet(
+                    SetOfVec::try_from(vec![CertificateChoices::Certificate(cert.clone())]).unwrap(),
+                )),
+                crls: None,
+                signer_infos: SignerInfos(
+                    SetOfVec::try_from(vec![dummy_signer_info(&cert)]).unwrap(),
+                ),
+            })
+            .unwrap(),
+        }
+        .to_der()
+        .unwrap();
+        let outcome = verify_cms(&non_detached, &mut never);
+        assert_eq!(outcome.integrity, CryptographicIntegrityStatus::Malformed);
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|f| f.code == "SIGNATURE_CMS_NOT_DETACHED"));
+
+        // 3. Multiple SignerInfos (2 signers).
+        let cert2 = minimal_test_certificate(2);
+        let two_signers = ContentInfo {
+            content_type: ID_SIGNED_DATA,
+            content: Any::encode_from(&SignedData {
+                version: CmsVersion::V1,
+                digest_algorithms: SetOfVec::try_from(vec![AlgorithmIdentifierOwned {
+                    oid: ID_SHA256,
+                    parameters: None,
+                }])
+                .unwrap(),
+                encap_content_info: EncapsulatedContentInfo {
+                    econtent_type: ID_DATA,
+                    econtent: None,
+                },
+                certificates: Some(CertificateSet(
+                    SetOfVec::try_from(vec![
+                        CertificateChoices::Certificate(cert.clone()),
+                        CertificateChoices::Certificate(cert2.clone()),
+                    ])
+                    .unwrap(),
+                )),
+                crls: None,
+                signer_infos: SignerInfos(
+                    SetOfVec::try_from(vec![dummy_signer_info(&cert), dummy_signer_info(&cert2)])
+                        .unwrap(),
+                ),
+            })
+            .unwrap(),
+        }
+        .to_der()
+        .unwrap();
+        let outcome = verify_cms(&two_signers, &mut never);
+        assert_eq!(outcome.integrity, CryptographicIntegrityStatus::Indeterminate);
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|f| f.code == "SIGNATURE_INPUT_UNSUPPORTED"));
+
+        // 4. Non-zero trailing padding after valid DER outer SEQUENCE.
+        let mut trailing = non_detached;
+        trailing.extend_from_slice(&[0x00, 0x00, 0x42]);
+        let outcome = verify_cms(&trailing, &mut never);
+        assert_eq!(outcome.integrity, CryptographicIntegrityStatus::Malformed);
+        assert!(outcome
+            .findings
+            .iter()
+            .any(|f| f.code == "SIGNATURE_CMS_PARSE_FAILED"));
+    }
 }

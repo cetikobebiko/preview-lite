@@ -553,6 +553,74 @@ mod pdfium_runtime_targets {
                 "SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED",
             );
             assert!(!target.exists());
+
+            // Class 46 reinforcement: owner-password-only PDF (empty user password, opens without
+            // prompt) must also be refused fail-closed with SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED.
+            let owner_app = self::app();
+            let owner_dir = tempfile::tempdir().unwrap();
+            let owner_src = owner_dir.path().join("owner-only.pdf");
+            {
+                use lopdf::{
+                    dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions,
+                    Stream,
+                };
+                let mut doc = Document::with_version("1.7");
+                let pages_id = doc.new_object_id();
+                let content_id = doc.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+                let page_id = doc.add_object(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+                    "Contents" => content_id,
+                });
+                doc.objects.insert(
+                    pages_id,
+                    Object::Dictionary(dictionary! {
+                        "Type" => "Pages",
+                        "Kids" => vec![page_id.into()],
+                        "Count" => 1,
+                    }),
+                );
+                let catalog_id = doc.add_object(dictionary! {
+                    "Type" => "Catalog",
+                    "Pages" => pages_id,
+                });
+                doc.trailer.set("Root", catalog_id);
+                doc.trailer.set(
+                    "ID",
+                    Object::Array(vec![
+                        Object::string_literal("owner-only-class46"),
+                        Object::string_literal("owner-only-class46"),
+                    ]),
+                );
+                let state = EncryptionState::try_from(EncryptionVersion::V2 {
+                    document: &doc,
+                    owner_password: "owner-only-password",
+                    user_password: "",
+                    key_length: 128,
+                    permissions: Permissions::PRINTABLE,
+                })
+                .unwrap();
+                doc.encrypt(&state).unwrap();
+                let mut bytes = Vec::new();
+                doc.save_to(&mut bytes).unwrap();
+                std::fs::write(&owner_src, bytes).unwrap();
+            }
+            let (owner_session, _) = session_for(&owner_app, &owner_src, owner_dir.path()).await;
+            let owner_target = owner_dir.path().join("signed-owner.pdf");
+            job_failed(
+                sign(
+                    &owner_app,
+                    &owner_session,
+                    "rsa.p12",
+                    PASS,
+                    &owner_target,
+                    SigningTestSupport::default(),
+                )
+                .await,
+                "SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED",
+            );
+            assert!(!owner_target.exists());
         })
         .await;
     }

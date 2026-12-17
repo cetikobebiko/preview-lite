@@ -278,6 +278,10 @@ fn check_byte_range(
         gap_contents: None,
         revision_index: None,
     };
+    if signature.has_duplicate_byte_range || signature.has_duplicate_contents {
+        check.violations.push(ByteRangeViolation::DuplicateKey);
+        return check;
+    }
     let range = match byte_range::check_arithmetic(&signature.byte_range, file_length) {
         Ok(range) => range,
         Err(violation) => {
@@ -703,6 +707,8 @@ mod tests {
                 structural_docmdp_p: None,
                 field_mdp: None,
                 certification: false,
+                has_duplicate_byte_range: false,
+                has_duplicate_contents: false,
             }],
             pdfium_object_count: Some(0),
             empty_signature_fields: 0,
@@ -760,6 +766,8 @@ mod tests {
                 structural_docmdp_p: None,
                 field_mdp: None,
                 certification: false,
+                has_duplicate_byte_range: false,
+                has_duplicate_contents: false,
             }],
             pdfium_object_count: Some(1),
             empty_signature_fields: 0,

@@ -574,9 +574,9 @@
       "syntheticInputs": [],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 5,
+      "expectedTestCount": 6,
       "expectedTestPresence": "exact",
-      "notes": "G3 (2026-11-29): private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker; key export, import, item add/delete, keychain create/unlock and SecTrust forbidden inside it."
+      "notes": "G3/G3b/G7: private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing/signature fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker; key export, import, item add/delete, keychain create/unlock and SecTrust forbidden inside it. G7: zero network APIs, logging macros, or embedded cert/key PEM bundles in production signature modules."
     },
     {
       "id": "rust:test_execution_registry_integrity",
@@ -933,14 +933,19 @@
         "signature-sig-unsigned-revision-after-signing",
         "signature-sig-wrong-key"
       ],
-      "syntheticInputs": [],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "synthetic_programmatic_signature_pdfs",
+        "synthetic_encrypted_signed_pdf",
+        "synthetic_objstm_linearized_pdfs"
+      ],
       "nativeRequirements": [
         "pdfium_dynamic_lib"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 16,
+      "expectedTestCount": 27,
       "expectedTestPresence": "exact",
-      "notes": "Prompt 11 G2: offline signature verification with real PDFium and real cryptography; expected results known by construction."
+      "notes": "Prompt 11 G2+G6: offline signature verification with real PDFium and real cryptography across committed fixtures (17 tests) and programmatic/adversarial §15 OPTION_2 classes (10 tests: classes 02, 04, 05, 17 + mixed validity, 20, 23, 24b, 25, 26, 28 + subfilter matrix, 40/41/42 + FieldMDP, 43, 44, 45 encrypted-signed, 48, 56 duplicate ByteRange/Contents). 1 additional #[ignore] test (openssl_cms_verify_cross_checks_g2_fixtures) cross-checks committed fixtures against a local OpenSSL binary when run explicitly with --ignored and is never PASS when not run."
     },
     {
       "id": "rust:signature_signing_native",
@@ -975,7 +980,7 @@
       "artifactRequirement": null,
       "expectedTestCount": 13,
       "expectedTestPresence": "at_least_one",
-      "notes": "Prompt 11 G3 PAdES B-B chain with real PDFium, real job worker processes and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 13 tests; macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
+      "notes": "Prompt 11 G3+G6 PAdES B-B chain with real PDFium, real job worker processes and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 13 tests (including user-password and owner-password-only encrypted input refusal); macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
     },
     {
       "id": "rust:signature_keychain_native",

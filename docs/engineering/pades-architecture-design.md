@@ -1,8 +1,8 @@
 # PAdES ve Dijital İmza Mimari Tasarım Belgesi
 
-**Belge Sürümü:** 1.5.0 (Prompt 11 G3b — macOS Anahtar Zinciri anahtar kaynağı; 1.4.0: G3 PAdES B-B, PKCS#12; 1.3.3: G2b; 1.3.2: G2)  
-**Tarih:** 2026-12-01 (1.4.0: 2026-11-29; 1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
-**Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; G2 ve G3 uygulandı  
+**Belge Sürümü:** 1.6.0 (Prompt 11 G6 + G7 kapanışı, OPTION 2; 1.5.0: G3b Keychain; 1.4.0: G3 PAdES B-B, PKCS#12; 1.3.3: G2b; 1.3.2: G2)  
+**Tarih:** 2026-12-17 (1.5.0: 2026-12-01; 1.4.0: 2026-11-29; 1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
+**Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; OPTION 2 kapsamında G2, G3, G3b, G6 ve G7 uygulandı (11V/11R devri açık)  
 **Uzlaştırma tabanı:** `origin/main` 267027b  
 **Hedef profil (kullanıcı kararı, 2026-11-29):** OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4). Önceki: OPTION 1 (2026-11-24). Ayrıntı: §19.
 
@@ -1192,7 +1192,13 @@ pub enum SignatureErrorCode {
 >
 > Kapsam dışı kalanlar: B-T/B-LT/B-LTA (13–15, 18) ve güven/iptal (29–38). Bunlar G4 ve G5'e aittir. 47–48 (görünür imza ve şablon) P9'dadır.
 >
-> **v1.3.2 — G2'de üretilenler** (`src-tauri/tests/fixtures/signature/`, 32 PDF): 01, 03, 09 (+09b adbe.pkcs7), 10, 11, 12, 16, 19, 21, 22, 24, 27, 39 (+39b sonraki revizyon), 49–55 ve sınıfsız G2 vakaları (imza sonrası imzasız revizyon, dosya sonunda fazla bayt, DocTimeStamp, signatureTimeStampToken işareti, `/Kids` altında imzalı alan, AcroForm dışı `/Sig`, eksik/belirsiz sertifika, yanlış anahtar, RSA 1024). Üretici: `src-tauri/tests/signature_support/mod.rs` (TEST ONLY sabit anahtarlar, deterministik imzalar; `signature_fixture_generator.rs` baytları doğrular). G6'ya kalanlar: 02, 04, 05, 08, 17, 20, 23, 25, 26, 28, 40–45, 56.
+> **v1.3.2 — G2'de üretilenler** (`src-tauri/tests/fixtures/signature/`, 32 PDF): 01, 03, 09 (+09b adbe.pkcs7), 10, 11, 12, 16, 19, 21, 22, 24, 27, 39 (+39b sonraki revizyon), 49–55 ve sınıfsız G2 vakaları (imza sonrası imzasız revizyon, dosya sonunda fazla bayt, DocTimeStamp, signatureTimeStampToken işareti, `/Kids` altında imzalı alan, AcroForm dışı `/Sig`, eksik/belirsiz sertifika, yanlış anahtar, RSA 1024). Üretici: `src-tauri/tests/signature_support/mod.rs` (TEST ONLY sabit anahtarlar, deterministik imzalar; `signature_fixture_generator.rs` baytları doğrular).
+>
+> **v1.6.0 — G6 kapanışı (2026-12-17, OPTION 2):** Kalan tüm OPTION 2 sınıfları programatik/adversarial testlerle kapatıldı (02, 04, 05, 17 + karışık geçerlilik, 20, 23, 24b, 25, 26, 28 + SubFilter matrisi, 40–42 + FieldMDP, 43, 44, 45 şifreli-imzalı, 46 kullanıcı+owner şifreli ret, 48, 56 çift `/ByteRange` ve `/Contents` tespiti):
+> - **COVERED (commit'lenmiş fixture, 21 sınıf):** 01, 03, 08, 09 (+09b), 10, 11, 12, 16, 19, 21, 22, 24, 27, 39 (+39b), 46 (`core-encrypted`), 49, 50, 51, 52, 53, 54, 55 (+ 10 sınıfsız G2 fixture'ı).
+> - **COVERED_PROGRAMMATICALLY (18 sınıf):** 02, 04, 05, 17 (+ karışık geçerlilik), 20, 23, 24b (yanlış OID), 25, 26, 28 (+ `adbe.pkcs7.sha1` ve bilinmeyen SubFilter), 40, 41, 42 (+ FieldMDP), 43, 44, 45, 48, 56 (+ CMS limitleri: >32 sertifika, non-detached, çoklu SignerInfo, trailing data, >256 imza sınırı). Not: 40–42 için G2 sonraki revizyonları tahmin etmez (`LaterRevisionUnclassified` + `DocumentModificationStatus::Indeterminate`, fail-closed).
+> - **NOT_APPLICABLE / OUT_OF_SCOPE (17 sınıf):** 06–07 (PDF/A uyumluluğu imza kapsamı dışı), 13–15, 18 (PAdES B-T/B-LT/B-LTA kriptografik doğrulama — G5), 29–38 (güven zinciri, süre, OCSP/CRL, TSA — G4/G5; not: 29/30/35 imzalama tarafında G3 `signing_broker::policy` ile reddedilir), 47 (görünür imza oluşturma — P9).
+> - **GAP (OPTION 2 içi):** 0. Harici birlikte çalışabilirlik: yerel `OpenSSL 4.1.0` `cms -verify` G2 doğrulama ve G3 imzalama çıktılarında PASS (`--ignored` testler); `pdfsig`, `pyHanko` ve `EU DSS` yerelde kurulu değildir (`NOT RUN`).
 
 ### Kategori 1: İmzasız ve Temel Yapısal Belgeler (Fixtures 01–08)
 1. Standart tek sayfalı imzasız PDF 1.7.
@@ -1374,8 +1380,8 @@ pub struct FixtureCase {
 | **G3b-2** | P3 | Native PKCS#12 parola istemi (helper `NSSecureTextField`, çıkış kodu 67) | Hayır (ertelendi) |
 | **G4** | P6a | Çevrimdışı güven deposu ve zincir doğrulama | Hayır (`OUT_OF_SCOPE`) |
 | **G5** | P5, P6b, P7, P8 | TSA, iptal, DSS/VRI, LTA (ağ gerekir) | Hayır (`OUT_OF_SCOPE`) |
-| **G6** | — | Corpus ve adversarial testler | **Kısmen:** yalnız doğrulama sınıfları (§15 notu) |
-| **G7** | — | Kapanış ve devir | **EVET** |
+| **G6** | — | Corpus ve adversarial testler. **v1.6.0: uygulandı (OPTION 2)** — tüm 56 §15 sınıfı eşlendi (21 fixture + 18 programatik + 17 gerekçeli N/A/OUT_OF_SCOPE, 0 OPTION 2 boşluğu); OpenSSL 4.1.0 çapraz kontrolü PASS, `pdfsig`/`pyHanko`/`EU DSS` NOT RUN | **EVET** |
+| **G7** | — | Kapanış, güvenlik/doğruluk denetimi, FAST_LOCAL CI bağlantısı ve 11V/11R devri. **v1.6.0: uygulandı (OPTION 2)** — 3 platform CI native işleri ve paket smoke'u 11V/11R için açık (`BLOCKED_ON_11V_NATIVE_CI`) | **EVET** |
 | — | P9 | Görünür imza, PKCS#11, platform adaptörleri | Ertelendi (`OUT_OF_SCOPE`) |
 
 ---
@@ -1534,6 +1540,26 @@ G1 `Cargo.toml`'a hiçbir şey eklemez. **APPROVED**, G2'nin ilgili crate'i ekle
 > **Test istisnası (kullanıcı onayı 2026-12-01):** `tests/signature_keychain_native.rs` her testte `/usr/bin/security` ile geçici bir TEST ONLY keychain oluşturur, TEST ONLY PKCS#12'leri içe aktarır, kullanıcının arama listesini hemen ve sonda geri yükler, keychain'i siler; broker yalnız o keychain'de arar (`signing-test-support` kapsamı). Bu, "anahtar diske yazılmaz" üretim kuralının yalnız testlere özgü bir istisnasıdır.
 
 ## 21. Değişiklik Günlüğü
+
+### 1.6.0 — 2026-12-17 (Prompt 11 G6 + G7 kapanışı; OPTION 2)
+
+- **G6 Corpus & Adversarial Kapanış (§15):**
+  - `signature_verification/structure.rs`, `byte_range.rs`, `discovery.rs`, `inspect.rs`: ham `/Sig` sözlüğünde yinelenen `/ByteRange` (PDF `#XX` kaçışlı adlar dahil) ve yinelenen `/Contents` anahtarlarını tespit eden fail-closed kontrol eklendi (sınıf 56; `ByteRangeViolation::DuplicateKey` → `SIGNATURE_BYTE_RANGE_INVALID`).
+  - `signature_signing/verify_output.rs`: önek SHA-256 kontrolü tam dosya bellek tahsisinden 64 KiB akışlı okumaya geçirildi.
+  - `tests/signature_verification_native.rs`: 10 yeni programatik/adversarial test (sınıflar 02, 04, 05, 17 + karışık geçerlilik, 20, 23, 24b, 25, 26, 28 + SubFilter matrisi, 40–42 + FieldMDP, 43, 44, 45 şifreli-imzalı, 48, 56) ve 1 `--ignored` yerel `OpenSSL 4.1.0` G2 çapraz kontrol testi eklendi.
+  - `tests/signature_signing_native.rs`: sahip parolalı (boş kullanıcı parolalı) şifreli belgenin de `SIGNATURE_ENCRYPTED_INPUT_UNSUPPORTED` ile reddedildiği doğrulandı (sınıf 46).
+  - `cms_verify.rs` / `discovery.rs`: >32 sertifika, non-detached CMS, çoklu `SignerInfo`, sıfır dışı kuyruk dolgu ve >256 imza sınırı birim testleri eklendi.
+- **G7 Güvenlik & Doğruluk Denetimi:**
+  - `tests/signature_surface.rs`: üretim imza modüllerinde ağ API'si (`reqwest`, `std::net`, `tokio::net`), loglama makrosu, gömülü PEM kök/anahtar paketi ve test fixture/anahtar referansı bulunmadığını zorlayan kalıcı `FAST_LOCAL` testi eklendi.
+  - `signature-capabilities.json`, `pdf-corpus-coverage.json`, `test-execution-registry.json`: bayat `SIG-INVALIDATION-REPORTING` ve `OPTION 1` ifadeleri `OPTION 2` gerçek durumuyla hizalandı; overclaim yok.
+  - `.github/workflows/fast-local.yml`: PDFium gerektirmeyen saf Rust imza ve broker birim testleri sıfır-test korumasıyla `FAST_LOCAL` işine bağlandı.
+- **11V / 11R Devir Özeti (OPTION 2):**
+  - **11V Native Doğrulama:** `signature_verification_native` (27 test) ve `signature_signing_native` (13 test) macOS arm64 / Linux x86_64 / Windows x86_64 native CI matrisinde çalıştırılmalı; `signature_keychain_native` (3 test, geçici TEST ONLY keychain) yalnız macOS arm64'te çalıştırılmalıdır. Gerçek kullanıcı Anahtar Zinciri'ne dokunulmaz. Paket içi smoke (`EXACT_ARTIFACT`, F5) imzalı bir PDF açıp doğrulama raporu üretecek şekilde 11V/11R'da doğrulanır.
+  - **11R Release Gate:** Bloklayan: `FAST_LOCAL` (`signature_surface`, `signature_fixture_generator`, saf Rust birim testleri) + 3 platform native imza testleri + (kapsamdaysa) paket smoke'u. İsteğe bağlı: dış birlikte çalışabilirlik (`OpenSSL 4.1.0` PASS yerel; `pdfsig`, `pyHanko`, `EU DSS` kurulu değil — `NOT RUN`).
+  - **Terminoloji:** Paket kod imzalama (macOS codesign / Windows Authenticode, F4) ile PDF dijital imzası (PAdES, G) ayrıdır; "PAdES sertifikalı" iddiası yapılmaz.
+  - **G4 / G5 Açılımı İçin Gereken Açık Kullanıcı Onayları:**
+    - **G4 (Çevrimdışı Güven Deposu & Zincir Doğrulama — CAP-09, SIG-TRUST-STORE-SETTINGS):** Profil değişikliği onayı (`OPTION 2` → G4) + yeni bağımlılık/feature onayları: macOS `security-framework` `SecTrust` API kullanımı (mevcut `signature_surface.rs` yasağının daraltılması), Windows `windows-sys` `Win32_Security_Cryptography` feature'ının açılması, Linux sistem CA/trust store okuyucu stratejisi + X.509 yol/uzantı doğrulama crate'i (veya saf Rust RFC 5280 doğrulayıcı) + yerel kullanıcı güven deposu ayar kalıcılığı tasarımı.
+    - **G5 (LTV / RFC 3161 TSA / OCSP-CRL / DSS-VRI — CAP-10, CAP-11, CAP-17):** Profil değişikliği onayı + ağ politikası onayı (Prompt 9 SSRF, zaman aşımı, 100 KiB yanıt sınırı, kullanıcı yapılandırmalı TSA URL'si — belgeden URL alınmaz, ağ kapalı zorunlu mod) + RFC 3161 TSP / RFC 6960 OCSP / RFC 5280 CRL ayrıştırma ve oluşturma için yeni crate/feature onayları (`x509-ocsp` / `x509-tsp` / `reqwest` izole worker ağı).
 
 ### 1.5.0 — 2026-12-01 (Prompt 11 G3b; taban `origin/main` 267027b)
 

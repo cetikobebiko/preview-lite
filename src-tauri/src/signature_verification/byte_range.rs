@@ -46,6 +46,8 @@ pub enum ByteRangeViolation {
     ContentsMismatch,
     /// `c + d` is not the end of a revision: some bytes of that revision are not covered.
     NotAtRevisionEnd,
+    /// The signature dictionary defines `/ByteRange` or `/Contents` more than once.
+    DuplicateKey,
 }
 
 impl ByteRangeViolation {
@@ -75,6 +77,9 @@ impl ByteRangeViolation {
                 "ByteRange boşluğu PDFium'un okuduğu /Contents ile aynı değil"
             }
             Self::NotAtRevisionEnd => "ByteRange imzanın revizyonunun sonunda bitmiyor",
+            Self::DuplicateKey => {
+                "İmza sözlüğü yinelenen /ByteRange veya /Contents anahtarı içeriyor"
+            }
         }
     }
 }

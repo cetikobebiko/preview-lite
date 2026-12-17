@@ -37,11 +37,13 @@ const ID_SIGNING_CERTIFICATE_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
 const ID_SIGNATURE_TIMESTAMP_TOKEN: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.14");
+const ID_MD5: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.2.5");
 const ID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 const ID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const ID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
 const ID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
 const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const MD5_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.4");
 const SHA1_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.5");
 const SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
 const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
@@ -133,9 +135,11 @@ impl Key {
                     Hash::Sha512 => {
                         pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone()).sign_prehash(prehash)
                     }
-                    // SHA-1 fixtures are rejected by policy before verification; any bytes do.
-                    Hash::Sha1 => pkcs1v15::SigningKey::<sha2::Sha256>::new_unprefixed(key.clone())
-                        .sign_prehash(prehash),
+                    // SHA-1 / MD5 fixtures are rejected by policy before verification; any bytes do.
+                    Hash::Sha1 | Hash::Md5 => {
+                        pkcs1v15::SigningKey::<sha2::Sha256>::new_unprefixed(key.clone())
+                            .sign_prehash(prehash)
+                    }
                 };
                 rsa::signature::SignatureEncoding::to_vec(&signature.unwrap())
             }
@@ -275,6 +279,7 @@ pub fn certificate(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hash {
+    Md5,
     Sha1,
     Sha256,
     Sha384,
@@ -284,6 +289,7 @@ pub enum Hash {
 impl Hash {
     fn oid(self) -> ObjectIdentifier {
         match self {
+            Hash::Md5 => ID_MD5,
             Hash::Sha1 => ID_SHA1,
             Hash::Sha256 => ID_SHA256,
             Hash::Sha384 => ID_SHA384,
@@ -293,7 +299,8 @@ impl Hash {
 
     pub fn digest(self, bytes: &[u8]) -> Vec<u8> {
         match self {
-            // SHA-1 is not computed anywhere (§20); a fixed stand-in of the right length.
+            // MD5 and SHA-1 are not computed anywhere (§20); fixed stand-ins of the right length.
+            Hash::Md5 => vec![0x4d; 16],
             Hash::Sha1 => vec![0x5a; 20],
             Hash::Sha256 => sha2::Sha256::digest(bytes).to_vec(),
             Hash::Sha384 => sha2::Sha384::digest(bytes).to_vec(),
@@ -320,7 +327,9 @@ pub struct CmsSpec {
     pub signature_oid: Option<ObjectIdentifier>,
     pub signed_attributes: bool,
     pub content_type: bool,
+    pub content_type_oid: Option<ObjectIdentifier>,
     pub signing_certificate_v2: bool,
+    pub signing_certificate_v2_hash_override: Option<Vec<u8>>,
     pub message_digest_override: Option<Vec<u8>>,
     /// Signs with this key instead (the certificate stays `certificate`).
     pub signing_key_override: Option<Key>,
@@ -339,7 +348,9 @@ impl CmsSpec {
             signature_oid: None,
             signed_attributes: true,
             content_type: true,
+            content_type_oid: None,
             signing_certificate_v2: true,
+            signing_certificate_v2_hash_override: None,
             message_digest_override: None,
             signing_key_override: None,
             corrupt_signature: false,
@@ -373,6 +384,7 @@ pub fn build_cms(spec: &CmsSpec, covered: &[u8]) -> Vec<u8> {
         .signature_oid
         .unwrap_or(match (&spec.key, spec.scheme, spec.hash) {
             (Key::Rsa(_), Scheme::Pss { .. }, _) => RSASSA_PSS,
+            (Key::Rsa(_), _, Hash::Md5) => MD5_WITH_RSA,
             (Key::Rsa(_), _, Hash::Sha1) => SHA1_WITH_RSA,
             (Key::Rsa(_), _, _) => RSA_ENCRYPTION,
             (_, _, Hash::Sha384) => ECDSA_WITH_SHA384,
@@ -392,9 +404,10 @@ pub fn build_cms(spec: &CmsSpec, covered: &[u8]) -> Vec<u8> {
     let signed_attrs = spec.signed_attributes.then(|| {
         let mut attributes = Vec::new();
         if spec.content_type {
+            let ct_oid = spec.content_type_oid.unwrap_or(ID_DATA);
             attributes.push(attribute(
                 ID_CONTENT_TYPE,
-                Any::encode_from(&ID_DATA).unwrap(),
+                Any::encode_from(&ct_oid).unwrap(),
             ));
         }
         let digest = spec
@@ -410,11 +423,13 @@ pub fn build_cms(spec: &CmsSpec, covered: &[u8]) -> Vec<u8> {
             Any::encode_from(&utc(2026)).unwrap(),
         ));
         if spec.signing_certificate_v2 {
-            let certificate = spec.certificate.to_der().unwrap();
+            let cert_hash = spec.signing_certificate_v2_hash_override.clone().unwrap_or_else(|| {
+                let certificate = spec.certificate.to_der().unwrap();
+                sha2::Sha256::digest(&certificate).to_vec()
+            });
             let value = SigningCertificateV2 {
                 certs: vec![EssCertIdV2 {
-                    cert_hash: OctetString::new(sha2::Sha256::digest(&certificate).to_vec())
-                        .unwrap(),
+                    cert_hash: OctetString::new(cert_hash).unwrap(),
                 }],
             };
             attributes.push(attribute(
@@ -755,6 +770,57 @@ pub fn add_unsigned_revision(pdf: &mut Pdf) {
             10,
             "<< /Title (TEST ONLY changed after signing) >>".to_string(),
         )],
+        1,
+    );
+}
+
+/// Appends a third signed field `Signature3` (objects 11–12) over a two-signature PDF.
+pub fn add_third_signature(pdf: &mut Pdf, extra: &str) {
+    let widget = "/Type /Annot /Subtype /Widget /Rect [0 0 0 0] /F 132 /P 3 0 R";
+    pdf.revision(
+        &[
+            (11, format!("<< /FT /Sig /T (Signature3) /V 12 0 R {widget} >>")),
+            (
+                12,
+                signature_dictionary("Sig", "ETSI.CAdES.detached", extra, 4, CONTENTS_BYTES),
+            ),
+            (
+                1,
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 8 0 R 11 0 R] /SigFlags 3 >> >>"
+                    .to_string(),
+            ),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R /Annots [4 0 R 8 0 R 11 0 R] >>"
+                    .to_string(),
+            ),
+        ],
+        1,
+    );
+}
+
+/// Appends an unsigned incremental revision that adds a second page (objects 13–14).
+pub fn add_second_page_revision(pdf: &mut Pdf) {
+    let content = "q 1 0 0 rg 10 10 80 80 re f Q";
+    pdf.revision(
+        &[
+            (
+                13,
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                ),
+            ),
+            (
+                14,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 13 0 R >>"
+                    .to_string(),
+            ),
+            (
+                2,
+                "<< /Type /Pages /Kids [3 0 R 14 0 R] /Count 2 >>".to_string(),
+            ),
+        ],
         1,
     );
 }

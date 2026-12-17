@@ -327,13 +327,55 @@ fn test_only_signing_credentials_are_not_bundled_or_referenced() {
         let production = content.split("#[cfg(test)]").next().unwrap_or_default();
         for forbidden in [
             "fixtures/signing",
+            "fixtures/signature",
             "join(\"signing\")",
             ".p12\"",
+            ".pkcs1.der",
             "TEST-ONLY-pass",
+            "TEST-ONLY-rsa",
+            "TEST-ONLY-root-ca",
         ] {
             assert!(
                 !production.contains(forbidden),
                 "{path:?} refers to the TEST ONLY signing fixtures ({forbidden})"
+            );
+        }
+    }
+}
+
+/// Prompt 11 G7 security boundary (design §13, §19): offline signature modules never touch
+/// networking APIs, never embed root CA bundles or private keys, and never log secrets.
+#[test]
+fn signature_modules_have_no_network_logging_or_embedded_cert_bundles() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = manifest_dir.join("src");
+    let mut files = Vec::new();
+    for dir in ["signature_verification", "signature_signing", "signing_broker"] {
+        collect_rs_files(&src.join(dir), &mut files);
+    }
+    assert!(files.len() >= 20, "signature modules were not scanned");
+    for path in files {
+        let full = fs::read_to_string(&path).unwrap();
+        let production = full.split("#[cfg(test)]").next().unwrap_or_default();
+        for forbidden in [
+            "reqwest",
+            "std::net",
+            "tokio::net",
+            "TcpStream",
+            "UdpSocket",
+            "webpki",
+            "BEGIN CERTIFICATE",
+            "BEGIN PRIVATE KEY",
+            "BEGIN RSA PRIVATE KEY",
+            "tracing::",
+            "log::",
+            "println!",
+            "eprintln!",
+            "dbg!",
+        ] {
+            assert!(
+                !production.contains(forbidden),
+                "{path:?} uses forbidden G7 identifier {forbidden} in production code"
             );
         }
     }

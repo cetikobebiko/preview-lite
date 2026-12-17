@@ -85,6 +85,29 @@ jobs:
         run: cargo test --locked --features plugin-test-support --test plugin_worker_supervisor
         working-directory: src-tauri
 
+      - name: Run pure-Rust signature and signing-broker unit tests (no PDFium)
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          for filter in \
+            signing_broker \
+            signature_signing \
+            signature_verification::byte_range \
+            signature_verification::cms_verify \
+            signature_verification::digest \
+            signature_verification::inspect \
+            signature_verification::limits \
+            signature_verification::revisions \
+            signature_verification::structure; do
+            out="$(cargo test --locked --lib "$filter" 2>&1)"
+            echo "$out"
+            if echo "$out" | grep -q "running 0 tests"; then
+              echo "::error::FAST_LOCAL zero-test false-green for --lib $filter"
+              exit 1
+            fi
+          done
+
       - name: Run FAST_LOCAL targets and capture evidence
         run: node scripts/collect-test-evidence.mjs --output test-evidence.json
 

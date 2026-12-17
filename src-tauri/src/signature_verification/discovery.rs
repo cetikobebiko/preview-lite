@@ -65,6 +65,10 @@ pub struct DiscoveredSignature {
     pub field_mdp: Option<super::report::FieldMdpReport>,
     /// `/Perms /DocMDP` points at this signature.
     pub certification: bool,
+    /// Raw signature dictionary had duplicate `/ByteRange` keys.
+    pub has_duplicate_byte_range: bool,
+    /// Raw signature dictionary had duplicate `/Contents` keys.
+    pub has_duplicate_contents: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +320,10 @@ pub fn combine(
             structural_docmdp_p: structural.and_then(|signature| signature.docmdp_p),
             field_mdp: structural.and_then(|signature| signature.field_mdp.clone()),
             certification: false,
+            has_duplicate_byte_range: structural
+                .is_some_and(|signature| signature.has_duplicate_byte_range),
+            has_duplicate_contents: structural
+                .is_some_and(|signature| signature.has_duplicate_contents),
         });
         if object.contents.is_none() {
             if object.contents_length > MAX_CONTENTS_BYTES as u64 {
@@ -383,6 +391,8 @@ pub fn combine(
                 structural_docmdp_p: signature.docmdp_p,
                 field_mdp: signature.field_mdp.clone(),
                 certification: false,
+                has_duplicate_byte_range: signature.has_duplicate_byte_range,
+                has_duplicate_contents: signature.has_duplicate_contents,
             });
         }
         if unreferenced > 0 {
@@ -598,5 +608,21 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "DISCOVERY_SOURCE_MISMATCH"));
+    }
+
+    #[test]
+    fn signature_count_limit_returns_too_many_signatures() {
+        let too_many: Vec<PdfiumSignature> = (0..=MAX_SIGNATURES)
+            .map(|i| PdfiumSignature {
+                byte_range: vec![0, 10 + i as i64, 20 + i as i64, 5],
+                contents: Some(vec![0x30]),
+                contents_length: 1,
+                ..PdfiumSignature::default()
+            })
+            .collect();
+        assert_eq!(
+            combine(Some(too_many), Ok(Structure::default())),
+            Err(DiscoveryError::TooManySignatures)
+        );
     }
 }
