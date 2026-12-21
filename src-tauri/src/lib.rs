@@ -57,6 +57,7 @@ pub mod secure_redaction;
 pub mod secure_redaction_inspection;
 pub mod secure_redaction_raster;
 pub mod secure_redaction_verifier;
+pub mod signature_ltv;
 pub mod signature_signing;
 pub mod signature_trust;
 pub mod signature_verification;
