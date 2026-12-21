@@ -23010,6 +23010,7 @@ mod tests {
         let additional_hardlink = documents.path().join("extra-hl.pdf");
         fs::hard_link(&additional, &additional_hardlink).unwrap();
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut conflicting_targets = vec![
             original.clone(),
             additional.clone(),

@@ -10,9 +10,11 @@ use super::chain::{
     TrustEvaluationDetail, TrustKeyUsageStatus, TrustOverallStatus, TrustPolicyLimits,
     TrustPolicyStatus, TrustRevocationStatus, TrustValidityStatus,
 };
+#[cfg(target_os = "macos")]
+use super::platform_store::load_platform_trust_anchors;
 use super::platform_store::{
-    load_anchors_from_pem_bundle_bytes, load_anchors_from_pem_bundle_file,
-    load_platform_trust_anchors, PlatformStoreStatus, TrustAnchor, TrustStoreSource,
+    load_anchors_from_pem_bundle_bytes, load_anchors_from_pem_bundle_file, PlatformStoreStatus,
+    TrustAnchor, TrustStoreSource,
 };
 use super::settings::{
     parse_trust_anchor_bytes, validate_settings, SignatureTrustSettings, TrustSettingsError,

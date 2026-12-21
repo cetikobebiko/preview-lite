@@ -742,10 +742,13 @@ fn signature_modules_have_no_network_logging_or_embedded_cert_bundles() {
     );
 
     // Verify `signature_ltv/network.rs` loopback override is strictly compile-time gated.
-    let ltv_net =
-        fs::read_to_string(&ltv_network_rs).expect("Failed to read signature_ltv/network.rs");
+    let ltv_net = fs::read_to_string(&ltv_network_rs)
+        .expect("Failed to read signature_ltv/network.rs")
+        .replace("\r\n", "\n");
     assert!(
-        ltv_net.contains("#[cfg(any(test, feature = \"signing-test-support\"))]\n    pub allow_loopback_for_test"),
+        ltv_net.contains(
+            "#[cfg(any(test, feature = \"signing-test-support\"))]\n    pub allow_loopback_for_test"
+        ),
         "allow_loopback_for_test must be strictly gated under #[cfg(any(test, feature = \"signing-test-support\"))]"
     );
 }
