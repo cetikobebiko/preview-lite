@@ -416,7 +416,11 @@ pub fn verify_ocsp_response(
 }
 
 type OuterOcspResponse = (u8, Option<(ObjectIdentifier, Vec<u8>)>);
-type BasicOcspEnvelope = (AlgorithmIdentifierOwned, BitString, Vec<(Vec<u8>, Certificate)>);
+type BasicOcspEnvelope = (
+    AlgorithmIdentifierOwned,
+    BitString,
+    Vec<(Vec<u8>, Certificate)>,
+);
 
 fn parse_outer_ocsp_response(der: &[u8]) -> Result<OuterOcspResponse, OcspError> {
     let mut reader = SliceReader::new(der)
@@ -516,7 +520,9 @@ fn parse_response_data(tbs_der: &[u8]) -> Result<ParsedResponseData, OcspError> 
                 let mut vr = SliceReader::new(v_wrap.value())?;
                 let version: u8 = vr.decode()?;
                 if version != 0 {
-                    return Err(der::Error::from(der::ErrorKind::Value { tag: Tag::Integer }));
+                    return Err(der::Error::from(der::ErrorKind::Value {
+                        tag: Tag::Integer,
+                    }));
                 }
             }
 
@@ -784,7 +790,8 @@ fn find_matching_single_response<'a>(
         .subject_public_key_info()
         .subject_public_key
         .raw_bytes();
-    let subject_serial = strip_leading_zero_bytes(subject_cert.tbs_certificate().serial_number().as_bytes());
+    let subject_serial =
+        strip_leading_zero_bytes(subject_cert.tbs_certificate().serial_number().as_bytes());
 
     for single in responses {
         let single_serial = strip_leading_zero_bytes(single.cert_id.serial_number.as_bytes());

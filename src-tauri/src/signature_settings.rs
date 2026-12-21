@@ -15,7 +15,7 @@
 
 use crate::document_session::{DocumentSessionError, DocumentSessionStore};
 use crate::signature_ltv::SignatureLtvSettings;
-use crate::signature_trust::settings::{MAX_TRUST_ANCHOR_INPUT_BYTES, SignatureTrustSettings};
+use crate::signature_trust::settings::{SignatureTrustSettings, MAX_TRUST_ANCHOR_INPUT_BYTES};
 use crate::signature_trust::CustomTrustAnchor;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -101,21 +101,21 @@ pub fn read_signature_settings_in(dir: &Path) -> Result<SignatureSettings, Docum
         )
     })?;
 
-    let parse_result: Result<SignatureSettings, String> = if bytes.len() > MAX_SIGNATURE_SETTINGS_BYTES
-    {
-        Err(format!(
-            "imza ayarları dosyası {} bayt sınırını aşıyor",
-            MAX_SIGNATURE_SETTINGS_BYTES
-        ))
-    } else {
-        match serde_json::from_slice::<SignatureSettings>(&bytes) {
-            Ok(parsed) => match validate_signature_settings(&parsed) {
-                Ok(()) => Ok(parsed),
-                Err(err) => Err(err.message),
-            },
-            Err(err) => Err(format!("geçersiz JSON: {err}")),
-        }
-    };
+    let parse_result: Result<SignatureSettings, String> =
+        if bytes.len() > MAX_SIGNATURE_SETTINGS_BYTES {
+            Err(format!(
+                "imza ayarları dosyası {} bayt sınırını aşıyor",
+                MAX_SIGNATURE_SETTINGS_BYTES
+            ))
+        } else {
+            match serde_json::from_slice::<SignatureSettings>(&bytes) {
+                Ok(parsed) => match validate_signature_settings(&parsed) {
+                    Ok(()) => Ok(parsed),
+                    Err(err) => Err(err.message),
+                },
+                Err(err) => Err(format!("geçersiz JSON: {err}")),
+            }
+        };
 
     match parse_result {
         Ok(settings) => Ok(settings),
@@ -446,12 +446,9 @@ mod tests {
         let temp_root = tempfile::tempdir().unwrap();
         let inside_private = temp_root.path().join("ca.pem");
         fs::write(&inside_private, b"not-a-cert").unwrap();
-        let err = import_trust_anchor_from_path(
-            inside_private.to_str().unwrap(),
-            None,
-            temp_root.path(),
-        )
-        .unwrap_err();
+        let err =
+            import_trust_anchor_from_path(inside_private.to_str().unwrap(), None, temp_root.path())
+                .unwrap_err();
         assert_eq!(
             err.code,
             crate::signature_signing::SIGNATURE_TARGET_PROTECTED_PATH

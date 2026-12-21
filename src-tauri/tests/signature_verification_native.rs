@@ -589,8 +589,7 @@ fn inspect_bytes(
     let _guard = PDFIUM_TEST_MUTEX.lock();
     let report = inspect_signatures(&path, credential, "session-g6", 11)
         .unwrap_or_else(|(code, message)| panic!("{label}: {code} {message}"));
-    validate_report(&report, "session-g6", 11)
-        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+    validate_report(&report, "session-g6", 11).unwrap_or_else(|error| panic!("{label}: {error:?}"));
     report
 }
 
@@ -627,7 +626,10 @@ fn build_linearized_unsigned_pdf() -> Vec<u8> {
         ],
         1,
     );
-    pdf.revision(&[(8, "<< /Producer (TEST ONLY linearized) >>".to_string())], 1);
+    pdf.revision(
+        &[(8, "<< /Producer (TEST ONLY linearized) >>".to_string())],
+        1,
+    );
     pdf.bytes
 }
 
@@ -807,10 +809,7 @@ fn multi_page_linearized_and_objstm_unsigned_documents_verify_as_unsigned() {
     }
     objects.push((
         2,
-        format!(
-            "<< /Type /Pages /Kids [{}] /Count 105 >>",
-            kids.join(" ")
-        ),
+        format!("<< /Type /Pages /Kids [{}] /Count 105 >>", kids.join(" ")),
     ));
     pdf.revision(&objects, 1);
     let report = inspect_bytes("class-02-105-pages", &pdf.bytes, None);
@@ -840,7 +839,10 @@ fn three_sequential_signatures_and_mixed_validity_are_independent() {
     let s = signers();
     let mut pdf = Base::new(Layout::Signed).build();
     sign_last(&mut pdf.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     add_second_signature(&mut pdf, "");
     sign_last(&mut pdf.bytes, |covered| {
@@ -879,7 +881,10 @@ fn three_sequential_signatures_and_mixed_validity_are_independent() {
     // Mixed validity A: first signature valid, second signature value corrupted.
     let mut mixed_a = Base::new(Layout::Signed).build();
     sign_last(&mut mixed_a.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     add_second_signature(&mut mixed_a, "");
     let mut corrupt_second = CmsSpec::new(s.p256.clone(), s.p256_certificate.clone());
@@ -907,7 +912,9 @@ fn three_sequential_signatures_and_mixed_validity_are_independent() {
     let mut mixed_b = Base::new(Layout::Signed).build();
     let mut corrupt_first = CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone());
     corrupt_first.corrupt_signature = true;
-    sign_last(&mut mixed_b.bytes, |covered| build_cms(&corrupt_first, covered));
+    sign_last(&mut mixed_b.bytes, |covered| {
+        build_cms(&corrupt_first, covered)
+    });
     add_second_signature(&mut mixed_b, "");
     sign_last(&mut mixed_b.bytes, |covered| {
         build_cms(
@@ -938,7 +945,10 @@ fn structural_page_modification_and_incremental_page_addition_fail_closed() {
     let s = signers();
     let mut base = Base::new(Layout::Signed).build();
     sign_last(&mut base.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
 
     // In-place page tree tampering within covered bytes (/Count 1 -> /Count 2).
@@ -947,7 +957,10 @@ fn structural_page_modification_and_incremental_page_addition_fail_closed() {
     in_place[at + 7] = b'2';
     let report = inspect_bytes("class-20-in-place", &in_place, None);
     let sig = only(&report);
-    assert_eq!(sig.cryptographic_integrity, CryptographicIntegrityStatus::Invalid);
+    assert_eq!(
+        sig.cryptographic_integrity,
+        CryptographicIntegrityStatus::Invalid
+    );
     assert!(codes(&sig.findings).contains(&"SIGNATURE_DIGEST_MISMATCH"));
     assert_eq!(
         report.document_modification_status,
@@ -959,7 +972,10 @@ fn structural_page_modification_and_incremental_page_addition_fail_closed() {
     add_second_page_revision(&mut appended);
     let report = inspect_bytes("class-20-incremental-page", &appended.bytes, None);
     let sig = only(&report);
-    assert_eq!(sig.cryptographic_integrity, CryptographicIntegrityStatus::Valid);
+    assert_eq!(
+        sig.cryptographic_integrity,
+        CryptographicIntegrityStatus::Valid
+    );
     assert_eq!(
         sig.document_modification,
         ModificationScope::LaterRevisionUnclassified
@@ -1038,7 +1054,10 @@ fn cms_attribute_and_replay_attacks_are_invalid_or_malformed() {
     sign_last(&mut pdf.bytes, |covered| build_cms(&bad_ess, covered));
     let report = inspect_bytes("class-23-ess-mismatch", &pdf.bytes, None);
     let sig = only(&report);
-    assert_eq!(sig.cryptographic_integrity, CryptographicIntegrityStatus::Invalid);
+    assert_eq!(
+        sig.cryptographic_integrity,
+        CryptographicIntegrityStatus::Invalid
+    );
     assert!(codes(&sig.findings).contains(&"CMS_SIGNING_CERTIFICATE_MISMATCH"));
 
     // Class 24b: content-type attribute present but wrong OID (ID_SIGNED_DATA instead of ID_DATA).
@@ -1048,7 +1067,10 @@ fn cms_attribute_and_replay_attacks_are_invalid_or_malformed() {
     sign_last(&mut pdf.bytes, |covered| build_cms(&wrong_ct, covered));
     let report = inspect_bytes("class-24b-wrong-ct", &pdf.bytes, None);
     let sig = only(&report);
-    assert_eq!(sig.cryptographic_integrity, CryptographicIntegrityStatus::Invalid);
+    assert_eq!(
+        sig.cryptographic_integrity,
+        CryptographicIntegrityStatus::Invalid
+    );
     assert!(codes(&sig.findings).contains(&"CMS_CONTENT_TYPE_ATTRIBUTE_INVALID"));
 
     // Class 25: non-canonical SignedAttributes DER order.
@@ -1060,7 +1082,10 @@ fn cms_attribute_and_replay_attacks_are_invalid_or_malformed() {
     });
     let report = inspect_bytes("class-25-non-canonical-der", &pdf.bytes, None);
     let sig = only(&report);
-    assert_eq!(sig.cryptographic_integrity, CryptographicIntegrityStatus::Malformed);
+    assert_eq!(
+        sig.cryptographic_integrity,
+        CryptographicIntegrityStatus::Malformed
+    );
     assert!(codes(&sig.findings).contains(&"CMS_SIGNED_ATTRIBUTES_NOT_DER"));
 
     // Class 26: signature replay — valid CMS of doc A injected into distinct doc B.
@@ -1078,7 +1103,10 @@ fn cms_attribute_and_replay_attacks_are_invalid_or_malformed() {
     let report = inspect_bytes("class-26-replay", &doc_b.bytes, None);
     let sig = only(&report);
     assert_eq!(sig.byte_range_status, ByteRangeStatus::Valid);
-    assert_eq!(sig.cryptographic_integrity, CryptographicIntegrityStatus::Invalid);
+    assert_eq!(
+        sig.cryptographic_integrity,
+        CryptographicIntegrityStatus::Invalid
+    );
     assert!(codes(&sig.findings).contains(&"SIGNATURE_DIGEST_MISMATCH"));
 }
 
@@ -1111,7 +1139,10 @@ fn disallowed_md5_and_unsupported_subfilters_are_not_verified() {
     sha1_sub.sub_filter = "adbe.pkcs7.sha1";
     let mut pdf = sha1_sub.build();
     sign_last(&mut pdf.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     let report = inspect_bytes("subfilter-sha1", &pdf.bytes, None);
     let sig = only(&report);
@@ -1126,7 +1157,10 @@ fn disallowed_md5_and_unsupported_subfilters_are_not_verified() {
     custom.sub_filter = "Vendor.Custom.detached";
     let mut pdf = custom.build();
     sign_last(&mut pdf.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     let report = inspect_bytes("subfilter-unknown", &pdf.bytes, None);
     let sig = only(&report);
@@ -1150,7 +1184,10 @@ fn docmdp_p2_p3_and_fieldmdp_are_reported_fail_closed() {
     p2.catalog_extra = " /Perms << /DocMDP 5 0 R >>".into();
     let mut pdf = p2.build();
     sign_last(&mut pdf.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     add_second_page_revision(&mut pdf);
     let report = inspect_bytes("class-40-41-docmdp-p2", &pdf.bytes, None);
@@ -1176,7 +1213,10 @@ fn docmdp_p2_p3_and_fieldmdp_are_reported_fail_closed() {
     p3.catalog_extra = " /Perms << /DocMDP 5 0 R >>".into();
     let mut pdf = p3.build();
     sign_last(&mut pdf.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     add_unsigned_revision(&mut pdf);
     let report = inspect_bytes("class-42-docmdp-p3", &pdf.bytes, None);
@@ -1219,7 +1259,10 @@ fn signed_linearized_and_objstm_pdfs_verify() {
     assert_eq!(report.inspection_status, InspectionStatus::Complete);
     let sig = only(&report);
     assert_valid(sig, "RSA-PKCS1v15-2048", PadesLevel::PadesBB);
-    assert_eq!(sig.document_modification, ModificationScope::NoLaterRevision);
+    assert_eq!(
+        sig.document_modification,
+        ModificationScope::NoLaterRevision
+    );
     assert_eq!(
         report.document_modification_status,
         DocumentModificationStatus::NoModifications
@@ -1233,7 +1276,10 @@ fn signed_linearized_and_objstm_pdfs_verify() {
     assert_eq!(report.inspection_status, InspectionStatus::Complete);
     let sig = only(&report);
     assert_valid(sig, "RSA-PKCS1v15-2048", PadesLevel::PadesBB);
-    assert_eq!(sig.document_modification, ModificationScope::NoLaterRevision);
+    assert_eq!(
+        sig.document_modification,
+        ModificationScope::NoLaterRevision
+    );
     assert_eq!(
         report.document_modification_status,
         DocumentModificationStatus::NoModifications
@@ -1368,7 +1414,10 @@ fn encrypted_signed_pdf_verifies_only_with_credential() {
     let sig = only(&ok);
     assert_valid(sig, "RSA-PKCS1v15-2048", PadesLevel::PadesBB);
     assert_eq!(sig.field_name.as_deref(), Some("EncryptedSig1"));
-    assert_eq!(sig.document_modification, ModificationScope::NoLaterRevision);
+    assert_eq!(
+        sig.document_modification,
+        ModificationScope::NoLaterRevision
+    );
     assert_eq!(
         ok.document_modification_status,
         DocumentModificationStatus::NoModifications
@@ -1416,7 +1465,10 @@ fn multi_empty_signature_fields_and_partial_signing() {
         1,
     );
     sign_last(&mut pdf.bytes, |covered| {
-        build_cms(&CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()), covered)
+        build_cms(
+            &CmsSpec::new(s.rsa.clone(), s.rsa_certificate.clone()),
+            covered,
+        )
     });
     let partial = inspect_bytes("class-48-partial-signed", &pdf.bytes, None);
     assert_eq!(partial.total_signatures, 1);
@@ -1441,11 +1493,8 @@ fn duplicate_byte_range_or_contents_keys_are_rejected() {
         "/M (D:20260101000000Z) /ByteRange [0 10 20 30]",
         1,
     );
-    let sig_escaped_dup = real_sig.replacen(
-        "/ByteRange [",
-        "/Byte#52ange [0 10 20 30] /ByteRange [",
-        1,
-    );
+    let sig_escaped_dup =
+        real_sig.replacen("/ByteRange [", "/Byte#52ange [0 10 20 30] /ByteRange [", 1);
     let sig_dup_contents = real_sig.replacen(
         "/M (D:20260101000000Z)",
         "/M (D:20260101000000Z) /Contents <3000>",
@@ -1500,8 +1549,7 @@ fn duplicate_byte_range_or_contents_keys_are_rejected() {
             covered.extend_from_slice(&pdf.bytes[contents_end..]);
             let cms = build_cms(&spec, &covered);
             let hex: String = cms.iter().map(|byte| format!("{byte:02X}")).collect();
-            pdf.bytes[contents_at + 1..contents_at + 1 + hex.len()]
-                .copy_from_slice(hex.as_bytes());
+            pdf.bytes[contents_at + 1..contents_at + 1 + hex.len()].copy_from_slice(hex.as_bytes());
         } else {
             sign_last(&mut pdf.bytes, |covered| build_cms(&spec, covered));
         }
@@ -1509,10 +1557,22 @@ fn duplicate_byte_range_or_contents_keys_are_rejected() {
     };
 
     for (label, bytes) in [
-        ("class-56-dup-br-before", build_with_sig(sig_decoy_before, false)),
-        ("class-56-dup-br-after", build_with_sig(sig_decoy_after, true)),
-        ("class-56-dup-br-hex-escaped", build_with_sig(sig_escaped_dup, false)),
-        ("class-56-dup-contents", build_with_sig(sig_dup_contents, true)),
+        (
+            "class-56-dup-br-before",
+            build_with_sig(sig_decoy_before, false),
+        ),
+        (
+            "class-56-dup-br-after",
+            build_with_sig(sig_decoy_after, true),
+        ),
+        (
+            "class-56-dup-br-hex-escaped",
+            build_with_sig(sig_escaped_dup, false),
+        ),
+        (
+            "class-56-dup-contents",
+            build_with_sig(sig_dup_contents, true),
+        ),
     ] {
         let report = inspect_bytes(label, &bytes, None);
         assert!(
@@ -1527,9 +1587,10 @@ fn duplicate_byte_range_or_contents_keys_are_rejected() {
             "{label}: every discovered signature must fail closed: {report:#?}"
         );
         assert!(
-            report.signatures.iter().any(|sig| {
-                codes(&sig.findings).contains(&"SIGNATURE_BYTE_RANGE_INVALID")
-            }),
+            report
+                .signatures
+                .iter()
+                .any(|sig| { codes(&sig.findings).contains(&"SIGNATURE_BYTE_RANGE_INVALID") }),
             "{label}: expected SIGNATURE_BYTE_RANGE_INVALID: {report:#?}"
         );
         assert_eq!(
@@ -1597,9 +1658,7 @@ fn openssl_cms_verify_cross_checks_g2_fixtures() {
         std::fs::write(&content_path, &covered).unwrap();
         std::fs::write(&sig_path, &cms).unwrap();
         let output = std::process::Command::new(&openssl)
-            .args([
-                "cms", "-verify", "-binary", "-inform", "DER", "-noverify",
-            ])
+            .args(["cms", "-verify", "-binary", "-inform", "DER", "-noverify"])
             .arg("-in")
             .arg(&sig_path)
             .arg("-content")

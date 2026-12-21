@@ -276,10 +276,7 @@ pub(crate) fn der_tlv_header(
         for _ in 0..count {
             let byte = *bytes.get(cursor).ok_or(DerScanError::Truncated)?;
             cursor += 1;
-            value = value
-                .checked_mul(256)
-                .ok_or(DerScanError::Truncated)?
-                | usize::from(byte);
+            value = value.checked_mul(256).ok_or(DerScanError::Truncated)? | usize::from(byte);
         }
         value
     };
@@ -442,12 +439,13 @@ pub(crate) fn check_public_key_strength(
             None => return Err("missing EC curve parameter".into()),
         }
     }
-    Err(format!("unsupported public key algorithm OID {}", spki.algorithm.oid))
+    Err(format!(
+        "unsupported public key algorithm OID {}",
+        spki.algorithm.oid
+    ))
 }
 
-fn parse_pss_params(
-    parameters: Option<&Any>,
-) -> Result<(CertHashAlg, usize), CertSigVerifyError> {
+fn parse_pss_params(parameters: Option<&Any>) -> Result<(CertHashAlg, usize), CertSigVerifyError> {
     let encoded = match parameters {
         Some(any) => any.to_der().map_err(|_| {
             CertSigVerifyError::SignatureFailed("malformed RSA-PSS parameters".into())
@@ -459,8 +457,10 @@ fn parse_pss_params(
             ));
         }
     };
-    let params: rsa::pkcs1::RsaPssParams<Any> = rsa::pkcs1::RsaPssParams::try_from(encoded.as_slice())
-        .map_err(|_| CertSigVerifyError::SignatureFailed("invalid RSA-PSS parameters".into()))?;
+    let params: rsa::pkcs1::RsaPssParams<Any> =
+        rsa::pkcs1::RsaPssParams::try_from(encoded.as_slice()).map_err(|_| {
+            CertSigVerifyError::SignatureFailed("invalid RSA-PSS parameters".into())
+        })?;
     let hash_oid = params.hash.oid;
     let hash_alg = match hash_oid {
         o if o == ID_SHA256 => CertHashAlg::Sha256,
@@ -566,25 +566,27 @@ fn verify_cert_signature(
         let spki_der = issuer_spki.to_der().map_err(|_| {
             CertSigVerifyError::SignatureFailed("failed to encode issuer SPKI".into())
         })?;
-        let key =
-            <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der)
-                .map_err(|_| {
-                    CertSigVerifyError::SignatureFailed("invalid issuer RSA public key".into())
-                })?;
+        let key = <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der)
+            .map_err(|_| {
+            CertSigVerifyError::SignatureFailed("invalid issuer RSA public key".into())
+        })?;
         let sig = rsa::pkcs1v15::Signature::try_from(sig_bytes).map_err(|_| {
             CertSigVerifyError::SignatureFailed("malformed RSA PKCS#1 v1.5 signature".into())
         })?;
         let digest = hash_alg.hash(tbs_bytes);
-        let ok = match hash_alg {
-            CertHashAlg::Sha256 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(key)
-                .verify_prehash(&digest, &sig),
-            CertHashAlg::Sha384 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha384>::new(key)
-                .verify_prehash(&digest, &sig),
-            CertHashAlg::Sha512 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(key)
-                .verify_prehash(&digest, &sig),
-        };
+        let ok =
+            match hash_alg {
+                CertHashAlg::Sha256 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(key)
+                    .verify_prehash(&digest, &sig),
+                CertHashAlg::Sha384 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha384>::new(key)
+                    .verify_prehash(&digest, &sig),
+                CertHashAlg::Sha512 => rsa::pkcs1v15::VerifyingKey::<sha2::Sha512>::new(key)
+                    .verify_prehash(&digest, &sig),
+            };
         return ok.map_err(|_| {
-            CertSigVerifyError::SignatureFailed("RSA PKCS#1 v1.5 certificate signature invalid".into())
+            CertSigVerifyError::SignatureFailed(
+                "RSA PKCS#1 v1.5 certificate signature invalid".into(),
+            )
         });
     }
 
@@ -598,11 +600,10 @@ fn verify_cert_signature(
         let spki_der = issuer_spki.to_der().map_err(|_| {
             CertSigVerifyError::SignatureFailed("failed to encode issuer SPKI".into())
         })?;
-        let key =
-            <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der)
-                .map_err(|_| {
-                    CertSigVerifyError::SignatureFailed("invalid issuer RSA public key".into())
-                })?;
+        let key = <rsa::PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&spki_der)
+            .map_err(|_| {
+            CertSigVerifyError::SignatureFailed("invalid issuer RSA public key".into())
+        })?;
         let sig = rsa::pss::Signature::try_from(sig_bytes).map_err(|_| {
             CertSigVerifyError::SignatureFailed("malformed RSA-PSS signature".into())
         })?;
@@ -652,12 +653,17 @@ fn verify_cert_signature(
                     .map_err(|_| {
                         CertSigVerifyError::SignatureFailed("invalid P-256 issuer key".into())
                     })?;
-                let sig =
-                    ecdsa::der::Signature::<p256::NistP256>::from_bytes(sig_bytes).map_err(|_| {
-                        CertSigVerifyError::SignatureFailed("malformed ECDSA P-256 signature".into())
-                    })?;
+                let sig = ecdsa::der::Signature::<p256::NistP256>::from_bytes(sig_bytes).map_err(
+                    |_| {
+                        CertSigVerifyError::SignatureFailed(
+                            "malformed ECDSA P-256 signature".into(),
+                        )
+                    },
+                )?;
                 key.verify_prehash(&digest, &sig).map_err(|_| {
-                    CertSigVerifyError::SignatureFailed("ECDSA P-256 certificate signature invalid".into())
+                    CertSigVerifyError::SignatureFailed(
+                        "ECDSA P-256 certificate signature invalid".into(),
+                    )
                 })
             }
             Some(c) if c == CURVE_P384 => {
@@ -665,12 +671,17 @@ fn verify_cert_signature(
                     .map_err(|_| {
                         CertSigVerifyError::SignatureFailed("invalid P-384 issuer key".into())
                     })?;
-                let sig =
-                    ecdsa::der::Signature::<p384::NistP384>::from_bytes(sig_bytes).map_err(|_| {
-                        CertSigVerifyError::SignatureFailed("malformed ECDSA P-384 signature".into())
-                    })?;
+                let sig = ecdsa::der::Signature::<p384::NistP384>::from_bytes(sig_bytes).map_err(
+                    |_| {
+                        CertSigVerifyError::SignatureFailed(
+                            "malformed ECDSA P-384 signature".into(),
+                        )
+                    },
+                )?;
                 key.verify_prehash(&digest, &sig).map_err(|_| {
-                    CertSigVerifyError::SignatureFailed("ECDSA P-384 certificate signature invalid".into())
+                    CertSigVerifyError::SignatureFailed(
+                        "ECDSA P-384 certificate signature invalid".into(),
+                    )
                 })
             }
             _ => Err(CertSigVerifyError::SignatureFailed(
@@ -1102,7 +1113,10 @@ fn check_validity_window(
             any_invalid_window = true;
             push_reason(
                 reasons,
-                format!("{role} ({}) has inverted validity window", item.subject_display),
+                format!(
+                    "{role} ({}) has inverted validity window",
+                    item.subject_display
+                ),
             );
             continue;
         }
@@ -1292,7 +1306,10 @@ fn check_key_usage_and_eku(
         Ok(None) => {}
         Err(_) => {
             ku_status = TrustKeyUsageStatus::Invalid;
-            push_reason(reasons, "Signer certificate has malformed KeyUsage extension");
+            push_reason(
+                reasons,
+                "Signer certificate has malformed KeyUsage extension",
+            );
         }
     }
 
@@ -1569,7 +1586,10 @@ pub fn evaluate_chain_for_purpose(
         } else if chain_status == TrustChainBuildStatus::Built {
             chain_status = TrustChainBuildStatus::SignatureFailed;
         }
-        push_reason(&mut reasons, format!("Signer public key rejected: {weak_reason}"));
+        push_reason(
+            &mut reasons,
+            format!("Signer public key rejected: {weak_reason}"),
+        );
     }
 
     let chain_subjects: Vec<String> = chain.iter().map(|c| c.subject_display.clone()).collect();
@@ -1655,7 +1675,10 @@ fn derive_overall_status(
         return TrustOverallStatus::Untrusted;
     }
     if key_usage_status == TrustKeyUsageStatus::Invalid
-        || matches!(eku_status, TrustEkuStatus::Incompatible | TrustEkuStatus::Invalid)
+        || matches!(
+            eku_status,
+            TrustEkuStatus::Incompatible | TrustEkuStatus::Invalid
+        )
     {
         return TrustOverallStatus::Untrusted;
     }
@@ -1670,7 +1693,8 @@ fn derive_overall_status(
     }
 
     // Store unavailable/unsupported with no anchors -> Indeterminate (never Trusted, distinct from Untrusted).
-    if store_unavailable_and_empty && !matches!(anchor_status, TrustAnchorStatus::TrustedRoot { .. })
+    if store_unavailable_and_empty
+        && !matches!(anchor_status, TrustAnchorStatus::TrustedRoot { .. })
     {
         return TrustOverallStatus::Indeterminate;
     }
@@ -1706,7 +1730,10 @@ fn derive_overall_status(
         && matches!(anchor_status, TrustAnchorStatus::TrustedRoot { .. })
         && validity_status == TrustValidityStatus::Within
         && key_usage_status == TrustKeyUsageStatus::Valid
-        && matches!(eku_status, TrustEkuStatus::Compatible | TrustEkuStatus::NotPresent)
+        && matches!(
+            eku_status,
+            TrustEkuStatus::Compatible | TrustEkuStatus::NotPresent
+        )
         && policy_status == TrustPolicyStatus::Ok
     {
         TrustOverallStatus::Trusted

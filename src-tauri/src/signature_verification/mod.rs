@@ -74,7 +74,9 @@ pub fn validate_report(
         if dss.vri_keys.len() > crate::signature_ltv::dss::MAX_DSS_VRI_ENTRIES
             || !dss.vri_keys.iter().all(|key| key.len() <= 64)
         {
-            return Err(invalid_report("İmza raporundaki DSS özeti sınırların dışında"));
+            return Err(invalid_report(
+                "İmza raporundaki DSS özeti sınırların dışında",
+            ));
         }
     }
     for dts in &report.doc_timestamps {
@@ -167,8 +169,7 @@ pub fn validate_report(
                     "İmza raporu DSS/iptal kanıtı olmadan B-LT+ iddia ediyor",
                 ));
             }
-            if signature.pades_validated_level == PadesLevel::PadesBLTA
-                && !has_valid_trusted_doc_ts
+            if signature.pades_validated_level == PadesLevel::PadesBLTA && !has_valid_trusted_doc_ts
             {
                 return Err(invalid_report(
                     "İmza raporu güvenilir belge zaman damgası olmadan B-LTA iddia ediyor",

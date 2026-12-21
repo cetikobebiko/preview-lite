@@ -573,10 +573,7 @@ fn scan_dict(
         );
     }
     if dict.has(b"OPI") {
-        push_limited(
-            &mut scan.external,
-            format!("{}: OPI sözlüğü", id_label(id)),
-        );
+        push_limited(&mut scan.external, format!("{}: OPI sözlüğü", id_label(id)));
     }
     if type_name.as_deref() == Some("Font")
         && !matches!(subtype.as_deref(), Some("CIDFontType0" | "CIDFontType2"))

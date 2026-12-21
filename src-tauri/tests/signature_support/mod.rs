@@ -125,22 +125,20 @@ impl Key {
         use rsa::{pkcs1v15, pss};
         match (self, scheme) {
             (Key::Rsa(key), Scheme::Pkcs1v15) => {
-                let signature = match hash {
-                    Hash::Sha256 => {
-                        pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone()).sign_prehash(prehash)
-                    }
-                    Hash::Sha384 => {
-                        pkcs1v15::SigningKey::<sha2::Sha384>::new(key.clone()).sign_prehash(prehash)
-                    }
-                    Hash::Sha512 => {
-                        pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone()).sign_prehash(prehash)
-                    }
-                    // SHA-1 / MD5 fixtures are rejected by policy before verification; any bytes do.
-                    Hash::Sha1 | Hash::Md5 => {
-                        pkcs1v15::SigningKey::<sha2::Sha256>::new_unprefixed(key.clone())
-                            .sign_prehash(prehash)
-                    }
-                };
+                let signature =
+                    match hash {
+                        Hash::Sha256 => pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
+                            .sign_prehash(prehash),
+                        Hash::Sha384 => pkcs1v15::SigningKey::<sha2::Sha384>::new(key.clone())
+                            .sign_prehash(prehash),
+                        Hash::Sha512 => pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone())
+                            .sign_prehash(prehash),
+                        // SHA-1 / MD5 fixtures are rejected by policy before verification; any bytes do.
+                        Hash::Sha1 | Hash::Md5 => {
+                            pkcs1v15::SigningKey::<sha2::Sha256>::new_unprefixed(key.clone())
+                                .sign_prehash(prehash)
+                        }
+                    };
                 rsa::signature::SignatureEncoding::to_vec(&signature.unwrap())
             }
             (Key::Rsa(key), Scheme::Pss { salt }) => {
@@ -423,10 +421,13 @@ pub fn build_cms(spec: &CmsSpec, covered: &[u8]) -> Vec<u8> {
             Any::encode_from(&utc(2026)).unwrap(),
         ));
         if spec.signing_certificate_v2 {
-            let cert_hash = spec.signing_certificate_v2_hash_override.clone().unwrap_or_else(|| {
-                let certificate = spec.certificate.to_der().unwrap();
-                sha2::Sha256::digest(&certificate).to_vec()
-            });
+            let cert_hash = spec
+                .signing_certificate_v2_hash_override
+                .clone()
+                .unwrap_or_else(|| {
+                    let certificate = spec.certificate.to_der().unwrap();
+                    sha2::Sha256::digest(&certificate).to_vec()
+                });
             let value = SigningCertificateV2 {
                 certs: vec![EssCertIdV2 {
                     cert_hash: OctetString::new(cert_hash).unwrap(),

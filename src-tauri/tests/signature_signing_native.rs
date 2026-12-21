@@ -1315,13 +1315,17 @@ mod pdfium_runtime_targets {
             use sha2::Digest as _;
 
             let digest = sha2::Sha256::digest(msg);
-            let z = <p256::Scalar as Reduce<p256::U256>>::reduce(&p256::U256::from_be_slice(&digest));
+            let z =
+                <p256::Scalar as Reduce<p256::U256>>::reduce(&p256::U256::from_be_slice(&digest));
             let mut k_in = b"det-k-g4g5".to_vec();
             k_in.extend_from_slice(&self.scalar.to_bytes());
             k_in.extend_from_slice(&digest);
             let k_hash = sha2::Sha256::digest(&k_in);
-            let k = <p256::Scalar as Reduce<p256::U256>>::reduce(&p256::U256::from_be_slice(&k_hash));
-            let r_pt = (p256::ProjectivePoint::GENERATOR * k).to_affine().to_sec1_point(false);
+            let k =
+                <p256::Scalar as Reduce<p256::U256>>::reduce(&p256::U256::from_be_slice(&k_hash));
+            let r_pt = (p256::ProjectivePoint::GENERATOR * k)
+                .to_affine()
+                .to_sec1_point(false);
             let r = <p256::Scalar as Reduce<p256::U256>>::reduce(&p256::U256::from_be_slice(
                 r_pt.x().unwrap().as_slice(),
             ));
@@ -1334,8 +1338,14 @@ mod pdfium_runtime_targets {
             encode_tlv(
                 0x30,
                 &[
-                    der::asn1::Uint::new(trim(&r_bytes)).unwrap().to_der().unwrap(),
-                    der::asn1::Uint::new(trim(&s_bytes)).unwrap().to_der().unwrap(),
+                    der::asn1::Uint::new(trim(&r_bytes))
+                        .unwrap()
+                        .to_der()
+                        .unwrap(),
+                    der::asn1::Uint::new(trim(&s_bytes))
+                        .unwrap()
+                        .to_der()
+                        .unwrap(),
                 ]
                 .concat(),
             )
@@ -1343,8 +1353,12 @@ mod pdfium_runtime_targets {
 
         fn pkcs8_der(&self) -> Vec<u8> {
             use der::Encode as _;
-            let ec_oid = const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1").to_der().unwrap();
-            let p256_oid = const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7").to_der().unwrap();
+            let ec_oid = const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1")
+                .to_der()
+                .unwrap();
+            let p256_oid = const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7")
+                .to_der()
+                .unwrap();
             let alg_id = encode_tlv(0x30, &[ec_oid, p256_oid.clone()].concat());
             let pub_bits = der::asn1::BitString::from_bytes(&self.pubkey_uncompressed())
                 .unwrap()
@@ -1394,19 +1408,17 @@ mod pdfium_runtime_targets {
         use der::{DateTime, Decode as _, Encode as _};
         use std::str::FromStr as _;
 
-        let subject = x509_cert::name::Name::from_str(&format!("CN={subject_cn},O=TEST-G4G5")).unwrap();
-        let issuer = x509_cert::name::Name::from_str(&format!("CN={issuer_cn},O=TEST-G4G5")).unwrap();
+        let subject =
+            x509_cert::name::Name::from_str(&format!("CN={subject_cn},O=TEST-G4G5")).unwrap();
+        let issuer =
+            x509_cert::name::Name::from_str(&format!("CN={issuer_cn},O=TEST-G4G5")).unwrap();
         let not_before = x509_cert::time::Time::UtcTime(
-            der::asn1::UtcTime::from_date_time(
-                DateTime::new(2025, 1, 1, 0, 0, 0).unwrap(),
-            )
-            .unwrap(),
+            der::asn1::UtcTime::from_date_time(DateTime::new(2025, 1, 1, 0, 0, 0).unwrap())
+                .unwrap(),
         );
         let not_after = x509_cert::time::Time::UtcTime(
-            der::asn1::UtcTime::from_date_time(
-                DateTime::new(2035, 1, 1, 0, 0, 0).unwrap(),
-            )
-            .unwrap(),
+            der::asn1::UtcTime::from_date_time(DateTime::new(2035, 1, 1, 0, 0, 0).unwrap())
+                .unwrap(),
         );
         let mut validity_inner = not_before.to_der().unwrap();
         validity_inner.extend_from_slice(&not_after.to_der().unwrap());
@@ -1446,7 +1458,9 @@ mod pdfium_runtime_targets {
         }
 
         if let Some(ocsp_url) = aia_ocsp_url {
-            let mut ad_inner = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1").to_der().unwrap();
+            let mut ad_inner = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1")
+                .to_der()
+                .unwrap();
             ad_inner.extend_from_slice(&encode_tlv(0x86, ocsp_url.as_bytes()));
             let ad_seq = encode_tlv(0x30, &ad_inner);
             let aia_seq = encode_tlv(0x30, &ad_seq);
@@ -1458,7 +1472,10 @@ mod pdfium_runtime_targets {
 
         let mut tbs_inner = Vec::new();
         // version [0] EXPLICIT v3 (2)
-        tbs_inner.extend_from_slice(&encode_tlv(0xA0, &Uint::new(&[2]).unwrap().to_der().unwrap()));
+        tbs_inner.extend_from_slice(&encode_tlv(
+            0xA0,
+            &Uint::new(&[2]).unwrap().to_der().unwrap(),
+        ));
         tbs_inner.extend_from_slice(&Uint::new(&[serial]).unwrap().to_der().unwrap());
         tbs_inner.extend_from_slice(&issuer_key.sig_alg().to_der().unwrap());
         tbs_inner.extend_from_slice(&issuer.to_der().unwrap());
@@ -1475,7 +1492,11 @@ mod pdfium_runtime_targets {
         cert_inner.extend_from_slice(&BitString::from_bytes(&sig).unwrap().to_der().unwrap());
         let cert_der = encode_tlv(0x30, &cert_inner);
         let cert = x509_cert::Certificate::from_der(&cert_der).unwrap();
-        assert_eq!(cert.to_der().unwrap(), cert_der, "test cert must be canonical DER");
+        assert_eq!(
+            cert.to_der().unwrap(),
+            cert_der,
+            "test cert must be canonical DER"
+        );
         (cert, cert_der)
     }
 
@@ -1506,7 +1527,10 @@ mod pdfium_runtime_targets {
             let mut cb_inner = x509_cert_oid.to_der().unwrap();
             cb_inner.extend_from_slice(&encode_tlv(
                 0xA0,
-                &OctetString::new(cert_der.clone()).unwrap().to_der().unwrap(),
+                &OctetString::new(cert_der.clone())
+                    .unwrap()
+                    .to_der()
+                    .unwrap(),
             ));
             let cb_val = encode_tlv(0x30, &cb_inner);
             let mut sb = cert_bag.to_der().unwrap();
@@ -1524,7 +1548,10 @@ mod pdfium_runtime_targets {
         let mut outer_ci = id_data.to_der().unwrap();
         outer_ci.extend_from_slice(&encode_tlv(
             0xA0,
-            &OctetString::new(auth_safe_bytes.clone()).unwrap().to_der().unwrap(),
+            &OctetString::new(auth_safe_bytes.clone())
+                .unwrap()
+                .to_der()
+                .unwrap(),
         ));
         let auth_safe_ci = encode_tlv(0x30, &outer_ci);
 
@@ -1536,20 +1563,32 @@ mod pdfium_runtime_targets {
         mac.update(&auth_safe_bytes);
         let mac_digest = mac.finalize().into_bytes().to_vec();
 
-        let prf_alg = encode_tlv(0x30, &[hmac_sha256_oid.to_der().unwrap(), vec![0x05, 0x00]].concat());
+        let prf_alg = encode_tlv(
+            0x30,
+            &[hmac_sha256_oid.to_der().unwrap(), vec![0x05, 0x00]].concat(),
+        );
         let pbkdf2_params = encode_tlv(
             0x30,
             &[
                 OctetString::new(salt.to_vec()).unwrap().to_der().unwrap(),
-                Uint::new(&iterations.to_be_bytes()[2..]).unwrap().to_der().unwrap(),
+                Uint::new(&iterations.to_be_bytes()[2..])
+                    .unwrap()
+                    .to_der()
+                    .unwrap(),
                 Uint::new(&[32]).unwrap().to_der().unwrap(),
                 prf_alg.clone(),
             ]
             .concat(),
         );
-        let kdf_alg = encode_tlv(0x30, &[pbkdf2_oid.to_der().unwrap(), pbkdf2_params].concat());
+        let kdf_alg = encode_tlv(
+            0x30,
+            &[pbkdf2_oid.to_der().unwrap(), pbkdf2_params].concat(),
+        );
         let pbmac1_params = encode_tlv(0x30, &[kdf_alg, prf_alg].concat());
-        let pbmac1_alg = encode_tlv(0x30, &[pbmac1_oid.to_der().unwrap(), pbmac1_params].concat());
+        let pbmac1_alg = encode_tlv(
+            0x30,
+            &[pbmac1_oid.to_der().unwrap(), pbmac1_params].concat(),
+        );
         let digest_info = encode_tlv(
             0x30,
             &[
@@ -1568,7 +1607,12 @@ mod pdfium_runtime_targets {
         );
         encode_tlv(
             0x30,
-            &[Uint::new(&[3]).unwrap().to_der().unwrap(), auth_safe_ci, mac_data].concat(),
+            &[
+                Uint::new(&[3]).unwrap().to_der().unwrap(),
+                auth_safe_ci,
+                mac_data,
+            ]
+            .concat(),
         )
     }
 
@@ -1593,25 +1637,28 @@ mod pdfium_runtime_targets {
 
         // Parse messageImprint + optional nonce from TimeStampReq
         let mut reader = SliceReader::new(tsq_der).unwrap();
-        let (imprint_alg, imprint_hash, nonce): (AlgorithmIdentifierOwned, OctetString, Option<Uint>) =
-            reader
-                .sequence(|seq| -> der::Result<_> {
-                    let _ver: u8 = seq.decode()?;
-                    let (alg, hash) = seq.sequence(|mi| -> der::Result<_> {
-                        let alg: AlgorithmIdentifierOwned = mi.decode()?;
-                        let hash: OctetString = mi.decode()?;
-                        Ok((alg, hash))
-                    })?;
-                    let mut nonce = None;
-                    while !seq.is_finished() {
-                        let item: Any = seq.decode()?;
-                        if item.tag() == der::Tag::Integer {
-                            nonce = Some(Uint::from_der(&item.to_der()?)?);
-                        }
+        let (imprint_alg, imprint_hash, nonce): (
+            AlgorithmIdentifierOwned,
+            OctetString,
+            Option<Uint>,
+        ) = reader
+            .sequence(|seq| -> der::Result<_> {
+                let _ver: u8 = seq.decode()?;
+                let (alg, hash) = seq.sequence(|mi| -> der::Result<_> {
+                    let alg: AlgorithmIdentifierOwned = mi.decode()?;
+                    let hash: OctetString = mi.decode()?;
+                    Ok((alg, hash))
+                })?;
+                let mut nonce = None;
+                while !seq.is_finished() {
+                    let item: Any = seq.decode()?;
+                    if item.tag() == der::Tag::Integer {
+                        nonce = Some(Uint::from_der(&item.to_der()?)?);
                     }
-                    Ok((alg, hash, nonce))
-                })
-                .unwrap();
+                }
+                Ok((alg, hash, nonce))
+            })
+            .unwrap();
 
         let policy_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.6.7.8.1");
         let id_ct_tst_info = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.1.4");
@@ -1622,7 +1669,11 @@ mod pdfium_runtime_targets {
 
         let mi_der = encode_tlv(
             0x30,
-            &[imprint_alg.to_der().unwrap(), imprint_hash.to_der().unwrap()].concat(),
+            &[
+                imprint_alg.to_der().unwrap(),
+                imprint_hash.to_der().unwrap(),
+            ]
+            .concat(),
         );
         let mut tst_inner = Vec::new();
         tst_inner.extend_from_slice(&Uint::new(&[1]).unwrap().to_der().unwrap());
@@ -1642,9 +1693,10 @@ mod pdfium_runtime_targets {
         };
         let md_attr = Attribute {
             oid: id_message_digest,
-            values: SetOfVec::try_from(vec![
-                Any::encode_from(&OctetString::new(econtent_digest).unwrap()).unwrap(),
-            ])
+            values: SetOfVec::try_from(vec![Any::encode_from(
+                &OctetString::new(econtent_digest).unwrap(),
+            )
+            .unwrap()])
             .unwrap(),
         };
         let signed_attrs = SetOfVec::try_from(vec![ct_attr, md_attr]).unwrap();
@@ -1673,12 +1725,11 @@ mod pdfium_runtime_targets {
             digest_algorithms: SetOfVec::try_from(vec![sha256_alg]).unwrap(),
             encap_content_info: EncapsulatedContentInfo {
                 econtent_type: id_ct_tst_info,
-                econtent: Some(
-                    Any::encode_from(&OctetString::new(tst_info_der).unwrap()).unwrap(),
-                ),
+                econtent: Some(Any::encode_from(&OctetString::new(tst_info_der).unwrap()).unwrap()),
             },
             certificates: Some(CertificateSet(
-                SetOfVec::try_from(vec![CertificateChoices::Certificate(tsa_cert.clone())]).unwrap(),
+                SetOfVec::try_from(vec![CertificateChoices::Certificate(tsa_cert.clone())])
+                    .unwrap(),
             )),
             crls: None,
             signer_infos: SignerInfos(SetOfVec::try_from(vec![signer_info]).unwrap()),
@@ -2082,7 +2133,10 @@ mod pdfium_runtime_targets {
             .await;
             match res {
                 Ok(SessionJobOutcome::Failed { error, .. }) => {
-                    assert_eq!(error.code, signature_signing::SIGNATURE_NO_SIGNATURES_FOR_LTV);
+                    assert_eq!(
+                        error.code,
+                        signature_signing::SIGNATURE_NO_SIGNATURES_FOR_LTV
+                    );
                 }
                 other => panic!("expected SIGNATURE_NO_SIGNATURES_FOR_LTV, got {other:?}"),
             }

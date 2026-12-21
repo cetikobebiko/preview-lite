@@ -476,7 +476,11 @@ fn readiness_does_not_change_the_snapshot() {
 fn inline_direct_actions_annotations_and_fonts_are_detected() {
     let (_dir, path) = edited(|document| {
         let page_id = *document.get_pages().values().next().unwrap();
-        let page = document.get_object_mut(page_id).unwrap().as_dict_mut().unwrap();
+        let page = document
+            .get_object_mut(page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap();
         // Direct inline JavaScript action inside page /AA (not an indirect object).
         page.set(
             "AA",

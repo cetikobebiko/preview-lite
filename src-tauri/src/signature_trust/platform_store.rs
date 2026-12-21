@@ -159,13 +159,9 @@ pub(crate) fn load_anchors_from_pem_bundle_bytes(
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "CA bundle is not valid UTF-8 PEM text".to_string())?;
-    let raw_certs = extract_pem_certificates(
-        text,
-        MAX_PLATFORM_ANCHORS,
-        MAX_PLATFORM_CERT_BYTES,
-        false,
-    )
-    .map_err(|e| e.to_string())?;
+    let raw_certs =
+        extract_pem_certificates(text, MAX_PLATFORM_ANCHORS, MAX_PLATFORM_CERT_BYTES, false)
+            .map_err(|e| e.to_string())?;
 
     let mut seen = HashSet::new();
     let mut anchors = Vec::new();
@@ -243,7 +239,10 @@ pub(crate) fn load_anchors_from_pem_bundle_file(
         },
         Ok((_, skipped_count)) => PlatformTrustStoreSnapshot {
             status: PlatformStoreStatus::PlatformUnavailable {
-                reason: format!("CA bundle {} contained no valid certificates", path.display()),
+                reason: format!(
+                    "CA bundle {} contained no valid certificates",
+                    path.display()
+                ),
             },
             anchors: Vec::new(),
             skipped_count,
@@ -291,10 +290,7 @@ mod macos {
     #[link(name = "Security", kind = "framework")]
     extern "C" {
         fn SecTrustCopyAnchorCertificates(anchors: *mut CFArrayRef) -> OSStatus;
-        fn SecTrustSettingsCopyCertificates(
-            domain: u32,
-            cert_array: *mut CFArrayRef,
-        ) -> OSStatus;
+        fn SecTrustSettingsCopyCertificates(domain: u32, cert_array: *mut CFArrayRef) -> OSStatus;
         fn SecTrustSettingsCopyTrustSettings(
             cert_ref: SecCertificateRef,
             domain: u32,
@@ -310,11 +306,7 @@ mod macos {
         fn CFDataGetLength(the_data: CFDataRef) -> isize;
         fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
         fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
-        fn CFNumberGetValue(
-            number: CFNumberRef,
-            the_type: isize,
-            value_ptr: *mut c_void,
-        ) -> bool;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> bool;
         fn CFStringCreateWithBytes(
             alloc: *const c_void,
             bytes: *const u8,
@@ -472,7 +464,8 @@ mod macos {
                 // Only promote to a global TrustRoot when the trust settings entry is NOT scoped
                 // to a specific policy (e.g. TLS/SSL), policy string, key usage, or allowed-error bypass.
                 // SAFETY: `dict` and `keys.*` are valid CoreFoundation references.
-                let has_policy = unsafe { !CFDictionaryGetValue(dict, keys.policy.as_ptr()).is_null() };
+                let has_policy =
+                    unsafe { !CFDictionaryGetValue(dict, keys.policy.as_ptr()).is_null() };
                 let has_policy_string =
                     unsafe { !CFDictionaryGetValue(dict, keys.policy_string.as_ptr()).is_null() };
                 let has_allowed_error =
@@ -756,10 +749,7 @@ mod windows {
 
             // SAFETY: `pbCertEncoded` is valid for `cbCertEncoded` bytes for the lifetime of `ctx`.
             let der = unsafe {
-                core::slice::from_raw_parts(
-                    cert_ctx.pbCertEncoded,
-                    cert_ctx.cbCertEncoded as usize,
-                )
+                core::slice::from_raw_parts(cert_ctx.pbCertEncoded, cert_ctx.cbCertEncoded as usize)
             }
             .to_vec();
 

@@ -263,52 +263,55 @@ pub fn parse_timestamp_response(resp_der: &[u8]) -> Result<Vec<u8>, TspError> {
     let der = &resp_der[..outer_len];
     let mut reader = SliceReader::new(der)
         .map_err(|_| TspError::MalformedDer("failed to open TimeStampResp reader".into()))?;
-    reader.sequence(|seq| {
-        // PKIStatusInfo ::= SEQUENCE { status INTEGER, statusString OPTIONAL, failInfo OPTIONAL }
-        let (status, status_string) = seq.sequence(|info| -> der::Result<_> {
-            let status_u: Uint = info.decode()?;
-            let status = der_uint_to_u64(&status_u)
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(u32::MAX);
-            let mut status_string: Option<String> = None;
-            while !info.is_finished() {
-                let next: Any = info.decode()?;
-                if next.tag() == Tag::Sequence && status_string.is_none() {
-                    if let Ok(strings) = Vec::<Any>::from_der(&next.to_der().unwrap_or_default()) {
-                        let joined: Vec<String> = strings
-                            .iter()
-                            .filter_map(|s| String::from_utf8(s.value().to_vec()).ok())
-                            .collect();
-                        if !joined.is_empty() {
-                            status_string = Some(joined.join("; "));
+    reader
+        .sequence(|seq| {
+            // PKIStatusInfo ::= SEQUENCE { status INTEGER, statusString OPTIONAL, failInfo OPTIONAL }
+            let (status, status_string) = seq.sequence(|info| -> der::Result<_> {
+                let status_u: Uint = info.decode()?;
+                let status = der_uint_to_u64(&status_u)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(u32::MAX);
+                let mut status_string: Option<String> = None;
+                while !info.is_finished() {
+                    let next: Any = info.decode()?;
+                    if next.tag() == Tag::Sequence && status_string.is_none() {
+                        if let Ok(strings) =
+                            Vec::<Any>::from_der(&next.to_der().unwrap_or_default())
+                        {
+                            let joined: Vec<String> = strings
+                                .iter()
+                                .filter_map(|s| String::from_utf8(s.value().to_vec()).ok())
+                                .collect();
+                            if !joined.is_empty() {
+                                status_string = Some(joined.join("; "));
+                            }
                         }
                     }
                 }
+                Ok((status, status_string))
+            })?;
+
+            let token_any: Option<Any> = if seq.is_finished() {
+                None
+            } else {
+                Some(seq.decode()?)
+            };
+
+            Ok((status, status_string, token_any))
+        })
+        .map_err(|_: der::Error| TspError::MalformedDer("invalid TimeStampResp ASN.1".into()))
+        .and_then(|(status, status_string, token_any)| {
+            if status != 0 && status != 1 {
+                return Err(TspError::RejectedByTsa {
+                    status,
+                    status_string,
+                });
             }
-            Ok((status, status_string))
-        })?;
-
-        let token_any: Option<Any> = if seq.is_finished() {
-            None
-        } else {
-            Some(seq.decode()?)
-        };
-
-        Ok((status, status_string, token_any))
-    })
-    .map_err(|_: der::Error| TspError::MalformedDer("invalid TimeStampResp ASN.1".into()))
-    .and_then(|(status, status_string, token_any)| {
-        if status != 0 && status != 1 {
-            return Err(TspError::RejectedByTsa {
-                status,
-                status_string,
-            });
-        }
-        let token = token_any.ok_or(TspError::MissingToken)?;
-        token
-            .to_der()
-            .map_err(|_| TspError::MalformedDer("failed to serialize timeStampToken".into()))
-    })
+            let token = token_any.ok_or(TspError::MissingToken)?;
+            token
+                .to_der()
+                .map_err(|_| TspError::MalformedDer("failed to serialize timeStampToken".into()))
+        })
 }
 
 struct ParsedTstInfo {
@@ -329,7 +332,9 @@ fn parse_tst_info(tst_der: &[u8]) -> Result<ParsedTstInfo, TspError> {
         .sequence(|seq| {
             let version: u8 = seq.decode()?;
             if version != 1 {
-                return Err(der::Error::from(der::ErrorKind::Value { tag: Tag::Integer }));
+                return Err(der::Error::from(der::ErrorKind::Value {
+                    tag: Tag::Integer,
+                }));
             }
             let policy: ObjectIdentifier = seq.decode()?;
             let message_imprint: MessageImprint = seq.decode()?;
@@ -374,17 +379,16 @@ fn parse_tst_info(tst_der: &[u8]) -> Result<ParsedTstInfo, TspError> {
                         let ext_wrap: Any = seq.decode()?;
                         let mut exts_r = SliceReader::new(ext_wrap.value())?;
                         while !exts_r.is_finished() {
-                            let (oid, critical) =
-                                exts_r.sequence(|ext| -> der::Result<_> {
-                                    let oid: ObjectIdentifier = ext.decode()?;
-                                    let critical = if Tag::peek(ext)? == Tag::Boolean {
-                                        ext.decode()?
-                                    } else {
-                                        false
-                                    };
-                                    let _val: OctetString = ext.decode()?;
-                                    Ok((oid, critical))
-                                })?;
+                            let (oid, critical) = exts_r.sequence(|ext| -> der::Result<_> {
+                                let oid: ObjectIdentifier = ext.decode()?;
+                                let critical = if Tag::peek(ext)? == Tag::Boolean {
+                                    ext.decode()?
+                                } else {
+                                    false
+                                };
+                                let _val: OctetString = ext.decode()?;
+                                Ok((oid, critical))
+                            })?;
                             if critical && unsupported_critical_ext.is_none() {
                                 unsupported_critical_ext = Some(oid);
                             }
@@ -649,7 +653,9 @@ fn verify_timestamp_token_inner(
         message_imprint_hex: crate::hex_lower(actual_imprint),
         nonce: tst_info.nonce,
         tsa_common_name: cert_subject_common_name(tsa_cert),
-        tsa_cert_serial_hex: crate::hex_lower(tsa_cert.tbs_certificate().serial_number().as_bytes()),
+        tsa_cert_serial_hex: crate::hex_lower(
+            tsa_cert.tbs_certificate().serial_number().as_bytes(),
+        ),
         tsa_cert_sha256_fingerprint: crate::hex_lower(sha2::Sha256::digest(&tsa_cert_der)),
         tsa_cert_der,
         embedded_certs_der,
@@ -735,7 +741,9 @@ pub fn extract_signer_signature_value(cms_der: &[u8]) -> Result<Vec<u8>, TspErro
     let ci = ContentInfo::from_der(&cms_der[..outer_len])
         .map_err(|_| TspError::CmsError("invalid CMS ContentInfo".into()))?;
     if ci.content_type != ID_SIGNED_DATA {
-        return Err(TspError::CmsError("CMS ContentInfo is not SignedData".into()));
+        return Err(TspError::CmsError(
+            "CMS ContentInfo is not SignedData".into(),
+        ));
     }
     let sd_der = ci
         .content
@@ -759,7 +767,9 @@ pub fn extract_signature_timestamps_from_cms(cms_der: &[u8]) -> Result<Vec<Vec<u
     let ci = ContentInfo::from_der(&cms_der[..outer_len])
         .map_err(|_| TspError::CmsError("invalid CMS ContentInfo".into()))?;
     if ci.content_type != ID_SIGNED_DATA {
-        return Err(TspError::CmsError("CMS ContentInfo is not SignedData".into()));
+        return Err(TspError::CmsError(
+            "CMS ContentInfo is not SignedData".into(),
+        ));
     }
     let sd_der = ci
         .content
@@ -801,7 +811,9 @@ pub fn attach_signature_timestamp_to_cms(
     let ci = ContentInfo::from_der(&cms_der[..outer_len])
         .map_err(|_| TspError::CmsError("invalid CMS ContentInfo".into()))?;
     if ci.content_type != ID_SIGNED_DATA {
-        return Err(TspError::CmsError("CMS ContentInfo is not SignedData".into()));
+        return Err(TspError::CmsError(
+            "CMS ContentInfo is not SignedData".into(),
+        ));
     }
     let sd_der = ci
         .content

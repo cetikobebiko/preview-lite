@@ -21,7 +21,9 @@ use crate::signature_verification::byte_range::{check_arithmetic, read_contents_
 use crate::signature_verification::limits::{MAX_CONTENTS_BYTES, MAX_REVISIONS};
 use crate::signature_verification::revisions::scan_revisions;
 use crate::signature_verification::structure::read_structure;
-use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, StringFormat};
+use lopdf::{
+    dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, StringFormat,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::io::Cursor;
@@ -49,7 +51,9 @@ pub enum DocTimestampError {
     PdfStructureError(String),
     #[error("incremental /DocTimeStamp violated append-only invariant: {0}")]
     IncrementalInvariantViolated(String),
-    #[error("timestamp token ({required_bytes} bytes) exceeds placeholder ({available_bytes} bytes)")]
+    #[error(
+        "timestamp token ({required_bytes} bytes) exceeds placeholder ({available_bytes} bytes)"
+    )]
     PlaceholderTooSmall {
         required_bytes: u64,
         available_bytes: u64,
@@ -120,9 +124,9 @@ pub fn prepare_doc_timestamp(
         .save_to(&mut output)
         .map_err(|e| DocTimestampError::PdfStructureError(format!("save_to failed: {e}")))?;
 
-    let appended = output
-        .get(input_len..)
-        .ok_or_else(|| DocTimestampError::IncrementalInvariantViolated("output shorter than input".into()))?;
+    let appended = output.get(input_len..).ok_or_else(|| {
+        DocTimestampError::IncrementalInvariantViolated("output shorter than input".into())
+    })?;
     crate::incremental_save::validate_appended_section(&fingerprint, appended).map_err(|e| {
         DocTimestampError::IncrementalInvariantViolated(format!(
             "append-only check failed: {}",
@@ -188,7 +192,8 @@ pub fn finalize_doc_timestamp(
         .map_err(|_| DocTimestampError::ByteRangeInvalid("offset overflow".into()))?;
 
     let mut finalized = prepared.staged_pdf.clone();
-    if finalized.get(b_idx) != Some(&b'<') || finalized.get(c_idx.saturating_sub(1)) != Some(&b'>') {
+    if finalized.get(b_idx) != Some(&b'<') || finalized.get(c_idx.saturating_sub(1)) != Some(&b'>')
+    {
         return Err(DocTimestampError::ByteRangeInvalid(
             "staged /Contents gap delimiters missing".into(),
         ));
@@ -253,10 +258,7 @@ pub fn verify_doc_timestamps_offline(
         .map_err(|e| DocTimestampError::PdfStructureError(format!("read_structure: {e:?}")))?;
 
     let mut results = Vec::new();
-    let all_sigs = structure
-        .signed
-        .iter()
-        .chain(structure.unreferenced.iter());
+    let all_sigs = structure.signed.iter().chain(structure.unreferenced.iter());
     for sig in all_sigs {
         if !sig.is_document_timestamp {
             continue;
@@ -287,7 +289,10 @@ pub fn verify_doc_timestamps_offline(
     Ok(results)
 }
 
-fn collect_covered_bytes(pdf_bytes: &[u8], byte_range: [u64; 4]) -> Result<Vec<u8>, DocTimestampError> {
+fn collect_covered_bytes(
+    pdf_bytes: &[u8],
+    byte_range: [u64; 4],
+) -> Result<Vec<u8>, DocTimestampError> {
     let [a, b, c, d] = byte_range;
     let a_end = usize::try_from(a.checked_add(b).ok_or_else(|| {
         DocTimestampError::ByteRangeInvalid("ByteRange arithmetic overflow".into())
@@ -369,10 +374,12 @@ fn patch_byte_range(
     let c = b
         .checked_add(digits)
         .and_then(|end| end.checked_add(2))
-        .ok_or_else(|| DocTimestampError::PdfStructureError("placeholder offset overflow".into()))?;
-    let gap = output
-        .get(b..c)
-        .ok_or_else(|| DocTimestampError::PdfStructureError("/Contents gap out of bounds".into()))?;
+        .ok_or_else(|| {
+            DocTimestampError::PdfStructureError("placeholder offset overflow".into())
+        })?;
+    let gap = output.get(b..c).ok_or_else(|| {
+        DocTimestampError::PdfStructureError("/Contents gap out of bounds".into())
+    })?;
     let shape_ok = gap.starts_with(&opening)
         && gap.last() == Some(&b'>')
         && gap
@@ -440,7 +447,11 @@ impl DocTsWriter {
             .map_err(|_| DocTimestampError::PdfStructureError("expected dictionary".into()))
     }
 
-    fn edit(&mut self, id: ObjectId, f: impl FnOnce(&mut Dictionary)) -> Result<(), DocTimestampError> {
+    fn edit(
+        &mut self,
+        id: ObjectId,
+        f: impl FnOnce(&mut Dictionary),
+    ) -> Result<(), DocTimestampError> {
         self.incremental
             .opt_clone_object_to_new_document(id)
             .map_err(|_| DocTimestampError::PdfStructureError("cannot clone object".into()))?;
@@ -449,7 +460,9 @@ impl DocTsWriter {
             .new_document
             .get_object_mut(id)
             .and_then(Object::as_dict_mut)
-            .map_err(|_| DocTimestampError::PdfStructureError("object is not a dictionary".into()))?;
+            .map_err(|_| {
+                DocTimestampError::PdfStructureError("object is not a dictionary".into())
+            })?;
         f(dict);
         Ok(())
     }
@@ -546,9 +559,7 @@ impl DocTsWriter {
                 continue;
             };
             if let Ok(Object::String(bytes, _)) = field.get(b"T") {
-                names.push(crate::signature_verification::structure::decode_text_string(
-                    bytes,
-                ));
+                names.push(crate::signature_verification::structure::decode_text_string(bytes));
             }
         }
         Ok(names)

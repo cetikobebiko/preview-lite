@@ -9388,8 +9388,7 @@ fn validate_merge_target(
         ));
     }
     if additional_paths.iter().any(|additional| {
-        MergePathIdentity::of(Path::new(additional))
-            .is_some_and(|input| target.matches(&input))
+        MergePathIdentity::of(Path::new(additional)).is_some_and(|input| target.matches(&input))
     }) {
         return Err(DocumentSessionError::new(
             SESSION_JOB_MERGE_TARGET_CONFLICT_CODE,
@@ -22927,12 +22926,7 @@ mod tests {
 
         // Distinct targets (including inside a non-existent parent dir) still succeed
         // even while source files have hardlinks elsewhere.
-        validate_merge_target(
-            &dir.path().join("merged.pdf"),
-            &session_file,
-            &additionals,
-        )
-        .unwrap();
+        validate_merge_target(&dir.path().join("merged.pdf"), &session_file, &additionals).unwrap();
         validate_merge_target(
             &dir.path().join("missing-parent").join("merged.pdf"),
             &session_file,
@@ -22955,8 +22949,8 @@ mod tests {
             // Symlink to open session file and symlink to additional input file.
             let session_symlink = dir.path().join("open-link.pdf");
             std::os::unix::fs::symlink(&session_file, &session_symlink).unwrap();
-            let err = validate_merge_target(&session_symlink, &session_file, &additionals)
-                .unwrap_err();
+            let err =
+                validate_merge_target(&session_symlink, &session_file, &additionals).unwrap_err();
             assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
             assert!(err.message.contains("Açık belgenin"));
 
@@ -22989,8 +22983,8 @@ mod tests {
 
             // Source opened through a symlink: targeting the underlying real file is rejected,
             // while a distinct target succeeds.
-            let err = validate_merge_target(&session_file, &session_symlink, &additionals)
-                .unwrap_err();
+            let err =
+                validate_merge_target(&session_file, &session_symlink, &additionals).unwrap_err();
             assert_eq!(err.code, SESSION_JOB_MERGE_TARGET_CONFLICT_CODE);
             validate_merge_target(
                 &dir.path().join("distinct-out.pdf"),

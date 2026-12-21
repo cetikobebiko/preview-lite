@@ -15,9 +15,7 @@ use crate::signature_ltv::{
     TspError, VerifiedDocTimestamp, VerifiedTimestampToken,
 };
 use crate::signature_settings::SignatureSettings;
-use crate::signature_trust::{
-    self, EvaluationTime, TrustOverallStatus, TrustPolicyLimits,
-};
+use crate::signature_trust::{self, EvaluationTime, TrustOverallStatus, TrustPolicyLimits};
 use der::Decode as _;
 use std::collections::HashSet;
 use std::fs::File;
@@ -69,7 +67,13 @@ pub fn inspect_signatures_with_settings(
         settings: settings.clone(),
         ..InspectOptions::default()
     };
-    inspect_signatures_with_options(snapshot, credential, session_id, content_generation, &options)
+    inspect_signatures_with_options(
+        snapshot,
+        credential,
+        session_id,
+        content_generation,
+        &options,
+    )
 }
 
 pub fn inspect_signatures_with_options(
@@ -311,9 +315,10 @@ pub fn build_report_with_options(
     }
 
     // Prepare custom anchor DER cache once for issuer lookup during revocation checking.
-    let custom_anchor_ders: Vec<Vec<u8>> = signature_trust::validate_settings(&options.settings.trust)
-        .map(|anchors| anchors.into_iter().map(|a| a.der).collect())
-        .unwrap_or_default();
+    let custom_anchor_ders: Vec<Vec<u8>> =
+        signature_trust::validate_settings(&options.settings.trust)
+            .map(|anchors| anchors.into_iter().map(|a| a.der).collect())
+            .unwrap_or_default();
     let mut cached_platform_anchor_ders: Option<Vec<Vec<u8>>> = None;
 
     let mut budget = MAX_TOTAL_HASHED_BYTES;
@@ -527,7 +532,11 @@ fn evaluate_tsa_token_trust(
     dss_store: Option<&DssStore>,
     vri_certs: &[Vec<u8>],
     options: &InspectOptions,
-) -> (TrustChainStatus, signature_trust::TrustEvaluationDetail, Option<String>) {
+) -> (
+    TrustChainStatus,
+    signature_trust::TrustEvaluationDetail,
+    Option<String>,
+) {
     let limits = TrustPolicyLimits::default();
     let dss_certs: &[Vec<u8>] = dss_store.map(|s| s.certs.as_slice()).unwrap_or(&[]);
     let tsa_intermediates = collect_unique_certs(
@@ -668,7 +677,10 @@ fn evaluate_doc_timestamp(
                 gen_time_unix: Some(token.gen_time_unix),
                 gen_time_utc: Some(token.gen_time_utc),
                 tsa_subject,
-                policy_oid: Some(limits::trim(&token.policy_oid, limits::MAX_NAME_COMPONENT_CHARS)),
+                policy_oid: Some(limits::trim(
+                    &token.policy_oid,
+                    limits::MAX_NAME_COMPONENT_CHARS,
+                )),
                 trust_status,
                 trust_detail: Some(trust_detail),
                 cryptographic_integrity,
@@ -731,7 +743,8 @@ fn find_issuer_certificate(
             }
             // Skip self-issued certificates with identical subject/key as leaf
             if leaf_subject == leaf_issuer
-                && cand.tbs_certificate().serial_number() == leaf_cert.tbs_certificate().serial_number()
+                && cand.tbs_certificate().serial_number()
+                    == leaf_cert.tbs_certificate().serial_number()
             {
                 continue;
             }
@@ -755,7 +768,10 @@ fn evaluate_revocation_for_signer(
     options: &InspectOptions,
 ) -> (RevocationStatus, Option<LtvRevocationStatus>) {
     let Ok(leaf_cert) = Certificate::from_der(leaf_der) else {
-        return (RevocationStatus::NotChecked, Some(LtvRevocationStatus::NotChecked));
+        return (
+            RevocationStatus::NotChecked,
+            Some(LtvRevocationStatus::NotChecked),
+        );
     };
 
     let mut issuer_cert = find_issuer_certificate(
@@ -775,7 +791,10 @@ fn evaluate_revocation_for_signer(
     }
 
     let Some(issuer_cert) = issuer_cert else {
-        return (RevocationStatus::NotChecked, Some(LtvRevocationStatus::NotChecked));
+        return (
+            RevocationStatus::NotChecked,
+            Some(LtvRevocationStatus::NotChecked),
+        );
     };
 
     // Step 1: Strictly offline revocation check from /DSS (VRI entry first, then top-level /DSS).
@@ -872,7 +891,10 @@ fn evaluate_revocation_for_signer(
         return (mapped, Some(detail));
     }
 
-    (RevocationStatus::NotChecked, Some(LtvRevocationStatus::NotChecked))
+    (
+        RevocationStatus::NotChecked,
+        Some(LtvRevocationStatus::NotChecked),
+    )
 }
 
 fn kind_of(signature: &DiscoveredSignature) -> SignatureKind {
@@ -1246,12 +1268,11 @@ fn signature_report(
                     &[&cms.embedded_certs_der, vri_certs, dss_certs],
                     limits.max_intermediates,
                 );
-                let eval_time = match trusted_sig_ts_gen_time
-                    .and_then(|secs| u64::try_from(secs).ok())
-                {
-                    Some(ts_secs) => EvaluationTime::TrustedTimestamp(ts_secs),
-                    None => EvaluationTime::Now(now_unix),
-                };
+                let eval_time =
+                    match trusted_sig_ts_gen_time.and_then(|secs| u64::try_from(secs).ok()) {
+                        Some(ts_secs) => EvaluationTime::TrustedTimestamp(ts_secs),
+                        None => EvaluationTime::Now(now_unix),
+                    };
                 let detail = signature_trust::evaluate_trust_with_settings(
                     leaf_der,
                     &intermediates,
@@ -1301,8 +1322,8 @@ fn signature_report(
         } else if dss_store.is_none() || revocation_status != RevocationStatus::Good {
             PadesLevel::PadesBT
         } else {
-            let has_valid_trusted_doc_ts_after_sig_and_dss = check.revision_index.is_some_and(
-                |sig_rev| {
+            let has_valid_trusted_doc_ts_after_sig_and_dss =
+                check.revision_index.is_some_and(|sig_rev| {
                     all_doc_timestamps.iter().any(|dts| {
                         dts.byte_range_valid
                             && dts.timestamp_status == TimestampStatus::Valid
@@ -1310,8 +1331,7 @@ fn signature_report(
                             && dts.covers_dss
                             && dts.revision_index.is_some_and(|ts_rev| ts_rev > sig_rev)
                     })
-                },
-            );
+                });
             if has_valid_trusted_doc_ts_after_sig_and_dss {
                 PadesLevel::PadesBLTA
             } else {

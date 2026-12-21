@@ -419,10 +419,7 @@ pub fn validate_settings(
     let mut out = Vec::with_capacity(settings.custom_trust_anchors_pem.len());
 
     for entry in &settings.custom_trust_anchors_pem {
-        if entry.id.is_empty()
-            || entry.id.len() > 64
-            || entry.id.chars().any(char::is_control)
-        {
+        if entry.id.is_empty() || entry.id.len() > 64 || entry.id.chars().any(char::is_control) {
             return Err(TrustSettingsError::InvalidMetadata(
                 "anchor id must be 1..=64 printable characters".into(),
             ));

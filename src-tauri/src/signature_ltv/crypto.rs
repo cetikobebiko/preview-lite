@@ -29,12 +29,9 @@ pub const ID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1
 pub const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 pub const MD5_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.4");
 pub const SHA1_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.5");
-pub const SHA256_WITH_RSA: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
-pub const SHA384_WITH_RSA: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
-pub const SHA512_WITH_RSA: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
+pub const SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+pub const SHA384_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+pub const SHA512_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
 pub const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 pub const ID_MGF1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.8");
 
@@ -538,8 +535,7 @@ pub fn verify_cert_issued_by(
     if child.tbs_certificate().signature() != child.signature_algorithm() {
         return Err(CryptoVerifyError::SignatureInvalid);
     }
-    let tbs_raw =
-        first_sequence_child_raw(child_der).ok_or(CryptoVerifyError::SignatureInvalid)?;
+    let tbs_raw = first_sequence_child_raw(child_der).ok_or(CryptoVerifyError::SignatureInvalid)?;
     verify_x509_signature(
         issuer,
         child.signature_algorithm(),
@@ -551,7 +547,10 @@ pub fn verify_cert_issued_by(
 
 enum VerifyKeyKind {
     RsaPkcs1v15(rsa::PublicKey),
-    RsaPss { key: rsa::PublicKey, salt_len: usize },
+    RsaPss {
+        key: rsa::PublicKey,
+        salt_len: usize,
+    },
     EcdsaP256(Vec<u8>),
     EcdsaP384(Vec<u8>),
 }
@@ -741,7 +740,9 @@ fn rsa_modulus_bits(key_bits: &[u8]) -> Option<usize> {
     Some(sig.len() * 8 - sig[0].leading_zeros() as usize)
 }
 
-fn parse_pss_params(params: Option<&Any>) -> Result<(LtvDigestAlgorithm, usize), CryptoVerifyError> {
+fn parse_pss_params(
+    params: Option<&Any>,
+) -> Result<(LtvDigestAlgorithm, usize), CryptoVerifyError> {
     let encoded = params
         .and_then(|p| p.to_der().ok())
         .ok_or(CryptoVerifyError::UnsupportedAlgorithm)?;
@@ -890,5 +891,3 @@ fn is_http_or_https_prefix(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
-
-

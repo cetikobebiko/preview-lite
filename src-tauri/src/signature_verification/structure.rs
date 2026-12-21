@@ -112,9 +112,13 @@ fn walk(bytes: &[u8], document: &Document) -> Result<Structure, StructureError> 
         }
         if let Object::Dictionary(dictionary) = object {
             if is_signature_dictionary(dictionary) {
-                structure
-                    .unreferenced
-                    .push(signature_from(bytes, document, None, Some(*id), dictionary));
+                structure.unreferenced.push(signature_from(
+                    bytes,
+                    document,
+                    None,
+                    Some(*id),
+                    dictionary,
+                ));
                 if structure.unreferenced.len() + structure.signed.len() > MAX_SIGNATURES {
                     return Err(StructureError::TooManySignatures);
                 }

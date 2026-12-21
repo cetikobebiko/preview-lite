@@ -130,7 +130,13 @@ pub fn verify_crl_for_cert(
         ));
     }
 
-    verify_x509_signature(issuer_cert, &outer_sig_alg, None, raw_tbs, sig_bits.raw_bytes())?;
+    verify_x509_signature(
+        issuer_cert,
+        &outer_sig_alg,
+        None,
+        raw_tbs,
+        sig_bits.raw_bytes(),
+    )?;
 
     // Freshness check
     if let Some(next_update) = tbs.next_update_unix {
@@ -195,7 +201,9 @@ fn parse_tbs_cert_list(raw_tbs: &[u8]) -> Result<ParsedTbsCertList, CrlError> {
             if Tag::peek(seq)? == Tag::Integer {
                 let version: u8 = seq.decode()?;
                 if version != 1 {
-                    return Err(der::Error::from(der::ErrorKind::Value { tag: Tag::Integer }));
+                    return Err(der::Error::from(der::ErrorKind::Value {
+                        tag: Tag::Integer,
+                    }));
                 }
             }
             let signature: AlgorithmIdentifierOwned = seq.decode()?;

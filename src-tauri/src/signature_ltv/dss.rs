@@ -11,7 +11,9 @@
 //! - Encrypted inputs and inconsistent xref chains are refused fail-closed.
 
 use super::crypto::{hex_upper, sha1_digest_non_crypto};
-use lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat};
+use lopdf::{
+    dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream, StringFormat,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::collections::{BTreeMap, HashMap};
@@ -250,11 +252,11 @@ fn read_stream_bytes(
         stream
             .decompressed_content_with_limit(budget)
             .map_err(|err| match err {
-                lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }) => {
-                    DssError::ResourceLimitExceeded(
-                        "decompressed DSS stream exceeds byte limit".into(),
-                    )
-                }
+                lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                    ..
+                }) => DssError::ResourceLimitExceeded(
+                    "decompressed DSS stream exceeds byte limit".into(),
+                ),
                 _ => DssError::PdfParseFailed("failed to decompress DSS stream".into()),
             })?
     } else {
@@ -453,10 +455,7 @@ pub fn append_dss_incremental(pdf_bytes: &[u8], update: &DssStore) -> Result<Vec
                 );
             }
             if let Some(tu) = refs.tu {
-                entry_dict.set(
-                    "TU",
-                    Object::String(tu.into_bytes(), StringFormat::Literal),
-                );
+                entry_dict.set("TU", Object::String(tu.into_bytes(), StringFormat::Literal));
             }
             let entry_id = incremental.new_document.add_object(entry_dict);
             vri_dict.set(key.into_bytes(), Object::Reference(entry_id));
@@ -481,9 +480,9 @@ pub fn append_dss_incremental(pdf_bytes: &[u8], update: &DssStore) -> Result<Vec
         .save_to(&mut output)
         .map_err(|e| DssError::PdfParseFailed(format!("failed to save incremental DSS: {e}")))?;
 
-    let appended = output
-        .get(input_len..)
-        .ok_or_else(|| DssError::IncrementalInvariantViolated("output shorter than input".into()))?;
+    let appended = output.get(input_len..).ok_or_else(|| {
+        DssError::IncrementalInvariantViolated("output shorter than input".into())
+    })?;
     crate::incremental_save::validate_appended_section(&fingerprint, appended).map_err(|e| {
         DssError::IncrementalInvariantViolated(format!("append-only check failed: {}", e.detail))
     })?;
@@ -510,24 +509,32 @@ fn validate_dss_update_bounds(update: &DssStore) -> Result<(), DssError> {
         return Err(DssError::ResourceLimitExceeded("too many CRLs".into()));
     }
     if update.vri.len() > MAX_DSS_VRI_ENTRIES {
-        return Err(DssError::ResourceLimitExceeded("too many VRI entries".into()));
+        return Err(DssError::ResourceLimitExceeded(
+            "too many VRI entries".into(),
+        ));
     }
     let mut total = 0usize;
     for c in &update.certs {
         if c.len() > MAX_DSS_CERT_STREAM_BYTES {
-            return Err(DssError::ResourceLimitExceeded("cert exceeds byte limit".into()));
+            return Err(DssError::ResourceLimitExceeded(
+                "cert exceeds byte limit".into(),
+            ));
         }
         total = total.saturating_add(c.len());
     }
     for o in &update.ocsps {
         if o.len() > MAX_DSS_OCSP_STREAM_BYTES {
-            return Err(DssError::ResourceLimitExceeded("OCSP exceeds byte limit".into()));
+            return Err(DssError::ResourceLimitExceeded(
+                "OCSP exceeds byte limit".into(),
+            ));
         }
         total = total.saturating_add(o.len());
     }
     for crl in &update.crls {
         if crl.len() > MAX_DSS_CRL_STREAM_BYTES {
-            return Err(DssError::ResourceLimitExceeded("CRL exceeds byte limit".into()));
+            return Err(DssError::ResourceLimitExceeded(
+                "CRL exceeds byte limit".into(),
+            ));
         }
         total = total.saturating_add(crl.len());
     }
@@ -537,19 +544,25 @@ fn validate_dss_update_bounds(update: &DssStore) -> Result<(), DssError> {
         }
         for c in &entry.certs {
             if c.len() > MAX_DSS_CERT_STREAM_BYTES {
-                return Err(DssError::ResourceLimitExceeded("VRI cert exceeds byte limit".into()));
+                return Err(DssError::ResourceLimitExceeded(
+                    "VRI cert exceeds byte limit".into(),
+                ));
             }
             total = total.saturating_add(c.len());
         }
         for o in &entry.ocsps {
             if o.len() > MAX_DSS_OCSP_STREAM_BYTES {
-                return Err(DssError::ResourceLimitExceeded("VRI OCSP exceeds byte limit".into()));
+                return Err(DssError::ResourceLimitExceeded(
+                    "VRI OCSP exceeds byte limit".into(),
+                ));
             }
             total = total.saturating_add(o.len());
         }
         for crl in &entry.crls {
             if crl.len() > MAX_DSS_CRL_STREAM_BYTES {
-                return Err(DssError::ResourceLimitExceeded("VRI CRL exceeds byte limit".into()));
+                return Err(DssError::ResourceLimitExceeded(
+                    "VRI CRL exceeds byte limit".into(),
+                ));
             }
             total = total.saturating_add(crl.len());
         }

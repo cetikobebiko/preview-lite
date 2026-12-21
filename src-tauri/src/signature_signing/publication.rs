@@ -265,8 +265,8 @@ fn write_staged_dss_input(
     input: &StagedDssInput,
 ) -> Result<String, SessionJobOperationError> {
     let name = random_dss_input_file();
-    let encoded = serde_json::to_vec(input)
-        .map_err(|_| protocol("DSS girdi verisi kodlanamadı"))?;
+    let encoded =
+        serde_json::to_vec(input).map_err(|_| protocol("DSS girdi verisi kodlanamadı"))?;
     let path = job_dir.join(&name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -327,10 +327,7 @@ fn find_issuer_der(
     None
 }
 
-fn build_anchor_cert_pool(
-    extra_certs: &[Vec<u8>],
-    settings: &SignatureSettings,
-) -> Vec<Vec<u8>> {
+fn build_anchor_cert_pool(extra_certs: &[Vec<u8>], settings: &SignatureSettings) -> Vec<Vec<u8>> {
     let mut pool: Vec<Vec<u8>> = Vec::new();
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     for der in extra_certs {
@@ -415,13 +412,14 @@ fn fetch_and_verify_timestamp_over_data(
                 "RFC 3161 zaman damgası isteği oluşturulamadı",
             )
         })?;
-    let tsr_der = signature_ltv::network::fetch_timestamp_token_blocking(&tsa.url, &built.der, policy)
-        .map_err(|_| {
-            operation_error(
-                SIGNATURE_TSA_FAILED,
-                "Zaman damgası sunucusuna (TSA) erişilemedi",
-            )
-        })?;
+    let tsr_der =
+        signature_ltv::network::fetch_timestamp_token_blocking(&tsa.url, &built.der, policy)
+            .map_err(|_| {
+                operation_error(
+                    SIGNATURE_TSA_FAILED,
+                    "Zaman damgası sunucusuna (TSA) erişilemedi",
+                )
+            })?;
     let token_der = signature_ltv::parse_timestamp_response(&tsr_der).map_err(|_| {
         operation_error(
             SIGNATURE_TSA_FAILED,
@@ -456,13 +454,14 @@ fn fetch_and_verify_timestamp_over_digest(
             "Belge zaman damgası isteği oluşturulamadı",
         )
     })?;
-    let tsr_der = signature_ltv::network::fetch_timestamp_token_blocking(&tsa.url, &built.der, policy)
-        .map_err(|_| {
-            operation_error(
-                SIGNATURE_TSA_FAILED,
-                "Zaman damgası sunucusuna (TSA) erişilemedi",
-            )
-        })?;
+    let tsr_der =
+        signature_ltv::network::fetch_timestamp_token_blocking(&tsa.url, &built.der, policy)
+            .map_err(|_| {
+                operation_error(
+                    SIGNATURE_TSA_FAILED,
+                    "Zaman damgası sunucusuna (TSA) erişilemedi",
+                )
+            })?;
     let token_der = signature_ltv::parse_timestamp_response(&tsr_der).map_err(|_| {
         operation_error(
             SIGNATURE_TSA_FAILED,
@@ -613,8 +612,13 @@ pub fn accept<'r>(
     } else {
         1usize
     };
-    if report.total_signatures as usize != (baseline.total_signatures as usize).saturating_add(expected_added_sigs)
-        || report.signatures.len() != baseline.signatures.len().saturating_add(expected_added_sigs)
+    if report.total_signatures as usize
+        != (baseline.total_signatures as usize).saturating_add(expected_added_sigs)
+        || report.signatures.len()
+            != baseline
+                .signatures
+                .len()
+                .saturating_add(expected_added_sigs)
     {
         return Err("signature count");
     }
@@ -766,9 +770,7 @@ pub fn accept<'r>(
     // Every earlier signature: same cryptographic result; its only change is the later
     // revision(s) this operation appended.
     let expected_suffix: &[LaterRevisionKind] = match level {
-        RequestedPadesLevel::PadesBB | RequestedPadesLevel::PadesBT => {
-            &[LaterRevisionKind::Signed]
-        }
+        RequestedPadesLevel::PadesBB | RequestedPadesLevel::PadesBT => &[LaterRevisionKind::Signed],
         RequestedPadesLevel::PadesBLT => &[LaterRevisionKind::Signed, LaterRevisionKind::Unsigned],
         RequestedPadesLevel::PadesBLTA => &[
             LaterRevisionKind::Signed,
@@ -788,8 +790,10 @@ pub fn accept<'r>(
             after.pades_detected_level == before.pades_detected_level
                 || matches!(
                     (before.pades_detected_level, after.pades_detected_level),
-                    (PadesLevel::PadesBT, PadesLevel::PadesBLT | PadesLevel::PadesBLTA)
-                        | (PadesLevel::PadesBLT, PadesLevel::PadesBLTA)
+                    (
+                        PadesLevel::PadesBT,
+                        PadesLevel::PadesBLT | PadesLevel::PadesBLTA
+                    ) | (PadesLevel::PadesBLT, PadesLevel::PadesBLTA)
                 )
         };
         let same = after.kind == before.kind
@@ -871,8 +875,11 @@ async fn create_signature_internal(
     let requested_level = pades_level
         .or_else(|| test_support.as_ref().and_then(|s| s.pades_level))
         .unwrap_or_default();
-    let tsa_endpoint_id = tsa_endpoint_id
-        .or_else(|| test_support.as_ref().and_then(|s| s.tsa_endpoint_id.clone()));
+    let tsa_endpoint_id = tsa_endpoint_id.or_else(|| {
+        test_support
+            .as_ref()
+            .and_then(|s| s.tsa_endpoint_id.clone())
+    });
 
     // Fail-closed preflight BEFORE opening any key or spawning workers: NO silent downgrade!
     let tsa_config = if requested_level.requires_timestamp() {
@@ -1643,7 +1650,11 @@ async fn enable_ltv_internal(
                 }
 
                 let report = &verification.report;
-                let expected_added_sigs = if archive_timestamp_added { 1usize } else { 0usize };
+                let expected_added_sigs = if archive_timestamp_added {
+                    1usize
+                } else {
+                    0usize
+                };
                 let count_ok = report.signatures.len()
                     == material
                         .baseline

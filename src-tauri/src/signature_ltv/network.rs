@@ -135,10 +135,7 @@ pub fn classify_ip(ip: &IpAddr) -> IpClass {
             // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
             if segments[0] == 0x0064
                 && segments[1] == 0xff9b
-                && ((segments[2] == 0
-                    && segments[3] == 0
-                    && segments[4] == 0
-                    && segments[5] == 0)
+                && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
                     || segments[2] == 0x0001)
             {
                 return IpClass::Reserved;
@@ -323,17 +320,16 @@ async fn resolve_and_pin_client(
     policy: &NetworkPolicy,
 ) -> Result<reqwest::Client, LtvNetworkError> {
     let target = parsed.socket_target();
-    let addrs: Vec<SocketAddr> = match timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host(&target))
-        .await
-    {
-        Ok(Ok(iter)) => iter.collect(),
-        Ok(Err(_)) => {
-            return Err(LtvNetworkError::DnsResolutionFailed(
-                "host lookup failed".into(),
-            ));
-        }
-        Err(_) => return Err(LtvNetworkError::DnsTimeout),
-    };
+    let addrs: Vec<SocketAddr> =
+        match timeout(DNS_LOOKUP_TIMEOUT, tokio::net::lookup_host(&target)).await {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(_)) => {
+                return Err(LtvNetworkError::DnsResolutionFailed(
+                    "host lookup failed".into(),
+                ));
+            }
+            Err(_) => return Err(LtvNetworkError::DnsTimeout),
+        };
 
     validate_resolved_addresses(&addrs, policy)?;
 

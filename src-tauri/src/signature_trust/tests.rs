@@ -438,7 +438,11 @@ fn valid_rsa_3_level_chain_is_trusted() {
         &TrustPolicyLimits::default(),
     );
 
-    assert_eq!(detail.overall_status, TrustOverallStatus::Trusted, "{detail:?}");
+    assert_eq!(
+        detail.overall_status,
+        TrustOverallStatus::Trusted,
+        "{detail:?}"
+    );
     assert_eq!(detail.chain_status, TrustChainBuildStatus::Built);
     assert_eq!(detail.validity_status, TrustValidityStatus::Within);
     assert_eq!(detail.key_usage_status, TrustKeyUsageStatus::Valid);
@@ -476,7 +480,11 @@ fn valid_ecdsa_p256_2_level_and_3_level_chains_are_trusted() {
         EvaluationTime::Now(T_VALID_NOW),
         &TrustPolicyLimits::default(),
     );
-    assert_eq!(detail_2.overall_status, TrustOverallStatus::Trusted, "{detail_2:?}");
+    assert_eq!(
+        detail_2.overall_status,
+        TrustOverallStatus::Trusted,
+        "{detail_2:?}"
+    );
     assert_eq!(detail_2.chain_subjects.len(), 2);
 
     // 3-level chain with duplicate intermediate in input (must deduplicate cleanly).
@@ -496,7 +504,11 @@ fn valid_ecdsa_p256_2_level_and_3_level_chains_are_trusted() {
         EvaluationTime::Now(T_VALID_NOW),
         &TrustPolicyLimits::default(),
     );
-    assert_eq!(detail_3.overall_status, TrustOverallStatus::Trusted, "{detail_3:?}");
+    assert_eq!(
+        detail_3.overall_status,
+        TrustOverallStatus::Trusted,
+        "{detail_3:?}"
+    );
     assert_eq!(detail_3.eku_status, TrustEkuStatus::Compatible);
     assert_eq!(detail_3.chain_subjects.len(), 3);
 }
@@ -524,7 +536,11 @@ fn valid_ecdsa_p384_3_level_chain_is_trusted() {
         EvaluationTime::Now(T_VALID_NOW),
         &TrustPolicyLimits::default(),
     );
-    assert_eq!(detail.overall_status, TrustOverallStatus::Trusted, "{detail:?}");
+    assert_eq!(
+        detail.overall_status,
+        TrustOverallStatus::Trusted,
+        "{detail:?}"
+    );
     assert_eq!(detail.eku_status, TrustEkuStatus::Compatible);
     assert_eq!(detail.chain_subjects.len(), 3);
 }
@@ -571,11 +587,19 @@ fn chain_to_untrusted_root_in_cms_is_untrusted_root() {
         &int_key,
         &root_key,
     );
-    let leaf = make_cert(&CertSpec::leaf("Rogue Signer", "Rogue Int CA", 3), &leaf_key, &int_key);
+    let leaf = make_cert(
+        &CertSpec::leaf("Rogue Signer", "Rogue Int CA", 3),
+        &leaf_key,
+        &int_key,
+    );
 
     // Trust store has a different root.
     let trusted_key = TestKeyPair::p256("trusted-other");
-    let trusted = make_cert(&CertSpec::root("Real Root CA", 9), &trusted_key, &trusted_key);
+    let trusted = make_cert(
+        &CertSpec::root("Real Root CA", 9),
+        &trusted_key,
+        &trusted_key,
+    );
 
     let detail = evaluate_trust_with_test_anchors(
         &leaf,
@@ -595,7 +619,11 @@ fn missing_intermediate_is_indeterminate_incomplete() {
     let int_key = TestKeyPair::p256("int-missing");
     let leaf_key = TestKeyPair::p256("leaf-missing");
 
-    let root = make_cert(&CertSpec::root("Root Missing Test", 1), &root_key, &root_key);
+    let root = make_cert(
+        &CertSpec::root("Root Missing Test", 1),
+        &root_key,
+        &root_key,
+    );
     let _inter = make_cert(
         &CertSpec::intermediate("Int Missing Test", "Root Missing Test", 2, Some(0)),
         &int_key,
@@ -665,7 +693,10 @@ fn expired_and_not_yet_valid_certs_and_trusted_timestamp_vs_now() {
         &TrustPolicyLimits::default(),
     );
     assert_eq!(at_claimed.overall_status, TrustOverallStatus::Indeterminate);
-    assert_eq!(at_claimed.validity_status, TrustValidityStatus::Indeterminate);
+    assert_eq!(
+        at_claimed.validity_status,
+        TrustValidityStatus::Indeterminate
+    );
 
     // 4. Not-yet-valid at 2025.
     let not_yet = evaluate_trust_with_test_anchors(
@@ -715,7 +746,11 @@ fn intermediate_with_ca_false_or_violated_path_len_is_rejected() {
     let mut bad_int_spec = CertSpec::intermediate("Not A CA", "BC Root", 2, None);
     bad_int_spec.basic_constraints = Some((false, None, true));
     let bad_int = make_cert(&bad_int_spec, &int1_key, &root_key);
-    let leaf_a = make_cert(&CertSpec::leaf("Leaf A", "Not A CA", 3), &leaf_key, &int1_key);
+    let leaf_a = make_cert(
+        &CertSpec::leaf("Leaf A", "Not A CA", 3),
+        &leaf_key,
+        &int1_key,
+    );
 
     let res_a = evaluate_trust_with_test_anchors(
         &leaf_a,
@@ -725,7 +760,10 @@ fn intermediate_with_ca_false_or_violated_path_len_is_rejected() {
         &TrustPolicyLimits::default(),
     );
     assert_eq!(res_a.overall_status, TrustOverallStatus::Untrusted);
-    assert_eq!(res_a.policy_status, TrustPolicyStatus::BasicConstraintsViolation);
+    assert_eq!(
+        res_a.policy_status,
+        TrustPolicyStatus::BasicConstraintsViolation
+    );
 
     // Case B: int1 has pathLen=0, yet int2 sits between int1 and leaf -> PathLenViolation.
     let int1 = make_cert(
@@ -984,7 +1022,10 @@ fn weak_sha1_algorithm_and_tampered_tbs_are_rejected() {
         &TrustPolicyLimits::default(),
     );
     assert_eq!(res_tampered.overall_status, TrustOverallStatus::Untrusted);
-    assert_eq!(res_tampered.chain_status, TrustChainBuildStatus::SignatureFailed);
+    assert_eq!(
+        res_tampered.chain_status,
+        TrustChainBuildStatus::SignatureFailed
+    );
 
     // Weak RSA-1024 public key in a signed leaf -> WeakAlgorithm.
     let mut weak_mod = vec![0x81u8; 128]; // 1024 bits
@@ -1033,7 +1074,10 @@ fn weak_sha1_algorithm_and_tampered_tbs_are_rejected() {
         &TrustPolicyLimits::default(),
     );
     assert_eq!(res_weak_rsa.overall_status, TrustOverallStatus::Untrusted);
-    assert_eq!(res_weak_rsa.chain_status, TrustChainBuildStatus::WeakAlgorithm);
+    assert_eq!(
+        res_weak_rsa.chain_status,
+        TrustChainBuildStatus::WeakAlgorithm
+    );
 }
 
 #[test]
@@ -1076,8 +1120,16 @@ fn chain_cycle_and_depth_limit_are_detected() {
     let k3 = TestKeyPair::p256("deep-3");
 
     let c0 = make_cert(&CertSpec::root("Deep Root", 10), &k0, &k0);
-    let c1 = make_cert(&CertSpec::intermediate("Deep Int 1", "Deep Root", 11, None), &k1, &k0);
-    let c2 = make_cert(&CertSpec::intermediate("Deep Int 2", "Deep Int 1", 12, None), &k2, &k1);
+    let c1 = make_cert(
+        &CertSpec::intermediate("Deep Int 1", "Deep Root", 11, None),
+        &k1,
+        &k0,
+    );
+    let c2 = make_cert(
+        &CertSpec::intermediate("Deep Int 2", "Deep Int 1", 12, None),
+        &k2,
+        &k1,
+    );
     let c3 = make_cert(&CertSpec::leaf("Deep Leaf", "Deep Int 2", 13), &k3, &k2);
 
     let tight_limits = TrustPolicyLimits {
@@ -1143,7 +1195,10 @@ fn settings_parse_valid_pem_and_der_and_reject_invalid_inputs() {
     // Raw DER CA cert also parses cleanly.
     let root_der = pem_to_der(std::str::from_utf8(root_pem).unwrap());
     let parsed_der = parse_trust_anchor_bytes(&root_der, None).unwrap();
-    assert_eq!(parsed_der[0].fingerprint_sha256, parsed[0].fingerprint_sha256);
+    assert_eq!(
+        parsed_der[0].fingerprint_sha256,
+        parsed[0].fingerprint_sha256
+    );
 
     // End-entity leaf cert (cA=false) is rejected.
     let leaf_pem = include_bytes!("../../tests/fixtures/signing/TEST-ONLY-signer-rsa.crt");
@@ -1233,7 +1288,11 @@ fn settings_parse_valid_pem_and_der_and_reject_invalid_inputs() {
         EvaluationTime::Now(T_VALID_NOW),
         &TrustPolicyLimits::default(),
     );
-    assert_eq!(detail.overall_status, TrustOverallStatus::Trusted, "{detail:?}");
+    assert_eq!(
+        detail.overall_status,
+        TrustOverallStatus::Trusted,
+        "{detail:?}"
+    );
     assert_eq!(detail.platform_store_status, PlatformStoreStatus::Disabled);
     assert!(matches!(
         detail.anchor_status,

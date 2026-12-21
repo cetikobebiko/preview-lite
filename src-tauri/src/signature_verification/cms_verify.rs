@@ -1401,7 +1401,10 @@ mod tests {
         .to_der()
         .unwrap();
         let outcome = verify_cms(&too_many_certs, &mut never);
-        assert_eq!(outcome.integrity, CryptographicIntegrityStatus::Indeterminate);
+        assert_eq!(
+            outcome.integrity,
+            CryptographicIntegrityStatus::Indeterminate
+        );
         assert!(outcome
             .findings
             .iter()
@@ -1419,10 +1422,13 @@ mod tests {
                 .unwrap(),
                 encap_content_info: EncapsulatedContentInfo {
                     econtent_type: ID_DATA,
-                    econtent: Some(Any::encode_from(&OctetString::new(b"inline".to_vec()).unwrap()).unwrap()),
+                    econtent: Some(
+                        Any::encode_from(&OctetString::new(b"inline".to_vec()).unwrap()).unwrap(),
+                    ),
                 },
                 certificates: Some(CertificateSet(
-                    SetOfVec::try_from(vec![CertificateChoices::Certificate(cert.clone())]).unwrap(),
+                    SetOfVec::try_from(vec![CertificateChoices::Certificate(cert.clone())])
+                        .unwrap(),
                 )),
                 crls: None,
                 signer_infos: SignerInfos(
@@ -1473,7 +1479,10 @@ mod tests {
         .to_der()
         .unwrap();
         let outcome = verify_cms(&two_signers, &mut never);
-        assert_eq!(outcome.integrity, CryptographicIntegrityStatus::Indeterminate);
+        assert_eq!(
+            outcome.integrity,
+            CryptographicIntegrityStatus::Indeterminate
+        );
         assert!(outcome
             .findings
             .iter()

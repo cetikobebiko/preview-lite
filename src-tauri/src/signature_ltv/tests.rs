@@ -425,7 +425,10 @@ fn wrap_timestamp_resp(status: u8, token_der: Option<&[u8]>) -> Vec<u8> {
 
 enum TestOcspStatus {
     Good,
-    Revoked { rev_time: DateTime, reason: Option<u8> },
+    Revoked {
+        rev_time: DateTime,
+        reason: Option<u8>,
+    },
     Unknown,
 }
 
@@ -485,7 +488,11 @@ fn build_mock_ocsp_response(
     let mut single_inner = Vec::new();
     single_inner.extend_from_slice(&cert_id_der);
     single_inner.extend_from_slice(&cert_status_der);
-    single_inner.extend_from_slice(&GeneralizedTime::from_date_time(this_update).to_der().unwrap());
+    single_inner.extend_from_slice(
+        &GeneralizedTime::from_date_time(this_update)
+            .to_der()
+            .unwrap(),
+    );
     if let Some(nu) = next_update {
         let nu_der = GeneralizedTime::from_date_time(nu).to_der().unwrap();
         single_inner.extend_from_slice(&encode_tlv(0xA0, &nu_der));
@@ -495,7 +502,9 @@ fn build_mock_ocsp_response(
 
     let resp_name_der = responder_cert.tbs_certificate().subject().to_der().unwrap();
     let responder_id_der = encode_tlv(0xA1, &resp_name_der);
-    let produced_der = GeneralizedTime::from_date_time(produced_at).to_der().unwrap();
+    let produced_der = GeneralizedTime::from_date_time(produced_at)
+        .to_der()
+        .unwrap();
 
     let mut tbs_inner = Vec::new();
     tbs_inner.extend_from_slice(&responder_id_der);
@@ -541,7 +550,11 @@ fn build_mock_crl(
     tbs_inner.extend_from_slice(&Uint::new(&[1]).unwrap().to_der().unwrap());
     tbs_inner.extend_from_slice(&issuer_key.sig_alg().to_der().unwrap());
     tbs_inner.extend_from_slice(&issuer_cert.tbs_certificate().subject().to_der().unwrap());
-    tbs_inner.extend_from_slice(&GeneralizedTime::from_date_time(this_update).to_der().unwrap());
+    tbs_inner.extend_from_slice(
+        &GeneralizedTime::from_date_time(this_update)
+            .to_der()
+            .unwrap(),
+    );
     if let Some(nu) = next_update {
         tbs_inner.extend_from_slice(&GeneralizedTime::from_date_time(nu).to_der().unwrap());
     }
@@ -573,7 +586,10 @@ fn build_mock_crl(
 fn minimal_pdf() -> Vec<u8> {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
-    let content_id = doc.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (Hello) Tj ET".to_vec()));
+    let content_id = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf (Hello) Tj ET".to_vec(),
+    ));
     let page_id = doc.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => pages_id,
@@ -762,7 +778,12 @@ fn ssrf_ip_classification_and_address_validation_blocks_all_non_public_ips() {
     }
 
     // Public routable IPs are allowed
-    for allowed in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
+    for allowed in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+    ] {
         let ip: std::net::IpAddr = allowed.parse().unwrap();
         assert_eq!(classify_ip(&ip), IpClass::PublicRoutable, "{allowed}");
         let sa = SocketAddr::new(ip, 443);
@@ -906,7 +927,8 @@ async fn local_mock_http_server_fetches_tsa_ocsp_crl_and_enforces_limits() {
     let policy = NetworkPolicy::for_loopback_test(Duration::from_secs(3));
 
     // A. TSA fetch + verify round-trip
-    let built_req = build_timestamp_request(b"signature-bytes", LtvDigestAlgorithm::Sha256, None).unwrap();
+    let built_req =
+        build_timestamp_request(b"signature-bytes", LtvDigestAlgorithm::Sha256, None).unwrap();
     let token_der = build_mock_timestamp_token(
         LtvDigestAlgorithm::Sha256,
         &built_req.hashed_message,
@@ -928,7 +950,8 @@ async fn local_mock_http_server_fetches_tsa_ocsp_crl_and_enforces_limits() {
         .unwrap();
     handle.await.unwrap();
     let extracted = parse_timestamp_response(&resp).unwrap();
-    let verified = verify_timestamp_token(&extracted, b"signature-bytes", Some(built_req.nonce)).unwrap();
+    let verified =
+        verify_timestamp_token(&extracted, b"signature-bytes", Some(built_req.nonce)).unwrap();
     assert_eq!(verified.tsa_common_name.as_deref(), Some("Mock TSA"));
     assert_eq!(verified.nonce, Some(built_req.nonce));
 
@@ -1177,8 +1200,10 @@ fn tsp_round_trip_p256_and_p384_and_negative_cases() {
     let tbs = signer_cert.tbs_certificate();
     let cms_sd = SignedData {
         version: CmsVersion::V1,
-        digest_algorithms: SetOfVec::try_from(vec![LtvDigestAlgorithm::Sha256.algorithm_identifier()])
-            .unwrap(),
+        digest_algorithms: SetOfVec::try_from(vec![
+            LtvDigestAlgorithm::Sha256.algorithm_identifier()
+        ])
+        .unwrap(),
         encap_content_info: EncapsulatedContentInfo {
             econtent_type: ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1"),
             econtent: None,
@@ -1241,8 +1266,16 @@ fn tsp_round_trip_p256_and_p384_and_negative_cases() {
     let mut tst_inner = Vec::new();
     tst_inner.extend_from_slice(&Uint::new(&[1]).unwrap().to_der().unwrap());
     tst_inner.extend_from_slice(&ObjectIdentifier::new_unwrap("1.2.3.4").to_der().unwrap());
-    let mut imp = LtvDigestAlgorithm::Sha384.algorithm_identifier().to_der().unwrap();
-    imp.extend_from_slice(&OctetString::new(req.hashed_message.clone()).unwrap().to_der().unwrap());
+    let mut imp = LtvDigestAlgorithm::Sha384
+        .algorithm_identifier()
+        .to_der()
+        .unwrap();
+    imp.extend_from_slice(
+        &OctetString::new(req.hashed_message.clone())
+            .unwrap()
+            .to_der()
+            .unwrap(),
+    );
     tst_inner.extend_from_slice(&encode_tlv(0x30, &imp));
     tst_inner.extend_from_slice(&Uint::new(&[7]).unwrap().to_der().unwrap());
     tst_inner.extend_from_slice(
@@ -1296,7 +1329,12 @@ fn tsp_round_trip_p256_and_p384_and_negative_cases() {
     let crit_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.99");
     let mut ext_inner = crit_oid.to_der().unwrap();
     ext_inner.extend_from_slice(&true.to_der().unwrap());
-    ext_inner.extend_from_slice(&OctetString::new(vec![0x05, 0x00]).unwrap().to_der().unwrap());
+    ext_inner.extend_from_slice(
+        &OctetString::new(vec![0x05, 0x00])
+            .unwrap()
+            .to_der()
+            .unwrap(),
+    );
     let crit_ext_seq = encode_tlv(0x30, &ext_inner);
     let mut tst_crit_inner = tst_inner;
     tst_crit_inner.extend_from_slice(&encode_tlv(0xA1, &crit_ext_seq));
@@ -1310,9 +1348,10 @@ fn tsp_round_trip_p256_and_p384_and_negative_cases() {
         },
         Attribute {
             oid: tsp::ID_MESSAGE_DIGEST,
-            values: SetOfVec::try_from(vec![
-                Any::encode_from(&OctetString::new(crit_tst_hash).unwrap()).unwrap()
-            ])
+            values: SetOfVec::try_from(vec![Any::encode_from(
+                &OctetString::new(crit_tst_hash).unwrap(),
+            )
+            .unwrap()])
             .unwrap(),
         },
     ])
@@ -1354,7 +1393,9 @@ fn tsp_round_trip_p256_and_p384_and_negative_cases() {
     .unwrap();
     assert_eq!(
         verify_timestamp_token(&crit_tok, msg, None),
-        Err(TspError::UnsupportedCriticalExtension("1.2.3.4.5.99".into()))
+        Err(TspError::UnsupportedCriticalExtension(
+            "1.2.3.4.5.99".into()
+        ))
     );
 }
 
@@ -1396,8 +1437,14 @@ fn ocsp_aia_extraction_and_verification_states() {
         dt(2025, 1, 1, 0, 0, 0),
         dt(2030, 1, 1, 0, 0, 0),
         vec![
-            ext_aia_ocsp(&["http://ocsp.example.org/status", "ldap://ignored.example.org"]),
-            ext_cdp_crl(&["http://crl.example.org/ca.crl", "https://crl2.example.org/ca.crl"]),
+            ext_aia_ocsp(&[
+                "http://ocsp.example.org/status",
+                "ldap://ignored.example.org",
+            ]),
+            ext_cdp_crl(&[
+                "http://crl.example.org/ca.crl",
+                "https://crl2.example.org/ca.crl",
+            ]),
         ],
     );
 
@@ -1432,8 +1479,15 @@ fn ocsp_aia_extraction_and_verification_states() {
         dt(2030, 1, 1, 0, 0, 0),
         vec![ext_eku(&[ID_KP_OCSP_SIGNING])],
     );
-    assert!(crypto::cert_has_eku(&del_cert, ID_KP_OCSP_SIGNING), "del_cert EKU");
-    assert_eq!(del_cert.to_der().unwrap(), del_cert_der, "del_cert roundtrip DER");
+    assert!(
+        crypto::cert_has_eku(&del_cert, ID_KP_OCSP_SIGNING),
+        "del_cert EKU"
+    );
+    assert_eq!(
+        del_cert.to_der().unwrap(),
+        del_cert_der,
+        "del_cert roundtrip DER"
+    );
     crypto::verify_cert_issued_by(&del_cert_der, &del_cert, &ca_cert)
         .expect("del_cert must verify under ca_cert");
     let good_resp = build_mock_ocsp_response(
@@ -1645,7 +1699,12 @@ fn ocsp_aia_extraction_and_verification_states() {
         let crit_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.88");
         let mut ext_inner = crit_oid.to_der().unwrap();
         ext_inner.extend_from_slice(&true.to_der().unwrap());
-        ext_inner.extend_from_slice(&OctetString::new(vec![0x05, 0x00]).unwrap().to_der().unwrap());
+        ext_inner.extend_from_slice(
+            &OctetString::new(vec![0x05, 0x00])
+                .unwrap()
+                .to_der()
+                .unwrap(),
+        );
         let exts_seq = encode_tlv(0x30, &encode_tlv(0x30, &ext_inner));
         let exts_tagged = encode_tlv(0xA1, &exts_seq);
 
@@ -1853,12 +1912,25 @@ fn crl_verification_good_revoked_expired_wrong_sig_and_missing_key_usage() {
     delta_tbs.extend_from_slice(&Uint::new(&[1]).unwrap().to_der().unwrap());
     delta_tbs.extend_from_slice(&ca_key.sig_alg().to_der().unwrap());
     delta_tbs.extend_from_slice(&ca_cert.tbs_certificate().subject().to_der().unwrap());
-    delta_tbs.extend_from_slice(&GeneralizedTime::from_date_time(dt(2026, 6, 10, 0, 0, 0)).to_der().unwrap());
-    delta_tbs.extend_from_slice(&GeneralizedTime::from_date_time(dt(2026, 6, 20, 0, 0, 0)).to_der().unwrap());
+    delta_tbs.extend_from_slice(
+        &GeneralizedTime::from_date_time(dt(2026, 6, 10, 0, 0, 0))
+            .to_der()
+            .unwrap(),
+    );
+    delta_tbs.extend_from_slice(
+        &GeneralizedTime::from_date_time(dt(2026, 6, 20, 0, 0, 0))
+            .to_der()
+            .unwrap(),
+    );
     let delta_oid = ObjectIdentifier::new_unwrap("2.5.29.27");
     let mut ext_inner = delta_oid.to_der().unwrap();
     ext_inner.extend_from_slice(&true.to_der().unwrap());
-    ext_inner.extend_from_slice(&OctetString::new(Uint::new(&[1]).unwrap().to_der().unwrap()).unwrap().to_der().unwrap());
+    ext_inner.extend_from_slice(
+        &OctetString::new(Uint::new(&[1]).unwrap().to_der().unwrap())
+            .unwrap()
+            .to_der()
+            .unwrap(),
+    );
     let exts_seq = encode_tlv(0x30, &encode_tlv(0x30, &ext_inner));
     delta_tbs.extend_from_slice(&encode_tlv(0xA0, &exts_seq));
     let delta_tbs_der = encode_tlv(0x30, &delta_tbs);
@@ -1866,7 +1938,8 @@ fn crl_verification_good_revoked_expired_wrong_sig_and_missing_key_usage() {
     let mut delta_crl_inner = Vec::new();
     delta_crl_inner.extend_from_slice(&delta_tbs_der);
     delta_crl_inner.extend_from_slice(&ca_key.sig_alg().to_der().unwrap());
-    delta_crl_inner.extend_from_slice(&BitString::from_bytes(&delta_sig).unwrap().to_der().unwrap());
+    delta_crl_inner
+        .extend_from_slice(&BitString::from_bytes(&delta_sig).unwrap().to_der().unwrap());
     let delta_crl_der = encode_tlv(0x30, &delta_crl_inner);
     assert_eq!(
         verify_crl_for_cert(
@@ -1911,10 +1984,16 @@ fn dss_and_vri_incremental_append_preserves_prefix_and_deduplicates() {
     assert!(pdf_v1.len() > base_pdf.len());
 
     let read1 = read_dss_from_bytes(&pdf_v1).unwrap().unwrap();
-    assert_eq!(read1.certs, vec![b"cert-A-der".to_vec(), b"cert-B-der".to_vec()]);
+    assert_eq!(
+        read1.certs,
+        vec![b"cert-A-der".to_vec(), b"cert-B-der".to_vec()]
+    );
     assert_eq!(read1.ocsps, vec![b"ocsp-1-der".to_vec()]);
     assert_eq!(read1.crls, vec![b"crl-1-der".to_vec()]);
-    assert_eq!(read1.vri.get(&vri_key_1).unwrap().tu.as_deref(), Some("D:20260615120000Z"));
+    assert_eq!(
+        read1.vri.get(&vri_key_1).unwrap().tu.as_deref(),
+        Some("D:20260615120000Z")
+    );
     assert_eq!(read1.summary().vri_keys, vec![vri_key_1.clone()]);
 
     // Second incremental update with duplicate cert-A + new cert-C + new VRI key
@@ -1950,7 +2029,9 @@ fn dss_and_vri_incremental_append_preserves_prefix_and_deduplicates() {
 
     // Invalid VRI key rejected
     let mut bad_vri = DssStore::default();
-    bad_vri.vri.insert("not-a-valid-sha1-key".into(), VriEntry::default());
+    bad_vri
+        .vri
+        .insert("not-a-valid-sha1-key".into(), VriEntry::default());
     assert!(matches!(
         append_dss_incremental(&base_pdf, &bad_vri),
         Err(DssError::InvalidVriKey(_))
@@ -1967,7 +2048,12 @@ fn dss_and_vri_incremental_append_preserves_prefix_and_deduplicates() {
     let dss_id = bomb_doc.add_object(dictionary! {
         "Certs" => Object::Array(vec![Object::Reference(bomb_id)]),
     });
-    let catalog_id = bomb_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let catalog_id = bomb_doc
+        .trailer
+        .get(b"Root")
+        .unwrap()
+        .as_reference()
+        .unwrap();
     bomb_doc
         .get_object_mut(catalog_id)
         .unwrap()
@@ -2058,12 +2144,18 @@ fn doc_timestamp_prepare_finalize_chain_and_offline_verify() {
     // Prior bytes (base PDF + DSS) MUST be intact!
     assert!(lta_pdf1.starts_with(&pdf_with_dss));
     // /DSS MUST still be readable!
-    assert_eq!(read_dss_from_bytes(&lta_pdf1).unwrap().unwrap().certs.len(), 1);
+    assert_eq!(
+        read_dss_from_bytes(&lta_pdf1).unwrap().unwrap().certs.len(),
+        1
+    );
 
     // Offline verification of /DocTimeStamp #1
     let verified_list1 = verify_doc_timestamps_offline(&lta_pdf1).unwrap();
     assert_eq!(verified_list1.len(), 1);
-    assert_eq!(verified_list1[0].field_name.as_deref(), Some("DocTimeStamp1"));
+    assert_eq!(
+        verified_list1[0].field_name.as_deref(),
+        Some("DocTimeStamp1")
+    );
     assert!(verified_list1[0].covers_full_revision);
     assert_eq!(verified_list1[0].token.gen_time_utc, "2026-06-15T12:00:00Z");
 

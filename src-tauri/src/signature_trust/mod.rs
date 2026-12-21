@@ -99,10 +99,9 @@ pub fn evaluate_trust_with_settings_for_purpose(
     match validate_settings(settings) {
         Ok(custom_anchors) => {
             for custom in custom_anchors {
-                if !anchors
-                    .iter()
-                    .any(|existing: &TrustAnchor| existing.fingerprint_sha256 == custom.fingerprint_sha256)
-                {
+                if !anchors.iter().any(|existing: &TrustAnchor| {
+                    existing.fingerprint_sha256 == custom.fingerprint_sha256
+                }) {
                     anchors.push(custom);
                 }
             }

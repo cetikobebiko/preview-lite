@@ -727,11 +727,18 @@ fn clearing_crop_box_onto_malformed_or_oversized_inherited_crop_is_refused() {
             .unwrap()
             .as_dict_mut()
             .unwrap()
-            .set("CropBox", vec![10.into(), 10.into(), 290.into(), 390.into()]);
+            .set(
+                "CropBox",
+                vec![10.into(), 10.into(), 290.into(), 390.into()],
+            );
     });
     let (_dir, path) = crate::document_structure::test_support::write_temp(&bytes);
     let original = std::fs::read(&path).unwrap();
-    let error = apply(&path, edit(vec![0], vec![(PageBoxKind::Crop, BoxSpec::Clear)])).unwrap_err();
+    let error = apply(
+        &path,
+        edit(vec![0], vec![(PageBoxKind::Crop, BoxSpec::Clear)]),
+    )
+    .unwrap_err();
     assert!(error.contains("Kalıtılan CropBox bozuk"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), original);
 
@@ -753,14 +760,24 @@ fn clearing_crop_box_onto_malformed_or_oversized_inherited_crop_is_refused() {
                 .as_dict_mut()
                 .unwrap()
                 .set("CropBox", vec![0.into(), 0.into(), 600.into(), 800.into()]);
-            let page = document.get_object_mut(kids[0]).unwrap().as_dict_mut().unwrap();
+            let page = document
+                .get_object_mut(kids[0])
+                .unwrap()
+                .as_dict_mut()
+                .unwrap();
             page.set("MediaBox", vec![0.into(), 0.into(), 300.into(), 400.into()]);
-            page.set("CropBox", vec![10.into(), 10.into(), 290.into(), 390.into()]);
+            page.set(
+                "CropBox",
+                vec![10.into(), 10.into(), 290.into(), 390.into()],
+            );
         });
     let (_dir2, path2) = crate::document_structure::test_support::write_temp(&oversized);
     let original2 = std::fs::read(&path2).unwrap();
-    let error2 =
-        apply(&path2, edit(vec![0], vec![(PageBoxKind::Crop, BoxSpec::Clear)])).unwrap_err();
+    let error2 = apply(
+        &path2,
+        edit(vec![0], vec![(PageBoxKind::Crop, BoxSpec::Clear)]),
+    )
+    .unwrap_err();
     assert!(error2.contains("MediaBox"), "{error2}");
     assert_eq!(std::fs::read(&path2).unwrap(), original2);
 }
@@ -768,7 +785,11 @@ fn clearing_crop_box_onto_malformed_or_oversized_inherited_crop_is_refused() {
 #[test]
 fn negative_and_inverted_coordinates_round_trip_with_pdfium() {
     let bytes = crate::document_structure::test_support::pdf_with(1, |document, _, kids| {
-        let page = document.get_object_mut(kids[0]).unwrap().as_dict_mut().unwrap();
+        let page = document
+            .get_object_mut(kids[0])
+            .unwrap()
+            .as_dict_mut()
+            .unwrap();
         page.set(
             "MediaBox",
             vec![(-100).into(), (-50).into(), 500.into(), 750.into()],
@@ -787,7 +808,10 @@ fn negative_and_inverted_coordinates_round_trip_with_pdfium() {
 
     apply(
         &path,
-        edit(vec![0], vec![(PageBoxKind::Crop, margins(10.0, 20.0, 15.0, 25.0))]),
+        edit(
+            vec![0],
+            vec![(PageBoxKind::Crop, margins(10.0, 20.0, 15.0, 25.0))],
+        ),
     )
     .unwrap();
     let after = pdfium_boxes(&path);
@@ -848,7 +872,12 @@ fn signed_document_page_box_edit_preserves_original_signed_bytes() {
     let media = before[0].bbox.expect("signed page bbox");
     assert_rect(
         after[0].raw[3],
-        [media[0] + 10.0, media[1] + 10.0, media[2] - 10.0, media[3] - 10.0],
+        [
+            media[0] + 10.0,
+            media[1] + 10.0,
+            media[2] - 10.0,
+            media[3] - 10.0,
+        ],
     );
     assert_eq!(after[0].bbox, before[0].bbox);
 }

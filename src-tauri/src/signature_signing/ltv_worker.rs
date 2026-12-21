@@ -12,9 +12,7 @@ use crate::signature_ltv::{
     LtvDigestAlgorithm, PreparedDocTimestamp,
 };
 use crate::signature_settings::SignatureSettings;
-use crate::signature_verification::report::{
-    InspectionStatus, RevocationStatus, SignatureKind,
-};
+use crate::signature_verification::report::{InspectionStatus, RevocationStatus, SignatureKind};
 use crate::signing_broker::range_hash::{is_job_file_name, open_job_file};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -154,8 +152,8 @@ pub fn append_dss_in_worker(
         return Err(protocol("DSS girdi dosya adı geçersiz"));
     }
     let dss_path = job_dir.join(dss_input_name);
-    let dss_file = std::fs::File::open(&dss_path)
-        .map_err(|_| protocol("DSS girdi dosyası açılamadı"))?;
+    let dss_file =
+        std::fs::File::open(&dss_path).map_err(|_| protocol("DSS girdi dosyası açılamadı"))?;
     let max_json = (MAX_DSS_TOTAL_BYTES as u64).saturating_mul(2);
     let mut raw_json = Vec::new();
     dss_file
@@ -386,7 +384,12 @@ pub fn extract_ltv_material_in_worker(
     }
 
     let structure = crate::signature_verification::structure::read_structure(&pdf_bytes, None)
-        .map_err(|_| failure(SIGNATURE_INPUT_UNSUPPORTED, "Belge imza sözlükleri okunamadı"))?;
+        .map_err(|_| {
+            failure(
+                SIGNATURE_INPUT_UNSUPPORTED,
+                "Belge imza sözlükleri okunamadı",
+            )
+        })?;
     let mut entries = Vec::with_capacity(regular_signatures.len());
 
     for sig in regular_signatures {
@@ -398,14 +401,12 @@ pub fn extract_ltv_material_in_worker(
                 !s.is_document_timestamp
                     && s.byte_range.as_deref() == Some(sig.byte_range.as_slice())
             });
-        let contents_bytes = matched
-            .and_then(|s| s.contents.as_deref())
-            .unwrap_or(&[]);
+        let contents_bytes = matched.and_then(|s| s.contents.as_deref()).unwrap_or(&[]);
         let vri_key = crate::signature_ltv::vri_key_for_signature_contents(contents_bytes);
-        let cms_outcome = crate::signature_verification::cms_verify::verify_cms(
-            contents_bytes,
-            &mut |_| Err(crate::signature_verification::cms_verify::DigestUnavailable::ByteRangeUnusable),
-        );
+        let cms_outcome =
+            crate::signature_verification::cms_verify::verify_cms(contents_bytes, &mut |_| {
+                Err(crate::signature_verification::cms_verify::DigestUnavailable::ByteRangeUnusable)
+            });
 
         let mut tsa_certs = Vec::new();
         if let (Ok(tokens), Some(sig_val)) = (

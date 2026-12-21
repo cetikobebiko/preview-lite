@@ -10,9 +10,9 @@
 //! - URLs reject control characters, whitespace, embedded credentials (`user:pass@`),
 //!   backslashes, fragments, excessive lengths, and invalid hosts/ports.
 
+use core::net::Ipv6Addr;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use core::net::Ipv6Addr;
 
 pub const MAX_URL_LENGTH: usize = 2048;
 pub const MIN_TIMEOUT_SECS: u64 = 1;
@@ -230,16 +230,18 @@ fn allowed_scheme_label(allow_http: bool) -> &'static str {
     }
 }
 
-fn parse_authority(authority: &str) -> Result<(String, String, Option<u16>, bool), SettingsValidationError> {
+fn parse_authority(
+    authority: &str,
+) -> Result<(String, String, Option<u16>, bool), SettingsValidationError> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6_raw, tail)) = after_open.split_once(']') else {
             return Err(SettingsValidationError::InvalidUrl(
                 "unterminated IPv6 host literal".into(),
             ));
         };
-        let parsed: Ipv6Addr = ipv6_raw.parse().map_err(|_| {
-            SettingsValidationError::InvalidUrl("invalid IPv6 host literal".into())
-        })?;
+        let parsed: Ipv6Addr = ipv6_raw
+            .parse()
+            .map_err(|_| SettingsValidationError::InvalidUrl("invalid IPv6 host literal".into()))?;
         let port = if tail.is_empty() {
             None
         } else if let Some(port_str) = tail.strip_prefix(':') {
