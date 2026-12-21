@@ -383,6 +383,7 @@ export function createFeatureRuntime({
       "open-xfdf": () => ui.openModal("xfdf"),
       "open-batch": () => ui.openModal("batch"),
       "open-sanitization": () => ui.openModal("sanitization"),
+      "open-signature-settings": () => ui.openModal("signature_settings"),
       "open-page-labels": () => ui.openModal("page_labels"),
       "open-outline-editor": () => ui.openModal("outline_editor"),
       "open-page-marks": () => ui.openModal("page_marks"),

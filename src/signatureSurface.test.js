@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import { CONTRACTS } from "./services/backend/contracts.js";
 import * as actions from "./services/actions.js";
 import {
-  featureRegistry,
   getFeature,
   isFeatureRunnable,
 } from "./featureRegistry.js";
@@ -34,8 +33,8 @@ function getAllSourceFiles(dir, fileList = []) {
   return fileList;
 }
 
-describe("Signature Surface Invariants (Gate 1)", () => {
-  it("ensures no signature command contracts exist in contracts.js", () => {
+describe("Signature Surface Invariants (G1-G5)", () => {
+  it("ensures legacy mock signature command contracts stay absent from contracts.js", () => {
     const forbiddenContracts = [
       "listSystemCertificates",
       "signPdfPades",
@@ -59,16 +58,24 @@ describe("Signature Surface Invariants (Gate 1)", () => {
     }
   });
 
-  it("allows only the read-only offline verification wrapper (Prompt 11 G2)", () => {
+  it("exposes only the typed G2/G4/G5 signature contracts in signatures.js", () => {
     const wrapper = readFileSync(resolve(sourceRoot, "services/backend/signatures.js"), "utf8");
     expect(wrapper).toContain('callBackend("inspectSessionSignatures"');
+    expect(wrapper).toContain('callBackend("getSignatureSettings"');
+    expect(wrapper).toContain('callBackend("saveSignatureSettings"');
+    expect(wrapper).toContain('callBackend("importTrustAnchorFile"');
+    expect(wrapper).toContain('callBackend("enableSessionPadesLtv"');
     for (const forbidden of ["signPdfPades", "verifyPdfSignatures", "enableLtv", "listSystemCertificates"]) {
       expect(wrapper).not.toContain(forbidden);
     }
     expect(CONTRACTS.inspectSessionSignatures.command).toBe("inspect_session_signatures");
+    expect(CONTRACTS.getSignatureSettings.command).toBe("get_signature_settings");
+    expect(CONTRACTS.saveSignatureSettings.command).toBe("save_signature_settings");
+    expect(CONTRACTS.importTrustAnchorFile.command).toBe("import_trust_anchor_file");
+    expect(CONTRACTS.enableSessionPadesLtv.command).toBe("enable_session_pades_ltv");
   });
 
-  it("ensures no signature actions are exported from actions.js", () => {
+  it("ensures legacy mock signature actions are not exported from actions.js", () => {
     const forbiddenActions = [
       "listSystemCertificatesAction",
       "signPdfPadesAction",
@@ -80,48 +87,58 @@ describe("Signature Surface Invariants (Gate 1)", () => {
     }
   });
 
-  it("ensures all three signature UI components and their test are deleted", () => {
+  it("keeps deleted G1 mock signature components absent and enforces Svelte 5 Runes on real G4/G5 modal", () => {
     const deletedFiles = [
       "components/SignatureWizardModal.svelte",
       "components/SignaturePanel.svelte",
-      "components/SignatureSettingsModal.svelte",
       "components/SignaturePanel.test.js",
     ];
     for (const file of deletedFiles) {
       expect(existsSync(resolve(sourceRoot, file))).toBe(false);
     }
+    for (const activeFile of [
+      "components/SignatureSettingsModal.svelte",
+      "components/SignatureVerificationPanel.svelte",
+      "components/SigningDialog.svelte",
+    ]) {
+      const source = readFileSync(resolve(sourceRoot, activeFile), "utf8");
+      expect(source, `${activeFile} must not use legacy export let`).not.toMatch(/\bexport\s+let\b/);
+      expect(source, `${activeFile} must not use legacy $: reactivity`).not.toMatch(/^\s*\$:/m);
+    }
   });
 
-  it("ensures signature components are not mounted or imported in AppModalHost or the toolbar", () => {
+  it("gates signature modals in AppPresentationHost and toolbarMenu without legacy mock mounts", () => {
     const appModalHost = readFileSync(
       resolve(sourceRoot, "components/AppModalHost.svelte"),
       "utf8",
     );
     expect(appModalHost).not.toContain("SignaturePanel");
     expect(appModalHost).not.toContain("SignatureWizardModal");
-    expect(appModalHost).not.toContain("SignatureSettingsModal");
     expect(appModalHost).not.toContain("signature_wizard");
-    expect(appModalHost).not.toContain("signature_settings");
     expect(appModalHost).not.toContain("signature_verification");
     expect(appModalHost).not.toContain("pades_signing");
 
-    // G2 adds the verification panel entry; G3 adds one gated menu entry for signing (the
-    // dialog mounts in AppPresentationHost behind `featureUi("pades_signing").runnable`).
-    // LTV and settings stay absent.
-    for (const file of ["components/AppToolbar.svelte", "services/app/toolbarMenu.js"]) {
-      const toolbar = readFileSync(resolve(sourceRoot, file), "utf8");
-      expect(toolbar, file).not.toContain("signature_settings");
-      expect(toolbar, file).not.toContain("signature_wizard");
-      expect(toolbar, file).toContain("signature_verification");
-    }
+    const presentationHost = readFileSync(
+      resolve(sourceRoot, "components/AppPresentationHost.svelte"),
+      "utf8",
+    );
+    expect(presentationHost).toContain('ui.isModalOpen("signature_settings") && featureUi("signature_settings").runnable');
+    expect(presentationHost).toContain("<SignatureSettingsModal");
+
     const toolbar = readFileSync(resolve(sourceRoot, "components/AppToolbar.svelte"), "utf8");
+    expect(toolbar).not.toContain("signature_wizard");
     expect(toolbar).not.toContain("pades_signing");
+    expect(toolbar).toContain("signature_verification");
+
     const menu = readFileSync(resolve(sourceRoot, "services/app/toolbarMenu.js"), "utf8");
+    expect(menu).not.toContain("signature_wizard");
+    expect(menu).toContain("signature_verification");
     expect(menu.match(/pades_signing/g)).toHaveLength(3);
     expect(menu).toContain('feature("pades_signing", "Belgeyi imzala…", () => ui.openModal("pades_signing")');
+    expect(menu).toContain('feature("signature_settings", "İmza ayarları (TSA ve güven deposu)…", () => ui.openModal("signature_settings")');
   });
 
-  it("ensures uiState does not contain signature panel or modal properties", () => {
+  it("ensures uiState does not contain legacy signature panel or modal properties", () => {
     const ui = createUiState();
     expect(ui.panels).not.toHaveProperty("signature");
     expect(ui).not.toHaveProperty("isSignaturePanelOpen");
@@ -129,29 +146,25 @@ describe("Signature Surface Invariants (Gate 1)", () => {
     expect(ui).not.toHaveProperty("isSignatureSettingsOpen");
   });
 
-  it("keeps LTV and signature settings disabled; verification (G2) and B-B signing (G3) are experimental", () => {
-    const verification = getFeature("signature_verification");
-    expect(verification.status).toBe("experimental");
-    expect(isFeatureRunnable("signature_verification", productionMac)).toBe(true);
-    const signing = getFeature("pades_signing");
-    expect(signing.status).toBe("experimental");
-    expect(isFeatureRunnable("pades_signing", productionMac)).toBe(true);
-    const signatureFeatureIds = ["ltv", "signature_settings"];
-    for (const id of signatureFeatureIds) {
+  it("runs G2 verification, G3 signing, G4 signature settings and G5 LTV as experimental", () => {
+    for (const id of ["signature_verification", "pades_signing", "signature_settings", "ltv"]) {
       const record = getFeature(id);
       expect(record).toBeDefined();
-      expect(record.status).toBe("disabled");
-      expect(record.enabled).toBe(false);
-      expect(isFeatureRunnable(id, productionMac)).toBe(false);
-      expect(isFeatureRunnable(id, developmentMac)).toBe(false);
+      expect(record.status).toBe("experimental");
+      expect(record.enabled).toBe(true);
+      expect(isFeatureRunnable(id, productionMac)).toBe(true);
+      expect(isFeatureRunnable(id, developmentMac)).toBe(true);
     }
   });
 
-  it("ensures production frontend source code contains no PIN, TSA credentials, or mock root certificates", () => {
+  it("ensures production frontend source code contains no PIN, hardcoded TSA URLs, or mock root certificates", () => {
     const allSources = getAllSourceFiles(sourceRoot);
     const forbiddenPatterns = [
       /\btsaPassword\b/,
       /\btimestamp\.digicert\b/,
+      /\bfreetsa\.org\b/,
+      /\btimestamp\.sectigo\b/,
+      /\btimestamp\.globalsign\b/,
       /DigiCert Assured ID Root CA/,
       /GlobalSign Root CA/,
       /_signed\.pdf/,

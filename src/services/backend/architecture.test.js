@@ -127,6 +127,7 @@ describe("backend service boundaries", () => {
       "components/OptimizeModal.svelte",
       "components/XfdfModal.svelte",
       "components/SanitizationPanel.svelte",
+      "components/SignatureSettingsModal.svelte",
     ];
     for (const relPath of busyModals) {
       const source = readSource(resolve(sourceRoot, relPath));
@@ -520,11 +521,10 @@ describe("backend service boundaries", () => {
     }
   });
 
-  it("ensures no signature UI components remain in the component tree", () => {
+  it("ensures legacy mock signature UI components remain absent from the component tree", () => {
     for (const file of [
       "components/SignaturePanel.svelte",
       "components/SignatureWizardModal.svelte",
-      "components/SignatureSettingsModal.svelte",
     ]) {
       expect(existsSync(resolve(sourceRoot, file))).toBe(false);
     }

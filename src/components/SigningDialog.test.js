@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 // UI tests only: the cryptography is exercised for real in
 // src-tauri/tests/signature_signing_native.rs. Here the guarded actions are mocked.
 const actionMocks = vi.hoisted(() => ({
+  getSignatureSettingsAction: vi.fn(),
   inspectSigningIdentityAction: vi.fn(),
   startPadesSigningAction: vi.fn(),
   listKeychainIdentitiesAction: vi.fn(),
@@ -75,6 +76,10 @@ describe("SigningDialog", () => {
 
   beforeEach(() => {
     Element.prototype.animate = vi.fn(() => ({ finished: Promise.resolve(), cancel: vi.fn(), onfinish: null }));
+    actionMocks.getSignatureSettingsAction.mockReset().mockResolvedValue({
+      trust: { use_platform_trust_store: true, custom_trust_anchors_pem: [] },
+      ltv: { tsa_endpoints: [], default_tsa_id: null, offline_only: true, allow_revocation_network: false, allow_http_for_ocsp_crl: true },
+    });
     actionMocks.inspectSigningIdentityAction.mockReset().mockResolvedValue(SUMMARY);
     actionMocks.startPadesSigningAction.mockReset();
     actionMocks.listKeychainIdentitiesAction.mockReset().mockResolvedValue(LISTING);
@@ -247,5 +252,75 @@ describe("SigningDialog", () => {
     expect(await screen.findByText(/değişti; işlem başlatılmadı/)).toBeTruthy();
     expect(actionMocks.startPadesSigningAction).not.toHaveBeenCalled();
     expect(passwordInput().value).toBe("");
+  });
+
+  it("loads TSA settings for PAdES B-T/B-LT/B-LTA, warns on offline mode, and passes padesLevel + tsaEndpointId", async () => {
+    const onOpenSignatureSettings = vi.fn();
+    render(SigningDialog, {
+      props: {
+        sessionId: "s",
+        contentGeneration: 4,
+        fileName: "rapor.pdf",
+        ltvAvailable: true,
+        onOpenSignatureSettings,
+      },
+    });
+    await chooseAndInspect();
+    await screen.findByText("CN=TEST ONLY Signer RSA,O=TEST ONLY,C=TR");
+
+    // Switching to PAdES B-T while offline_only is true blocks signing and warns no silent downgrade
+    await fireEvent.click(screen.getByLabelText(/PAdES B-T/));
+    await waitFor(() => expect(actionMocks.getSignatureSettingsAction).toHaveBeenCalledOnce());
+    expect(await screen.findByText(/sessizce B-B seviyesine düşülmez/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "İmzala ve kaydet…" }).disabled).toBe(true);
+    await fireEvent.click(screen.getByRole("button", { name: "İmza Ayarlarını Aç…" }));
+    expect(onOpenSignatureSettings).toHaveBeenCalledOnce();
+
+    // Now simulate online mode with a configured TSA endpoint and sign at B-LTA
+    cleanup();
+    actionMocks.getSignatureSettingsAction.mockResolvedValue({
+      trust: { use_platform_trust_store: true, custom_trust_anchors_pem: [] },
+      ltv: {
+        tsa_endpoints: [
+          { id: "tsa-1", label: "Kurumsal TSA", url: "https://tsa.example.invalid/tsp", timeout_secs: 10, enabled: true },
+        ],
+        default_tsa_id: "tsa-1",
+        offline_only: false,
+        allow_revocation_network: true,
+        allow_http_for_ocsp_crl: true,
+      },
+    });
+    const job = deferredJob();
+    actionMocks.startPadesSigningAction.mockReturnValue(job.handle);
+    render(SigningDialog, {
+      props: { sessionId: "s", contentGeneration: 4, fileName: "rapor.pdf", ltvAvailable: true },
+    });
+    await chooseAndInspect();
+    await screen.findByText("CN=TEST ONLY Signer RSA,O=TEST ONLY,C=TR");
+
+    await fireEvent.click(screen.getByLabelText(/PAdES B-LTA/));
+    expect(await screen.findByLabelText("Zaman damgası sunucusu (TSA)")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "İmzala ve kaydet…" }));
+    await waitFor(() =>
+      expect(actionMocks.startPadesSigningAction).toHaveBeenCalledWith(
+        "s",
+        4,
+        "/keys/TEST-ONLY.p12",
+        SECRET,
+        "/tmp/rapor_imzali.pdf",
+        { padesLevel: "pades_b_l_t_a", tsaEndpointId: "tsa-1" },
+      ),
+    );
+    job.resolve({
+      ...REPORT,
+      pades_level: "pades_b_l_t_a",
+      timestamp_gen_time: "2026-12-21T10:00:00Z",
+      dss_embedded: true,
+      archive_timestamp_embedded: true,
+    });
+    expect(await screen.findByText(/PAdES seviyesi: PAdES B-LTA/)).toBeTruthy();
+    expect(screen.getByText(/2026-12-21T10:00:00Z/)).toBeTruthy();
+    expect(screen.getByText(/Doğrulama verileri \(\/DSS\) belgeye gömüldü/)).toBeTruthy();
+    expect(screen.getByText(/Arşiv zaman damgası \(\/DocTimeStamp\) eklendi/)).toBeTruthy();
   });
 });

@@ -12,6 +12,7 @@
 
   let {
     isPdf, ui, viewer, documentSession, sensitiveScanState, documentCompareState, secureRedactionState, secureRedaction, featureUi, physicalPageIndex, isLoadedPdfDocument,
+    fileName = "", onToast = null, onOpenFile = null,
     onJump, onJumpPhysical, onScanSensitiveData, onSessionSnapshot, onSessionMutation = null, onProcessPreview, onCoveragePreview, onChannels, children,
   } = $props();
 
@@ -21,7 +22,7 @@
     ui.panels.sensitiveDataScan && isPdf && featureUi("sensitive_data_scan").visible
       && { id: "sensitiveDataScan", title: "Hassas veri tespiti" },
     ui.panels.signatureVerification && isPdf && featureUi("signature_verification").visible
-      && { id: "signatureVerification", title: "İmzalar" },
+      && { id: "signatureVerification", title: "İmzalar", actions: featureUi("signature_settings").runnable ? signatureActions : undefined },
     ui.panels.documentCompare && isPdf && documentCompareState && featureUi("document_compare").visible
       && { id: "documentCompare", title: "Belge karşılaştırma" },
     ui.panels.a11y && isPdf && featureUi("basic_accessibility_audit").visible
@@ -46,6 +47,16 @@
     title="Ayarlar"
     aria-label="Yapay zekâ ayarları"
     onclick={() => ui.openModal("ai_settings")}
+  ><Settings2Icon class="size-4" /></button>
+{/snippet}
+
+{#snippet signatureActions()}
+  <button
+    type="button"
+    class="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+    title="İmza Ayarları"
+    aria-label="İmza ayarları"
+    onclick={() => ui.openModal("signature_settings")}
   ><Settings2Icon class="size-4" /></button>
 {/snippet}
 
@@ -92,7 +103,16 @@
       }}
     />
   {:else if id === "signatureVerification"}
-    <SignatureVerificationPanel {isPdf} sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} />
+    <SignatureVerificationPanel
+      {isPdf}
+      {fileName}
+      sessionId={documentSession.activeSessionId ?? ""}
+      contentGeneration={documentSession.contentGeneration}
+      ltvAvailable={featureUi("ltv").runnable}
+      onOpenSignatureSettings={featureUi("signature_settings").runnable ? () => ui.openModal("signature_settings") : null}
+      onLtvAdded={(message) => onToast?.(message)}
+      onOpenFile={onOpenFile}
+    />
   {:else if id === "a11y"}
     <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onrequestautotag={featureUi("pdf_auto_tag").visible && documentSession.active?.editable !== false ? () => ui.openModal("auto_tag") : null} readingOrderEnabled={featureUi("reading_order_editing").visible} editable={documentSession.active?.editable !== false} currentPageIndex={physicalPageIndex} onsessionmutation={onSessionMutation} />
   {:else if id === "prepress"}

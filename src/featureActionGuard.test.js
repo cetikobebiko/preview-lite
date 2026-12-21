@@ -38,9 +38,9 @@ describe("feature action guard", () => {
     const state = { dirty: true, completed: false };
 
     await expect(
-      guardFeatureAction("ltv", developmentMac, async () => {
-        await invoke("enable_ltv");
-        showSuccessToast("LTV eklendi");
+      guardFeatureAction("pdf_x_export", developmentMac, async () => {
+        await invoke("export_pdf_x");
+        showSuccessToast("PDF/X dışa aktarıldı");
         closeModal();
         state.dirty = false;
         state.completed = true;

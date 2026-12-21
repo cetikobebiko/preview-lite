@@ -1,5 +1,5 @@
 <script>
-  // PAdES B-B görünmez onay imzası (Prompt 11 G3; G3b: macOS Anahtar Zinciri kaynağı).
+  // PAdES görünmez onay imzası (Prompt 11 G3/G5; G3b: macOS Anahtar Zinciri kaynağı).
   //
   // Parola kuralları (PKCS#12): parola yalnız bu bileşenin yerel `$state`'inde durur; store'a,
   // kalıcı state'e ya da loga yazılmaz. Her backend çağrısına tek argüman olarak gider (özet
@@ -12,16 +12,19 @@
   import { Button } from "$lib/components/ui/button";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import {
+    getSignatureSettingsAction,
     inspectSigningIdentityAction,
     listKeychainIdentitiesAction,
     startPadesKeychainSigningAction,
     startPadesSigningAction,
   } from "../services/actions.js";
   import {
+    PADES_LEVEL_OPTIONS,
     SIGNING_RESULT_TEXT,
     SIGNING_SCOPE_TEXT,
     certificateSummaryRows,
     certificateWarnings,
+    isTsaSettingsError,
     keychainListingNote,
     signedFileName,
     signingErrorMessage,
@@ -33,6 +36,8 @@
     contentGeneration = 0,
     fileName = "",
     keychainAvailable = false,
+    ltvAvailable = false,
+    onOpenSignatureSettings = null,
     onsigned = null,
     onopen = null,
     onclose,
@@ -45,10 +50,16 @@
   let pkcs12Summary = $state(null);
   let listing = $state(null);
   let selectedIdentityId = $state("");
+  let padesLevel = $state("pades_b_b");
+  let selectedTsaId = $state("");
+  let signatureSettings = $state(null);
+  let loadingSettings = $state(false);
+  let settingsError = $state("");
   let loadingKeychain = $state(false);
   let inspecting = $state(false);
   let running = $state(false);
   let error = $state("");
+  let errorNeedsSettings = $state(false);
   let notice = $state("");
   let report = $state(null);
   /** Çalışan imza işi ve başlatıldığı (oturum, generation). */
@@ -59,9 +70,17 @@
     listing?.identities?.find((identity) => identity.id === selectedIdentityId) ?? null,
   );
   const summary = $derived(source === "keychain" ? selectedIdentity?.certificate ?? null : pkcs12Summary);
+  const needsTsa = $derived(padesLevel !== "pades_b_b");
+  const enabledTsaEndpoints = $derived(
+    (signatureSettings?.ltv?.tsa_endpoints ?? []).filter((ep) => ep.enabled),
+  );
+  const settingsOffline = $derived(signatureSettings?.ltv?.offline_only !== false);
+  const tsaReady = $derived(
+    !needsTsa || (!loadingSettings && !settingsError && !settingsOffline && Boolean(selectedTsaId)),
+  );
   const busy = $derived(running || inspecting || loadingKeychain);
   const canInspect = $derived(Boolean(pkcs12Path) && !busy && !report);
-  const canSign = $derived(Boolean(sessionId) && Boolean(summary) && !busy && !report);
+  const canSign = $derived(Boolean(sessionId) && Boolean(summary) && tsaReady && !busy && !report);
   const listingNote = $derived(listing ? keychainListingNote(listing) : "");
 
   function clearSecret() {
@@ -81,15 +100,51 @@
     }
   });
 
+  async function loadSignatureSettings() {
+    loadingSettings = true;
+    settingsError = "";
+    try {
+      const loaded = await getSignatureSettingsAction();
+      signatureSettings = loaded;
+      const enabled = (loaded?.ltv?.tsa_endpoints ?? []).filter((ep) => ep.enabled);
+      const defaultId = loaded?.ltv?.default_tsa_id ?? null;
+      if (defaultId && enabled.some((ep) => ep.id === defaultId)) {
+        selectedTsaId = defaultId;
+      } else if (enabled.length > 0 && !enabled.some((ep) => ep.id === selectedTsaId)) {
+        selectedTsaId = enabled[0].id;
+      } else if (enabled.length === 0) {
+        selectedTsaId = "";
+      }
+    } catch (cause) {
+      signatureSettings = null;
+      selectedTsaId = "";
+      settingsError = cause?.userMessage || cause?.message || "TSA ayarları okunamadı.";
+    } finally {
+      loadingSettings = false;
+    }
+  }
+
+  function choosePadesLevel(nextLevel) {
+    if (busy || report || padesLevel === nextLevel) return;
+    padesLevel = nextLevel;
+    error = "";
+    errorNeedsSettings = false;
+    if (nextLevel !== "pades_b_b") {
+      void loadSignatureSettings();
+    }
+  }
+
   function chooseSource(next) {
     if (busy || report || source === next) return;
     source = next;
     error = "";
+    errorNeedsSettings = false;
     clearSecret();
   }
 
   async function loadKeychain() {
     error = "";
+    errorNeedsSettings = false;
     loadingKeychain = true;
     try {
       listing = await listKeychainIdentitiesAction();
@@ -114,11 +169,13 @@
     pkcs12Path = chosen;
     pkcs12Summary = null;
     error = "";
+    errorNeedsSettings = false;
     clearSecret();
   }
 
   async function inspect() {
     error = "";
+    errorNeedsSettings = false;
     notice = "";
     pkcs12Summary = null;
     inspecting = true;
@@ -135,6 +192,7 @@
   async function sign() {
     if (!canSign) return;
     error = "";
+    errorNeedsSettings = false;
     notice = "";
     const requestSessionId = sessionId;
     const requestGeneration = contentGeneration;
@@ -142,6 +200,8 @@
     const requestIdentityId = selectedIdentityId;
     const requestPkcs12Path = pkcs12Path;
     const requestPassword = password;
+    const requestPadesLevel = padesLevel;
+    const requestTsaId = selectedTsaId || null;
     running = true;
     const job = { sessionId: requestSessionId, generation: requestGeneration, stale: false, handle: null };
     activeJob = job;
@@ -156,9 +216,42 @@
         notice = "Belge imzalama sırasında değişti; işlem başlatılmadı.";
         return;
       }
-      job.handle = requestSource === "keychain"
-        ? startPadesKeychainSigningAction(requestSessionId, requestGeneration, requestIdentityId, target)
-        : startPadesSigningAction(requestSessionId, requestGeneration, requestPkcs12Path, requestPassword, target);
+      const signingOptions =
+        requestPadesLevel === "pades_b_b"
+          ? null
+          : { padesLevel: requestPadesLevel, tsaEndpointId: requestTsaId };
+      job.handle =
+        requestSource === "keychain"
+          ? signingOptions
+            ? startPadesKeychainSigningAction(
+                requestSessionId,
+                requestGeneration,
+                requestIdentityId,
+                target,
+                signingOptions,
+              )
+            : startPadesKeychainSigningAction(
+                requestSessionId,
+                requestGeneration,
+                requestIdentityId,
+                target,
+              )
+          : signingOptions
+            ? startPadesSigningAction(
+                requestSessionId,
+                requestGeneration,
+                requestPkcs12Path,
+                requestPassword,
+                target,
+                signingOptions,
+              )
+            : startPadesSigningAction(
+                requestSessionId,
+                requestGeneration,
+                requestPkcs12Path,
+                requestPassword,
+                target,
+              );
       // The request has left the WebView: nothing here needs the password any more.
       clearSecret();
       const result = await job.handle.promise;
@@ -172,6 +265,7 @@
       error = job.stale
         ? "Belge imzalama sırasında değiştiği için işlem iptal edildi; hiçbir dosya yazılmadı."
         : signingErrorMessage(cause);
+      errorNeedsSettings = !job.stale && isTsaSettingsError(cause);
     } finally {
       if (job.handle || job.stale) clearSecret();
       if (activeJob === job) activeJob = null;
@@ -194,6 +288,12 @@
     clearSecret();
     onclose?.();
     if (target) onopen?.(target);
+  }
+
+  function openSettings() {
+    if (running) return;
+    clearSecret();
+    onOpenSignatureSettings?.();
   }
 </script>
 
@@ -257,6 +357,74 @@
       {/if}
     {/if}
 
+    {#if !report}
+      <fieldset class="grid gap-1.5 text-xs" disabled={busy} data-testid="pades-level-selector">
+        <legend class="mb-1 text-[11px] text-muted-foreground">PAdES seviyesi</legend>
+        {#each PADES_LEVEL_OPTIONS as option (option.id)}
+          {@const optionDisabled = option.requiresTsa && !ltvAvailable}
+          <label class="flex items-start gap-2 rounded-md border px-2 py-1.5" class:opacity-60={optionDisabled}>
+            <input
+              type="radio"
+              name="pades-level"
+              value={option.id}
+              checked={padesLevel === option.id}
+              disabled={busy || optionDisabled}
+              onchange={() => choosePadesLevel(option.id)}
+            />
+            <span class="grid">
+              <span class="font-medium">{option.label}</span>
+              <span class="text-[11px] text-muted-foreground">{option.description}</span>
+            </span>
+          </label>
+        {/each}
+      </fieldset>
+
+      {#if needsTsa}
+        <div class="grid gap-2 rounded-md border px-3 py-2 text-xs" data-testid="signing-tsa-panel">
+          {#if loadingSettings}
+            <p class="text-muted-foreground" role="status">TSA ayarları kontrol ediliyor…</p>
+          {:else if settingsError}
+            <p class="text-destructive" role="alert">{settingsError}</p>
+          {:else if settingsOffline}
+            <p class="text-amber-700 dark:text-amber-400" role="note">
+              Çevrimdışı mod açık olduğu için zaman damgası / LTV işlemi başlatılamaz. Hata durumunda sessizce B-B seviyesine düşülmez.
+            </p>
+            {#if onOpenSignatureSettings}
+              <div>
+                <Button variant="outline" size="sm" onclick={openSettings}>İmza Ayarlarını Aç…</Button>
+              </div>
+            {/if}
+          {:else if enabledTsaEndpoints.length === 0}
+            <p class="text-amber-700 dark:text-amber-400" role="note">
+              Yapılandırılmış etkin bir TSA sunucusu yok. Zaman damgası alınamazsa sessizce B-B seviyesine düşülmez.
+            </p>
+            {#if onOpenSignatureSettings}
+              <div>
+                <Button variant="outline" size="sm" onclick={openSettings}>İmza Ayarlarını Aç…</Button>
+              </div>
+            {/if}
+          {:else}
+            <div class="grid gap-1">
+              <Label for="signing-tsa-select" class="text-[11px] text-muted-foreground">Zaman damgası sunucusu (TSA)</Label>
+              <select
+                id="signing-tsa-select"
+                class="h-8 rounded-md border bg-background px-2 text-xs"
+                bind:value={selectedTsaId}
+                disabled={busy}
+              >
+                {#each enabledTsaEndpoints as endpoint (endpoint.id)}
+                  <option value={endpoint.id}>{endpoint.label} ({endpoint.url})</option>
+                {/each}
+              </select>
+            </div>
+            <p class="text-[11px] text-muted-foreground">
+              TSA veya iptal verileri alınamazsa işlem başarısız olur; sessizce alt seviyeye düşülmez.
+            </p>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+
     {#if summary && !report}
       <div class="grid gap-1 rounded-md bg-black/5 px-3 py-2 text-xs dark:bg-white/10" role="group" aria-label="Sertifika özeti">
         {#each certificateSummaryRows(summary) as [label, value] (label)}
@@ -287,7 +455,7 @@
       <p class="rounded-md bg-black/5 px-3 py-2 text-xs dark:bg-white/10" role="status">{notice}</p>
     {/if}
     {#if error}
-      <p class="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive" role="alert">{error}</p>
+      <div class="grid gap-1.5 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive" role="alert"><p>{error}</p>{#if errorNeedsSettings && onOpenSignatureSettings}<div><Button variant="outline" size="sm" onclick={openSettings}>İmza Ayarlarını Aç…</Button></div>{/if}</div>
     {/if}
   </div>
   {#snippet footer()}

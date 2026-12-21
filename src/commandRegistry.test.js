@@ -25,8 +25,8 @@ describe("Command Palette policy", () => {
   });
 
   it("filters by query and hides production mock or disabled commands", () => {
-    // A disabled feature's command is hidden in production (probe: ltv is disabled).
-    const disabledProbe = [{ id: "probe-disabled", title: "Süreklilik probe", category: "x", featureId: "ltv" }];
+    // A disabled feature's command is hidden in production (probe: pdf_x_export is disabled).
+    const disabledProbe = [{ id: "probe-disabled", title: "Süreklilik probe", category: "x", featureId: "pdf_x_export" }];
     expect(filterCommands("Süreklilik", productionMac, disabledProbe)).toEqual([]);
     // Continuity Camera ships as experimental on macOS: listed in production.
     expect(filterCommands("Continuity", productionMac).map((command) => command.id)).toEqual(["camera-scan"]);
@@ -66,7 +66,7 @@ describe("Command Palette policy", () => {
 
   it("does not emit select for a disabled developer command", async () => {
     const onSelect = vi.fn();
-    const command = { id: "probe-disabled", title: "probe", category: "x", featureId: "ltv" };
+    const command = { id: "probe-disabled", title: "probe", category: "x", featureId: "pdf_x_export" };
     // Precondition: the probe's feature is still disabled; pick another one if it ships.
     expect(getFeature(command.featureId)).toMatchObject({ status: "disabled", enabled: false });
     expect(getCommandPresentation(command, developmentMac).visible).toBe(true);
@@ -125,6 +125,17 @@ describe("Command Palette policy", () => {
     // Non-PDF commands stay runnable in image mode
     const darkMode = getCommandById("toggle-dark-mode");
     expect(getCommandPresentation(darkMode, imageContext)).toMatchObject({
+      visible: true,
+      runnable: true,
+    });
+
+    const sigSettings = getCommandById("open-signature-settings");
+    expect(sigSettings).toMatchObject({
+      id: "open-signature-settings",
+      title: "İmza Ayarları (TSA ve Güven Deposu)",
+      featureId: "signature_settings",
+    });
+    expect(getCommandPresentation(sigSettings, imageContext)).toMatchObject({
       visible: true,
       runnable: true,
     });

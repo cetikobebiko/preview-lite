@@ -176,21 +176,27 @@ describe("feature policy", () => {
     expect(isFeatureRunnable("page_merge_direct", developmentMac)).toBe(true);
   });
 
-  it("keeps LTV and signature settings disabled and not runnable", () => {
-    for (const id of ["ltv", "signature_settings"]) {
-      const feature = getFeature(id);
-      expect(feature.status).toBe("disabled");
-      expect(feature.enabled).toBe(false);
-      expect(isFeatureRunnable(id, productionMac)).toBe(false);
-      expect(isFeatureRunnable(id, developmentMac)).toBe(false);
-    }
+  it("ships G4 signature settings and G5 LTV as experimental with honest offline/TSA caveats", () => {
+    const settings = getFeature("signature_settings");
+    expect(settings).toMatchObject({ status: "experimental", enabled: true });
+    expect(settings.warning).toContain("kullanıcı ayarlarından");
+    expect(settings.warning).toContain("çevrimdışı");
+    expect(isFeatureRunnable("signature_settings", productionMac)).toBe(true);
+    expect(isFeatureRunnable("signature_settings", developmentMac)).toBe(true);
+
+    const ltv = getFeature("ltv");
+    expect(ltv).toMatchObject({ status: "experimental", enabled: true });
+    expect(ltv.warning).toContain("TSA");
+    expect(ltv.warning).toContain("sessizce alt seviyeye düşülmez");
+    expect(isFeatureRunnable("ltv", productionMac)).toBe(true);
+    expect(isFeatureRunnable("ltv", developmentMac)).toBe(true);
   });
 
-  it("ships PAdES B-B signing as experimental without timestamp, LTV or trust claims (Prompt 11 G3)", () => {
+  it("ships PAdES signing as experimental without overclaiming trust (Prompt 11 G3/G5)", () => {
     const feature = getFeature("pades_signing");
     expect(feature.status).toBe("experimental");
     expect(feature.enabled).toBe(true);
-    for (const phrase of ["PAdES B-B", "bağımsız olarak doğrulanır", "zaman damgası", "LTV", "güvenilirliği", "PKCS#12"]) {
+    for (const phrase of ["PAdES", "B-B", "B-T/B-LT/B-LTA", "bağımsız olarak doğrulanır", "güvenilirliği", "PKCS#12"]) {
       expect(feature.warning).toContain(phrase);
     }
     expect(feature.warning).not.toMatch(/güvenilir imza|zaman damgalı imza/);
@@ -198,10 +204,10 @@ describe("feature policy", () => {
     expect(isFeatureRunnable("pades_signing", developmentMac)).toBe(true);
   });
 
-  it("ships Keychain signing as experimental on macOS only, without trust claims (Prompt 11 G3b)", () => {
+  it("ships Keychain signing as experimental on macOS only, without trust claims (Prompt 11 G3b/G5)", () => {
     const feature = getFeature("pades_signing_keychain");
     expect(feature).toMatchObject({ status: "experimental", enabled: true, platform: ["macos"] });
-    for (const phrase of ["Anahtar Zinciri", "çıkmaz", "sistemin", "LTV", "güvenilirliği"]) {
+    for (const phrase of ["Anahtar Zinciri", "çıkmaz", "sistemin", "B-T/B-LT/B-LTA", "güvenilirliği"]) {
       expect(feature.warning).toContain(phrase);
     }
     expect(isFeatureRunnable("pades_signing_keychain", productionMac)).toBe(true);
@@ -209,19 +215,19 @@ describe("feature policy", () => {
     expect(isFeatureRunnable("pades_signing_keychain", { build: "production", platform: "linux" })).toBe(false);
   });
 
-  it("runs offline signature verification as experimental without a trust claim (Prompt 11 G2)", () => {
+  it("runs signature verification as experimental with distinct G2/G4/G5 dimensions", () => {
     const feature = getFeature("signature_verification");
     expect(feature.status).toBe("experimental");
     expect(feature.enabled).toBe(true);
-    expect(feature.warning).toContain("güvenilirliği");
-    expect(feature.warning).toContain("değerlendirilmez");
+    expect(feature.warning).toContain("ayrı ayrı");
+    expect(feature.warning).toContain("çevrimdışı");
     expect(isFeatureRunnable("signature_verification", productionMac)).toBe(true);
     expect(isFeatureRunnable("signature_verification", developmentMac)).toBe(true);
   });
 
   it("evaluates enabled separately from runtime platform for disabled features", () => {
     // Platform matches, but the feature is disabled: not runnable.
-    const disabled = getFeature("ltv");
+    const disabled = getFeature("pdf_x_export");
     expect(disabled).toMatchObject({ status: "disabled", enabled: false });
     expect(disabled.platform).toContain("macos");
     expect(isFeatureRunnable(disabled.id, productionMac)).toBe(false);

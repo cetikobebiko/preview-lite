@@ -541,6 +541,51 @@ const formAuthorOp = objectOf(
   },
 );
 
+const padesSigningLevelType = enumOf("pades_b_b", "pades_b_t", "pades_b_l_t", "pades_b_l_t_a");
+
+// Mirrors `signature_trust::settings::CustomTrustAnchor` (G4). Public X.509 cert metadata + DER only.
+const customTrustAnchorWire = objectOf({
+  id: Object.freeze({ type: "string", minLength: 1, maxLength: 64 }),
+  label: Object.freeze({ type: "string", minLength: 1, maxLength: 128 }),
+  fingerprint_sha256: Object.freeze({ type: "string", minLength: 64, maxLength: 64 }),
+  subject: Object.freeze({ type: "string", maxLength: 256 }),
+  not_before: Object.freeze({ type: "string", maxLength: 64 }),
+  not_after: Object.freeze({ type: "string", maxLength: 64 }),
+  der_b64: Object.freeze({ type: "string", minLength: 1, maxLength: 131_072 }),
+});
+
+// Mirrors `signature_ltv::settings::TsaEndpointConfig` (G5). User-configured HTTPS TSA only.
+const tsaEndpointConfigWire = objectOf({
+  id: Object.freeze({ type: "string", minLength: 1, maxLength: 64 }),
+  label: Object.freeze({ type: "string", minLength: 1, maxLength: 128 }),
+  url: Object.freeze({ type: "string", minLength: 1, maxLength: 2048 }),
+  timeout_secs: Object.freeze({ type: "number", integer: true, min: 1, max: 30 }),
+  enabled: booleanType,
+});
+
+// Mirrors `SignatureSettings { trust: SignatureTrustSettings, ltv: SignatureLtvSettings }` (G4/G5).
+const signatureSettingsWire = objectOf({
+  trust: objectOf({
+    use_platform_trust_store: booleanType,
+    custom_trust_anchors_pem: Object.freeze({
+      type: "array",
+      items: customTrustAnchorWire,
+      maxItems: 64,
+    }),
+  }),
+  ltv: objectOf({
+    tsa_endpoints: Object.freeze({
+      type: "array",
+      items: tsaEndpointConfigWire,
+      maxItems: 32,
+    }),
+    default_tsa_id: nullable(Object.freeze({ type: "string", minLength: 1, maxLength: 64 })),
+    offline_only: booleanType,
+    allow_revocation_network: booleanType,
+    allow_http_for_ocsp_crl: booleanType,
+  }),
+});
+
 const command = (name, required = {}, optional = {}, validate = null) =>
   Object.freeze({
     command: name,
@@ -1200,31 +1245,75 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     profile: enumOf("ua1", "ua2"),
   }),
-  // PAdES B-B signing (Prompt 11 G3). The PKCS#12 password crosses this boundary once per
+  // Signature settings (Prompt 11 G4/G5): trust anchors and user-configured TSA/LTV preferences.
+  // Default mode is fail-closed offline; zero hardcoded TSA URLs, zero secret/key fields.
+  getSignatureSettings: commandWithoutPayload("get_signature_settings"),
+  saveSignatureSettings: command("save_signature_settings", {
+    settings: signatureSettingsWire,
+  }),
+  importTrustAnchorFile: command(
+    "import_trust_anchor_file",
+    {
+      filePath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    },
+    {
+      label: nullable(Object.freeze({ type: "string", maxLength: 128 })),
+    },
+  ),
+  // PAdES B-LT / B-LTA incremental LTV upgrade (Prompt 11 G5): appends /DSS + /VRI (and
+  // optionally /DocTimeStamp) to a copy of the session snapshot.
+  enableSessionPadesLtv: command(
+    "enable_session_pades_ltv",
+    {
+      jobId: renderIdentifierType,
+      sessionId: renderIdentifierType,
+      expectedContentGeneration: safeIntegerType,
+      targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    },
+    {
+      tsaEndpointId: nullable(Object.freeze({ type: "string", minLength: 1, maxLength: 64 })),
+      addArchiveTimestamp: booleanType,
+    },
+  ),
+  // PAdES signing (Prompt 11 G3/G5). The PKCS#12 password crosses this boundary once per
   // call and goes straight to the main-process broker; the PKCS#12 file is passed by path,
   // its bytes never enter the WebView. Validation errors name the field, never the value.
   inspectPkcs12SigningIdentity: command("inspect_pkcs12_signing_identity", {
     pkcs12Path: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
     password: Object.freeze({ type: "string", maxLength: 1024 }),
   }),
-  createSessionPadesSignature: command("create_session_pades_signature", {
-    jobId: renderIdentifierType,
-    sessionId: renderIdentifierType,
-    expectedContentGeneration: safeIntegerType,
-    pkcs12Path: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
-    password: Object.freeze({ type: "string", maxLength: 1024 }),
-    targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
-  }),
+  createSessionPadesSignature: command(
+    "create_session_pades_signature",
+    {
+      jobId: renderIdentifierType,
+      sessionId: renderIdentifierType,
+      expectedContentGeneration: safeIntegerType,
+      pkcs12Path: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+      password: Object.freeze({ type: "string", maxLength: 1024 }),
+      targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    },
+    {
+      padesLevel: nullable(padesSigningLevelType),
+      tsaEndpointId: nullable(Object.freeze({ type: "string", minLength: 1, maxLength: 64 })),
+    },
+  ),
   // G3b: macOS Keychain identities. No password crosses this boundary: the system asks for
   // authorization itself. The identity is the SHA-256 of its certificate (64 lowercase hex).
   listKeychainSigningIdentities: commandWithoutPayload("list_keychain_signing_identities"),
-  createSessionPadesSignatureKeychain: command("create_session_pades_signature_keychain", {
-    jobId: renderIdentifierType,
-    sessionId: renderIdentifierType,
-    expectedContentGeneration: safeIntegerType,
-    certificateSha256: Object.freeze({ type: "string", minLength: 64, maxLength: 64 }),
-    targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
-  }),
+  createSessionPadesSignatureKeychain: command(
+    "create_session_pades_signature_keychain",
+    {
+      jobId: renderIdentifierType,
+      sessionId: renderIdentifierType,
+      expectedContentGeneration: safeIntegerType,
+      certificateSha256: Object.freeze({ type: "string", minLength: 64, maxLength: 64 }),
+      targetPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    },
+    {
+      padesLevel: nullable(padesSigningLevelType),
+      tsaEndpointId: nullable(Object.freeze({ type: "string", minLength: 1, maxLength: 64 })),
+    },
+  ),
   inspectDocumentSanitization: command("inspect_document_sanitization", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,
@@ -1319,6 +1408,10 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "inspectDocumentSanitization",
   "executeDocumentSanitization",
   "inspectSessionSignatures",
+  "getSignatureSettings",
+  "saveSignatureSettings",
+  "importTrustAnchorFile",
+  "enableSessionPadesLtv",
   "runSessionVerapdfCheck",
   "inspectPkcs12SigningIdentity",
   "createSessionPadesSignature",

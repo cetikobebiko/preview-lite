@@ -100,17 +100,24 @@ describe("UI feature wiring source contracts", () => {
   it("gates nested mock and disabled modal mounts and their action handlers", () => {
     for (const source of [appToolbarSource, toolbarMenuSource]) {
       expect(source).not.toContain("pdf_x_export");
-      expect(source).not.toContain("signature_settings");
     }
-    // Prompt 11 G3: signing is reached only through its feature gate and its guarded actions.
+    expect(appToolbarSource).not.toContain("signature_settings");
+    // Prompt 11 G3/G4/G5: signing and signature settings are reached only through feature gates and guarded actions.
     expect(appToolbarSource).not.toContain("pades_signing");
     expect(toolbarMenuSource).toContain('feature("pades_signing", "Belgeyi imzala…"');
+    expect(toolbarMenuSource).toContain('feature("signature_settings", "İmza ayarları (TSA ve güven deposu)…"');
     const presentationHostSource = readSource("src/components/AppPresentationHost.svelte");
     expect(presentationHostSource).toContain('ui.isModalOpen("pades_signing") && documentSession.activeSessionId && featureUi("pades_signing").runnable');
+    expect(presentationHostSource).toContain('ui.isModalOpen("signature_settings") && featureUi("signature_settings").runnable');
     const signingDialogSource = readSource("src/components/SigningDialog.svelte");
     expect(signingDialogSource).toContain("inspectSigningIdentityAction");
     expect(signingDialogSource).toContain("startPadesSigningAction");
     expect(signingDialogSource).not.toContain("callBackend");
+    const signatureSettingsSource = readSource("src/components/SignatureSettingsModal.svelte");
+    expect(signatureSettingsSource).toContain("getSignatureSettingsAction");
+    expect(signatureSettingsSource).toContain("saveSignatureSettingsAction");
+    expect(signatureSettingsSource).toContain("importTrustAnchorFileAction");
+    expect(signatureSettingsSource).not.toContain("callBackend");
     // G3b: the Keychain source is offered only behind its own (macOS) gate.
     expect(presentationHostSource).toContain('keychainAvailable={featureUi("pades_signing_keychain").runnable}');
     expect(signingDialogSource).toContain("listKeychainIdentitiesAction");

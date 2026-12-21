@@ -10,6 +10,7 @@ import * as plugins from "./plugins.js";
 import * as prepress from "./prepress.js";
 import * as redaction from "./redaction.js";
 import * as session from "./session.js";
+import * as signatures from "./signatures.js";
 import * as viewer from "./viewer.js";
 import { encodeRenderFrame } from "./renderFrameTestUtils.js";
 
@@ -143,6 +144,11 @@ const cases = [
 
 
   ["scanSensitiveData", () => redaction.scanSensitiveData("sid", 1, [{ kind: "regex", value: "secret" }, { kind: "builtin", value: "credit-card" }]), "scan_sensitive_data", { sessionId: "sid", expectedContentGeneration: 1, patterns: [{ kind: "regex", value: "secret" }, { kind: "builtin", value: "credit-card" }] }],
+
+  ["getSignatureSettings", () => signatures.getSignatureSettings(), "get_signature_settings"],
+  ["saveSignatureSettings", () => signatures.saveSignatureSettings({ trust: { use_platform_trust_store: true, custom_trust_anchors_pem: [] }, ltv: { tsa_endpoints: [], default_tsa_id: null, offline_only: true, allow_revocation_network: false, allow_http_for_ocsp_crl: true } }), "save_signature_settings", { settings: { trust: { use_platform_trust_store: true, custom_trust_anchors_pem: [] }, ltv: { tsa_endpoints: [], default_tsa_id: null, offline_only: true, allow_revocation_network: false, allow_http_for_ocsp_crl: true } } }],
+  ["importTrustAnchorFile", () => signatures.importTrustAnchorFile("/certs/root.pem", "My Root"), "import_trust_anchor_file", { filePath: "/certs/root.pem", label: "My Root" }],
+  ["startEnablePadesLtv", () => signatures.startEnablePadesLtv("sid", 1, "/out_ltv.pdf", { tsaEndpointId: "tsa-1", addArchiveTimestamp: true }).promise, "enable_session_pades_ltv", { sessionId: "sid", expectedContentGeneration: 1, targetPath: "/out_ltv.pdf", tsaEndpointId: "tsa-1", addArchiveTimestamp: true }],
 
   ["speakText", () => platform.speakText("hello", "Yelda"), "speak_text", { text: "hello", voice: "Yelda" }],
   ["stopSpeaking", () => platform.stopSpeaking(), "stop_speaking"],

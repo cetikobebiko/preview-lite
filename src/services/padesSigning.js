@@ -1,12 +1,47 @@
-// PAdES B-B görünmez onay imzası (Prompt 11 G3): sertifika özeti, sonuç metni ve hata
-// metinleri. Hiçbir metin "zaman damgalı", "LTV" ya da "güvenilir" iddiası taşımaz: güven
-// zinciri değerlendirilmez (G4).
+// PAdES görünmez onay imzası ve LTV yükseltme (Prompt 11 G3/G5): sertifika özeti,
+// sonuç metinleri ve hata eşlemeleri. Hiçbir metin imza anında "güvenilir imza"
+// iddiası taşımaz: güven zinciri ayrı bir boyuttur ve doğrulama panelinde değerlendirilir.
 
 export const SIGNING_RESULT_TEXT =
   "İmza oluşturuldu ve kriptografik olarak doğrulandı; güven zinciri değerlendirilmedi.";
 
 export const SIGNING_SCOPE_TEXT =
-  "Görünmez bir PAdES B-B onay imzası eklenir ve sonuç ayrı bir dosyaya kaydedilir; açık belge değişmez. Zaman damgası ve uzun süreli doğrulama (LTV) eklenmez.";
+  "Görünmez bir PAdES onay imzası ayrı bir dosyaya kaydedilir; açık belge değişmez. B-B çevrimdışıdır; B-T, B-LT ve B-LTA için yapılandırılmış bir TSA ve çevrimiçi mod gerekir.";
+
+export const PADES_LEVEL_OPTIONS = Object.freeze([
+  Object.freeze({
+    id: "pades_b_b",
+    label: "PAdES B-B",
+    description: "Varsayılan, çevrimdışı temel imza (zaman damgası veya DSS eklenmez).",
+    requiresTsa: false,
+  }),
+  Object.freeze({
+    id: "pades_b_t",
+    label: "PAdES B-T",
+    description: "RFC 3161 zaman damgalı imza (yapılandırılmış HTTPS TSA gerekir).",
+    requiresTsa: true,
+  }),
+  Object.freeze({
+    id: "pades_b_l_t",
+    label: "PAdES B-LT",
+    description: "Zaman damgası ve gömülü doğrulama verileri (/DSS + /VRI).",
+    requiresTsa: true,
+  }),
+  Object.freeze({
+    id: "pades_b_l_t_a",
+    label: "PAdES B-LTA",
+    description: "Zaman damgası, /DSS + /VRI ve belge arşiv zaman damgası (/DocTimeStamp).",
+    requiresTsa: true,
+  }),
+]);
+
+export const PADES_LEVEL_LABELS = Object.freeze({
+  none: "Yok",
+  pades_b_b: "PAdES B-B",
+  pades_b_t: "PAdES B-T",
+  pades_b_l_t: "PAdES B-LT",
+  pades_b_l_t_a: "PAdES B-LTA",
+});
 
 const WARNING_TEXT = Object.freeze({
   no_key_usage: "Sertifikada anahtar kullanımı (KeyUsage) belirtilmemiş.",
@@ -38,11 +73,21 @@ const ERROR_TEXT = Object.freeze({
     "İmzalı çıktı bağımsız doğrulamayı geçmedi; hiçbir dosya yazılmadı.",
   SIGNATURE_PLACEHOLDER_TOO_SMALL: "İmza ayrılan alana sığmadı; hiçbir dosya yazılmadı.",
   SIGNATURE_SIGNING_IN_PROGRESS: "Bu belge için başka bir imzalama işlemi sürüyor.",
-  SESSION_JOB_CANCELLED: "İmzalama iptal edildi; hiçbir dosya yazılmadı.",
+  SESSION_JOB_CANCELLED: "İşlem iptal edildi; hiçbir dosya yazılmadı.",
   SIGNATURE_USER_CANCELLED: "Anahtar Zinciri erişimi iptal edildi; hiçbir dosya yazılmadı.",
   SIGNATURE_PIN_INVALID: "Anahtar Zinciri kimlik doğrulaması başarısız oldu; hiçbir dosya yazılmadı.",
   SIGNATURE_SIGNER_NOT_FOUND: "Seçilen imza kimliği Anahtar Zinciri'nde bulunamadı. Listeyi yenileyin.",
   SIGNATURE_KEY_SOURCE_UNAVAILABLE: "Anahtar Zinciri şu an kullanılamıyor.",
+  SIGNATURE_OFFLINE_MODE:
+    "Çevrimdışı mod açık. Zaman damgası veya LTV işlemi için İmza Ayarları'ndan çevrimdışı modu kapatın; sessizce alt seviyeye düşülmedi.",
+  SIGNATURE_TSA_NOT_CONFIGURED:
+    "Yapılandırılmış etkin bir zaman damgası sunucusu (TSA) yok. İmza Ayarları'ndan bir HTTPS TSA adresi ekleyin.",
+  SIGNATURE_TSA_FAILED:
+    "Zaman damgası sunucusu (TSA) yanıt vermedi veya geçersiz yanıt döndürdü; sessizce alt seviyeye düşülmedi ve hiçbir dosya yazılmadı.",
+  SIGNATURE_LTV_DATA_UNAVAILABLE:
+    "Uzun süreli doğrulama (LTV) için gereken sertifika veya iptal verileri (OCSP/CRL) alınamadı; hiçbir dosya yazılmadı.",
+  SIGNATURE_NO_SIGNATURES_FOR_LTV:
+    "LTV eklenebilecek mevcut bir imza bulunamadı; hiçbir dosya yazılmadı.",
 });
 
 /** Backend hatasını kullanıcıya gösterilecek metne çevirir. Parola hiçbir zaman eklenmez. */
@@ -50,6 +95,11 @@ export function signingErrorMessage(error) {
   const code = error?.code ?? null;
   if (code && ERROR_TEXT[code]) return ERROR_TEXT[code];
   return "İmza oluşturulamadı; hiçbir dosya yazılmadı.";
+}
+
+export function isTsaSettingsError(error) {
+  const code = error?.code ?? null;
+  return code === "SIGNATURE_OFFLINE_MODE" || code === "SIGNATURE_TSA_NOT_CONFIGURED";
 }
 
 export function certificateWarnings(summary) {
@@ -68,11 +118,42 @@ export function certificateSummaryRows(summary) {
   ];
 }
 
+export function formatPadesLevel(level) {
+  return PADES_LEVEL_LABELS[level] ?? String(level ?? "—");
+}
+
 export function signingResultDetails(report) {
   if (!report) return [];
   const lines = [`İmza alanı: ${report.field_name} (${report.signature_algorithm}, ${report.digest_algorithm})`];
+  if (report.pades_level) {
+    lines.push(`PAdES seviyesi: ${formatPadesLevel(report.pades_level)}`);
+  }
+  if (report.timestamp_gen_time) {
+    lines.push(`Zaman damgası (UTC): ${report.timestamp_gen_time}`);
+  }
+  if (report.dss_embedded === true) {
+    lines.push("Doğrulama verileri (/DSS) belgeye gömüldü.");
+  }
+  if (report.archive_timestamp_embedded === true) {
+    lines.push("Arşiv zaman damgası (/DocTimeStamp) eklendi.");
+  }
   if (report.preserved_signature_count > 0) {
     lines.push(`Önceki ${report.preserved_signature_count} imza korundu ve yeniden doğrulandı.`);
+  }
+  return lines;
+}
+
+export function ltvResultDetails(report) {
+  if (!report) return [];
+  const lines = [
+    `Elde edilen seviye: ${formatPadesLevel(report.pades_level_achieved)}`,
+    `DSS eklenenleri: ${report.dss_certs_added ?? 0} sertifika, ${report.dss_ocsps_added ?? 0} OCSP, ${report.dss_crls_added ?? 0} CRL, ${report.vri_entries_added ?? 0} VRI`,
+  ];
+  if (report.archive_timestamp_added) {
+    lines.push("Arşiv zaman damgası (/DocTimeStamp) eklendi.");
+  }
+  if (report.preserved_signature_count > 0) {
+    lines.push(`Mevcut ${report.preserved_signature_count} imza korundu ve yeniden doğrulandı.`);
   }
   return lines;
 }
@@ -91,4 +172,10 @@ export function keychainListingNote(listing) {
 export function signedFileName(fileName) {
   const stem = (fileName || "belge").replace(/\.pdf$/i, "");
   return `${stem}_imzali.pdf`;
+}
+
+/** LTV eklenmiş dosya kaydetme diyaloğu için varsayılan ad. */
+export function ltvFileName(fileName) {
+  const stem = (fileName || "belge").replace(/\.pdf$/i, "");
+  return `${stem}_ltv.pdf`;
 }

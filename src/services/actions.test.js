@@ -115,6 +115,25 @@ describe("startSignatureInspectionAction (Prompt 11 G2)", () => {
   });
 });
 
+describe("G4/G5 signature settings and LTV actions", () => {
+  it("guards settings and trust-anchor commands with signature_settings and LTV commands with ltv", async () => {
+    const blocked = { build: "production", platform: "unknown" };
+    await expect(actions.getSignatureSettingsAction(blocked)).rejects.toBeInstanceOf(FeatureUnavailableError);
+    await expect(
+      actions.saveSignatureSettingsAction({ trust: {}, ltv: {} }, blocked),
+    ).rejects.toBeInstanceOf(FeatureUnavailableError);
+    await expect(
+      actions.importTrustAnchorFileAction("/ca.pem", null, blocked),
+    ).rejects.toBeInstanceOf(FeatureUnavailableError);
+    expect(() =>
+      actions.startEnablePadesLtvAction("s1", 1, "/out_ltv.pdf", { addArchiveTimestamp: true }, blocked),
+    ).toThrow(FeatureUnavailableError);
+    expect(() =>
+      actions.startPadesSigningAction("s1", 1, "/k.p12", "pw", "/out.pdf", { padesLevel: "pades_b_t" }, blocked),
+    ).toThrow(FeatureUnavailableError);
+  });
+});
+
 describe("startVerapdfCheckAction (Prompt 12)", () => {
   it("is guarded by the pdf_ua_machine_validation feature", async () => {
     const backendModule = await import("./backend/externalValidation.js");

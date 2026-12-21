@@ -4,7 +4,13 @@ import {
 } from "../featureActionGuard.js";
 import { getRuntimeFeatureContext } from "../featureRegistry.js";
 import { startSensitiveDataScan } from "./backend/redaction.js";
-import { startSignatureInspection } from "./backend/signatures.js";
+import {
+  getSignatureSettings,
+  importTrustAnchorFile,
+  saveSignatureSettings,
+  startEnablePadesLtv,
+  startSignatureInspection,
+} from "./backend/signatures.js";
 import { startVerapdfCheck } from "./backend/externalValidation.js";
 import {
   inspectSigningIdentity,
@@ -22,6 +28,28 @@ import {
 
 const runtimeContext = (context) => context ?? getRuntimeFeatureContext();
 
+function isSigningOptions(value) {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      ("padesLevel" in value || "tsaEndpointId" in value),
+  );
+}
+
+function splitSigningArgs(optionsOrContext, maybeContext) {
+  if (maybeContext !== undefined) {
+    return { options: optionsOrContext ?? null, context: maybeContext };
+  }
+  if (isSigningOptions(optionsOrContext)) {
+    return { options: optionsOrContext, context: undefined };
+  }
+  return { options: null, context: optionsOrContext };
+}
+
+function requiresLtvFeature(options) {
+  return Boolean(options?.padesLevel && options.padesLevel !== "pades_b_b");
+}
+
 export const startSensitiveDataScanAction = (
   sessionId,
   expectedContentGeneration,
@@ -36,7 +64,8 @@ export const startSensitiveDataScanAction = (
   );
 };
 
-// Offline signature verification (Prompt 11 G2): trust is never evaluated (OPTION 1).
+// Signature verification (Prompt 11 G2/G4/G5): cryptographic integrity, trust, timestamp
+// and revocation dimensions are reported separately.
 export const startSignatureInspectionAction = (
   sessionId,
   expectedContentGeneration,
@@ -44,6 +73,40 @@ export const startSignatureInspectionAction = (
 ) => {
   assertFeatureRunnable("signature_verification", runtimeContext(context));
   return startSignatureInspection(sessionId, expectedContentGeneration);
+};
+
+// Persistent signature trust store & TSA/LTV configuration (Prompt 11 G4/G5).
+export const getSignatureSettingsAction = (context) =>
+  guardFeatureAction("signature_settings", runtimeContext(context), () =>
+    getSignatureSettings(),
+  );
+
+export const saveSignatureSettingsAction = (settings, context) =>
+  guardFeatureAction("signature_settings", runtimeContext(context), () =>
+    saveSignatureSettings(settings),
+  );
+
+export const importTrustAnchorFileAction = (filePath, label = null, context) =>
+  guardFeatureAction("signature_settings", runtimeContext(context), () =>
+    importTrustAnchorFile(filePath, label),
+  );
+
+// Incremental PAdES LTV upgrade (Prompt 11 G5): appends /DSS + /VRI (and optionally
+// /DocTimeStamp) to a copy of the session snapshot.
+export const startEnablePadesLtvAction = (
+  sessionId,
+  expectedContentGeneration,
+  targetPath,
+  options = null,
+  context = undefined,
+) => {
+  assertFeatureRunnable("ltv", runtimeContext(context));
+  return startEnablePadesLtv(
+    sessionId,
+    expectedContentGeneration,
+    targetPath,
+    options,
+  );
 };
 
 // External PDF/UA machine check with the user's veraPDF (Prompt 12, experimental).
@@ -58,7 +121,7 @@ export const startVerapdfCheckAction = (
   return startVerapdfCheck(sessionId, expectedContentGeneration, profile);
 };
 
-// PAdES B-B invisible approval signing (Prompt 11 G3). No trust, timestamp or LTV claim.
+// PAdES invisible approval signing (Prompt 11 G3/G5).
 export const inspectSigningIdentityAction = (pkcs12Path, password, context) =>
   guardFeatureAction("pades_signing", runtimeContext(context), () =>
     inspectSigningIdentity(pkcs12Path, password),
@@ -77,15 +140,22 @@ export const startPadesKeychainSigningAction = (
   expectedContentGeneration,
   certificateSha256,
   targetPath,
-  context,
+  optionsOrContext,
+  maybeContext,
 ) => {
-  assertFeatureRunnable("pades_signing", runtimeContext(context));
-  assertFeatureRunnable("pades_signing_keychain", runtimeContext(context));
+  const { options, context } = splitSigningArgs(optionsOrContext, maybeContext);
+  const ctx = runtimeContext(context);
+  assertFeatureRunnable("pades_signing", ctx);
+  assertFeatureRunnable("pades_signing_keychain", ctx);
+  if (requiresLtvFeature(options)) {
+    assertFeatureRunnable("ltv", ctx);
+  }
   return startPadesKeychainSigning(
     sessionId,
     expectedContentGeneration,
     certificateSha256,
     targetPath,
+    options,
   );
 };
 
@@ -95,15 +165,22 @@ export const startPadesSigningAction = (
   pkcs12Path,
   password,
   targetPath,
-  context,
+  optionsOrContext,
+  maybeContext,
 ) => {
-  assertFeatureRunnable("pades_signing", runtimeContext(context));
+  const { options, context } = splitSigningArgs(optionsOrContext, maybeContext);
+  const ctx = runtimeContext(context);
+  assertFeatureRunnable("pades_signing", ctx);
+  if (requiresLtvFeature(options)) {
+    assertFeatureRunnable("ltv", ctx);
+  }
   return startPadesSigning(
     sessionId,
     expectedContentGeneration,
     pkcs12Path,
     password,
     targetPath,
+    options,
   );
 };
 

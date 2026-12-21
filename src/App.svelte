@@ -252,6 +252,9 @@
       {documentCompareState}
       {secureRedactionState}
       featureUi={featureRuntime.featureUi}
+      fileName={documentRuntime.fileName}
+      onToast={presentation.showToast}
+      onOpenFile={(path) => void documentRuntime.openFile(path)}
       physicalPageIndex={viewer.physicalPageIndex}
       isLoadedPdfDocument={documentRuntime.isLoadedPdfDocument}
       onJump={viewerRuntime.navigation.jumpToPage}

@@ -167,7 +167,7 @@ const RAW_FEATURES = [
     status: "experimental",
     enabled: true,
     warning:
-      "Deneysel: görünmez bir PAdES B-B onay imzası ayrı bir dosyaya eklenir ve imzadan sonra bağımsız olarak doğrulanır. Yalnız modern şifreli PKCS#12 (.p12/.pfx) dosyaları kullanılabilir. İmzaya zaman damgası ve LTV eklenmez; imzalayanın güvenilirliği değerlendirilmez. Şifreli PDF'ler imzalanamaz.",
+      "Deneysel: görünmez bir PAdES onay imzası (B-B çevrimdışı; yapılandırılmış HTTPS TSA ile B-T/B-LT/B-LTA) ayrı bir dosyaya eklenir ve imzadan sonra bağımsız olarak doğrulanır. Yalnız modern şifreli PKCS#12 (.p12/.pfx) dosyaları kullanılabilir; imzalayanın güvenilirliği imza anında garanti edilmez. Şifreli PDF'ler imzalanamaz.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },
@@ -177,7 +177,7 @@ const RAW_FEATURES = [
     status: "experimental",
     enabled: true,
     warning:
-      "Deneysel: Anahtar Zinciri'ndeki imza kimliğiyle görünmez bir PAdES B-B onay imzası eklenir. Özel anahtar Anahtar Zinciri'nden çıkmaz; erişim izni sistemin kendi penceresiyle istenir. Zaman damgası ve LTV eklenmez; imzalayanın güvenilirliği değerlendirilmez.",
+      "Deneysel: Anahtar Zinciri'ndeki imza kimliğiyle görünmez bir PAdES onay imzası (B-B çevrimdışı; yapılandırılmış HTTPS TSA ile B-T/B-LT/B-LTA) eklenir. Özel anahtar Anahtar Zinciri'nden çıkmaz; erişim izni sistemin kendi penceresiyle istenir. İmzalayanın güvenilirliği imza anında garanti edilmez.",
     platform: ["macos"],
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },
@@ -187,25 +187,27 @@ const RAW_FEATURES = [
     status: "experimental",
     enabled: true,
     warning:
-      "Çevrimdışı imza doğrulaması: ByteRange, revizyonlar ve CMS imzası kriptografik olarak denetlenir; imzalayanın güvenilirliği ve iptal durumu değerlendirilmez.",
+      "İmza doğrulaması: ByteRange, revizyonlar ve CMS kriptografik bütünlüğü ile güven zinciri (G4), zaman damgası ve iptal/LTV (G5) durumları ayrı ayrı raporlanır; varsayılan mod çevrimdışıdır.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },
   {
     id: "ltv",
     label: "LTV",
-    status: "disabled",
-    enabled: false,
-    warning: "DSS, OCSP/CRL ve archive timestamp işlemleri uygulanmamıştır.",
+    status: "experimental",
+    enabled: true,
+    warning:
+      "Deneysel: PAdES B-T, B-LT (/DSS ve /VRI) ve B-LTA (/DocTimeStamp) işlemleri için yapılandırılmış bir HTTPS zaman damgası (TSA) ve çevrimiçi mod gerekir; hata durumunda sessizce alt seviyeye düşülmez.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },
   {
     id: "signature_settings",
     label: "Signature settings / TSA / trust store",
-    status: "disabled",
-    enabled: false,
-    warning: "TSA ve güven deposu yapılandırması henüz uygulanmamıştır.",
+    status: "experimental",
+    enabled: true,
+    warning:
+      "Deneysel: TSA adresleri yalnız kullanıcı ayarlarından alınır; varsayılan mod çevrimdışıdır ve ağ çağrısı yapılmaz. Güven deposu ayarları sistem kök deposunu veya kullanıcının eklediği CA sertifikalarını belirler.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#signature--pades",
   },
