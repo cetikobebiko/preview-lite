@@ -2459,7 +2459,8 @@ fn signature_inspection_worker_returns_a_typed_read_only_report() {
     assert_eq!(report["total_signatures"], 2);
     for signature in report["signatures"].as_array().unwrap() {
         assert_eq!(signature["cryptographic_integrity"], "valid");
-        assert_eq!(signature["trust_status"], "not_checked");
+        assert_ne!(signature["trust_status"], "trusted");
+        assert!(signature["trust_detail"].is_object());
         assert_eq!(signature["revocation_status"], "not_checked");
         assert_eq!(signature["pades_validated_level"], "none");
         // Display fields only: no certificate or CMS bytes cross the boundary.

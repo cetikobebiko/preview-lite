@@ -379,13 +379,19 @@ pub enum JobCommand {
         #[serde(default)]
         test_behavior: crate::sanitization_verifier::SanitizationVerificationTestBehavior,
     },
-    /// Read-only offline signature verification of the immutable snapshot (Prompt 11 G2).
-    /// CMS/DER is parsed only here, never in the main process or the viewer worker.
+    /// Read-only signature verification of the immutable snapshot (Prompt 11 G2/G4/G5).
+    /// CMS/DER, trust chains, `/DSS`, and `/DocTimeStamp` are parsed only here, never in
+    /// the main process or the viewer worker.
     InspectSignatures {
         schema_version: u32,
         content_generation: u64,
+        #[serde(default)]
+        settings: crate::signature_settings::SignatureSettings,
+        #[cfg(feature = "signing-test-support")]
+        #[serde(default)]
+        allow_loopback_for_test: bool,
     },
-    /// PAdES B-B step 1 (Prompt 11 G3, protocol 12): append the invisible signature field
+    /// PAdES signing step 1 (Prompt 11 G3, protocol 12): append the invisible signature field
     /// and placeholder to a copy of the snapshot. Carries no secret.
     PrepareSignature {
         content_generation: u64,
@@ -396,7 +402,8 @@ pub enum JobCommand {
         signing_time_pdf: String,
         staged_name: String,
     },
-    /// PAdES B-B step 3: write the CMS built from the broker's public outputs.
+    /// PAdES signing step 3: write the CMS built from the broker's public outputs (and
+    /// optional verified RFC 3161 signature timestamp token for B-T+).
     FinalizeSignature {
         staged_name: String,
         byte_range: [u64; 4],
@@ -410,14 +417,48 @@ pub enum JobCommand {
         chain_der: Vec<String>,
         algorithm: crate::signing_broker::SignatureAlgorithm,
         output_name: String,
+        #[serde(default)]
+        signature_timestamp_token_der: Option<String>,
+        #[serde(default)]
+        signature_timestamp_nonce: Option<u64>,
         #[cfg(feature = "signing-test-support")]
         #[serde(default)]
         test_behavior: crate::signature_signing::SigningWorkerTestBehavior,
     },
-    /// PAdES B-B step 4: reopen the finalized output and verify it with the G2 verifier.
+    /// PAdES signing / LTV verification step: reopen the finalized output and verify it offline.
     VerifySignedOutput {
         content_generation: u64,
         output_name: String,
+        #[serde(default)]
+        settings: crate::signature_settings::SignatureSettings,
+    },
+    /// PAdES B-LT / LTV: append incremental `/DSS` + `/VRI` inside the ephemeral job worker.
+    AppendDss {
+        input_name: Option<String>,
+        dss_input_name: String,
+        output_name: String,
+    },
+    /// PAdES B-LTA: prepare an incremental `/DocTimeStamp` revision with fixed-width placeholder.
+    PrepareDocTimestamp {
+        input_name: Option<String>,
+        staged_name: String,
+        placeholder_bytes: u64,
+    },
+    /// PAdES B-LTA: verify RFC 3161 token and splice into `/DocTimeStamp` `/Contents`.
+    FinalizeDocTimestamp {
+        staged_name: String,
+        byte_range: [u64; 4],
+        placeholder_bytes: u64,
+        byte_range_digest_b64: String,
+        timestamp_token_der_b64: String,
+        expected_nonce: Option<u64>,
+        output_name: String,
+    },
+    /// `enable_session_pades_ltv`: inspect baseline and extract public certs + `/VRI` keys.
+    ExtractLtvMaterial {
+        content_generation: u64,
+        #[serde(default)]
+        settings: crate::signature_settings::SignatureSettings,
     },
 }
 
@@ -508,6 +549,10 @@ pub enum JobResult {
     SignaturePrepared(crate::signature_signing::PreparedSignature),
     SignatureFinalized(crate::signature_signing::FinalizeOutcome),
     SignedOutputVerification(crate::signature_signing::SignedOutputVerification),
+    DssAppended(crate::signature_signing::DssAppendOutcome),
+    DocTimestampPrepared(crate::signature_signing::PreparedDocTimestampOutcome),
+    DocTimestampFinalized(crate::signature_signing::FinalizedDocTimestampOutcome),
+    LtvMaterialExtracted(crate::signature_signing::ExtractedLtvMaterial),
 }
 
 /// One OCR'd page of a `SearchableCopy` request: the OCR bitmap size and the job-directory
@@ -871,6 +916,9 @@ fn execute_command(
         JobCommand::InspectSignatures {
             schema_version,
             content_generation,
+            settings,
+            #[cfg(feature = "signing-test-support")]
+            allow_loopback_for_test,
         } => {
             if schema_version != crate::signature_verification::SIGNATURE_REPORT_SCHEMA_VERSION {
                 return Err(job_failed(
@@ -878,11 +926,18 @@ fn execute_command(
                     "İmza raporu şema sürümü eşleşmedi",
                 ));
             }
-            crate::signature_verification::inspect::inspect_signatures(
+            let options = crate::signature_verification::inspect::InspectOptions {
+                settings,
+                now_unix: None,
+                #[cfg(feature = "signing-test-support")]
+                allow_loopback_for_test,
+            };
+            crate::signature_verification::inspect::inspect_signatures_with_options(
                 snapshot_path,
                 credential,
                 authoritative_session_id,
                 content_generation,
+                &options,
             )
             .map(JobResult::SignatureInspection)
             .map_err(|(code, message)| JobFailure::new(code, message))
@@ -919,6 +974,8 @@ fn execute_command(
             chain_der,
             algorithm,
             output_name,
+            signature_timestamp_token_der,
+            signature_timestamp_nonce,
             #[cfg(feature = "signing-test-support")]
             test_behavior,
         } => {
@@ -938,6 +995,10 @@ fn execute_command(
                 .iter()
                 .map(|text| decode(text))
                 .collect::<Result<Vec<_>, _>>()?;
+            let ts_token = signature_timestamp_token_der
+                .as_deref()
+                .map(decode)
+                .transpose()?;
             crate::signature_signing::finalize::finalize_signature(
                 crate::signature_signing::finalize::FinalizeRequest {
                     job_dir,
@@ -951,6 +1012,8 @@ fn execute_command(
                     chain_der: &chain,
                     algorithm,
                     output_name: &output_name,
+                    signature_timestamp_token_der: ts_token.as_deref(),
+                    signature_timestamp_nonce,
                 },
             )
             .map(JobResult::SignatureFinalized)
@@ -959,14 +1022,74 @@ fn execute_command(
         JobCommand::VerifySignedOutput {
             content_generation,
             output_name,
+            settings,
         } => crate::signature_signing::verify_output::verify_signed_output(
             snapshot_path,
             job_dir,
             &output_name,
             authoritative_session_id,
             content_generation,
+            &settings,
         )
         .map(JobResult::SignedOutputVerification)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
+        JobCommand::AppendDss {
+            input_name,
+            dss_input_name,
+            output_name,
+        } => crate::signature_signing::ltv_worker::append_dss_in_worker(
+            snapshot_path,
+            job_dir,
+            input_name.as_deref(),
+            &dss_input_name,
+            &output_name,
+        )
+        .map(JobResult::DssAppended)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
+        JobCommand::PrepareDocTimestamp {
+            input_name,
+            staged_name,
+            placeholder_bytes,
+        } => crate::signature_signing::ltv_worker::prepare_doc_timestamp_in_worker(
+            snapshot_path,
+            job_dir,
+            input_name.as_deref(),
+            &staged_name,
+            placeholder_bytes,
+        )
+        .map(JobResult::DocTimestampPrepared)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
+        JobCommand::FinalizeDocTimestamp {
+            staged_name,
+            byte_range,
+            placeholder_bytes,
+            byte_range_digest_b64,
+            timestamp_token_der_b64,
+            expected_nonce,
+            output_name,
+        } => crate::signature_signing::ltv_worker::finalize_doc_timestamp_in_worker(
+            job_dir,
+            &staged_name,
+            byte_range,
+            placeholder_bytes,
+            &byte_range_digest_b64,
+            &timestamp_token_der_b64,
+            expected_nonce,
+            &output_name,
+        )
+        .map(JobResult::DocTimestampFinalized)
+        .map_err(|(code, message)| JobFailure::new(code, message)),
+        JobCommand::ExtractLtvMaterial {
+            content_generation,
+            settings,
+        } => crate::signature_signing::ltv_worker::extract_ltv_material_in_worker(
+            snapshot_path,
+            credential,
+            authoritative_session_id,
+            content_generation,
+            &settings,
+        )
+        .map(JobResult::LtvMaterialExtracted)
         .map_err(|(code, message)| JobFailure::new(code, message)),
         JobCommand::MutatePdf {
             recipe,

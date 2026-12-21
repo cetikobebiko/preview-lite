@@ -195,8 +195,8 @@ pub struct NetworkPolicy {
     pub allow_http_for_ocsp_crl: bool,
     pub connect_timeout: Duration,
     pub total_timeout: Duration,
-    #[cfg(test)]
-    pub(crate) allow_loopback_for_test: bool,
+    #[cfg(any(test, feature = "signing-test-support"))]
+    pub allow_loopback_for_test: bool,
 }
 
 impl Default for NetworkPolicy {
@@ -214,7 +214,7 @@ impl NetworkPolicy {
             allow_http_for_ocsp_crl: true,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             total_timeout: DEFAULT_TOTAL_TIMEOUT,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "signing-test-support"))]
             allow_loopback_for_test: false,
         }
     }
@@ -231,13 +231,13 @@ impl NetworkPolicy {
             allow_http_for_ocsp_crl: settings.allow_http_for_ocsp_crl,
             connect_timeout: Duration::from_secs(connect_secs),
             total_timeout: Duration::from_secs(total_secs),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "signing-test-support"))]
             allow_loopback_for_test: false,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_loopback_test(total_timeout: Duration) -> Self {
+    #[cfg(any(test, feature = "signing-test-support"))]
+    pub fn for_loopback_test(total_timeout: Duration) -> Self {
         Self {
             offline_only: false,
             allow_revocation_network: true,
@@ -304,7 +304,7 @@ pub fn validate_resolved_addresses(
         let class = classify_ip(&addr.ip());
         let allowed = match class {
             IpClass::PublicRoutable => true,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "signing-test-support"))]
             IpClass::Loopback if policy.allow_loopback_for_test => true,
             _ => false,
         };
@@ -416,9 +416,9 @@ pub async fn fetch_timestamp_token(
     if policy.offline_only {
         return Err(LtvNetworkError::OfflineMode);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "signing-test-support"))]
     let allow_http = policy.allow_loopback_for_test;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "signing-test-support")))]
     let allow_http = false;
 
     let parsed = parse_and_validate_url(tsa_url, allow_http)?;
@@ -498,4 +498,212 @@ pub async fn fetch_crl(crl_url: &str, policy: &NetworkPolicy) -> Result<Vec<u8>,
     };
 
     read_bounded_response(response, MAX_CRL_RESPONSE_BYTES, deadline).await
+}
+
+/// Result of an online revocation lookup (AIA OCSP first, then CDP CRL).
+/// Network failures, SSRF rejections, timeouts, and expired/malformed responses
+/// NEVER produce `RevocationStatus::Good`.
+#[derive(Debug, Clone)]
+pub struct OnlineRevocationOutcome {
+    pub status: super::ocsp::RevocationStatus,
+    pub ocsp_der: Option<Vec<u8>>,
+    pub crl_der: Option<Vec<u8>>,
+}
+
+const MAX_REVOCATION_URLS_PER_CERT: usize = 4;
+
+/// Queries online revocation status for `subject_cert` (issued by `issuer_cert`) using
+/// AIA OCSP responders first and falling back to CDP CRL endpoints.
+///
+/// Strictly enforces `policy.offline_only` and `policy.allow_revocation_network` before
+/// any network activity.
+pub async fn query_revocation_online(
+    subject_cert: &x509_cert::Certificate,
+    issuer_cert: &x509_cert::Certificate,
+    validation_time_unix: i64,
+    policy: &NetworkPolicy,
+) -> OnlineRevocationOutcome {
+    use super::crl::{extract_crl_urls_from_cert, verify_crl_for_cert};
+    use super::ocsp::{
+        build_ocsp_request, extract_ocsp_urls_from_cert, verify_ocsp_response, CertIdHashAlgorithm,
+        RevocationSource, RevocationStatus,
+    };
+
+    if policy.offline_only || !policy.allow_revocation_network {
+        return OnlineRevocationOutcome {
+            status: RevocationStatus::NotChecked,
+            ocsp_der: None,
+            crl_der: None,
+        };
+    }
+
+    let ocsp_urls = extract_ocsp_urls_from_cert(subject_cert);
+    let crl_urls = extract_crl_urls_from_cert(subject_cert);
+    if ocsp_urls.is_empty() && crl_urls.is_empty() {
+        return OnlineRevocationOutcome {
+            status: RevocationStatus::Indeterminate {
+                reason: "Certificate contains no AIA OCSP or CDP CRL endpoints".into(),
+            },
+            ocsp_der: None,
+            crl_der: None,
+        };
+    }
+
+    let mut last_reason = String::new();
+
+    for url in ocsp_urls.iter().take(MAX_REVOCATION_URLS_PER_CERT) {
+        for hash_alg in [CertIdHashAlgorithm::Sha256, CertIdHashAlgorithm::Sha1] {
+            let req_der = match build_ocsp_request(subject_cert, issuer_cert, hash_alg) {
+                Ok(der) => der,
+                Err(err) => {
+                    last_reason = format!("OCSP request build failed: {err}");
+                    continue;
+                }
+            };
+            match fetch_ocsp_response(url, &req_der, policy).await {
+                Ok(resp_der) => {
+                    match verify_ocsp_response(
+                        &resp_der,
+                        subject_cert,
+                        issuer_cert,
+                        validation_time_unix,
+                        Some(24 * 60 * 60),
+                        RevocationSource::OcspOnline,
+                    ) {
+                        Ok(status @ RevocationStatus::Good { .. })
+                        | Ok(status @ RevocationStatus::Revoked { .. }) => {
+                            return OnlineRevocationOutcome {
+                                status,
+                                ocsp_der: Some(resp_der),
+                                crl_der: None,
+                            };
+                        }
+                        Ok(RevocationStatus::Unknown { reason })
+                        | Ok(RevocationStatus::Indeterminate { reason }) => {
+                            last_reason = reason;
+                        }
+                        Ok(RevocationStatus::NotChecked) => {}
+                        Err(err) => {
+                            last_reason = format!("OCSP verification failed: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_reason = format!("OCSP network request failed: {err}");
+                    break;
+                }
+            }
+        }
+    }
+
+    for url in crl_urls.iter().take(MAX_REVOCATION_URLS_PER_CERT) {
+        match fetch_crl(url, policy).await {
+            Ok(crl_der) => {
+                match verify_crl_for_cert(
+                    &crl_der,
+                    subject_cert,
+                    issuer_cert,
+                    validation_time_unix,
+                    RevocationSource::CrlOnline,
+                ) {
+                    Ok(status @ RevocationStatus::Good { .. })
+                    | Ok(status @ RevocationStatus::Revoked { .. }) => {
+                        return OnlineRevocationOutcome {
+                            status,
+                            ocsp_der: None,
+                            crl_der: Some(crl_der),
+                        };
+                    }
+                    Ok(RevocationStatus::Unknown { reason })
+                    | Ok(RevocationStatus::Indeterminate { reason }) => {
+                        last_reason = reason;
+                    }
+                    Ok(RevocationStatus::NotChecked) => {}
+                    Err(err) => {
+                        last_reason = format!("CRL verification failed: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                last_reason = format!("CRL network request failed: {err}");
+            }
+        }
+    }
+
+    OnlineRevocationOutcome {
+        status: RevocationStatus::Indeterminate {
+            reason: if last_reason.is_empty() {
+                "Online revocation check did not return a decisive status".into()
+            } else {
+                last_reason
+            },
+        },
+        ocsp_der: None,
+        crl_der: None,
+    }
+}
+
+/// Blocking helper for synchronous callers (e.g. ephemeral job worker verification).
+pub fn query_revocation_online_blocking(
+    subject_cert: &x509_cert::Certificate,
+    issuer_cert: &x509_cert::Certificate,
+    validation_time_unix: i64,
+    policy: &NetworkPolicy,
+) -> OnlineRevocationOutcome {
+    if policy.offline_only || !policy.allow_revocation_network {
+        return OnlineRevocationOutcome {
+            status: super::ocsp::RevocationStatus::NotChecked,
+            ocsp_der: None,
+            crl_der: None,
+        };
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| {
+            handle.block_on(query_revocation_online(
+                subject_cert,
+                issuer_cert,
+                validation_time_unix,
+                policy,
+            ))
+        });
+    }
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(query_revocation_online(
+            subject_cert,
+            issuer_cert,
+            validation_time_unix,
+            policy,
+        )),
+        Err(_) => OnlineRevocationOutcome {
+            status: super::ocsp::RevocationStatus::Indeterminate {
+                reason: "Failed to initialize async runtime for online revocation check".into(),
+            },
+            ocsp_der: None,
+            crl_der: None,
+        },
+    }
+}
+
+/// Blocking helper to fetch an RFC 3161 timestamp response over HTTP(S).
+pub fn fetch_timestamp_token_blocking(
+    tsa_url: &str,
+    tsq_der: &[u8],
+    policy: &NetworkPolicy,
+) -> Result<Vec<u8>, LtvNetworkError> {
+    if policy.offline_only {
+        return Err(LtvNetworkError::OfflineMode);
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| {
+            handle.block_on(fetch_timestamp_token(tsa_url, tsq_der, policy))
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| LtvNetworkError::Transport("failed to initialize async runtime".into()))?;
+    rt.block_on(fetch_timestamp_token(tsa_url, tsq_der, policy))
 }

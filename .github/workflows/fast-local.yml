@@ -92,7 +92,10 @@ jobs:
           set -euo pipefail
           for filter in \
             signing_broker \
+            signature_settings \
             signature_signing \
+            signature_trust \
+            signature_ltv \
             signature_verification::byte_range \
             signature_verification::cms_verify \
             signature_verification::digest \

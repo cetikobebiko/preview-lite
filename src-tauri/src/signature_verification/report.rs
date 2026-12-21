@@ -1,11 +1,9 @@
-//! Typed offline signature verification report (pades-architecture-design.md §2.4, v1.3.2).
+//! Typed signature verification report (pades-architecture-design.md §2.4, G2/G4/G5).
 //!
 //! The job worker builds this report; the main process only bound-checks it
 //! ([`super::validate_report`]) and forwards it to the UI. It never carries raw certificates,
-//! CMS or DER bytes: only trimmed display fields and hex digests.
-//!
-//! OPTION 1 (§19): `trust_status` and `revocation_status` are always `NotChecked`,
-//! `pades_validated_level` is always `None`, timestamps are `NotVerified`.
+//! CMS or DER bytes: only trimmed display fields, hex digests, and typed trust/revocation
+//! evaluation results.
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +27,20 @@ pub struct PdfSignatureVerificationReport {
     pub document_modification_status: DocumentModificationStatus,
     pub certification_permission: Option<CertificationPermission>,
     pub global_findings: Vec<ValidationFinding>,
+    #[serde(default)]
+    pub dss_summary: Option<crate::signature_ltv::DssSummary>,
+    #[serde(default)]
+    pub doc_timestamps: Vec<DocTimestampReportItem>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DocTimestampReportItem {
+    pub revision_index: Option<u32>,
+    pub byte_range_valid: bool,
+    pub timestamp_status: TimestampStatus,
+    pub gen_time_unix: Option<i64>,
+    pub tsa_subject: Option<String>,
+    pub trust_status: TrustChainStatus,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +112,10 @@ pub struct PdfSignatureReport {
     pub algorithm_policy: AlgorithmPolicyReport,
     pub revocation_status: RevocationStatus,
     pub trust_status: TrustChainStatus,
+    #[serde(default)]
+    pub trust_detail: Option<crate::signature_trust::TrustEvaluationDetail>,
+    #[serde(default)]
+    pub revocation_detail: Option<crate::signature_ltv::RevocationStatus>,
     pub docmdp: Option<DocMdpReport>,
     pub reason: Option<String>,
     pub findings: Vec<ValidationFinding>,
@@ -146,6 +162,7 @@ pub enum RevocationStatus {
     Revoked,
     Unknown,
     NotChecked,
+    Indeterminate,
     NetworkFailed,
     EvidenceExpired,
     MalformedEvidence,
@@ -287,6 +304,16 @@ pub struct ClaimedSigningTime {
 pub struct TimestampReport {
     pub timestamp_type: TimestampType,
     pub timestamp_status: TimestampStatus,
+    #[serde(default)]
+    pub gen_time_unix: Option<i64>,
+    #[serde(default)]
+    pub gen_time_utc: Option<String>,
+    #[serde(default)]
+    pub tsa_subject: Option<String>,
+    #[serde(default)]
+    pub policy_oid: Option<String>,
+    #[serde(default)]
+    pub trust_status: Option<TrustChainStatus>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

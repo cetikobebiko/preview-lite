@@ -75,6 +75,12 @@ pub struct CmsOutcome {
     /// attribute (the PAdES B-B signed attributes, §2.6).
     pub pades_signed_attributes: bool,
     pub findings: Vec<ValidationFinding>,
+    /// Worker-internal DER of the matched signer certificate (never serialized in reports).
+    pub signer_cert_der: Option<Vec<u8>>,
+    /// Worker-internal DER certificates embedded in the CMS SignedData (never serialized).
+    pub embedded_certs_der: Vec<Vec<u8>>,
+    /// Worker-internal raw SignerInfo.signature bytes (for RFC 3161 B-T verification).
+    pub signature_value: Option<Vec<u8>>,
 }
 
 impl CmsOutcome {
@@ -98,6 +104,9 @@ impl CmsOutcome {
             signature_timestamp_present: false,
             pades_signed_attributes: false,
             findings: Vec::new(),
+            signer_cert_der: None,
+            embedded_certs_der: Vec::new(),
+            signature_value: None,
         }
     }
 
@@ -401,6 +410,12 @@ fn verify_signed_data(
                 .any(|attribute| attribute.oid == ID_SIGNATURE_TIMESTAMP_TOKEN)
         });
 
+    outcome.embedded_certs_der = certificates
+        .iter()
+        .filter_map(|cert| cert.to_der().ok())
+        .collect();
+    outcome.signature_value = Some(signer.signature.as_bytes().to_vec());
+
     // Signer certificate (CAP-08).
     let candidates = matching_certificates(&signer.sid, &certificates);
     let certificate = match candidates.as_slice() {
@@ -411,6 +426,7 @@ fn verify_signed_data(
         [certificate] => {
             outcome.signer_certificate = CertificateMatch::Found;
             outcome.signer_identity = Some(identity(certificate));
+            outcome.signer_cert_der = certificate.to_der().ok();
             Some(*certificate)
         }
         _ => {

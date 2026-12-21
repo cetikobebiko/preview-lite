@@ -45,6 +45,8 @@ pub struct FinalizeRequest<'a> {
     pub chain_der: &'a [Vec<u8>],
     pub algorithm: SignatureAlgorithm,
     pub output_name: &'a str,
+    pub signature_timestamp_token_der: Option<&'a [u8]>,
+    pub signature_timestamp_nonce: Option<u64>,
 }
 
 fn failure(code: &str, message: &str) -> Failure {
@@ -201,13 +203,28 @@ pub fn finalize_signature(request: FinalizeRequest<'_>) -> Result<FinalizeOutcom
         ));
     }
 
-    let cms = build_cms(
+    let mut cms = build_cms(
         attributes,
         request.signature_value,
         request.signer_certificate_der,
         request.chain_der,
         request.algorithm,
     )?;
+    if let Some(ts_token_der) = request.signature_timestamp_token_der {
+        let (cms_with_ts, _) = crate::signature_ltv::attach_signature_timestamp_to_cms(
+            &cms,
+            ts_token_der,
+            request.signature_timestamp_nonce,
+        )
+        .map_err(|_| {
+            failure(
+                SIGNATURE_TSA_FAILED,
+                "İmza zaman damgası CMS yapısına eklenemedi veya doğrulanamadı",
+            )
+        })?;
+        cms = cms_with_ts;
+    }
+    let vri_key = crate::signature_ltv::vri_key_for_signature_contents(&cms);
     let cms_len = u64::try_from(cms.len()).unwrap_or(u64::MAX);
     if cms_len > request.placeholder_bytes {
         return Ok(FinalizeOutcome::PlaceholderTooSmall {
@@ -242,5 +259,6 @@ pub fn finalize_signature(request: FinalizeRequest<'_>) -> Result<FinalizeOutcom
         output_name: request.output_name.to_string(),
         output_len: length,
         cms_len,
+        vri_key: Some(vri_key),
     })
 }

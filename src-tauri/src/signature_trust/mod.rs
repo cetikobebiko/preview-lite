@@ -20,9 +20,10 @@ pub mod settings;
 mod tests;
 
 pub use chain::{
-    evaluate_chain, EvaluationTime, TrustAnchorStatus, TrustChainBuildStatus, TrustEkuStatus,
-    TrustEvaluationDetail, TrustKeyUsageStatus, TrustOverallStatus, TrustPolicyLimits,
-    TrustPolicyStatus, TrustRevocationStatus, TrustValidityStatus,
+    evaluate_chain, evaluate_chain_for_purpose, EvaluationTime, TrustAnchorStatus,
+    TrustChainBuildStatus, TrustEkuStatus, TrustEvaluationDetail, TrustKeyUsageStatus,
+    TrustOverallStatus, TrustPolicyLimits, TrustPolicyStatus, TrustPurpose, TrustRevocationStatus,
+    TrustValidityStatus,
 };
 pub use platform_store::{
     load_platform_trust_anchors, PlatformStoreStatus, PlatformTrustStoreSnapshot, TrustAnchor,
@@ -34,7 +35,7 @@ pub use settings::{
 };
 
 /// Evaluates X.509 trust for `leaf_der` (with optional CMS/DSS `intermediates_der`) using the
-/// provided `SignatureTrustSettings`, `eval_time`, and `limits`.
+/// provided `SignatureTrustSettings`, `eval_time`, and `limits` for document signing.
 ///
 /// Combines validated user custom trust anchors with read-only OS platform trust anchors (when
 /// `settings.use_platform_trust_store` is true). Never makes network requests and never mutates
@@ -45,6 +46,44 @@ pub fn evaluate_trust_with_settings(
     settings: &SignatureTrustSettings,
     eval_time: EvaluationTime,
     limits: &TrustPolicyLimits,
+) -> TrustEvaluationDetail {
+    evaluate_trust_with_settings_for_purpose(
+        leaf_der,
+        intermediates_der,
+        settings,
+        eval_time,
+        limits,
+        TrustPurpose::DocumentSigning,
+    )
+}
+
+/// Evaluates X.509 trust for an RFC 3161 TSA certificate (`id-kp-timeStamping` EKU required)
+/// using the provided `SignatureTrustSettings`, `eval_time`, and `limits`.
+pub fn evaluate_tsa_trust_with_settings(
+    tsa_cert_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+    settings: &SignatureTrustSettings,
+    eval_time: EvaluationTime,
+    limits: &TrustPolicyLimits,
+) -> TrustEvaluationDetail {
+    evaluate_trust_with_settings_for_purpose(
+        tsa_cert_der,
+        intermediates_der,
+        settings,
+        eval_time,
+        limits,
+        TrustPurpose::TimeStamping,
+    )
+}
+
+/// Evaluates X.509 trust for an explicit [`TrustPurpose`].
+pub fn evaluate_trust_with_settings_for_purpose(
+    leaf_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+    settings: &SignatureTrustSettings,
+    eval_time: EvaluationTime,
+    limits: &TrustPolicyLimits,
+    purpose: TrustPurpose,
 ) -> TrustEvaluationDetail {
     let mut anchors = Vec::new();
     let mut extra_reasons = Vec::new();
@@ -70,7 +109,7 @@ pub fn evaluate_trust_with_settings(
         }
         Err(error) => {
             extra_reasons.push(format!("Custom trust settings invalid: {error}"));
-            let mut detail = evaluate_chain(
+            let mut detail = evaluate_chain_for_purpose(
                 leaf_der,
                 intermediates_der,
                 &[],
@@ -79,6 +118,7 @@ pub fn evaluate_trust_with_settings(
                 },
                 eval_time,
                 limits,
+                purpose,
             );
             detail.overall_status = TrustOverallStatus::Indeterminate;
             detail.reasons.extend(extra_reasons);
@@ -86,13 +126,14 @@ pub fn evaluate_trust_with_settings(
         }
     }
 
-    evaluate_chain(
+    evaluate_chain_for_purpose(
         leaf_der,
         intermediates_der,
         &anchors,
         &platform_status,
         eval_time,
         limits,
+        purpose,
     )
 }
 

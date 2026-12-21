@@ -656,25 +656,40 @@ fn test_only_signing_credentials_are_not_bundled_or_referenced() {
     }
 }
 
-/// Prompt 11 G7 security boundary (design §13, §19): offline signature modules never touch
-/// networking APIs, never embed root CA bundles or private keys, and never log secrets.
+/// Prompt 11 G4/G5/G7 security boundary (design §13, §19):
+/// - `signature_verification`, `signature_signing`, `signing_broker`, `signature_trust`,
+///   and `signature_settings` never touch networking APIs (`reqwest`, `std::net`, `tokio::net`).
+/// - All LTV network calls live strictly inside `signature_ltv/network.rs` (zero other files
+///   in `signature_ltv` may import `reqwest` or socket APIs).
+/// - No production signature module embeds root CA bundles or private keys, or logs secrets.
+/// - `signature_trust` test anchor override and `signature_ltv/network.rs` loopback override
+///   are strictly gated behind `#[cfg(any(test, feature = "signing-test-support"))]`.
 #[test]
 fn signature_modules_have_no_network_logging_or_embedded_cert_bundles() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let src = manifest_dir.join("src");
-    let mut files = Vec::new();
-    for dir in ["signature_verification", "signature_signing", "signing_broker"] {
-        collect_rs_files(&src.join(dir), &mut files);
+    let mut no_network_files = Vec::new();
+    for dir in [
+        "signature_verification",
+        "signature_signing",
+        "signing_broker",
+        "signature_trust",
+        "signature_ltv",
+    ] {
+        collect_rs_files(&src.join(dir), &mut no_network_files);
     }
-    assert!(files.len() >= 20, "signature modules were not scanned");
-    for path in files {
-        let production = production_source(&path);
+    no_network_files.push(src.join("signature_settings.rs"));
+    assert!(
+        no_network_files.len() >= 30,
+        "signature modules were not scanned"
+    );
+
+    let ltv_network_rs = src.join("signature_ltv").join("network.rs");
+    for path in &no_network_files {
+        let production = production_source(path);
+        let is_ltv_network = path == &ltv_network_rs;
+
         for forbidden in [
-            "reqwest",
-            "std::net",
-            "tokio::net",
-            "TcpStream",
-            "UdpSocket",
             "webpki",
             "BEGIN CERTIFICATE",
             "BEGIN PRIVATE KEY",
@@ -687,10 +702,45 @@ fn signature_modules_have_no_network_logging_or_embedded_cert_bundles() {
         ] {
             assert!(
                 !production.contains(forbidden),
-                "{path:?} uses forbidden G7 identifier {forbidden} in production code"
+                "{path:?} uses forbidden G4/G5/G7 identifier {forbidden} in production code"
             );
         }
+
+        if !is_ltv_network {
+            for forbidden_net in ["reqwest", "std::net", "tokio::net", "TcpStream", "UdpSocket"] {
+                assert!(
+                    !production.contains(forbidden_net),
+                    "{path:?} uses forbidden network identifier {forbidden_net} outside signature_ltv/network.rs"
+                );
+            }
+        }
     }
+
+    // Verify `signature_trust::evaluate_trust_with_test_anchors` is strictly compile-time gated.
+    let trust_mod = fs::read_to_string(src.join("signature_trust").join("mod.rs"))
+        .expect("Failed to read signature_trust/mod.rs");
+    let test_override_pos = trust_mod
+        .find("pub fn evaluate_trust_with_test_anchors")
+        .expect("evaluate_trust_with_test_anchors must exist");
+    let trust_attrs: String = trust_mod[..test_override_pos]
+        .lines()
+        .rev()
+        .take_while(|line| {
+            let line = line.trim();
+            line.starts_with("#[") || line.starts_with("///") || line.is_empty()
+        })
+        .collect();
+    assert!(
+        trust_attrs.contains("#[cfg(any(test, feature = \"signing-test-support\"))]"),
+        "evaluate_trust_with_test_anchors must be gated under #[cfg(any(test, feature = \"signing-test-support\"))]"
+    );
+
+    // Verify `signature_ltv/network.rs` loopback override is strictly compile-time gated.
+    let ltv_net = fs::read_to_string(&ltv_network_rs).expect("Failed to read signature_ltv/network.rs");
+    assert!(
+        ltv_net.contains("#[cfg(any(test, feature = \"signing-test-support\"))]\n    pub allow_loopback_for_test"),
+        "allow_loopback_for_test must be strictly gated under #[cfg(any(test, feature = \"signing-test-support\"))]"
+    );
 }
 
 #[test]

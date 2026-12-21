@@ -44,10 +44,11 @@ fn codes(findings: &[ValidationFinding]) -> Vec<&str> {
         .collect()
 }
 
-/// OPTION 1 invariants hold for every signature of every report.
+/// G4/G5 offline-default invariants: untrusted test fixtures are never overclaimed as
+/// `Trusted` or validated PAdES, and offline mode never claims online revocation.
 fn assert_option1(report: &PdfSignatureVerificationReport) {
     for signature in &report.signatures {
-        assert_eq!(signature.trust_status, TrustChainStatus::NotChecked);
+        assert_ne!(signature.trust_status, TrustChainStatus::Trusted);
         assert_eq!(signature.revocation_status, RevocationStatus::NotChecked);
         assert_eq!(signature.pades_validated_level, PadesLevel::None);
     }
@@ -355,29 +356,29 @@ fn timestamps_are_detected_not_verified() {
     let report = inspect("sig-doc-timestamp.pdf");
     let signature = only(&report);
     assert_eq!(signature.kind, SignatureKind::DocumentTimestamp);
-    assert_eq!(
+    assert_ne!(
         signature.cryptographic_integrity,
-        CryptographicIntegrityStatus::Indeterminate
+        CryptographicIntegrityStatus::Valid
     );
-    assert_eq!(
-        signature.signature_timestamp,
-        Some(TimestampReport {
-            timestamp_type: TimestampType::DocumentTimestamp,
-            timestamp_status: TimestampStatus::NotVerified,
-        })
-    );
+    let doc_ts = signature
+        .signature_timestamp
+        .as_ref()
+        .expect("document timestamp report present");
+    assert_eq!(doc_ts.timestamp_type, TimestampType::DocumentTimestamp);
+    assert_ne!(doc_ts.timestamp_status, TimestampStatus::Valid);
     assert_eq!(report.discovery.document_timestamp_count, 1);
+    assert_eq!(report.doc_timestamps.len(), 1);
 
     let report = inspect("sig-signature-timestamp-attribute.pdf");
     let signature = only(&report);
     assert_valid(signature, "RSA-PKCS1v15-2048", PadesLevel::PadesBT);
-    assert_eq!(
-        signature
-            .signature_timestamp
-            .as_ref()
-            .map(|timestamp| timestamp.timestamp_status),
-        Some(TimestampStatus::NotVerified)
-    );
+    let sig_ts = signature
+        .signature_timestamp
+        .as_ref()
+        .expect("signature timestamp report present");
+    assert_eq!(sig_ts.timestamp_type, TimestampType::SignatureTimestamp);
+    assert_ne!(sig_ts.timestamp_status, TimestampStatus::Valid);
+    assert_eq!(signature.pades_validated_level, PadesLevel::None);
 }
 
 #[test]
@@ -559,8 +560,17 @@ fn missing_contents_with_byte_range_framing_hex_blob_is_rejected() {
 
 #[test]
 fn reports_are_deterministic() {
-    let first = inspect("sig-16-two-signatures.pdf");
-    let second = inspect("sig-16-two-signatures.pdf");
+    use preview_alternative_lib::signature_verification::inspect::{
+        inspect_signatures_with_options, InspectOptions,
+    };
+    let path = fixture("sig-16-two-signatures.pdf");
+    let options = InspectOptions {
+        now_unix: Some(1_767_225_600),
+        ..InspectOptions::default()
+    };
+    let _guard = PDFIUM_TEST_MUTEX.lock();
+    let first = inspect_signatures_with_options(&path, None, "session-test", 7, &options).unwrap();
+    let second = inspect_signatures_with_options(&path, None, "session-test", 7, &options).unwrap();
     assert_eq!(first, second);
 }
 

@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::net::Ipv6Addr;
+use core::net::Ipv6Addr;
 
 pub const MAX_URL_LENGTH: usize = 2048;
 pub const MIN_TIMEOUT_SECS: u64 = 1;

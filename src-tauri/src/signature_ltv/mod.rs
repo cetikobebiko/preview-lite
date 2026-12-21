@@ -44,8 +44,9 @@ pub use dss::{
 };
 pub use network::{
     classify_ip, fetch_crl, fetch_ocsp_response, fetch_timestamp_token,
-    validate_resolved_addresses, IpClass, LtvNetworkError, NetworkPolicy, MAX_CRL_RESPONSE_BYTES,
-    MAX_OCSP_RESPONSE_BYTES, MAX_TSA_RESPONSE_BYTES,
+    fetch_timestamp_token_blocking, query_revocation_online, query_revocation_online_blocking,
+    validate_resolved_addresses, IpClass, LtvNetworkError, NetworkPolicy, OnlineRevocationOutcome,
+    MAX_CRL_RESPONSE_BYTES, MAX_OCSP_RESPONSE_BYTES, MAX_TSA_RESPONSE_BYTES,
 };
 pub use ocsp::{
     build_ocsp_request, extract_ocsp_urls_from_cert, verify_ocsp_response, CertIdHashAlgorithm,

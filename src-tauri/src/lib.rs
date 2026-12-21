@@ -58,6 +58,7 @@ pub mod secure_redaction_inspection;
 pub mod secure_redaction_raster;
 pub mod secure_redaction_verifier;
 pub mod signature_ltv;
+pub mod signature_settings;
 pub mod signature_signing;
 pub mod signature_trust;
 pub mod signature_verification;
@@ -1651,12 +1652,16 @@ pub fn run() {
             redaction::plan_secure_redaction,
             redaction::execute_secure_redaction,
             sanitization::inspect_document_sanitization,
+            signature_settings::get_signature_settings,
+            signature_settings::save_signature_settings,
+            signature_settings::import_trust_anchor_file,
             signature_verification::inspect_session_signatures,
             external_validation::session::run_session_verapdf_check,
             signature_signing::publication::inspect_pkcs12_signing_identity,
             signature_signing::publication::create_session_pades_signature,
             signature_signing::publication::list_keychain_signing_identities,
             signature_signing::publication::create_session_pades_signature_keychain,
+            signature_signing::publication::enable_session_pades_ltv,
             sanitization_publication::execute_document_sanitization,
             redaction::scan_sensitive_data,
             ocr::export_as_searchable_pdf,

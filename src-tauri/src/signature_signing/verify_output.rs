@@ -1,11 +1,12 @@
 //! `JobCommand::VerifySignedOutput` (a separate job worker process; design §12).
 //!
-//! Reopens the finalized file from disk and runs the G2 verifier on it: this is not the
-//! signing code checking its own arithmetic. It also hashes the output's prefix against the
-//! snapshot. The main process decides acceptance ([`super::publication::accept`]).
+//! Reopens the finalized file from disk and runs the G2/G4/G5 verifier offline on it: this is
+//! not the signing code checking its own arithmetic. It also hashes the output's prefix against
+//! the snapshot. The main process decides acceptance ([`super::publication::accept`]).
 
 use super::prepare::Failure;
 use super::*;
+use crate::signature_settings::SignatureSettings;
 use crate::signing_broker::range_hash::open_job_file;
 use sha2::Digest as _;
 use std::io::Read;
@@ -17,6 +18,7 @@ pub fn verify_signed_output(
     output_name: &str,
     session_id: &str,
     content_generation: u64,
+    settings: &SignatureSettings,
 ) -> Result<SignedOutputVerification, Failure> {
     let (file, _) = open_job_file(job_dir, output_name, FINAL_PREFIX)
         .map_err(|error| (error.code.to_string(), error.message.to_string()))?;
@@ -62,11 +64,18 @@ pub fn verify_signed_output(
             "İmzalı çıktı okunamadı".to_string(),
         )
     })?;
-    let report = crate::signature_verification::inspect::inspect_signatures(
+    // Strictly offline verification: proves embedded timestamps and /DSS revocation data are
+    // self-contained without relying on any network call during verification.
+    let mut offline_settings = settings.clone();
+    offline_settings.ltv.offline_only = true;
+    offline_settings.ltv.allow_revocation_network = false;
+
+    let report = crate::signature_verification::inspect::inspect_signatures_with_settings(
         &path,
         None,
         session_id,
         content_generation,
+        &offline_settings,
     )?;
     Ok(SignedOutputVerification {
         report,

@@ -353,7 +353,7 @@ async fn unsigned_documents_are_signed_with_keychain_keys() {
                 .map(|identity| identity.certificate_sha256_fingerprint.as_str()),
             Some(certificate_sha256(p12).as_str())
         );
-        assert_eq!(signature.trust_status, TrustChainStatus::NotChecked);
+        assert_ne!(signature.trust_status, TrustChainStatus::Trusted);
         // The session and the user's file are unchanged.
         let after =
             document_session::get_document_session_snapshot(session.id.clone(), app.state())

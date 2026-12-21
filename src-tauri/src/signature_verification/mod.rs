@@ -1,12 +1,10 @@
-//! Offline signature verification (Prompt 11 G2; pades-architecture-design.md v1.3.2).
+//! Signature verification (Prompt 11 G2/G4/G5; pades-architecture-design.md).
 //!
-//! Answers: is each signature structurally and cryptographically sound, and what happened
-//! to the document after it was signed? It makes **no trust decision**: trust and
-//! revocation are always `NotChecked` (OPTION 1, §19).
-//!
-//! Placement (§6.1): everything that parses the PDF or CMS runs in the ephemeral job worker
-//! (`JobCommand::InspectSignatures`). The main process only bound-checks the typed report
-//! ([`validate_report`]); it never parses DER.
+//! Placement (§6.1): everything that parses the PDF, CMS, X.509 trust chain, `/DSS`,
+//! `/DocTimeStamp`, or OCSP/CRL evidence runs in the ephemeral job worker
+//! (`JobCommand::InspectSignatures`). The main process reads persisted `SignatureSettings`,
+//! passes them into the job worker, bound-checks the typed report ([`validate_report`]), and
+//! forwards it to the UI without ever parsing PDF or DER bytes.
 
 pub mod byte_range;
 pub mod cms_verify;
@@ -21,13 +19,15 @@ pub mod structure;
 pub use report::*;
 
 use crate::document_session::{SessionJobOperationError, SessionJobOutcome};
+use crate::signature_settings::SignatureSettings;
 
 fn invalid_report(message: impl Into<String>) -> SessionJobOperationError {
     SessionJobOperationError::failed_with_code("SIGNATURE_REPORT_INVALID", message)
 }
 
-/// Main-process check of the worker's report: identity, schema and every bound. Anything
-/// outside the limits means the worker misbehaved; the report is rejected, not trimmed.
+/// Main-process check of the worker's report: identity, schema, bounds, and strict
+/// anti-overclaiming invariants. Anything outside the limits means the worker misbehaved;
+/// the report is rejected, not trimmed.
 pub fn validate_report(
     report: &PdfSignatureVerificationReport,
     session_id: &str,
@@ -42,6 +42,7 @@ pub fn validate_report(
         ));
     }
     if report.signatures.len() > limits::MAX_SIGNATURES
+        || report.doc_timestamps.len() > limits::MAX_SIGNATURES
         || report.global_findings.len() > limits::MAX_GLOBAL_FINDINGS
         || report.revisions.revision_ends.len() > limits::MAX_REVISIONS
         || report.total_signatures as usize != report.signatures.len()
@@ -69,6 +70,28 @@ pub fn validate_report(
     if !findings_ok(&report.global_findings) {
         return Err(invalid_report("İmza raporu bulguları sınırların dışında"));
     }
+    if let Some(dss) = &report.dss_summary {
+        if dss.vri_keys.len() > crate::signature_ltv::dss::MAX_DSS_VRI_ENTRIES
+            || !dss.vri_keys.iter().all(|key| key.len() <= 64)
+        {
+            return Err(invalid_report("İmza raporundaki DSS özeti sınırların dışında"));
+        }
+    }
+    for dts in &report.doc_timestamps {
+        if !short(&dts.tsa_subject, limits::MAX_NAME_COMPONENT_CHARS) {
+            return Err(invalid_report(
+                "İmza raporundaki belge zaman damgası sınırların dışında",
+            ));
+        }
+    }
+
+    let dss_present = report.dss_summary.as_ref().is_some_and(|dss| dss.present);
+    let has_valid_trusted_doc_ts = report.doc_timestamps.iter().any(|dts| {
+        dts.byte_range_valid
+            && dts.timestamp_status == TimestampStatus::Valid
+            && dts.trust_status == TrustChainStatus::Trusted
+    });
+
     for signature in &report.signatures {
         let identity_ok = signature.signer_identity.as_ref().is_none_or(|identity| {
             short(&identity.common_name, limits::MAX_NAME_COMPONENT_CHARS)
@@ -77,6 +100,20 @@ pub fn validate_report(
                 && identity.certificate_issuer.chars().count() <= limits::MAX_CONTEXT_CHARS + 1
                 && identity.certificate_serial.len() <= 128
                 && hex_ok(&identity.certificate_sha256_fingerprint, 64)
+        });
+        let ts_ok = signature.signature_timestamp.as_ref().is_none_or(|ts| {
+            short(&ts.tsa_subject, limits::MAX_NAME_COMPONENT_CHARS)
+                && short(&ts.policy_oid, limits::MAX_NAME_COMPONENT_CHARS)
+                && short(&ts.gen_time_utc, 64)
+        });
+        let trust_detail_ok = signature.trust_detail.as_ref().is_none_or(|detail| {
+            detail.chain_subjects.len() <= 32
+                && detail.chain_fingerprints_sha256.len() <= 32
+                && detail.reasons.len() <= 64
+                && detail
+                    .chain_fingerprints_sha256
+                    .iter()
+                    .all(|fp| hex_ok(fp, 64))
         });
         if !hex_ok(&signature.signature_id, 32)
             || !hex_ok(&signature.contents_digest, 64)
@@ -87,20 +124,56 @@ pub fn validate_report(
             || !short(&signature.reason, limits::MAX_REASON_CHARS)
             || !short(&signature.sub_filter, limits::MAX_NAME_COMPONENT_CHARS)
             || !identity_ok
+            || !ts_ok
+            || !trust_detail_ok
             || signature.later_revisions.len() > limits::MAX_REVISIONS
         {
             return Err(invalid_report(
                 "İmza raporundaki bir imza sınırların dışında",
             ));
         }
-        // OPTION 1 invariants: never a trust or validated-level claim.
-        if signature.trust_status != TrustChainStatus::NotChecked
-            || signature.revocation_status != RevocationStatus::NotChecked
-            || signature.pades_validated_level != PadesLevel::None
-        {
-            return Err(invalid_report(
-                "İmza raporu kapsam dışı bir güven iddiası taşıyor",
-            ));
+
+        // Strict anti-overclaiming invariants for G4/G5 validated PAdES levels.
+        if signature.pades_validated_level != PadesLevel::None {
+            if signature.kind != SignatureKind::Signature
+                || signature.byte_range_status != ByteRangeStatus::Valid
+                || signature.cryptographic_integrity != CryptographicIntegrityStatus::Valid
+                || signature.trust_status != TrustChainStatus::Trusted
+            {
+                return Err(invalid_report(
+                    "İmza raporu doğrulanmamış bir PAdES düzeyi iddia ediyor",
+                ));
+            }
+            if matches!(
+                signature.pades_validated_level,
+                PadesLevel::PadesBT | PadesLevel::PadesBLT | PadesLevel::PadesBLTA
+            ) {
+                let ts_ok = signature.signature_timestamp.as_ref().is_some_and(|ts| {
+                    ts.timestamp_status == TimestampStatus::Valid
+                        && ts.trust_status == Some(TrustChainStatus::Trusted)
+                });
+                if !ts_ok {
+                    return Err(invalid_report(
+                        "İmza raporu güvenilir zaman damgası olmadan B-T+ iddia ediyor",
+                    ));
+                }
+            }
+            if matches!(
+                signature.pades_validated_level,
+                PadesLevel::PadesBLT | PadesLevel::PadesBLTA
+            ) && (!dss_present || signature.revocation_status != RevocationStatus::Good)
+            {
+                return Err(invalid_report(
+                    "İmza raporu DSS/iptal kanıtı olmadan B-LT+ iddia ediyor",
+                ));
+            }
+            if signature.pades_validated_level == PadesLevel::PadesBLTA
+                && !has_valid_trusted_doc_ts
+            {
+                return Err(invalid_report(
+                    "İmza raporu güvenilir belge zaman damgası olmadan B-LTA iddia ediyor",
+                ));
+            }
         }
     }
     let encoded =
@@ -111,22 +184,25 @@ pub fn validate_report(
     Ok(())
 }
 
-/// Read-only inspection of the session snapshot's signatures (CAP-01…08, 12, 13).
+/// Read-only inspection of the session snapshot's signatures (G2/G4/G5).
 #[tauri::command]
 pub async fn inspect_session_signatures(
     job_id: String,
     session_id: String,
     expected_content_generation: u64,
+    app: tauri::AppHandle,
     store: tauri::State<'_, crate::document_session::DocumentSessionStore>,
 ) -> Result<
     SessionJobOutcome<PdfSignatureVerificationReport>,
     crate::document_session::DocumentSessionError,
 > {
-    inspect_session_signatures_core(
+    let settings = crate::signature_settings::read_signature_settings_for_app(&app)?;
+    inspect_session_signatures_with_settings(
         job_id,
         session_id,
         expected_content_generation,
         &store,
+        settings,
         std::time::Duration::from_secs(180),
     )
     .await
@@ -138,6 +214,79 @@ pub async fn inspect_session_signatures_core(
     expected_content_generation: u64,
     store: &crate::document_session::DocumentSessionStore,
     timeout: std::time::Duration,
+) -> Result<
+    SessionJobOutcome<PdfSignatureVerificationReport>,
+    crate::document_session::DocumentSessionError,
+> {
+    inspect_session_signatures_with_settings(
+        job_id,
+        session_id,
+        expected_content_generation,
+        store,
+        SignatureSettings::default(),
+        timeout,
+    )
+    .await
+}
+
+pub async fn inspect_session_signatures_with_settings(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    store: &crate::document_session::DocumentSessionStore,
+    settings: SignatureSettings,
+    timeout: std::time::Duration,
+) -> Result<
+    SessionJobOutcome<PdfSignatureVerificationReport>,
+    crate::document_session::DocumentSessionError,
+> {
+    inspect_session_signatures_internal(
+        job_id,
+        session_id,
+        expected_content_generation,
+        store,
+        settings,
+        timeout,
+        #[cfg(feature = "signing-test-support")]
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "signing-test-support")]
+#[doc(hidden)]
+pub async fn inspect_session_signatures_with_test_support(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    store: &crate::document_session::DocumentSessionStore,
+    settings: SignatureSettings,
+    allow_loopback_for_test: bool,
+    timeout: std::time::Duration,
+) -> Result<
+    SessionJobOutcome<PdfSignatureVerificationReport>,
+    crate::document_session::DocumentSessionError,
+> {
+    inspect_session_signatures_internal(
+        job_id,
+        session_id,
+        expected_content_generation,
+        store,
+        settings,
+        timeout,
+        allow_loopback_for_test,
+    )
+    .await
+}
+
+async fn inspect_session_signatures_internal(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    store: &crate::document_session::DocumentSessionStore,
+    settings: SignatureSettings,
+    timeout: std::time::Duration,
+    #[cfg(feature = "signing-test-support")] allow_loopback_for_test: bool,
 ) -> Result<
     SessionJobOutcome<PdfSignatureVerificationReport>,
     crate::document_session::DocumentSessionError,
@@ -155,6 +304,9 @@ pub async fn inspect_session_signatures_core(
                     crate::job_worker::JobCommand::InspectSignatures {
                         schema_version: SIGNATURE_REPORT_SCHEMA_VERSION,
                         content_generation: generation,
+                        settings: settings.clone(),
+                        #[cfg(feature = "signing-test-support")]
+                        allow_loopback_for_test,
                     },
                     timeout,
                 )

@@ -183,6 +183,7 @@ struct RawExt {
     value: OctetString,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_cert(
     serial: u8,
     subject_cn: &str,
@@ -428,6 +429,7 @@ enum TestOcspStatus {
     Unknown,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mock_ocsp_response(
     subject_cert: &Certificate,
     issuer_cert: &Certificate,

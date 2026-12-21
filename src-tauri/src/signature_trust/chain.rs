@@ -65,6 +65,15 @@ const EKU_ADOBE_AUTHENTIC_DOCUMENTS: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113583.1.1.5");
 const EKU_MICROSOFT_DOCUMENT_SIGNING: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.3.12");
+const EKU_TIME_STAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
+
+/// Intended cryptographic purpose for leaf EKU evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustPurpose {
+    #[default]
+    DocumentSigning,
+    TimeStamping,
+}
 
 /// Maximum ASN.1 nesting depth for certificate DER pre-scan.
 const MAX_CERT_DER_DEPTH: usize = 64;
@@ -1258,6 +1267,7 @@ fn check_basic_constraints_and_path_len(
 fn check_key_usage_and_eku(
     chain: &[ParsedCert],
     is_trusted_anchor_tail: bool,
+    purpose: TrustPurpose,
     reasons: &mut Vec<String>,
 ) -> (TrustKeyUsageStatus, TrustEkuStatus) {
     let Some(leaf) = chain.first() else {
@@ -1328,32 +1338,56 @@ fn check_key_usage_and_eku(
         }
     }
 
-    // 3. Leaf ExtendedKeyUsage: if present, must permit document signing / compatible purpose.
+    // 3. Leaf ExtendedKeyUsage: purpose-specific check.
     let eku_status = match leaf
         .cert
         .tbs_certificate()
         .get_extension::<ExtendedKeyUsage>()
     {
-        Ok(Some((_, eku))) => {
-            let compatible = eku.0.iter().any(|oid| {
-                *oid == EKU_ANY
-                    || *oid == EKU_EMAIL_PROTECTION
-                    || *oid == EKU_DOCUMENT_SIGNING
-                    || *oid == EKU_ADOBE_AUTHENTIC_DOCUMENTS
-                    || *oid == EKU_MICROSOFT_DOCUMENT_SIGNING
-            });
-            if compatible {
-                TrustEkuStatus::Compatible
-            } else {
+        Ok(Some((_, eku))) => match purpose {
+            TrustPurpose::DocumentSigning => {
+                let compatible = eku.0.iter().any(|oid| {
+                    *oid == EKU_ANY
+                        || *oid == EKU_EMAIL_PROTECTION
+                        || *oid == EKU_DOCUMENT_SIGNING
+                        || *oid == EKU_ADOBE_AUTHENTIC_DOCUMENTS
+                        || *oid == EKU_MICROSOFT_DOCUMENT_SIGNING
+                });
+                if compatible {
+                    TrustEkuStatus::Compatible
+                } else {
+                    ku_status = TrustKeyUsageStatus::Invalid;
+                    push_reason(
+                        reasons,
+                        "Signer certificate ExtendedKeyUsage does not permit document signing",
+                    );
+                    TrustEkuStatus::Incompatible
+                }
+            }
+            TrustPurpose::TimeStamping => {
+                if eku.0.contains(&EKU_TIME_STAMPING) {
+                    TrustEkuStatus::Compatible
+                } else {
+                    ku_status = TrustKeyUsageStatus::Invalid;
+                    push_reason(
+                        reasons,
+                        "TSA certificate ExtendedKeyUsage lacks required id-kp-timeStamping",
+                    );
+                    TrustEkuStatus::Incompatible
+                }
+            }
+        },
+        Ok(None) => match purpose {
+            TrustPurpose::DocumentSigning => TrustEkuStatus::NotPresent,
+            TrustPurpose::TimeStamping => {
                 ku_status = TrustKeyUsageStatus::Invalid;
                 push_reason(
                     reasons,
-                    "Signer certificate ExtendedKeyUsage does not permit document signing",
+                    "TSA certificate is missing required id-kp-timeStamping ExtendedKeyUsage",
                 );
                 TrustEkuStatus::Incompatible
             }
-        }
-        Ok(None) => TrustEkuStatus::NotPresent,
+        },
         Err(_) => {
             ku_status = TrustKeyUsageStatus::Invalid;
             push_reason(
@@ -1371,7 +1405,7 @@ fn check_key_usage_and_eku(
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/// Evaluates X.509 certificate chain trust offline per RFC 5280.
+/// Evaluates X.509 certificate chain trust offline per RFC 5280 for document signing.
 ///
 /// Always reports all trust dimensions separately (`chain_status`, `anchor_status`,
 /// `validity_status`, `key_usage_status`, `eku_status`, `policy_status`, `revocation_status`).
@@ -1384,6 +1418,27 @@ pub fn evaluate_chain(
     platform_store_status: &PlatformStoreStatus,
     eval_time: EvaluationTime,
     limits: &TrustPolicyLimits,
+) -> TrustEvaluationDetail {
+    evaluate_chain_for_purpose(
+        leaf_der,
+        intermediates_der,
+        trust_anchors,
+        platform_store_status,
+        eval_time,
+        limits,
+        TrustPurpose::DocumentSigning,
+    )
+}
+
+/// Evaluates X.509 certificate chain trust offline per RFC 5280 for an explicit [`TrustPurpose`].
+pub fn evaluate_chain_for_purpose(
+    leaf_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+    trust_anchors: &[TrustAnchor],
+    platform_store_status: &PlatformStoreStatus,
+    eval_time: EvaluationTime,
+    limits: &TrustPolicyLimits,
+    purpose: TrustPurpose,
 ) -> TrustEvaluationDetail {
     let mut reasons = Vec::new();
 
@@ -1537,7 +1592,7 @@ pub fn evaluate_chain(
     }
 
     let (key_usage_status, eku_status) =
-        check_key_usage_and_eku(&chain, is_trusted_anchor_tail, &mut reasons);
+        check_key_usage_and_eku(&chain, is_trusted_anchor_tail, purpose, &mut reasons);
 
     if store_unavailable_and_empty {
         if let PlatformStoreStatus::PlatformUnavailable { reason }
