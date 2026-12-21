@@ -1,10 +1,10 @@
 # PAdES ve Dijital İmza Mimari Tasarım Belgesi
 
-**Belge Sürümü:** 1.6.0 (Prompt 11 G6 + G7 kapanışı, OPTION 2; 1.5.0: G3b Keychain; 1.4.0: G3 PAdES B-B, PKCS#12; 1.3.3: G2b; 1.3.2: G2)  
-**Tarih:** 2026-12-17 (1.5.0: 2026-12-01; 1.4.0: 2026-11-29; 1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
-**Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; OPTION 2 kapsamında G2, G3, G3b, G6 ve G7 uygulandı (11V/11R devri açık)  
-**Uzlaştırma tabanı:** `origin/main` 267027b  
-**Hedef profil (kullanıcı kararı, 2026-11-29):** OPTION 2 — çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4). Önceki: OPTION 1 (2026-11-24). Ayrıntı: §19.
+**Belge Sürümü:** 1.7.0 (Prompt 11 G4 + G5 kapanışı, OPTION_4; 1.6.0: G6 + G7, OPTION 2; 1.5.0: G3b Keychain; 1.4.0: G3 PAdES B-B, PKCS#12; 1.3.3: G2b; 1.3.2: G2)  
+**Tarih:** 2026-12-21 (1.6.0: 2026-12-17; 1.5.0: 2026-12-01; 1.4.0: 2026-11-29; 1.3.3: 2026-11-28; 1.3.2/1.3.1/1.3.0: 2026-11-24; 1.2.0: 2026-08-16)  
+**Durum:** Onaylanmış Tasarım Belgesi — kanonik mimari otorite; OPTION_4 kapsamında G2, G3, G3b, G4, G5, G6 ve G7 uygulandı (11V/11R devri açık; P9 ertelendi)  
+**Uzlaştırma tabanı:** `main` `e0f26ab` (backend G4+G5) + `d1d0bfb` (frontend G4+G5)  
+**Hedef profil (kullanıcı kararı, 2026-12-21):** OPTION_4 — çevrimdışı/çevrimiçi doğrulama + PAdES B-B/B-T/B-LT/B-LTA görünmez onay imzası + güven deposu + LTV (P1–P8; 14C kapalı tutuldu). Önceki: OPTION 2 (2026-11-29), OPTION 1 (2026-11-24). Ayrıntı: §19, §21.
 
 > [!NOTE]
 > 1.3.0 değişiklikleri §21 değişiklik günlüğündedir. Bölüm içinde **"v1.3.0"** etiketiyle işaretlenen notlar 1.2.0 metnini düzeltir ve çelişki halinde önceliklidir. **"v1.3.2"** notları G2 uygulamasını kaydeder ve öncekilere göre önceliklidir. **"v1.4.0"** notları G3, **"v1.5.0"** notları G3b uygulamasını kaydeder; en yeni not önceliklidir.
@@ -1378,8 +1378,8 @@ pub struct FixtureCase {
 | **G3** | P3, P4 | Anahtar kaynağı (PKCS#12 ve/veya Keychain); B-B görünmez imzalama (§5.1 düzeltmesiyle); imza sonrası doğrulama; atomik yayın. **v1.4.0: uygulandı (OPTION 2)** — yalnız PKCS#12; P4'ün pdfsig/EU DSS kabul kriterleri NOT RUN, OpenSSL `cms -verify` ile yerel çapraz kontrol yapıldı | OPTION 2'de **EVET** |
 | **G3b** | P3 | macOS Keychain anahtar kaynağı (`security-framework` doğrudan bağımlılığı). **v1.5.0: uygulandı** (kullanıcı kararı 2026-12-01) | **EVET** |
 | **G3b-2** | P3 | Native PKCS#12 parola istemi (helper `NSSecureTextField`, çıkış kodu 67) | Hayır (ertelendi) |
-| **G4** | P6a | Çevrimdışı güven deposu ve zincir doğrulama | Hayır (`OUT_OF_SCOPE`) |
-| **G5** | P5, P6b, P7, P8 | TSA, iptal, DSS/VRI, LTA (ağ gerekir) | Hayır (`OUT_OF_SCOPE`) |
+| **G4** | P6a | Çevrimdışı güven deposu, RFC 5280 zincir/uzantı doğrulama ve ayar kalıcılığı. **v1.7.0: uygulandı (OPTION_4, kullanıcı kararı 2026-12-21)** — macOS salt-okunur sistem kökü smoke testi PASS; Linux/Windows native OS güven deposu testleri `NOT RUN` | **EVET** (OPTION_4) |
+| **G5** | P5, P6b, P7, P8 | RFC 3161 TSA, SSRF korumalı OCSP/CRL iptal, artımlı `/DSS`-`/VRI` ve `/DocTimeStamp` (B-T/B-LT/B-LTA imzalama + `enable_session_pades_ltv`). **v1.7.0: uygulandı (OPTION_4, kullanıcı kararı 2026-12-21)** — varsayılan mod fail-closed çevrimdışı; yerel loopback mock TSA/OCSP/CRL ile doğrulandı; canlı dış TSA ve `pdfsig`/`pyHanko`/EU DSS oracles `NOT RUN` | **EVET** (OPTION_4) |
 | **G6** | — | Corpus ve adversarial testler. **v1.6.0: uygulandı (OPTION 2)** — tüm 56 §15 sınıfı eşlendi (21 fixture + 18 programatik + 17 gerekçeli N/A/OUT_OF_SCOPE, 0 OPTION 2 boşluğu); OpenSSL 4.1.0 çapraz kontrolü PASS, `pdfsig`/`pyHanko`/`EU DSS` NOT RUN | **EVET** |
 | **G7** | — | Kapanış, güvenlik/doğruluk denetimi, FAST_LOCAL CI bağlantısı ve 11V/11R devri. **v1.6.0: uygulandı (OPTION 2)** — 3 platform CI native işleri ve paket smoke'u 11V/11R için açık (`BLOCKED_ON_11V_NATIVE_CI`) | **EVET** |
 | — | P9 | Görünür imza, PKCS#11, platform adaptörleri | Ertelendi (`OUT_OF_SCOPE`) |
@@ -1540,6 +1540,23 @@ G1 `Cargo.toml`'a hiçbir şey eklemez. **APPROVED**, G2'nin ilgili crate'i ekle
 > **Test istisnası (kullanıcı onayı 2026-12-01):** `tests/signature_keychain_native.rs` her testte `/usr/bin/security` ile geçici bir TEST ONLY keychain oluşturur, TEST ONLY PKCS#12'leri içe aktarır, kullanıcının arama listesini hemen ve sonda geri yükler, keychain'i siler; broker yalnız o keychain'de arar (`signing-test-support` kapsamı). Bu, "anahtar diske yazılmaz" üretim kuralının yalnız testlere özgü bir istisnasıdır.
 
 ## 21. Değişiklik Günlüğü
+
+### 1.7.0 — 2026-12-21 (Prompt 11 G4 + G5; OPTION_4; `main` `e0f26ab` + `d1d0bfb`)
+
+- **Profil:** `OPTION_2` → `OPTION_4` (kullanıcı onayı 2026-12-21: G4 ve G5 kapsama alındı, 14C kapalı tutuldu; P9 görünür imza / PKCS#11 / CNG ve DocMDP sertifikasyon imzası oluşturma hâlâ `OUT_OF_SCOPE`).
+- **G4 — Çevrimdışı Güven Deposu & RFC 5280 Yol Doğrulama (CAP-09, SIG-TRUST-STORE-SETTINGS):**
+  - `src-tauri/src/signature_trust/` (`chain.rs`, `platform_store.rs`, `settings.rs`, `tests.rs` — 16 birim testi): RFC 5280 sertifika zinciri inşası ve doğrulaması (`KeyUsage`, `ExtendedKeyUsage`, `BasicConstraints`/`pathLen`, bilinmeyen kritik uzantılarda fail-closed ret, döngü/derinlik sınırı, geçerlilik zamanı değerlendirmesi), özel güven kökleri (PEM/DER, özel anahtar blokları reddedilir) ve salt-okunur OS güven deposu yükleyicileri (macOS `SecTrustCopyAnchorCertificates`, Linux sistem PEM paketi, Windows CryptoAPI).
+  - `src-tauri/src/signature_settings.rs` (6 birim testi): `<app_data_dir>/signature_settings.json` atomik kalıcılığı (Unix `0600`, ≤ 1 MiB, bozuk dosya karantinası, sıfır gizli bilgi) ve `get_signature_settings`, `save_signature_settings`, `import_trust_anchor_file` Tauri komutları.
+- **G5 — RFC 3161 TSA, OCSP/CRL İptal, `/DSS`-`/VRI` ve `/DocTimeStamp` (CAP-10, CAP-11, CAP-17):**
+  - `src-tauri/src/signature_ltv/` (`tsp.rs`, `ocsp.rs`, `crl.rs`, `dss.rs`, `doc_timestamp.rs`, `network.rs`, `settings.rs`, `crypto.rs`, `tests.rs` — 11 birim testi): varsayılan olarak fail-closed çevrimdışı (`offline_only: true`, `allow_revocation_network: false`); çevrimiçi modda yalnız `signature_ltv::network` üzerinden SSRF korumalı (RFC 1918 / loopback / link-local engelli, 100 KiB yanıt sınırı) HTTPS TSA ve OCSP/CRL istemcisi; artımlı `/DSS` + `/VRI` ve `/DocTimeStamp` yazımı/doğrulaması.
+  - `src-tauri/src/signature_signing/ltv_worker.rs` + `job_worker.rs`: yeni ephemeral worker komutları `AppendDss`, `PrepareDocTimestamp`, `FinalizeDocTimestamp`, `ExtractLtvMaterial` (protokol 12).
+  - `src-tauri/src/signature_signing/publication.rs`: `create_session_pades_signature` ve `create_session_pades_signature_keychain` için isteğe bağlı `pades_level` (`b_b`/`b_t`/`b_lt`/`b_lta`) ve `tsa_endpoint_id` parametreleri ile mevcut imzalı belgeler için `enable_session_pades_ltv` komutu (oturumu değiştirmez, sessizce alt seviyeye düşmez, imza sonrası bağımsız doğrulama ve atomik yayın zorunlu).
+  - `src-tauri/src/signature_verification/inspect.rs` & `mod.rs`: `inspect_session_signatures` kalıcı `SignatureSettings` ile G4 güven zincirini ve G5 zaman damgası/iptal/DSS kanıtlarını değerlendirerek `pades_validated_level` üretir.
+- **Frontend UI (`d1d0bfb`):** `SignatureSettingsModal.svelte`, genişletilmiş `SigningDialog.svelte` (B-B/B-T/B-LT/B-LTA + TSA seçimi) ve `SignatureVerificationPanel.svelte` (güven zinciri, zaman damgası, iptal/DSS detayları ve LTV yükseltme); `featureRegistry.js` içinde `ltv` ve `signature_settings` `experimental`/enabled.
+- **Sınırlar & Dürüst `NOT RUN` Kaydı:**
+  - `signature_surface.rs` (7 test): ağ API'leri yalnız `signature_ltv::network`'e, salt-okunur `SecTrustCopyAnchorCertificates` yalnız `signature_trust::platform_store`'a kısıtlıdır; özel anahtar/imzalama sınırları ve gömülü sertifika paketi yasağı korunur.
+  - `signature_signing_native.rs` (16 aktif test + 1 `--ignored` OpenSSL): G4 özel güven kökü terfisi, G5 sessiz düşüş reddi ve yerel loopback mock TSA/OCSP ile uçtan uca B-T/B-LT/B-LTA + LTV yükseltmesi doğrulandı.
+  - **`NOT RUN`:** Linux/Windows native OS güven deposu testleri, canlı harici TSA/OCSP/CRL sunucuları, 3 platform CI native matrisi (11V/11R) ve harici `pdfsig` / `pyHanko` / `EU DSS` oracle çapraz doğrulamaları.
 
 ### 1.6.0 — 2026-12-17 (Prompt 11 G6 + G7 kapanışı; OPTION 2)
 

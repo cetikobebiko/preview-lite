@@ -4603,6 +4603,52 @@
         "verificationType": "real_job_worker_process",
         "notes": "Unsupported target refused by the real worker"
       }
+    },
+    {
+      "featureId": "signature_settings",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::g4_custom_trust_anchor_promotes_untrusted_signature_to_trusted_pades_b_b",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "G4 custom trust anchor in SignatureSettings promotes untrusted signature to trusted PAdES B-B on sig-01-unsigned.pdf (real PDFium, real job workers)"
+      }
+    },
+    {
+      "featureId": "ltv",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp",
+      "relation": "direct",
+      "dimensions": [
+        "positive",
+        "persistence",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "G5 end-to-end PAdES B-T/B-LT/B-LTA signing and enable_session_pades_ltv upgrade with loopback mock TSA and OCSP on sig-01-unsigned.pdf (real PDFium, real job workers, atomic publication)"
+      }
+    },
+    {
+      "featureId": "ltv",
+      "fixtureId": "signature-sig-01-unsigned",
+      "testId": "rust:signature_signing_native::g5_no_silent_downgrade_on_offline_missing_tsa_or_unavailable_ltv",
+      "relation": "direct",
+      "dimensions": [
+        "negative",
+        "worker"
+      ],
+      "evidence": {
+        "sourcePath": "src-tauri/tests/signature_signing_native.rs",
+        "verificationType": "real_job_worker_process",
+        "notes": "G5 fail-closed no-silent-downgrade verification when offline, TSA missing, or LTV evidence unavailable on sig-01-unsigned.pdf"
+      }
     }
   ],
   "features": [
@@ -5227,20 +5273,25 @@
     {
       "id": "ltv",
       "name": "Ltv",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "signature-sig-01-unsigned"
+      ],
+      "testIds": [
+        "rust:signature_signing_native::g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp",
+        "rust:signature_signing_native::g5_no_silent_downgrade_on_offline_missing_tsa_or_unavailable_ltv"
+      ],
       "dimensions": {
-        "positive": "planned",
-        "negative": "planned",
+        "positive": "partial",
+        "negative": "covered",
         "malformed": "not_applicable",
         "encrypted": "not_applicable",
         "unicode": "not_applicable",
-        "persistence": "planned",
-        "worker": "planned"
+        "persistence": "covered",
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
+        "macos": "source_only",
         "linux": "not_run",
         "windows": "not_run"
       }
@@ -5248,20 +5299,24 @@
     {
       "id": "signature_settings",
       "name": "Signature Settings",
-      "statusObservation": "disabled",
-      "fixtureIds": [],
-      "testIds": [],
+      "statusObservation": "experimental",
+      "fixtureIds": [
+        "signature-sig-01-unsigned"
+      ],
+      "testIds": [
+        "rust:signature_signing_native::g4_custom_trust_anchor_promotes_untrusted_signature_to_trusted_pades_b_b"
+      ],
       "dimensions": {
-        "positive": "planned",
+        "positive": "partial",
         "negative": "not_covered",
         "malformed": "not_applicable",
         "encrypted": "not_applicable",
         "unicode": "not_applicable",
         "persistence": "planned",
-        "worker": "not_applicable"
+        "worker": "covered"
       },
       "platformEvidence": {
-        "macos": "not_run",
+        "macos": "source_only",
         "linux": "not_run",
         "windows": "not_run"
       }
@@ -7590,6 +7645,24 @@
       "kind": "integration_test",
       "state": "current",
       "sourcePath": "src-tauri/tests/job_worker_process.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::g4_custom_trust_anchor_promotes_untrusted_signature_to_trusted_pades_b_b",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::g5_no_silent_downgrade_on_offline_missing_tsa_or_unavailable_ltv",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
+    },
+    {
+      "id": "rust:signature_signing_native::g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp",
+      "kind": "integration_test",
+      "state": "current",
+      "sourcePath": "src-tauri/tests/signature_signing_native.rs"
     }
   ],
   "gaps": [
@@ -7761,7 +7834,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "[G3+G3b+G6+G7 · OPTION 2 IMPLEMENTED: PAdES B-B invisible approval signature (PKCS#12 + macOS Keychain); G6/G7 adversarial/security checks + OpenSSL 4.1.0 cms -verify PASS locally; open until external oracles (pdfsig/pyHanko/EU DSS NOT RUN) and 3-platform CI native certification (11V/11R); CNG/PKCS#11/visible = P9] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
+      "description": "[G3+G3b+G5+G6+G7 · OPTION 4 IMPLEMENTED: PAdES B-B/B-T/B-LT/B-LTA invisible approval signature (PKCS#12 + macOS Keychain); G5 loopback mock TSA/OCSP + G6/G7 adversarial/security checks + OpenSSL 4.1.0 cms -verify PASS locally; open until live external TSA/oracles (pdfsig/pyHanko/EU DSS NOT RUN) and 3-platform CI native certification (11V/11R); CNG/PKCS#11/visible = P9] Implement PAdES cryptographic digital signature workflow. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-verification-crypto",
@@ -7771,7 +7844,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": true,
-      "description": "[G2+G6+G7 · OPTION 2 IMPLEMENTED: offline structural and cryptographic signature validation with §15 programmatic/adversarial coverage and OpenSSL 4.1.0 cms -verify local cross-check PASS; open until external oracles (pdfsig/pyHanko NOT RUN) and 3-platform CI native certification (11V/11R)] Offline structural and cryptographic signature validation (trust NOT_EVALUATED; certificate trust checks tracked by gap-signature-settings-trust-store). See docs/engineering/signature-capabilities.json"
+      "description": "[G2+G4+G5+G6+G7 · OPTION 4 IMPLEMENTED: structural and cryptographic signature validation with G4 trust-chain evaluation, G5 RFC 3161 timestamp & OCSP/CRL/DSS verification (offline-by-default), §15 programmatic/adversarial coverage and OpenSSL 4.1.0 cms -verify local cross-check PASS; open until external oracles (pdfsig/pyHanko/EU DSS NOT RUN), Linux/Windows native trust store tests (NOT RUN), and 3-platform CI native certification (11V/11R)] Signature verification pipeline. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-ltv-timestamp-dss",
@@ -7781,7 +7854,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": false,
-      "description": "[G5 · OUT_OF_SCOPE for OPTION 2] Implement LTV DSS/VRI timestamp embedding. See docs/engineering/signature-capabilities.json"
+      "description": "[G5 · OPTION 4 IMPLEMENTED: RFC 3161 TSA, SSRF-hardened OCSP/CRL, incremental /DSS-/VRI & /DocTimeStamp (B-T/B-LT/B-LTA signing and enable_session_pades_ltv upgrade) verified with local loopback mock TSA/OCSP/CRL and no-silent-downgrade tests; open until live external TSA/OCSP/CRL verification, 3-platform CI native runs, and external pdfsig/pyHanko/EU DSS oracle cross-checks (NOT RUN)] LTV DSS/VRI timestamp embedding and revocation. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-signature-settings-trust-store",
@@ -7791,7 +7864,7 @@
       "requiredLayer": "integration",
       "plannedPrompt": "11I-G",
       "releaseBlocking": false,
-      "description": "[G4 · OUT_OF_SCOPE for OPTION 2] Implement offline trust store, certificate path validation and signature certificate management. See docs/engineering/signature-capabilities.json"
+      "description": "[G4 · OPTION 4 IMPLEMENTED: offline RFC 5280 trust path validation, atomic signature_settings.json persistence (0600, custom PEM/DER anchors, HTTPS TSA endpoints, offline-by-default LTV), SignatureSettingsModal UI, and macOS read-only system root smoke test PASS; open until Linux/Windows native OS trust store tests and external pdfsig/pyHanko/EU DSS oracle cross-checks (NOT RUN)] Offline trust store, certificate path validation and signature settings management. See docs/engineering/signature-capabilities.json"
     },
     {
       "id": "gap-redaction-release-certification",

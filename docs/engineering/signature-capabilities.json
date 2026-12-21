@@ -1,31 +1,32 @@
 {
   "schemaVersion": 1,
-  "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.6.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
+  "description": "PAdES/dijital imza yetenek modeli. Kaynak: docs/engineering/pades-architecture-design.md v1.7.0. Durumlar: NOT_IMPLEMENTED, PLANNED, IMPLEMENTED, OUT_OF_SCOPE. OUT_OF_SCOPE, seçilen hedef profilin dışında demektir; sahip G aşaması ayrı bir profil kararıyla açılır.",
   "designDoc": "docs/engineering/pades-architecture-design.md",
-  "designDocVersion": "1.6.0",
-  "reconciledAgainst": "origin/main 267027b + G3b + G6/G7 closure under OPTION_2 (2026-12-17)",
+  "designDocVersion": "1.7.0",
+  "reconciledAgainst": "main e0f26ab (backend G4+G5) + d1d0bfb (frontend G4+G5) under OPTION_4 (2026-12-21)",
   "targetProfile": {
-    "id": "OPTION_2",
-    "label": "Çevrimdışı doğrulama + PAdES B-B görünmez onay imzası (P1–P4)",
+    "id": "OPTION_4",
+    "label": "Çevrimdışı/çevrimiçi doğrulama + PAdES B-B/B-T/B-LT/B-LTA görünmez onay imzası + güven deposu + LTV (P1–P8)",
     "decidedBy": "user",
-    "decidedOn": "2026-11-29",
+    "decidedOn": "2026-12-21",
     "previous": {
-      "id": "OPTION_1",
-      "decidedOn": "2026-11-24"
+      "id": "OPTION_2",
+      "decidedOn": "2026-11-29"
     },
     "firstDelivery": [
       "G2",
       "G3 (PKCS#12)",
       "G3b (macOS Keychain)",
+      "G4 (çevrimdışı güven deposu & RFC 5280 yol doğrulama)",
+      "G5 (RFC 3161 TSA, OCSP/CRL iptal, /DSS-/VRI & /DocTimeStamp LTV)",
       "G6 (doğrulama + imzalama corpus ve adversarial testler)",
       "G7"
     ],
     "outOfScope": [
-      "G4",
-      "G5",
       "P9 (görünür imza, PKCS#11, CNG)",
       "DocMDP sertifikasyon imzası oluşturma",
-      "G3b-2 native PKCS#12 parola istemi"
+      "G3b-2 native PKCS#12 parola istemi",
+      "14C (PDF/X export — kullanıcı kararı 2026-12-21 ile kapalı tutuldu)"
     ]
   },
   "statusValues": [
@@ -200,29 +201,50 @@
     {
       "id": "CAP-09",
       "title": "Trust anchor & path validation (offline)",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G4",
       "corpusGap": "gap-signature-settings-trust-store",
       "designSection": "§17.1 (P6a)",
-      "rationale": "OPTION 2 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır (G4 için kullanıcı onayı + platform trust API gerekir)."
+      "rationale": "OPTION_4 (kullanıcı onayı 2026-12-21): RFC 5280 yol inşası ve doğrulaması, KeyUsage/EKU/BasicConstraints/pathLen/unknown-critical-extension denetimleri, kullanıcı özel güven kökleri ve salt-okunur OS güven deposu okuyucusu uygulandı. macOS salt-okunur sistem kökü smoke testi geçti; Linux/Windows native OS güven deposu testleri ve harici pdfsig/pyHanko/EU DSS oracle çapraz kontrolleri NOT RUN.",
+      "evidence": [
+        "src-tauri/src/signature_trust/chain.rs (RFC 5280 path building, extensions, validity-time evaluation)",
+        "src-tauri/src/signature_trust/platform_store.rs (read-only macOS SecTrustCopyAnchorCertificates / Linux PEM bundle / Windows CryptoAPI store loaders)",
+        "src-tauri/src/signature_trust/tests.rs (16 unit tests incl. macos_platform_trust_store_reads_system_roots_readonly)",
+        "src-tauri/src/signature_verification/inspect.rs (G4 trust integration into PdfSignatureVerificationReport)",
+        "src-tauri/tests/signature_signing_native.rs g4_custom_trust_anchor_promotes_untrusted_signature_to_trusted_pades_b_b"
+      ]
     },
     {
       "id": "CAP-10",
       "title": "Revocation checking (OCSP/CRL)",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G5",
       "corpusGap": "gap-ltv-timestamp-dss",
       "designSection": "§17.1 (P6b)",
-      "rationale": "OPTION 2 ağsızdır; TSA/OCSP/CRL ve LTV ağ politikası + kullanıcı onayı gerektirir."
+      "rationale": "OPTION_4 (kullanıcı onayı 2026-12-21): Gömülü /DSS OCSP/CRL doğrulaması ve çevrimiçi modda SSRF korumalı (RFC 1918/loopback/link-local engelli, 100 KiB yanıt sınırı) OCSP/CRL toplama uygulandı; varsayılan mod fail-closed çevrimdışıdır. Yerel loopback mock OCSP/CRL sunucusuyla doğrulandı; canlı dış OCSP/CRL sunucuları ve harici pdfsig/pyHanko/EU DSS oracles NOT RUN.",
+      "evidence": [
+        "src-tauri/src/signature_ltv/ocsp.rs (RFC 6960 OCSP request/response & AIA extraction)",
+        "src-tauri/src/signature_ltv/crl.rs (RFC 5280 CRL verification & CDP extraction)",
+        "src-tauri/src/signature_ltv/network.rs (SSRF-hardened bounded HTTP/HTTPS client, offline-by-default)",
+        "src-tauri/src/signature_ltv/tests.rs (ocsp_aia_extraction_and_verification_states, crl_verification_good_revoked_expired_wrong_sig_and_missing_key_usage, ssrf_ip_classification_and_address_validation_blocks_all_non_public_ips, local_mock_http_server_fetches_tsa_ocsp_crl_and_enforces_limits)",
+        "src-tauri/tests/signature_signing_native.rs g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp"
+      ]
     },
     {
       "id": "CAP-11",
       "title": "Timestamp token verification (RFC 3161)",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G5",
       "corpusGap": "gap-ltv-timestamp-dss",
       "designSection": "§9",
-      "rationale": "OPTION 2 ağsızdır; TSA/OCSP/CRL ve LTV ağ politikası + kullanıcı onayı gerektirir."
+      "rationale": "OPTION_4 (kullanıcı onayı 2026-12-21): RFC 3161 TimeStampReq/TimeStampResp ve CMS SignedData TimeStampToken doğrulaması (signatureTimeStampToken ve /DocTimeStamp) uygulandı; TSA URL yalnız kullanıcı ayarlarından (https://) alınır. Yerel loopback mock TSA ile doğrulandı; canlı harici TSA sunucuları ve pdfsig/pyHanko/EU DSS oracles NOT RUN.",
+      "evidence": [
+        "src-tauri/src/signature_ltv/tsp.rs (RFC 3161 request encoding & TimeStampToken/TSTInfo verification)",
+        "src-tauri/src/signature_ltv/doc_timestamp.rs (/DocTimeStamp verification & incremental preparation/finalization)",
+        "src-tauri/src/signature_ltv/tests.rs (local_mock_http_server_fetches_tsa_ocsp_crl_and_enforces_limits, doc_timestamp_prepare_finalize_chain_and_offline_verify)",
+        "src-tauri/src/signature_verification/inspect.rs (signature & document timestamp verification)",
+        "src-tauri/tests/signature_signing_native.rs g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp, g5_no_silent_downgrade_on_offline_missing_tsa_or_unavailable_ltv"
+      ]
     },
     {
       "id": "CAP-12",
@@ -239,15 +261,16 @@
     },
     {
       "id": "CAP-13",
-      "title": "PAdES level classification (G2: yalnız algılanan seviye)",
+      "title": "PAdES level classification (algılanan ve doğrulanan B-B / B-T / B-LT / B-LTA)",
       "status": "IMPLEMENTED",
       "ownerPhase": "G2",
       "corpusGap": "gap-signature-verification-crypto",
       "designSection": "§19",
-      "rationale": "pades_validated_level G4/G5 olmadan None kalır.",
+      "rationale": "G2 algılanan seviyeyi (pades_detected_level) belirler; G4 güven zinciri ve G5 zaman damgası/iptal/DSS/DocTimeStamp kanıtları doğrulandığında pades_validated_level (B-B / B-T / B-LT / B-LTA) hesaplanır, güven/iptal/zaman damgası eksikse fail-closed None veya alt geçerli seviyede kalır.",
       "evidence": [
-        "src-tauri/src/signature_verification/inspect.rs pades_detected_level (structural markers only; validated level None)",
-        "src-tauri/tests/signature_verification_native.rs timestamps_are_detected_not_verified"
+        "src-tauri/src/signature_verification/inspect.rs pades_detected_level & pades_validated_level",
+        "src-tauri/tests/signature_verification_native.rs timestamps_are_detected_not_verified",
+        "src-tauri/tests/signature_signing_native.rs g4_custom_trust_anchor_promotes_untrusted_signature_to_trusted_pades_b_b, g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp"
       ]
     },
     {
@@ -300,11 +323,20 @@
     {
       "id": "CAP-17",
       "title": "DSS / VRI injection, archive timestamp",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G5",
       "corpusGap": "gap-ltv-timestamp-dss",
       "designSection": "§9",
-      "rationale": "OPTION 2 ağsızdır; TSA/OCSP/CRL ve LTV ağ politikası + kullanıcı onayı gerektirir."
+      "rationale": "OPTION_4 (kullanıcı onayı 2026-12-21): Artımlı /DSS ve /VRI enjeksiyonu, /DocTimeStamp arşiv damgası (B-LT / B-LTA imzalama ve mevcut imzalı belge için enable_session_pades_ltv yükseltmesi) ile imza sonrası bağımsız doğrulama kapısı uygulandı; sessiz alt-seviyeye düşüş yasaktır. Yerel loopback mock TSA/OCSP ile doğrulandı; canlı dış TSA ve harici pdfsig/pyHanko/EU DSS oracles NOT RUN.",
+      "evidence": [
+        "src-tauri/src/signature_ltv/dss.rs (incremental /DSS & /VRI append with prefix preservation and deduplication)",
+        "src-tauri/src/signature_ltv/doc_timestamp.rs (incremental /DocTimeStamp prepare & finalize)",
+        "src-tauri/src/signature_signing/ltv_worker.rs (job worker handlers: AppendDss, PrepareDocTimestamp, FinalizeDocTimestamp, ExtractLtvMaterial)",
+        "src-tauri/src/signature_signing/publication.rs (B-T/B-LT/B-LTA signing & enable_session_pades_ltv with independent verification)",
+        "src-tauri/src/signature_ltv/tests.rs (dss_and_vri_incremental_append_preserves_prefix_and_deduplicates, doc_timestamp_prepare_finalize_chain_and_offline_verify)",
+        "src-tauri/tests/signature_signing_native.rs g5_full_pades_b_t_b_lt_b_lta_and_ltv_upgrade_with_loopback_tsa_and_ocsp, g5_no_silent_downgrade_on_offline_missing_tsa_or_unavailable_ltv",
+        "src/components/SigningDialog.svelte, src/components/SignatureVerificationPanel.svelte, src/services/padesSigning.js"
+      ]
     },
     {
       "id": "CAP-18",
@@ -340,11 +372,18 @@
     {
       "id": "SIG-TRUST-STORE-SETTINGS",
       "title": "Güven deposu ve TSA ayarları kalıcılığı",
-      "status": "OUT_OF_SCOPE",
+      "status": "IMPLEMENTED",
       "ownerPhase": "G4",
       "corpusGap": "gap-signature-settings-trust-store",
       "designSection": "§19",
-      "rationale": "OPTION 2 güven değerlendirmesini kapsamıyor; trust = NotChecked raporlanır (G4 için kullanıcı onayı + platform trust API gerekir)."
+      "rationale": "OPTION_4 (kullanıcı onayı 2026-12-21): <app_data_dir>/signature_settings.json (atomik yazım, Unix 0600, 1 MiB sınır, bozuk dosya karantinası, sıfır gizli bilgi) ile güven deposu (OS kökleri + kullanıcı CA'ları), çevrimdışı-varsayılan LTV modu ve HTTPS TSA uç noktası yönetimi uygulandı. Linux/Windows native OS güven deposu testleri NOT RUN.",
+      "evidence": [
+        "src-tauri/src/signature_settings.rs (get_signature_settings, save_signature_settings, import_trust_anchor_file; 6 unit tests)",
+        "src-tauri/src/signature_trust/settings.rs (PEM/DER CA validation, private-key refusal)",
+        "src-tauri/src/signature_ltv/settings.rs (HTTPS-only TSA validation, credential refusal, offline-only default)",
+        "src/components/SignatureSettingsModal.svelte, src/components/SignatureSettingsModal.test.js",
+        "src/services/backend/signatures.js, src/services/backend/contracts.js"
+      ]
     }
   ],
   "corpusGapBindings": [
@@ -352,28 +391,28 @@
       "gapId": "gap-signature-verification-crypto",
       "signaturePhase": "G2",
       "targetProfileStatus": "IMPLEMENTED",
-      "scopeRationale": "OPTION 2 hedef profili: çevrimdışı yapı ve kripto doğrulama (trust = NotChecked). G2 + G6 (56 sınıf eşlemesi, programatik/adversarial §15 testleri, OpenSSL 4.1.0 yerel çapraz kontrolü) tamamlandı; harici oracle (pdfsig/pyHanko NOT RUN) ve 3 platform CI native doğrulaması (11V/11R) beklenene kadar gap açık kalır.",
+      "scopeRationale": "OPTION_4 hedef profili: çevrimdışı/çevrimiçi yapı, kripto, G4 güven zinciri ve G5 zaman damgası/iptal/LTV doğrulama uygulandı. G2 + G4 + G5 + G6 (56 sınıf eşlemesi, programatik/adversarial §15 testleri, OpenSSL 4.1.0 yerel çapraz kontrolü) tamamlandı; harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) ve 3 platform CI native doğrulaması (11V/11R) beklenene kadar gap açık kalır.",
       "plannedPrompt": "11I-G"
     },
     {
       "gapId": "gap-pades-cryptographic-signing",
       "signaturePhase": "G3",
       "targetProfileStatus": "IMPLEMENTED",
-      "scopeRationale": "OPTION 2 (kullanıcı, 2026-11-29): PAdES B-B görünmez onay imzası, Model C (§5.1), PKCS#12 + macOS Keychain (G3b, 2026-12-01) uygulandı; CNG/PKCS#11 ve görünür imza P9'a, sertifikasyon imzası oluşturma kapsam dışı. G6/G7 (güvenlik denetimi, adversarial/corpus testleri, OpenSSL 4.1.0 yerel çapraz kontrolü) tamamlandı; harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) ve 3 platform CI native doğrulaması (11V/11R) beklenene kadar gap açık kalır.",
+      "scopeRationale": "OPTION_4 (kullanıcı, 2026-12-21): PAdES B-B/B-T/B-LT/B-LTA görünmez onay imzası, Model C (§5.1), PKCS#12 + macOS Keychain (G3b) uygulandı; CNG/PKCS#11 ve görünür imza P9'a, sertifikasyon imzası oluşturma kapsam dışı. G6/G7 (güvenlik denetimi, adversarial/corpus testleri, OpenSSL 4.1.0 yerel çapraz kontrolü, loopback TSA/OCSP testleri) tamamlandı; harici oracle (pdfsig/pyHanko/EU DSS NOT RUN) ve 3 platform CI native doğrulaması (11V/11R) beklenene kadar gap açık kalır.",
       "plannedPrompt": "11I-G"
     },
     {
       "gapId": "gap-signature-settings-trust-store",
       "signaturePhase": "G4",
-      "targetProfileStatus": "OUT_OF_SCOPE",
-      "scopeRationale": "OPTION 2 güven değerlendirmesini kapsamıyor (trust = NotChecked); çevrimdışı güven deposu P6a/G4 ayrı profil onayı gerektirir.",
+      "targetProfileStatus": "IMPLEMENTED",
+      "scopeRationale": "OPTION_4 (kullanıcı onayı 2026-12-21): G4 çevrimdışı güven deposu, RFC 5280 yol doğrulama, signature_settings.json atomik kalıcılığı ve SignatureSettingsModal uygulandı; macOS salt-okunur sistem kökü smoke testi geçti. Linux/Windows native OS güven deposu testleri ve harici pdfsig/pyHanko/EU DSS oracle çapraz kontrolleri NOT RUN olduğu için gap açık kalır.",
       "plannedPrompt": "11I-G"
     },
     {
       "gapId": "gap-ltv-timestamp-dss",
       "signaturePhase": "G5",
-      "targetProfileStatus": "OUT_OF_SCOPE",
-      "scopeRationale": "OPTION 2 ağsızdır; TSA, OCSP/CRL ve DSS/VRI/LTA ağ politikası ve ayrı profil onayı gerektirir (P5, P6b, P7, P8).",
+      "targetProfileStatus": "IMPLEMENTED",
+      "scopeRationale": "OPTION_4 (kullanıcı onayı 2026-12-21): G5 RFC 3161 TSA, OCSP/CRL iptal, artımlı /DSS-/VRI ve /DocTimeStamp (B-T/B-LT/B-LTA imzalama + enable_session_pades_ltv) uygulandı; yerel loopback mock TSA/OCSP/CRL ve sessiz alt-seviye engeli testleriyle doğrulandı. Canlı dış TSA/OCSP/CRL, 3 platform CI native matrisi ve harici pdfsig/pyHanko/EU DSS oracle çapraz kontrolleri NOT RUN olduğu için gap açık kalır.",
       "plannedPrompt": "11I-G"
     }
   ],

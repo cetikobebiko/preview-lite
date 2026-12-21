@@ -148,7 +148,7 @@
         "job_worker_executable"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 38,
+      "expectedTestCount": 41,
       "expectedTestPresence": "at_least_one"
     },
     {
@@ -576,7 +576,7 @@
       "artifactRequirement": null,
       "expectedTestCount": 7,
       "expectedTestPresence": "exact",
-      "notes": "G3/G3b/G7: private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing/signature fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker; key export, import, item add/delete, keychain create/unlock and SecTrust forbidden inside it. G7: zero network APIs, logging macros, or embedded cert/key PEM bundles in production signature modules."
+      "notes": "G3/G3b/G4/G5/G7: private-key/signing APIs allowed only in src/signing_broker; unblinded RSA, RSA decryption, CMS builder, keychain import and key writes forbidden inside it; secret types derive no Clone/Debug/Serialize. The TEST ONLY signing/signature fixtures are never in a Tauri bundle nor referenced by production code. G3b: security_framework/SecKey/SecIdentity allowed only in the broker (G4 read-only SecTrustCopyAnchorCertificates allowed only in signature_trust::platform_store); key export, import, item add/delete, keychain create/unlock forbidden. G5/G7: network APIs allowed only in signature_ltv::network (SSRF-hardened, offline-by-default); zero logging macros or embedded cert/key PEM bundles in production signature modules."
     },
     {
       "id": "rust:test_execution_registry_integrity",
@@ -706,9 +706,9 @@
       ],
       "nativeRequirements": [],
       "artifactRequirement": null,
-      "expectedTestCount": 175,
+      "expectedTestCount": 191,
       "expectedTestPresence": "at_least_one",
-      "notes": "Aggregate of 175 test files (172 *.test.* under src + scripts/cancel-baseline-report.test.mjs + scripts/provision-pdfium-runtime.test.mjs + scripts/worker-metrics-report.test.mjs) (vitest jsdom, vi.mock tauri). Invocation: npm run test. Sub-target js:cross-platform is alias for src/crossPlatformBuildArchitecture.test.js."
+      "notes": "Aggregate of 191 test files (188 *.test.* under src + scripts/cancel-baseline-report.test.mjs + scripts/provision-pdfium-runtime.test.mjs + scripts/worker-metrics-report.test.mjs) (vitest jsdom, vi.mock tauri). Invocation: npm run test. Sub-target js:cross-platform is alias for src/crossPlatformBuildArchitecture.test.js."
     },
     {
       "id": "rust:b4_integration_gaps",
@@ -968,7 +968,8 @@
       "syntheticInputs": [
         "synthetic_tempdir",
         "test_only_pkcs12_credentials",
-        "runtime_generated_docmdp_p2_document"
+        "runtime_generated_docmdp_p2_document",
+        "loopback_mock_tsa_and_ocsp_server"
       ],
       "nativeRequirements": [
         "pdfium_dynamic_lib",
@@ -978,9 +979,9 @@
         "signing_test_support_feature"
       ],
       "artifactRequirement": null,
-      "expectedTestCount": 13,
+      "expectedTestCount": 16,
       "expectedTestPresence": "at_least_one",
-      "notes": "Prompt 11 G3+G6 PAdES B-B chain with real PDFium, real job worker processes and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 13 tests (including user-password and owner-password-only encrypted input refusal); macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
+      "notes": "Prompt 11 G3+G4+G5+G6 PAdES B-B/B-T/B-LT/B-LTA signing, custom trust anchor promotion, fail-closed no-silent-downgrade, and LTV upgrade chain with real PDFium, real job worker processes, local loopback mock TSA/OCSP server, and real cryptography (TEST ONLY PKCS#12 in tests/fixtures/signing, generated once with OpenSSL 4.1 by generate.sh). #![cfg(feature = \"signing-test-support\")]: the feature is on in every `cargo test` build through the self dev-dependency (never in cargo build / tauri build), so the default profile runs 16 tests (13 G3/G6 + 3 G4/G5); macOS x86_64 has no PDFium runtime (0 tests by design). 1 additional #[ignore] test, openssl_cms_verify_accepts_every_signed_output, needs an OpenSSL binary (OPENSSL=...) and is run explicitly with --ignored; it is never PASS evidence when not run."
     },
     {
       "id": "rust:signature_keychain_native",
