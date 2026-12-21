@@ -49,18 +49,13 @@ const ECDSA_WITH_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.84
 const CURVE_P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const CURVE_P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 
-// Standard X.509 v3 extension OIDs
+// Standard X.509 v3 extension OIDs handled by this evaluator
 const EXT_SUBJECT_KEY_IDENTIFIER: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.14");
 const EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const EXT_SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
 const EXT_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
-const EXT_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
-const EXT_CERTIFICATE_POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
 const EXT_AUTHORITY_KEY_IDENTIFIER: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.35");
 const EXT_EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
-const EXT_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
-    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
-const EXT_QC_STATEMENTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3");
 
 // Compatible document-signing EKU OIDs (aligned with `signing_broker::policy`)
 const EKU_ANY: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
@@ -1142,6 +1137,10 @@ fn check_validity_window(
     TrustValidityStatus::Within
 }
 
+/// Returns `true` ONLY for X.509 v3 extensions actually handled by this evaluator.
+/// Per RFC 5280 §4.2, any critical extension we do not enforce (including critical
+/// `certificatePolicies`, `cRLDistributionPoints`, `authorityInfoAccess`, `qcStatements`,
+/// `nameConstraints`, or unknown OIDs) MUST fail closed.
 fn is_supported_critical_extension(oid: &ObjectIdentifier) -> bool {
     *oid == EXT_BASIC_CONSTRAINTS
         || *oid == EXT_KEY_USAGE
@@ -1149,10 +1148,6 @@ fn is_supported_critical_extension(oid: &ObjectIdentifier) -> bool {
         || *oid == EXT_SUBJECT_KEY_IDENTIFIER
         || *oid == EXT_AUTHORITY_KEY_IDENTIFIER
         || *oid == EXT_SUBJECT_ALT_NAME
-        || *oid == EXT_CERTIFICATE_POLICIES
-        || *oid == EXT_CRL_DISTRIBUTION_POINTS
-        || *oid == EXT_AUTHORITY_INFO_ACCESS
-        || *oid == EXT_QC_STATEMENTS
 }
 
 fn check_critical_extensions(

@@ -375,14 +375,53 @@ mod macos {
         Other,
     }
 
+    struct TrustSettingsKeys {
+        result: CfOwned,
+        policy: CfOwned,
+        policy_string: CfOwned,
+        allowed_error: CfOwned,
+        key_usage: CfOwned,
+    }
+
+    impl TrustSettingsKeys {
+        fn cf_str(bytes: &[u8]) -> Option<CfOwned> {
+            // SAFETY: `bytes` is valid UTF-8 and lives for the duration of this call.
+            let raw = unsafe {
+                CFStringCreateWithBytes(
+                    core::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                    false,
+                )
+            };
+            if raw.is_null() {
+                None
+            } else {
+                Some(CfOwned(raw))
+            }
+        }
+
+        fn create() -> Option<Self> {
+            Some(Self {
+                result: Self::cf_str(b"kSecTrustSettingsResult")?,
+                policy: Self::cf_str(b"kSecTrustSettingsPolicy")?,
+                policy_string: Self::cf_str(b"kSecTrustSettingsPolicyString")?,
+                allowed_error: Self::cf_str(b"kSecTrustSettingsAllowedError")?,
+                key_usage: Self::cf_str(b"kSecTrustSettingsKeyUsage")?,
+            })
+        }
+    }
+
     fn evaluate_domain_trust_settings(
         cert_ref: SecCertificateRef,
         domain: u32,
-        result_key: CFStringRef,
+        keys: &TrustSettingsKeys,
     ) -> DomainTrustDecision {
         let mut settings_ref: CFArrayRef = core::ptr::null();
         // SAFETY: `cert_ref` is a valid borrowed `SecCertificateRef` and `settings_ref` is a valid out-pointer.
-        let status = unsafe { SecTrustSettingsCopyTrustSettings(cert_ref, domain, &mut settings_ref) };
+        let status =
+            unsafe { SecTrustSettingsCopyTrustSettings(cert_ref, domain, &mut settings_ref) };
         if status != ERR_SEC_SUCCESS || settings_ref.is_null() {
             return DomainTrustDecision::Other;
         }
@@ -391,47 +430,61 @@ mod macos {
         let count = unsafe { CFArrayGetCount(settings.as_ptr()) };
         if count <= 0 {
             // Per Apple SecTrustSettings documentation, an empty trust settings array means
-            // "always trust this certificate".
+            // "always trust this certificate" unconditionally.
             return DomainTrustDecision::TrustRoot;
         }
 
-        let mut saw_trust_root = false;
+        let mut saw_unscoped_trust_root = false;
         for idx in 0..count {
             // SAFETY: `idx` is within `0..count` of `settings`.
             let dict = unsafe { CFArrayGetValueAtIndex(settings.as_ptr(), idx) };
             if dict.is_null() {
                 continue;
             }
-            // SAFETY: `dict` is a borrowed `CFDictionaryRef` entry of trust settings; `result_key` is a valid `CFStringRef`.
-            let val = unsafe { CFDictionaryGetValue(dict, result_key) };
-            if val.is_null() {
+            // SAFETY: `dict` is a borrowed `CFDictionaryRef` entry of trust settings; `keys.*` are valid `CFStringRef`s.
+            let val = unsafe { CFDictionaryGetValue(dict, keys.result.as_ptr()) };
+            let is_trust_root_result = if val.is_null() {
                 // Omitted `kSecTrustSettingsResult` defaults to `kSecTrustSettingsResultTrustRoot`
                 // per Apple SecTrustSettings documentation.
-                saw_trust_root = true;
-                continue;
-            }
-            let mut numeric: i32 = 0;
-            // SAFETY: `val` is the CFNumber stored under `kSecTrustSettingsResult`.
-            let ok = unsafe {
-                CFNumberGetValue(
-                    val,
-                    K_CF_NUMBER_SINT32_TYPE,
-                    (&mut numeric as *mut i32).cast::<c_void>(),
-                )
+                true
+            } else {
+                let mut numeric: i32 = 0;
+                // SAFETY: `val` is the CFNumber stored under `kSecTrustSettingsResult`.
+                let ok = unsafe {
+                    CFNumberGetValue(
+                        val,
+                        K_CF_NUMBER_SINT32_TYPE,
+                        (&mut numeric as *mut i32).cast::<c_void>(),
+                    )
+                };
+                if !ok {
+                    continue;
+                }
+                if numeric == K_SEC_TRUST_SETTINGS_RESULT_DENY {
+                    // Fail closed: any explicit Deny entry rejects the certificate.
+                    return DomainTrustDecision::Deny;
+                }
+                numeric == K_SEC_TRUST_SETTINGS_RESULT_TRUST_ROOT
+                    || numeric == K_SEC_TRUST_SETTINGS_RESULT_TRUST_AS_ROOT
             };
-            if !ok {
-                continue;
-            }
-            if numeric == K_SEC_TRUST_SETTINGS_RESULT_DENY {
-                return DomainTrustDecision::Deny;
-            }
-            if numeric == K_SEC_TRUST_SETTINGS_RESULT_TRUST_ROOT
-                || numeric == K_SEC_TRUST_SETTINGS_RESULT_TRUST_AS_ROOT
-            {
-                saw_trust_root = true;
+
+            if is_trust_root_result {
+                // Only promote to a global TrustRoot when the trust settings entry is NOT scoped
+                // to a specific policy (e.g. TLS/SSL), policy string, key usage, or allowed-error bypass.
+                // SAFETY: `dict` and `keys.*` are valid CoreFoundation references.
+                let has_policy = unsafe { !CFDictionaryGetValue(dict, keys.policy.as_ptr()).is_null() };
+                let has_policy_string =
+                    unsafe { !CFDictionaryGetValue(dict, keys.policy_string.as_ptr()).is_null() };
+                let has_allowed_error =
+                    unsafe { !CFDictionaryGetValue(dict, keys.allowed_error.as_ptr()).is_null() };
+                let has_key_usage =
+                    unsafe { !CFDictionaryGetValue(dict, keys.key_usage.as_ptr()).is_null() };
+                if !has_policy && !has_policy_string && !has_allowed_error && !has_key_usage {
+                    saw_unscoped_trust_root = true;
+                }
             }
         }
-        if saw_trust_root {
+        if saw_unscoped_trust_root {
             DomainTrustDecision::TrustRoot
         } else {
             DomainTrustDecision::Other
@@ -440,7 +493,7 @@ mod macos {
 
     fn collect_domain_settings(
         domain: u32,
-        result_key: CFStringRef,
+        keys: &TrustSettingsKeys,
         denied: &mut HashSet<String>,
         trusted_out: &mut Vec<TrustAnchor>,
         seen: &mut HashSet<String>,
@@ -466,7 +519,7 @@ mod macos {
                 continue;
             };
             let fp = crate::hex_lower(sha2::Sha256::digest(&der));
-            match evaluate_domain_trust_settings(cert_ref, domain, result_key) {
+            match evaluate_domain_trust_settings(cert_ref, domain, keys) {
                 DomainTrustDecision::Deny => {
                     denied.insert(fp);
                 }
@@ -508,24 +561,12 @@ mod macos {
         let mut skipped: usize = 0;
 
         // 1. Inspect user and admin trust settings first so any explicit Deny overrides exclude
-        //    even built-in system roots.
-        let key_bytes = b"kSecTrustSettingsResult";
-        // SAFETY: `key_bytes` is valid UTF-8 and lives for the duration of this call.
-        let result_key_raw = unsafe {
-            CFStringCreateWithBytes(
-                core::ptr::null(),
-                key_bytes.as_ptr(),
-                key_bytes.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-                false,
-            )
-        };
-        if !result_key_raw.is_null() {
-            let result_key = CfOwned(result_key_raw);
+        //    even built-in system roots, and unscoped CA TrustRoot/TrustAsRoot entries are included.
+        if let Some(keys) = TrustSettingsKeys::create() {
             // User domain takes precedence over Admin domain.
             collect_domain_settings(
                 K_SEC_TRUST_SETTINGS_DOMAIN_USER,
-                result_key.as_ptr(),
+                &keys,
                 &mut denied,
                 &mut anchors,
                 &mut seen,
@@ -533,7 +574,7 @@ mod macos {
             );
             collect_domain_settings(
                 K_SEC_TRUST_SETTINGS_DOMAIN_ADMIN,
-                result_key.as_ptr(),
+                &keys,
                 &mut denied,
                 &mut anchors,
                 &mut seen,

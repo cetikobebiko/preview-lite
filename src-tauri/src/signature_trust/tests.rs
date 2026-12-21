@@ -45,8 +45,12 @@ const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.84
 const EXT_SKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.14");
 const EXT_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const EXT_BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+const EXT_CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+const EXT_CERTIFICATE_POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
 const EXT_AKI: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.35");
 const EXT_EKU: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
+const EXT_AUTHORITY_INFO_ACCESS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.1");
 const EXT_UNKNOWN_CUSTOM: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.3.4.5.6.7.8.9");
 
 const EKU_SERVER_AUTH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
@@ -870,12 +874,68 @@ fn unknown_critical_extension_fails_closed_while_non_critical_is_allowed() {
     let res_ok = evaluate_trust_with_test_anchors(
         &leaf_non_crit,
         &[],
-        &[anchor_of(root)],
+        &[anchor_of(root.clone())],
         EvaluationTime::Now(T_VALID_NOW),
         &TrustPolicyLimits::default(),
     );
     assert_eq!(res_ok.overall_status, TrustOverallStatus::Trusted);
     assert_eq!(res_ok.policy_status, TrustPolicyStatus::Ok);
+
+    // Unenforced standard extensions marked critical (cRLDistributionPoints, certificatePolicies,
+    // authorityInfoAccess) MUST fail closed per RFC 5280 §4.2.
+    for (serial, oid) in [
+        (4u8, EXT_CRL_DISTRIBUTION_POINTS),
+        (5u8, EXT_CERTIFICATE_POLICIES),
+        (6u8, EXT_AUTHORITY_INFO_ACCESS),
+    ] {
+        let mut spec = CertSpec::leaf("Leaf Crit Unenforced", "Crit Root", serial);
+        spec.extra_extensions.push(Extension {
+            extn_id: oid,
+            critical: true,
+            extn_value: OctetString::new(vec![0x30, 0x00]).unwrap(),
+        });
+        let leaf = make_cert(&spec, &leaf_key, &root_key);
+        let res = evaluate_trust_with_test_anchors(
+            &leaf,
+            &[],
+            &[anchor_of(root.clone())],
+            EvaluationTime::Now(T_VALID_NOW),
+            &TrustPolicyLimits::default(),
+        );
+        assert_eq!(
+            res.overall_status,
+            TrustOverallStatus::Indeterminate,
+            "critical {oid} must fail closed"
+        );
+        assert_eq!(
+            res.policy_status,
+            TrustPolicyStatus::UnsupportedCriticalExtension,
+            "critical {oid} must report UnsupportedCriticalExtension"
+        );
+    }
+
+    // Same unenforced standard extensions marked non-critical remain Trusted.
+    let mut non_crit_std = CertSpec::leaf("Leaf NonCrit Std", "Crit Root", 7);
+    non_crit_std.extra_extensions.push(Extension {
+        extn_id: EXT_CRL_DISTRIBUTION_POINTS,
+        critical: false,
+        extn_value: OctetString::new(vec![0x30, 0x00]).unwrap(),
+    });
+    non_crit_std.extra_extensions.push(Extension {
+        extn_id: EXT_CERTIFICATE_POLICIES,
+        critical: false,
+        extn_value: OctetString::new(vec![0x30, 0x00]).unwrap(),
+    });
+    let leaf_non_crit_std = make_cert(&non_crit_std, &leaf_key, &root_key);
+    let res_std_ok = evaluate_trust_with_test_anchors(
+        &leaf_non_crit_std,
+        &[],
+        &[anchor_of(root)],
+        EvaluationTime::Now(T_VALID_NOW),
+        &TrustPolicyLimits::default(),
+    );
+    assert_eq!(res_std_ok.overall_status, TrustOverallStatus::Trusted);
+    assert_eq!(res_std_ok.policy_status, TrustPolicyStatus::Ok);
 }
 
 // ---------------------------------------------------------------------------
