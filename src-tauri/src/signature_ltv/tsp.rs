@@ -74,6 +74,8 @@ pub enum TspError {
     UnsupportedAlgorithm,
     #[error("timestamp token cryptographic signature verification failed")]
     SignatureInvalid,
+    #[error("TSTInfo contains unsupported critical extension (OID {0})")]
+    UnsupportedCriticalExtension(String),
     #[error("timestamp token resource limit exceeded: {0}")]
     ResourceLimitExceeded(String),
     #[error("CMS signature structure error: {0}")]
@@ -315,6 +317,7 @@ struct ParsedTstInfo {
     serial_number: Vec<u8>,
     gen_time: GeneralizedTime,
     nonce: Option<u64>,
+    unsupported_critical_ext: Option<ObjectIdentifier>,
 }
 
 fn parse_tst_info(tst_der: &[u8]) -> Result<ParsedTstInfo, TspError> {
@@ -334,6 +337,7 @@ fn parse_tst_info(tst_der: &[u8]) -> Result<ParsedTstInfo, TspError> {
             let gen_time: GeneralizedTime = seq.decode()?;
 
             let mut nonce: Option<u64> = None;
+            let mut unsupported_critical_ext: Option<ObjectIdentifier> = None;
             while !seq.is_finished() {
                 let tag = Tag::peek(seq)?;
                 match tag {
@@ -355,12 +359,36 @@ fn parse_tst_info(tst_der: &[u8]) -> Result<ParsedTstInfo, TspError> {
                             }));
                         }
                     }
-                    // tsa [0] EXPLICIT GeneralName or extensions [1] IMPLICIT Extensions
+                    // tsa [0] EXPLICIT GeneralName (optional)
                     Tag::ContextSpecific {
-                        number: TagNumber(0) | TagNumber(1),
-                        ..
+                        constructed: true,
+                        number: TagNumber(0),
                     } => {
                         let _: Any = seq.decode()?;
+                    }
+                    // extensions [1] IMPLICIT Extensions (optional; fail closed on critical)
+                    Tag::ContextSpecific {
+                        constructed: true,
+                        number: TagNumber(1),
+                    } => {
+                        let ext_wrap: Any = seq.decode()?;
+                        let mut exts_r = SliceReader::new(ext_wrap.value())?;
+                        while !exts_r.is_finished() {
+                            let (oid, critical) =
+                                exts_r.sequence(|ext| -> der::Result<_> {
+                                    let oid: ObjectIdentifier = ext.decode()?;
+                                    let critical = if Tag::peek(ext)? == Tag::Boolean {
+                                        ext.decode()?
+                                    } else {
+                                        false
+                                    };
+                                    let _val: OctetString = ext.decode()?;
+                                    Ok((oid, critical))
+                                })?;
+                            if critical && unsupported_critical_ext.is_none() {
+                                unsupported_critical_ext = Some(oid);
+                            }
+                        }
                     }
                     _ => {
                         return Err(der::Error::from(der::ErrorKind::TagUnexpected {
@@ -377,6 +405,7 @@ fn parse_tst_info(tst_der: &[u8]) -> Result<ParsedTstInfo, TspError> {
                 serial_number: serial_uint.as_bytes().to_vec(),
                 gen_time,
                 nonce,
+                unsupported_critical_ext,
             })
         })
         .map_err(|_| TspError::InvalidTstInfo("invalid TSTInfo ASN.1 or version != 1".into()))
@@ -460,6 +489,11 @@ fn verify_timestamp_token_inner(
     let tst_info_der = tst_info_octet.as_bytes();
 
     let tst_info = parse_tst_info(tst_info_der)?;
+    if let Some(critical_oid) = tst_info.unsupported_critical_ext {
+        return Err(TspError::UnsupportedCriticalExtension(
+            critical_oid.to_string(),
+        ));
+    }
 
     let imprint_alg = LtvDigestAlgorithm::from_oid(&tst_info.message_imprint.hash_algorithm.oid)?;
     let actual_imprint = tst_info.message_imprint.hashed_message.as_bytes();
@@ -528,64 +562,67 @@ fn verify_timestamp_token_inner(
     let signer_digest_alg = LtvDigestAlgorithm::from_oid(&signer.digest_alg.oid)?;
     let tst_digest = signer_digest_alg.hash(tst_info_der);
 
-    let signed_digest = if let Some(attrs) = &signer.signed_attrs {
-        let raw_attrs = raw_first_signer_signed_attrs(der).ok_or_else(|| {
-            TspError::MalformedDer("cannot locate raw signedAttrs in timeStampToken".into())
-        })?;
-        let mut set_der = raw_attrs.to_vec();
-        if let Some(first) = set_der.first_mut() {
-            *first = 0x31;
-        }
-        let canonical = attrs
-            .to_der()
-            .map_err(|_| TspError::MalformedDer("failed to re-encode signedAttrs".into()))?;
-        if canonical != set_der {
-            return Err(TspError::MalformedDer(
-                "timeStampToken signedAttrs are not canonical DER".into(),
-            ));
-        }
-
-        let mut content_type_ok = false;
-        let mut msg_digest_ok = false;
-        let mut seen_oids: Vec<ObjectIdentifier> = Vec::new();
-        for attr in attrs.iter() {
-            if seen_oids.contains(&attr.oid) {
-                return Err(TspError::MalformedDer(
-                    "duplicate signed attribute OID in timeStampToken".into(),
-                ));
-            }
-            seen_oids.push(attr.oid);
-            let values: Vec<&Any> = attr.values.iter().collect();
-            let [val] = values.as_slice() else {
-                return Err(TspError::MalformedDer(
-                    "signed attribute must have exactly one value".into(),
-                ));
-            };
-            if attr.oid == ID_CONTENT_TYPE {
-                content_type_ok = val
-                    .decode_as::<ObjectIdentifier>()
-                    .is_ok_and(|oid| oid == ID_CT_TST_INFO);
-            } else if attr.oid == ID_MESSAGE_DIGEST {
-                let md = val
-                    .decode_as::<OctetString>()
-                    .map_err(|_| TspError::MalformedDer("invalid message-digest attribute".into()))?;
-                msg_digest_ok = md.as_bytes() == tst_digest.as_slice();
-            } else if attr.oid == ID_SIGNING_CERTIFICATE_V2 {
-                check_tsa_signing_cert_v2(val, tsa_cert)?;
-            }
-        }
-        if !content_type_ok {
-            return Err(TspError::InvalidTstInfo(
-                "signedAttrs content-type is missing or not id-ct-TSTInfo".into(),
-            ));
-        }
-        if !msg_digest_ok {
-            return Err(TspError::SignatureInvalid);
-        }
-        signer_digest_alg.hash(&set_der)
-    } else {
-        tst_digest
+    // RFC 5652 §5.3 & RFC 3161 §2.4.2: because eContentType is id-ct-TSTInfo (not id-data),
+    // signedAttrs binding content-type and message-digest MUST be present.
+    let Some(attrs) = &signer.signed_attrs else {
+        return Err(TspError::InvalidTstInfo(
+            "timeStampToken SignerInfo must include signedAttrs (RFC 5652 §5.3)".into(),
+        ));
     };
+    let raw_attrs = raw_first_signer_signed_attrs(der).ok_or_else(|| {
+        TspError::MalformedDer("cannot locate raw signedAttrs in timeStampToken".into())
+    })?;
+    let mut set_der = raw_attrs.to_vec();
+    if let Some(first) = set_der.first_mut() {
+        *first = 0x31;
+    }
+    let canonical = attrs
+        .to_der()
+        .map_err(|_| TspError::MalformedDer("failed to re-encode signedAttrs".into()))?;
+    if canonical != set_der {
+        return Err(TspError::MalformedDer(
+            "timeStampToken signedAttrs are not canonical DER".into(),
+        ));
+    }
+
+    let mut content_type_ok = false;
+    let mut msg_digest_ok = false;
+    let mut seen_oids: Vec<ObjectIdentifier> = Vec::new();
+    for attr in attrs.iter() {
+        if seen_oids.contains(&attr.oid) {
+            return Err(TspError::MalformedDer(
+                "duplicate signed attribute OID in timeStampToken".into(),
+            ));
+        }
+        seen_oids.push(attr.oid);
+        let values: Vec<&Any> = attr.values.iter().collect();
+        let [val] = values.as_slice() else {
+            return Err(TspError::MalformedDer(
+                "signed attribute must have exactly one value".into(),
+            ));
+        };
+        if attr.oid == ID_CONTENT_TYPE {
+            content_type_ok = val
+                .decode_as::<ObjectIdentifier>()
+                .is_ok_and(|oid| oid == ID_CT_TST_INFO);
+        } else if attr.oid == ID_MESSAGE_DIGEST {
+            let md = val
+                .decode_as::<OctetString>()
+                .map_err(|_| TspError::MalformedDer("invalid message-digest attribute".into()))?;
+            msg_digest_ok = md.as_bytes() == tst_digest.as_slice();
+        } else if attr.oid == ID_SIGNING_CERTIFICATE_V2 {
+            check_tsa_signing_cert_v2(val, tsa_cert)?;
+        }
+    }
+    if !content_type_ok {
+        return Err(TspError::InvalidTstInfo(
+            "signedAttrs content-type is missing or not id-ct-TSTInfo".into(),
+        ));
+    }
+    if !msg_digest_ok {
+        return Err(TspError::SignatureInvalid);
+    }
+    let signed_digest = signer_digest_alg.hash(&set_der);
 
     verify_prehash_signature(
         tsa_cert,

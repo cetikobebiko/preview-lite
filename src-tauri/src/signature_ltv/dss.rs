@@ -244,11 +244,25 @@ fn read_stream_bytes(
             "compressed DSS stream exceeds safety bound".into(),
         ));
     }
+    let remaining = MAX_DSS_TOTAL_BYTES.saturating_sub(*total_bytes);
+    let budget = max_stream_bytes.min(remaining);
     let decoded = if stream.is_compressed() {
         stream
-            .decompressed_content()
-            .map_err(|_| DssError::PdfParseFailed("failed to decompress DSS stream".into()))?
+            .decompressed_content_with_limit(budget)
+            .map_err(|err| match err {
+                lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. }) => {
+                    DssError::ResourceLimitExceeded(
+                        "decompressed DSS stream exceeds byte limit".into(),
+                    )
+                }
+                _ => DssError::PdfParseFailed("failed to decompress DSS stream".into()),
+            })?
     } else {
+        if stream.content.len() > budget {
+            return Err(DssError::ResourceLimitExceeded(
+                "DSS stream exceeds per-item or total byte limit".into(),
+            ));
+        }
         stream.content.clone()
     };
     if decoded.len() > max_stream_bytes {

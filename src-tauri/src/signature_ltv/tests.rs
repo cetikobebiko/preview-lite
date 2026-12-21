@@ -1234,6 +1234,126 @@ fn tsp_round_trip_p256_and_p384_and_negative_cases() {
     let re_verified =
         verify_timestamp_token(&extracted_tokens[0], &extracted_sig, Some(sig_req.nonce)).unwrap();
     assert_eq!(re_verified.gen_time_utc, "2026-05-01T10:30:00Z");
+
+    // TimeStampToken without signedAttrs MUST fail closed (RFC 5652 §5.3)
+    let mut tst_inner = Vec::new();
+    tst_inner.extend_from_slice(&Uint::new(&[1]).unwrap().to_der().unwrap());
+    tst_inner.extend_from_slice(&ObjectIdentifier::new_unwrap("1.2.3.4").to_der().unwrap());
+    let mut imp = LtvDigestAlgorithm::Sha384.algorithm_identifier().to_der().unwrap();
+    imp.extend_from_slice(&OctetString::new(req.hashed_message.clone()).unwrap().to_der().unwrap());
+    tst_inner.extend_from_slice(&encode_tlv(0x30, &imp));
+    tst_inner.extend_from_slice(&Uint::new(&[7]).unwrap().to_der().unwrap());
+    tst_inner.extend_from_slice(
+        &GeneralizedTime::from_date_time(dt(2026, 5, 1, 10, 30, 0))
+            .to_der()
+            .unwrap(),
+    );
+    let raw_tst = encode_tlv(0x30, &tst_inner);
+    let raw_sig = tsa_key.sign_bytes(&raw_tst);
+    let tsa_tbs = tsa_cert.tbs_certificate();
+    let no_attrs_sd = SignedData {
+        version: CmsVersion::V3,
+        digest_algorithms: SetOfVec::try_from(vec![tsa_key.digest_alg().algorithm_identifier()])
+            .unwrap(),
+        encap_content_info: EncapsulatedContentInfo {
+            econtent_type: tsp::ID_CT_TST_INFO,
+            econtent: Some(Any::encode_from(&OctetString::new(raw_tst).unwrap()).unwrap()),
+        },
+        certificates: Some(CertificateSet(
+            SetOfVec::try_from(vec![CertificateChoices::Certificate(tsa_cert.clone())]).unwrap(),
+        )),
+        crls: None,
+        signer_infos: SignerInfos(
+            SetOfVec::try_from(vec![SignerInfo {
+                version: CmsVersion::V1,
+                sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                    issuer: tsa_tbs.issuer().clone(),
+                    serial_number: tsa_tbs.serial_number().clone(),
+                }),
+                digest_alg: tsa_key.digest_alg().algorithm_identifier(),
+                signed_attrs: None,
+                signature_algorithm: tsa_key.sig_alg(),
+                signature: OctetString::new(raw_sig).unwrap(),
+                unsigned_attrs: None,
+            }])
+            .unwrap(),
+        ),
+    };
+    let no_attrs_tok = ContentInfo {
+        content_type: tsp::ID_SIGNED_DATA,
+        content: Any::encode_from(&no_attrs_sd).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    assert!(matches!(
+        verify_timestamp_token(&no_attrs_tok, msg, None),
+        Err(TspError::InvalidTstInfo(_))
+    ));
+
+    // TSTInfo with critical [1] IMPLICIT extension MUST fail closed (RFC 3161 §2.4.2)
+    let crit_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.99");
+    let mut ext_inner = crit_oid.to_der().unwrap();
+    ext_inner.extend_from_slice(&true.to_der().unwrap());
+    ext_inner.extend_from_slice(&OctetString::new(vec![0x05, 0x00]).unwrap().to_der().unwrap());
+    let crit_ext_seq = encode_tlv(0x30, &ext_inner);
+    let mut tst_crit_inner = tst_inner;
+    tst_crit_inner.extend_from_slice(&encode_tlv(0xA1, &crit_ext_seq));
+    let crit_tst_der = encode_tlv(0x30, &tst_crit_inner);
+    let crit_tst_hash = tsa_key.digest_alg().hash(&crit_tst_der);
+    let crit_attrs = SetOfVec::try_from(vec![
+        Attribute {
+            oid: tsp::ID_CONTENT_TYPE,
+            values: SetOfVec::try_from(vec![Any::encode_from(&tsp::ID_CT_TST_INFO).unwrap()])
+                .unwrap(),
+        },
+        Attribute {
+            oid: tsp::ID_MESSAGE_DIGEST,
+            values: SetOfVec::try_from(vec![
+                Any::encode_from(&OctetString::new(crit_tst_hash).unwrap()).unwrap()
+            ])
+            .unwrap(),
+        },
+    ])
+    .unwrap();
+    let crit_sig = tsa_key.sign_bytes(&crit_attrs.to_der().unwrap());
+    let crit_sd = SignedData {
+        version: CmsVersion::V3,
+        digest_algorithms: SetOfVec::try_from(vec![tsa_key.digest_alg().algorithm_identifier()])
+            .unwrap(),
+        encap_content_info: EncapsulatedContentInfo {
+            econtent_type: tsp::ID_CT_TST_INFO,
+            econtent: Some(Any::encode_from(&OctetString::new(crit_tst_der).unwrap()).unwrap()),
+        },
+        certificates: Some(CertificateSet(
+            SetOfVec::try_from(vec![CertificateChoices::Certificate(tsa_cert.clone())]).unwrap(),
+        )),
+        crls: None,
+        signer_infos: SignerInfos(
+            SetOfVec::try_from(vec![SignerInfo {
+                version: CmsVersion::V1,
+                sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                    issuer: tsa_tbs.issuer().clone(),
+                    serial_number: tsa_tbs.serial_number().clone(),
+                }),
+                digest_alg: tsa_key.digest_alg().algorithm_identifier(),
+                signed_attrs: Some(crit_attrs),
+                signature_algorithm: tsa_key.sig_alg(),
+                signature: OctetString::new(crit_sig).unwrap(),
+                unsigned_attrs: None,
+            }])
+            .unwrap(),
+        ),
+    };
+    let crit_tok = ContentInfo {
+        content_type: tsp::ID_SIGNED_DATA,
+        content: Any::encode_from(&crit_sd).unwrap(),
+    }
+    .to_der()
+    .unwrap();
+    assert_eq!(
+        verify_timestamp_token(&crit_tok, msg, None),
+        Err(TspError::UnsupportedCriticalExtension("1.2.3.4.5.99".into()))
+    );
 }
 
 // ===========================================================================
@@ -1487,6 +1607,105 @@ fn ocsp_aia_extraction_and_verification_states() {
         ),
         Err(OcspError::ResponseStatus { status: 3 })
     );
+
+    // Critical extension in responseExtensions OR singleExtensions MUST fail closed (RFC 6960 §4.4)
+    let build_ocsp_with_critical_ext = |in_single: bool| -> Vec<u8> {
+        let issuer_name_der = ca_cert.tbs_certificate().subject().to_der().unwrap();
+        let issuer_key_bits = ca_cert
+            .tbs_certificate()
+            .subject_public_key_info()
+            .subject_public_key
+            .raw_bytes();
+        let mut cid = AlgorithmIdentifierOwned {
+            oid: ID_SHA256,
+            parameters: Some(Any::null()),
+        }
+        .to_der()
+        .unwrap();
+        cid.extend_from_slice(
+            &OctetString::new(sha2::Sha256::digest(&issuer_name_der).to_vec())
+                .unwrap()
+                .to_der()
+                .unwrap(),
+        );
+        cid.extend_from_slice(
+            &OctetString::new(sha2::Sha256::digest(issuer_key_bits).to_vec())
+                .unwrap()
+                .to_der()
+                .unwrap(),
+        );
+        cid.extend_from_slice(
+            &Uint::new(leaf_cert.tbs_certificate().serial_number().as_bytes())
+                .unwrap()
+                .to_der()
+                .unwrap(),
+        );
+        let crit_oid = ObjectIdentifier::new_unwrap("1.2.3.4.5.88");
+        let mut ext_inner = crit_oid.to_der().unwrap();
+        ext_inner.extend_from_slice(&true.to_der().unwrap());
+        ext_inner.extend_from_slice(&OctetString::new(vec![0x05, 0x00]).unwrap().to_der().unwrap());
+        let exts_seq = encode_tlv(0x30, &encode_tlv(0x30, &ext_inner));
+        let exts_tagged = encode_tlv(0xA1, &exts_seq);
+
+        let mut single_inner = encode_tlv(0x30, &cid);
+        single_inner.extend_from_slice(&[0x80, 0x00]); // good
+        single_inner.extend_from_slice(
+            &GeneralizedTime::from_date_time(dt(2026, 6, 15, 0, 0, 0))
+                .to_der()
+                .unwrap(),
+        );
+        if in_single {
+            single_inner.extend_from_slice(&exts_tagged);
+        }
+        let responses_der = encode_tlv(0x30, &encode_tlv(0x30, &single_inner));
+        let mut tbs_inner = encode_tlv(0xA1, &issuer_name_der);
+        tbs_inner.extend_from_slice(
+            &GeneralizedTime::from_date_time(dt(2026, 6, 15, 1, 0, 0))
+                .to_der()
+                .unwrap(),
+        );
+        tbs_inner.extend_from_slice(&responses_der);
+        if !in_single {
+            tbs_inner.extend_from_slice(&exts_tagged);
+        }
+        let tbs_der = encode_tlv(0x30, &tbs_inner);
+        let sig = ca_key.sign_bytes(&tbs_der);
+        let mut basic_inner = tbs_der;
+        basic_inner.extend_from_slice(&ca_key.sig_alg().to_der().unwrap());
+        basic_inner.extend_from_slice(&BitString::from_bytes(&sig).unwrap().to_der().unwrap());
+        let basic_der = encode_tlv(0x30, &basic_inner);
+        let mut rb = ocsp::ID_PKIX_OCSP_BASIC.to_der().unwrap();
+        rb.extend_from_slice(&OctetString::new(basic_der).unwrap().to_der().unwrap());
+        let mut ocsp_inner = encode_tlv(0x0A, &[0]);
+        ocsp_inner.extend_from_slice(&encode_tlv(0xA0, &encode_tlv(0x30, &rb)));
+        encode_tlv(0x30, &ocsp_inner)
+    };
+    assert_eq!(
+        verify_ocsp_response(
+            &build_ocsp_with_critical_ext(false),
+            &leaf_cert,
+            &ca_cert,
+            now,
+            None,
+            RevocationSource::OcspOnline,
+        ),
+        Err(OcspError::UnsupportedCriticalExtension(
+            "1.2.3.4.5.88".into()
+        ))
+    );
+    assert_eq!(
+        verify_ocsp_response(
+            &build_ocsp_with_critical_ext(true),
+            &leaf_cert,
+            &ca_cert,
+            now,
+            None,
+            RevocationSource::OcspOnline,
+        ),
+        Err(OcspError::UnsupportedCriticalExtension(
+            "1.2.3.4.5.88".into()
+        ))
+    );
     let _ = rogue_cert;
 }
 
@@ -1733,6 +1952,31 @@ fn dss_and_vri_incremental_append_preserves_prefix_and_deduplicates() {
     assert!(matches!(
         append_dss_incremental(&base_pdf, &bad_vri),
         Err(DssError::InvalidVriKey(_))
+    ));
+
+    // FlateDecode decompression bomb in /DSS /Certs MUST fail closed via bounded decompression
+    let mut bomb_doc = Document::load_mem(&base_pdf).unwrap();
+    let payload = vec![0x41u8; dss::MAX_DSS_CERT_STREAM_BYTES + 4096];
+    let mut bomb_stream = Stream::new(dictionary! {}, payload);
+    bomb_stream.compress().unwrap();
+    assert!(bomb_stream.is_compressed());
+    assert!(bomb_stream.content.len() < 4096); // tiny compressed input, > 64 KiB inflated
+    let bomb_id = bomb_doc.add_object(bomb_stream);
+    let dss_id = bomb_doc.add_object(dictionary! {
+        "Certs" => Object::Array(vec![Object::Reference(bomb_id)]),
+    });
+    let catalog_id = bomb_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    bomb_doc
+        .get_object_mut(catalog_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("DSS", Object::Reference(dss_id));
+    let mut bomb_pdf = Vec::new();
+    bomb_doc.save_to(&mut bomb_pdf).unwrap();
+    assert!(matches!(
+        read_dss_from_bytes(&bomb_pdf),
+        Err(DssError::ResourceLimitExceeded(_))
     ));
 }
 

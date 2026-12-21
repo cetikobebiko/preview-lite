@@ -130,6 +130,8 @@ pub enum OcspError {
     UnsupportedAlgorithm,
     #[error("OCSP response does not contain a SingleResponse matching target certificate")]
     CertNotFoundInResponse,
+    #[error("OCSP response contains unsupported critical extension (OID {0})")]
+    UnsupportedCriticalExtension(String),
     #[error("OCSP resource limit exceeded: {0}")]
     ResourceLimitExceeded(String),
 }
@@ -284,12 +286,14 @@ struct ParsedSingleResponse {
     cert_status: ParsedCertStatus,
     this_update_unix: i64,
     next_update_unix: Option<i64>,
+    unsupported_critical_ext: Option<ObjectIdentifier>,
 }
 
 struct ParsedResponseData {
     responder_id: ResponderId,
     produced_at_unix: i64,
     responses: Vec<ParsedSingleResponse>,
+    unsupported_critical_ext: Option<ObjectIdentifier>,
 }
 
 /// Parses and cryptographically verifies an RFC 6960 `OCSPResponse` DER for
@@ -346,9 +350,20 @@ pub fn verify_ocsp_response(
         sig_bits.raw_bytes(),
     )?;
 
+    if let Some(critical_oid) = response_data.unsupported_critical_ext {
+        return Err(OcspError::UnsupportedCriticalExtension(
+            critical_oid.to_string(),
+        ));
+    }
+
     // 4. Find SingleResponse matching (subject_cert, issuer_cert).
     let single = find_matching_single_response(&response_data.responses, subject_cert, issuer_cert)
         .ok_or(OcspError::CertNotFoundInResponse)?;
+    if let Some(critical_oid) = single.unsupported_critical_ext {
+        return Err(OcspError::UnsupportedCriticalExtension(
+            critical_oid.to_string(),
+        ));
+    }
 
     // 5. Freshness check (thisUpdate / nextUpdate).
     if let Some(next_update) = single.next_update_unix {
@@ -545,15 +560,33 @@ fn parse_response_data(tbs_der: &[u8]) -> Result<ParsedResponseData, OcspError> 
                 Ok(())
             })?;
 
-            // Optional [1] EXPLICIT responseExtensions
+            // Optional [1] EXPLICIT responseExtensions: fail closed on any critical extension.
+            let mut unsupported_critical_ext: Option<ObjectIdentifier> = None;
             while !seq.is_finished() {
-                let _: Any = seq.decode()?;
+                let next: Any = seq.decode()?;
+                if next.tag()
+                    != (Tag::ContextSpecific {
+                        constructed: true,
+                        number: TagNumber(1),
+                    })
+                {
+                    return Err(der::Error::from(der::ErrorKind::TagUnexpected {
+                        expected: None,
+                        actual: next.tag(),
+                    }));
+                }
+                if let Some(oid) = scan_explicit_extensions_for_critical(next.value())? {
+                    if unsupported_critical_ext.is_none() {
+                        unsupported_critical_ext = Some(oid);
+                    }
+                }
             }
 
             Ok(ParsedResponseData {
                 responder_id,
                 produced_at_unix,
                 responses,
+                unsupported_critical_ext,
             })
         })
         .map_err(|_: der::Error| OcspError::MalformedDer("invalid OCSP ResponseData ASN.1".into()))
@@ -616,6 +649,7 @@ fn parse_single_response<'a>(seq: &mut SliceReader<'a>) -> der::Result<ParsedSin
     let this_update: GeneralizedTime = seq.decode()?;
     let this_update_unix = generalized_time_to_unix_secs(&this_update);
     let mut next_update_unix: Option<i64> = None;
+    let mut unsupported_critical_ext: Option<ObjectIdentifier> = None;
 
     while !seq.is_finished() {
         let next: Any = seq.decode()?;
@@ -627,8 +661,24 @@ fn parse_single_response<'a>(seq: &mut SliceReader<'a>) -> der::Result<ParsedSin
         {
             let gt = GeneralizedTime::from_der(next.value())?;
             next_update_unix = Some(generalized_time_to_unix_secs(&gt));
+        } else if next.tag()
+            == (Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber(1),
+            })
+        {
+            // [1] EXPLICIT singleExtensions OPTIONAL: fail closed on any critical extension.
+            if let Some(oid) = scan_explicit_extensions_for_critical(next.value())? {
+                if unsupported_critical_ext.is_none() {
+                    unsupported_critical_ext = Some(oid);
+                }
+            }
+        } else {
+            return Err(der::Error::from(der::ErrorKind::TagUnexpected {
+                expected: None,
+                actual: next.tag(),
+            }));
         }
-        // [1] EXPLICIT singleExtensions OPTIONAL -> ignored safely
     }
 
     Ok(ParsedSingleResponse {
@@ -636,7 +686,36 @@ fn parse_single_response<'a>(seq: &mut SliceReader<'a>) -> der::Result<ParsedSin
         cert_status,
         this_update_unix,
         next_update_unix,
+        unsupported_critical_ext,
     })
+}
+
+/// Parses an RFC 5280 `Extensions ::= SEQUENCE OF Extension` and returns the OID of the
+/// first critical extension found (fail-closed per RFC 6960 §4.4).
+fn scan_explicit_extensions_for_critical(
+    exts_seq_der: &[u8],
+) -> der::Result<Option<ObjectIdentifier>> {
+    let mut r = SliceReader::new(exts_seq_der)?;
+    let mut found: Option<ObjectIdentifier> = None;
+    r.sequence(|exts| -> der::Result<()> {
+        while !exts.is_finished() {
+            let (oid, critical) = exts.sequence(|ext| -> der::Result<_> {
+                let oid: ObjectIdentifier = ext.decode()?;
+                let critical = if Tag::peek(ext)? == Tag::Boolean {
+                    ext.decode()?
+                } else {
+                    false
+                };
+                let _val: OctetString = ext.decode()?;
+                Ok((oid, critical))
+            })?;
+            if critical && found.is_none() {
+                found = Some(oid);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 fn cert_matches_responder_id(cert: &Certificate, responder_id: &ResponderId) -> bool {
