@@ -2311,6 +2311,35 @@ mod macos_arm64 {
             assert_eq!(fields[2].field_name, "orphan");
             assert_eq!(fields[2].value.as_deref(), Some("adopted"));
             assert_eq!(fields[2].annot_index, 2);
+
+            let tab_order = broker
+                .command_for_document(
+                    &admission,
+                    &key,
+                    |document_id| WorkerCommand::GetPageTabOrder {
+                        document_id,
+                        page_index: 0,
+                    },
+                    CommandTimeout::DocumentRead,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(tab_order, WorkerResult::PageTabOrder(None)));
+
+            let oob = broker
+                .command_for_document(
+                    &admission,
+                    &key,
+                    |document_id| WorkerCommand::GetPageTabOrder {
+                        document_id,
+                        page_index: 99,
+                    },
+                    CommandTimeout::DocumentRead,
+                    None,
+                )
+                .await;
+            assert!(oob.is_err(), "out-of-range page index must fail");
         }
     }
 }

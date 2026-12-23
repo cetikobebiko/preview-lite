@@ -1573,6 +1573,7 @@ pub fn run() {
             document_session::get_session_page_annotations,
             document_session::get_session_form_info,
             document_session::get_session_page_form_fields,
+            document_session::get_session_page_tab_order,
             document_session::fill_session_form_fields,
             document_session::author_session_form_fields,
             document_session::detect_session_form_fields,

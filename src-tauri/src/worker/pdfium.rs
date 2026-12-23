@@ -360,17 +360,44 @@ fn handle_command<'a>(
             document_id,
             page_index,
         } => {
-            let document = get_document(documents, *document_id)?;
-            crate::forms::read_page_form_fields(&document.document, *page_index)
-                .map(WorkerResult::PageFormFields)
-                .map_err(|error| match error {
-                    crate::forms::FormReadError::Pdfium(message) => {
-                        WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message)
-                    }
-                    crate::forms::FormReadError::LimitExceeded(message) => {
-                        WorkerFailure::new(WorkerFailureKind::MessageTooLarge, message)
-                    }
-                })
+            let document = get_document_mut(documents, *document_id)?;
+            let mut widgets =
+                crate::forms::read_page_form_fields(&document.document, *page_index).map_err(
+                    |error| match error {
+                        crate::forms::FormReadError::Pdfium(message) => {
+                            WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message)
+                        }
+                        crate::forms::FormReadError::LimitExceeded(message) => {
+                            WorkerFailure::new(WorkerFailureKind::MessageTooLarge, message)
+                        }
+                    },
+                )?;
+            if !widgets.is_empty() {
+                if let Ok(accessibility) = document.accessibility_document() {
+                    crate::forms::enrich_page_form_fields(accessibility, *page_index, &mut widgets);
+                }
+            }
+            Ok(WorkerResult::PageFormFields(widgets))
+        }
+        WorkerCommand::GetPageTabOrder {
+            document_id,
+            page_index,
+        } => {
+            let document = get_document_mut(documents, *document_id)?;
+            let page_count = u32::from(document.document.pages().len());
+            if *page_index >= page_count {
+                return Err(WorkerFailure::new(
+                    WorkerFailureKind::InvalidPageIndex,
+                    format!("Page index {page_index} is out of range for {page_count} pages"),
+                ));
+            }
+            let tab_order = document
+                .accessibility_document()
+                .ok()
+                .and_then(|accessibility| {
+                    crate::forms::read_page_tab_order(accessibility, *page_index)
+                });
+            Ok(WorkerResult::PageTabOrder(tab_order))
         }
         WorkerCommand::GetStructureTree { document_id } => {
             let document = get_document_mut(documents, *document_id)?;
@@ -1220,6 +1247,7 @@ fn all_capabilities() -> Vec<WorkerCapability> {
         WorkerCapability::GetPageSizes,
         WorkerCapability::GetFormInfo,
         WorkerCapability::GetPageFormFields,
+        WorkerCapability::GetPageTabOrder,
     ]
 }
 
