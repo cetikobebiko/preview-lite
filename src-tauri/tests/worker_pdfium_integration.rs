@@ -2342,4 +2342,124 @@ mod macos_arm64 {
             assert!(oob.is_err(), "out-of-range page index must fail");
         }
     }
+
+    #[tokio::test]
+    async fn worker_distinguishes_xfa_full_and_xfa_foreground_forms() {
+        use preview_alternative_lib::forms::FormType;
+
+        let build_xfa_pdf = |path: &std::path::Path, needs_rendering: bool| {
+            let mut doc = Document::with_version("1.7");
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+                "Encoding" => "WinAnsiEncoding",
+            });
+            let page_id = doc.new_object_id();
+            let widget = doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+                "T" => Object::String(b"xfa_field".to_vec(), StringFormat::Literal),
+                "V" => Object::String(b"Ada".to_vec(), StringFormat::Literal),
+                "Rect" => vec![50.0.into(), 700.0.into(), 250.0.into(), 720.0.into()],
+                "F" => 4, "P" => page_id,
+                "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            });
+            let content = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+            let pages_id = doc.new_object_id();
+            doc.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page", "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                    "Contents" => content,
+                    "Annots" => vec![Object::Reference(widget)],
+                }),
+            );
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            let xfa = doc.add_object(Stream::new(
+                dictionary! {},
+                b"<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template/></xdp:xdp>".to_vec(),
+            ));
+            let acroform = doc.add_object(dictionary! {
+                "Fields" => vec![Object::Reference(widget)],
+                "XFA" => xfa,
+                "DR" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+                "DA" => Object::String(b"/Helv 0 Tf 0 g".to_vec(), StringFormat::Literal),
+            });
+            let mut catalog = dictionary! {
+                "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => acroform,
+            };
+            if needs_rendering {
+                catalog.set("NeedsRendering", true);
+            }
+            let catalog = doc.add_object(catalog);
+            doc.trailer.set("Root", catalog);
+            doc.save(path).unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let full_path = dir.path().join("xfa-full.pdf");
+        let hybrid_path = dir.path().join("xfa-foreground.pdf");
+        build_xfa_pdf(&full_path, true);
+        build_xfa_pdf(&hybrid_path, false);
+
+        let broker = broker();
+        for (session, path, expected_type, expected_fields) in [
+            ("worker-xfa-full", &full_path, FormType::XfaFull, 0usize),
+            (
+                "worker-xfa-hybrid",
+                &hybrid_path,
+                FormType::XfaForeground,
+                1usize,
+            ),
+        ] {
+            let key = key(session);
+            let admission = broker.admit_read(&key, None).await.unwrap();
+            broker
+                .ensure_document(
+                    &admission,
+                    key.clone(),
+                    path.to_string_lossy().into_owned(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let WorkerResult::FormInfo(info) = broker
+                .command_for_document(
+                    &admission,
+                    &key,
+                    |document_id| WorkerCommand::GetFormInfo { document_id },
+                    CommandTimeout::DocumentRead,
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected FormInfo");
+            };
+            assert_eq!(info.form_type, expected_type);
+
+            let WorkerResult::PageFormFields(fields) = broker
+                .command_for_document(
+                    &admission,
+                    &key,
+                    |document_id| WorkerCommand::GetPageFormFields {
+                        document_id,
+                        page_index: 0,
+                    },
+                    CommandTimeout::DocumentRead,
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected PageFormFields");
+            };
+            assert_eq!(fields.len(), expected_fields);
+        }
+    }
 }

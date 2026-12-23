@@ -6802,6 +6802,29 @@ pub(crate) trait MutationEngine: Send + Sync + 'static {
     ) -> Result<AtomicWriteReport, DocumentIoError>;
 }
 
+fn map_mutation_worker_error(err: SessionJobOperationError) -> DocumentSessionError {
+    match err {
+        SessionJobOperationError::Failed(failure)
+            if matches!(
+                failure.code.as_str(),
+                "SESSION_XFDF_INVALID"
+                    | crate::forms::FORM_XFA_UNSUPPORTED
+                    | crate::forms::SESSION_FORM_FILL_INVALID
+                    | crate::forms::SESSION_FORM_RESET_INVALID
+                    | crate::forms::SESSION_FORM_RESET_NO_FIELDS
+                    | crate::forms::SESSION_FORM_FLATTEN_INVALID
+                    | crate::forms::SESSION_FORM_FLATTEN_NO_FIELDS
+            ) =>
+        {
+            DocumentSessionError::new(failure.code, failure.message)
+        }
+        other => DocumentSessionError::new(
+            "MUTATION_WORKER_FAILED",
+            format!("Mutation worker hatası: {other}"),
+        ),
+    }
+}
+
 pub(crate) struct ProductionMutationEngine;
 
 impl MutationEngine for ProductionMutationEngine {
@@ -6819,27 +6842,14 @@ impl MutationEngine for ProductionMutationEngine {
             },
             Duration::from_secs(180),
         )
-        .map_err(|err| match err {
-            SessionJobOperationError::Failed(failure) if failure.code == "SESSION_XFDF_INVALID" => {
-                DocumentSessionError::new("SESSION_XFDF_INVALID", failure.message)
-            }
-            other => DocumentSessionError::new(
-                "MUTATION_WORKER_FAILED",
-                format!("Mutation worker hatası: {other}"),
-            ),
-        })?;
+        .map_err(map_mutation_worker_error)?;
 
         match output {
-            JobResult::File(path) => {
-                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
-                    DocumentSessionError::new(
-                        "MUTATION_WORKER_FAILED",
-                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
-                    )
-                })?;
-                Ok(JobResult::File(path))
-            }
-            JobResult::MutatedXfdf { path, .. } => {
+            JobResult::File(path)
+            | JobResult::MutatedXfdf { path, .. }
+            | JobResult::MutatedFormFill { path, .. }
+            | JobResult::MutatedFormReset { path, .. }
+            | JobResult::MutatedFormFlatten { path, .. } => {
                 crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
                     DocumentSessionError::new(
                         "MUTATION_WORKER_FAILED",
@@ -6899,6 +6909,195 @@ impl MutationEngine for ProductionMutationEngine {
 
 struct XfdfImportMutationEngine {
     summary: Arc<Mutex<Option<crate::xfdf::XfdfSummary>>>,
+}
+
+struct FormFillMutationEngine {
+    warnings: Arc<Mutex<Option<Vec<crate::forms::fill::FormAppearanceWarning>>>>,
+}
+
+impl MutationEngine for FormFillMutationEngine {
+    fn run_mutation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+        recipe: &MutationRecipe,
+    ) -> Result<JobResult, DocumentSessionError> {
+        let recipe = stage_mutation_inputs(job_ctx, recipe)?;
+        let output = crate::job_worker::run_job(
+            job_ctx,
+            JobCommand::MutatePdf {
+                recipe,
+                output_name: "mutation-output.pdf".to_string(),
+            },
+            Duration::from_secs(180),
+        )
+        .map_err(map_mutation_worker_error)?;
+
+        match output {
+            JobResult::MutatedFormFill {
+                path,
+                appearance_warnings,
+            } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                *self.warnings.lock() = Some(appearance_warnings);
+                Ok(JobResult::File(path))
+            }
+            _ => Err(DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                "Form doldurma worker'ı beklenmeyen sonuç döndürdü",
+            )),
+        }
+    }
+
+    fn run_validation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+    ) -> Result<(), DocumentSessionError> {
+        ProductionMutationEngine.run_validation_worker(job_ctx)
+    }
+
+    fn commit_prevalidated_pdf(
+        &self,
+        operation: &'static str,
+        working_path: &Path,
+        output_path: &Path,
+        validated_digest: &str,
+    ) -> Result<AtomicWriteReport, DocumentIoError> {
+        ProductionMutationEngine.commit_prevalidated_pdf(
+            operation,
+            working_path,
+            output_path,
+            validated_digest,
+        )
+    }
+}
+
+struct FormResetMutationEngine {
+    summary: Arc<Mutex<Option<crate::forms::reset::FormResetSummary>>>,
+}
+
+impl MutationEngine for FormResetMutationEngine {
+    fn run_mutation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+        recipe: &MutationRecipe,
+    ) -> Result<JobResult, DocumentSessionError> {
+        let recipe = stage_mutation_inputs(job_ctx, recipe)?;
+        let output = crate::job_worker::run_job(
+            job_ctx,
+            JobCommand::MutatePdf {
+                recipe,
+                output_name: "mutation-output.pdf".to_string(),
+            },
+            Duration::from_secs(180),
+        )
+        .map_err(map_mutation_worker_error)?;
+
+        match output {
+            JobResult::MutatedFormReset { path, summary } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                *self.summary.lock() = Some(summary);
+                Ok(JobResult::File(path))
+            }
+            _ => Err(DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                "Form sıfırlama worker'ı beklenmeyen sonuç döndürdü",
+            )),
+        }
+    }
+
+    fn run_validation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+    ) -> Result<(), DocumentSessionError> {
+        ProductionMutationEngine.run_validation_worker(job_ctx)
+    }
+
+    fn commit_prevalidated_pdf(
+        &self,
+        operation: &'static str,
+        working_path: &Path,
+        output_path: &Path,
+        validated_digest: &str,
+    ) -> Result<AtomicWriteReport, DocumentIoError> {
+        ProductionMutationEngine.commit_prevalidated_pdf(
+            operation,
+            working_path,
+            output_path,
+            validated_digest,
+        )
+    }
+}
+
+struct FormFlattenMutationEngine {
+    summary: Arc<Mutex<Option<crate::forms::flatten::FormFlattenSummary>>>,
+}
+
+impl MutationEngine for FormFlattenMutationEngine {
+    fn run_mutation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+        recipe: &MutationRecipe,
+    ) -> Result<JobResult, DocumentSessionError> {
+        let recipe = stage_mutation_inputs(job_ctx, recipe)?;
+        let output = crate::job_worker::run_job(
+            job_ctx,
+            JobCommand::MutatePdf {
+                recipe,
+                output_name: "mutation-output.pdf".to_string(),
+            },
+            Duration::from_secs(180),
+        )
+        .map_err(map_mutation_worker_error)?;
+
+        match output {
+            JobResult::MutatedFormFlatten { path, summary } => {
+                crate::job_worker::validate_output_file(job_ctx, &path).map_err(|err| {
+                    DocumentSessionError::new(
+                        "MUTATION_WORKER_FAILED",
+                        format!("Mutation worker çıktı doğrulama hatası: {err}"),
+                    )
+                })?;
+                *self.summary.lock() = Some(summary);
+                Ok(JobResult::File(path))
+            }
+            _ => Err(DocumentSessionError::new(
+                "MUTATION_WORKER_FAILED",
+                "Form düzleştirme worker'ı beklenmeyen sonuç döndürdü",
+            )),
+        }
+    }
+
+    fn run_validation_worker(
+        &self,
+        job_ctx: &SessionJobContext,
+    ) -> Result<(), DocumentSessionError> {
+        ProductionMutationEngine.run_validation_worker(job_ctx)
+    }
+
+    fn commit_prevalidated_pdf(
+        &self,
+        operation: &'static str,
+        working_path: &Path,
+        output_path: &Path,
+        validated_digest: &str,
+    ) -> Result<AtomicWriteReport, DocumentIoError> {
+        ProductionMutationEngine.commit_prevalidated_pdf(
+            operation,
+            working_path,
+            output_path,
+            validated_digest,
+        )
+    }
 }
 
 impl MutationEngine for XfdfImportMutationEngine {
@@ -11071,9 +11270,37 @@ pub async fn delete_session_annotation(
     Ok(snapshot)
 }
 
-/// Form taslaklarını yazar (form-filling-plan.md, Faz 3). İstek burada yalnız belgeden
-/// bağımsız kurallarla denetlenir; alan adı/indeks, tür, read-only ve MaxLen denetimi job
-/// worker'da belgeye karşı yapılır.
+/// Form doldurma sonucu: yeni snapshot ve Option A görünüm akışı glif kaybı uyarıları.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormFillResult {
+    pub snapshot: DocumentSessionSnapshot,
+    pub appearance_warnings: Vec<crate::forms::fill::FormAppearanceWarning>,
+}
+
+/// Form sıfırlama sonucu: yeni snapshot ve sıfırlanan/atlanan alan sayıları.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormResetResult {
+    pub snapshot: DocumentSessionSnapshot,
+    pub reset_count: u32,
+    pub skipped_read_only_count: u32,
+    pub skipped_signature_count: u32,
+}
+
+/// Form düzleştirme sonucu: yeni snapshot, düzleştirilen widget ve korunan açıklama sayıları.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormFlattenResult {
+    pub snapshot: DocumentSessionSnapshot,
+    pub flattened_widget_count: u32,
+    pub preserved_annotation_count: u32,
+    pub signatures_invalidated: bool,
+}
+
+/// Form taslaklarını yazar (form-filling-plan.md, Faz 3 & Item 16). İstek burada yalnız
+/// belgeden bağımsız kurallarla denetlenir; alan adı/indeks, tür, read-only, XFA, MaxLen ve
+/// Option A glif kaybı denetimi job worker'da belgeye karşı yapılır.
 #[tauri::command]
 pub async fn fill_session_form_fields(
     session_id: String,
@@ -11081,18 +11308,110 @@ pub async fn fill_session_form_fields(
     edits: Vec<crate::forms::fill::FormFieldEdit>,
     store: State<'_, DocumentSessionStore>,
     vector_store: State<'_, crate::ai::VectorStore>,
-) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+) -> Result<FormFillResult, DocumentSessionError> {
     crate::forms::fill::validate_request(&edits)
-        .map_err(|message| DocumentSessionError::new("SESSION_FORM_FILL_INVALID", message))?;
+        .map_err(|message| DocumentSessionError::new(crate::forms::SESSION_FORM_FILL_INVALID, message))?;
+    let captured_warnings = Arc::new(Mutex::new(None));
+    let engine = Arc::new(FormFillMutationEngine {
+        warnings: Arc::clone(&captured_warnings),
+    });
     let snapshot = store
-        .mutate_isolated(
+        .mutate_isolated_with_engine(
             session_id,
             expected_content_generation,
             MutationRecipe::FillFormFields { edits },
+            engine,
         )
         .await?;
+    let appearance_warnings = captured_warnings.lock().take().unwrap_or_default();
     vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
-    Ok(snapshot)
+    Ok(FormFillResult {
+        snapshot,
+        appearance_warnings,
+    })
+}
+
+/// Form alanlarını varsayılan değerlerine (`/DV`) sıfırlar (Item 16, Bölüm 1). `pages` boşsa
+/// belgedeki tüm sayfalar sıfırlanır; read-only ve imza alanları korunur, artımlı kayıt ile
+/// imzalı önekler korunur ve işlem `⌘Z` ile geri alınabilir.
+#[tauri::command]
+pub async fn reset_session_form_fields(
+    session_id: String,
+    expected_content_generation: u64,
+    pages: Vec<u32>,
+    store: State<'_, DocumentSessionStore>,
+    vector_store: State<'_, crate::ai::VectorStore>,
+) -> Result<FormResetResult, DocumentSessionError> {
+    crate::forms::reset::validate_request(&pages).map_err(|message| {
+        DocumentSessionError::new(crate::forms::SESSION_FORM_RESET_INVALID, message)
+    })?;
+    let captured_summary = Arc::new(Mutex::new(None));
+    let engine = Arc::new(FormResetMutationEngine {
+        summary: Arc::clone(&captured_summary),
+    });
+    let snapshot = store
+        .mutate_isolated_with_engine(
+            session_id,
+            expected_content_generation,
+            MutationRecipe::ResetFormFields { pages },
+            engine,
+        )
+        .await?;
+    let summary = captured_summary.lock().take().ok_or_else(|| {
+        DocumentSessionError::new(
+            "MUTATION_WORKER_FAILED",
+            "Form sıfırlama özeti worker tarafından döndürülmedi",
+        )
+    })?;
+    vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
+    Ok(FormResetResult {
+        snapshot,
+        reset_count: summary.reset_count,
+        skipped_read_only_count: summary.skipped_read_only_count,
+        skipped_signature_count: summary.skipped_signature_count,
+    })
+}
+
+/// Form widget'larını statik sayfa içeriğine düzleştirir (Item 16, Bölüm 2). `pages` boşsa
+/// belgedeki tüm sayfalar düzleştirilir; widget dışı açıklamalar (Highlight, Ink, Text, Link
+/// vb.) korunur, tam yeniden yazım mevcut dijital imzaları geçersiz kılar ve işlem `⌘Z` ile
+/// geri alınabilir.
+#[tauri::command]
+pub async fn flatten_session_form_fields(
+    session_id: String,
+    expected_content_generation: u64,
+    pages: Vec<u32>,
+    store: State<'_, DocumentSessionStore>,
+    vector_store: State<'_, crate::ai::VectorStore>,
+) -> Result<FormFlattenResult, DocumentSessionError> {
+    crate::forms::flatten::validate_request(&pages).map_err(|message| {
+        DocumentSessionError::new(crate::forms::SESSION_FORM_FLATTEN_INVALID, message)
+    })?;
+    let captured_summary = Arc::new(Mutex::new(None));
+    let engine = Arc::new(FormFlattenMutationEngine {
+        summary: Arc::clone(&captured_summary),
+    });
+    let snapshot = store
+        .mutate_isolated_with_engine(
+            session_id,
+            expected_content_generation,
+            MutationRecipe::FlattenFormFields { pages },
+            engine,
+        )
+        .await?;
+    let summary = captured_summary.lock().take().ok_or_else(|| {
+        DocumentSessionError::new(
+            "MUTATION_WORKER_FAILED",
+            "Form düzleştirme özeti worker tarafından döndürülmedi",
+        )
+    })?;
+    vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
+    Ok(FormFlattenResult {
+        snapshot,
+        flattened_widget_count: summary.flattened_widget_count,
+        preserved_annotation_count: summary.preserved_annotation_count,
+        signatures_invalidated: summary.signatures_invalidated,
+    })
 }
 
 /// Form alanı oluşturur, siler, taşır ya da özelliklerini değiştirir
@@ -18051,6 +18370,157 @@ mod tests {
             saved_bytes.starts_with(&original_before),
             "kayıt orijinal baytları korumalı (artımlı)"
         );
+    }
+
+    #[tokio::test]
+    async fn form_reset_and_flatten_support_undo_redo_and_xfa_fails_closed() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("item16-form.pdf");
+        crate::forms::test_support::standard_fixture(&original);
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+
+        let working_info_and_widgets = |store: &DocumentSessionStore| {
+            let path = store
+                .entry(&session_id)
+                .unwrap()
+                .state
+                .lock()
+                .working_path
+                .clone();
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+                let document = pdfium
+                    .load_pdf_from_file(&path, None)
+                    .map_err(|error| error.to_string())?;
+                Ok((
+                    crate::forms::read_form_info(&document),
+                    crate::forms::read_page_form_fields(&document, 0)
+                        .map_err(|error| format!("{error:?}"))?,
+                ))
+            })
+            .unwrap()
+        };
+
+        // 1. Reset through FormResetMutationEngine -> Undo -> Redo
+        let reset_slot = Arc::new(Mutex::new(None));
+        let reset_snap = store
+            .mutate_isolated_with_engine(
+                session_id.clone(),
+                1,
+                MutationRecipe::ResetFormFields { pages: vec![] },
+                Arc::new(FormResetMutationEngine {
+                    summary: Arc::clone(&reset_slot),
+                }),
+            )
+            .await
+            .unwrap();
+        let reset_summary = reset_slot.lock().take().unwrap();
+        assert!(reset_summary.reset_count >= 1);
+        assert_eq!(reset_summary.skipped_read_only_count, 1);
+        assert_eq!(
+            working_info_and_widgets(&store)
+                .1
+                .iter()
+                .find(|w| w.field_name == "name")
+                .unwrap()
+                .value
+                .as_deref()
+                .unwrap_or(""),
+            ""
+        );
+
+        let undone_reset = store
+            .mutate_isolated_restore(
+                session_id.clone(),
+                reset_snap.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            working_info_and_widgets(&store)
+                .1
+                .iter()
+                .find(|w| w.field_name == "name")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("Ada")
+        );
+
+        // 2. Flatten through FormFlattenMutationEngine -> Undo restores AcroForm -> Redo flattens
+        let flatten_slot = Arc::new(Mutex::new(None));
+        let flattened_snap = store
+            .mutate_isolated_with_engine(
+                session_id.clone(),
+                undone_reset.content_generation,
+                MutationRecipe::FlattenFormFields { pages: vec![] },
+                Arc::new(FormFlattenMutationEngine {
+                    summary: Arc::clone(&flatten_slot),
+                }),
+            )
+            .await
+            .unwrap();
+        let flatten_summary = flatten_slot.lock().take().unwrap();
+        assert!(flatten_summary.flattened_widget_count >= 10);
+        let (info_after_flatten, widgets_after_flatten) = working_info_and_widgets(&store);
+        assert_eq!(info_after_flatten.form_type, crate::forms::FormType::None);
+        assert!(widgets_after_flatten.is_empty());
+
+        let undone_flatten = store
+            .mutate_isolated_restore(
+                session_id.clone(),
+                flattened_snap.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        let (info_after_undo, widgets_after_undo) = working_info_and_widgets(&store);
+        assert_eq!(info_after_undo.form_type, crate::forms::FormType::AcroForm);
+        assert!(!widgets_after_undo.is_empty());
+
+        let _redone_flatten = store
+            .mutate_isolated_restore(
+                session_id.clone(),
+                undone_flatten.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            working_info_and_widgets(&store).0.form_type,
+            crate::forms::FormType::None
+        );
+
+        // 3. XfaFull fails closed through mutation engines with typed FORM_XFA_UNSUPPORTED
+        let xfa_path = documents.path().join("xfa-full.pdf");
+        crate::forms::test_support::xfa_full_fixture(&xfa_path);
+        let xfa_session = open_test_session(&store, &xfa_path);
+        let err = store
+            .mutate_isolated_with_engine(
+                xfa_session.clone(),
+                1,
+                MutationRecipe::ResetFormFields { pages: vec![] },
+                Arc::new(FormResetMutationEngine {
+                    summary: Arc::new(Mutex::new(None)),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::forms::FORM_XFA_UNSUPPORTED);
+
+        let err = store
+            .mutate_isolated_with_engine(
+                xfa_session,
+                1,
+                MutationRecipe::FlattenFormFields { pages: vec![] },
+                Arc::new(FormFlattenMutationEngine {
+                    summary: Arc::new(Mutex::new(None)),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, crate::forms::FORM_XFA_UNSUPPORTED);
     }
 
     #[tokio::test]

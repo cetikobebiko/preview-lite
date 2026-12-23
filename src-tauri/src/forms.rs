@@ -10,16 +10,113 @@ pub mod af;
 pub mod author;
 pub mod detect;
 pub mod fill;
+pub mod flatten;
+pub mod reset;
 #[cfg(test)]
 pub(crate) mod test_support;
 
 use crate::annotations::{
     rect_data_from_pdf_rect, rgb_to_hex, NormalizedPageRect, PageDisplayTransform,
 };
+use crate::document_io::{DocumentIoError, DocumentIoFailure, DocumentIoStage};
 use lopdf::{Dictionary, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::os::raw::c_int;
+
+/// Dinamik XFA formları (`FormType::XfaFull`) desteklenmiyor; mutasyonlar fail-closed reddedilir.
+pub const FORM_XFA_UNSUPPORTED: &str = "FORM_XFA_UNSUPPORTED";
+pub const SESSION_FORM_FILL_INVALID: &str = "SESSION_FORM_FILL_INVALID";
+pub const SESSION_FORM_RESET_INVALID: &str = "SESSION_FORM_RESET_INVALID";
+pub const SESSION_FORM_RESET_NO_FIELDS: &str = "SESSION_FORM_RESET_NO_FIELDS";
+pub const SESSION_FORM_FLATTEN_INVALID: &str = "SESSION_FORM_FLATTEN_INVALID";
+pub const SESSION_FORM_FLATTEN_NO_FIELDS: &str = "SESSION_FORM_FLATTEN_NO_FIELDS";
+
+pub(crate) const FORMTYPE_ACRO_FORM: c_int = 1;
+pub(crate) const FORMTYPE_XFA_FULL: c_int = 2;
+pub(crate) const FORMTYPE_XFA_FOREGROUND: c_int = 3;
+
+/// Form mutasyonu hatası: job worker -> `DocumentSessionError` arasında tür güvenli hata kodu taşır.
+#[derive(Debug)]
+pub(crate) struct FormMutationError {
+    pub code: &'static str,
+    pub detail: String,
+    pub io: Option<Box<DocumentIoError>>,
+}
+
+impl FormMutationError {
+    pub(crate) fn from_io(
+        io: DocumentIoError,
+        typed_code: Option<&'static str>,
+        preflight_code: &'static str,
+    ) -> Self {
+        let code = if let Some(code) = typed_code {
+            code
+        } else if io.stage == DocumentIoStage::Preflight {
+            preflight_code
+        } else {
+            "SESSION_MUTATION_WORKER_FAILED"
+        };
+        let detail = if code == "SESSION_MUTATION_WORKER_FAILED" {
+            format!("Mutation worker işlemi başarısız: {io}")
+        } else {
+            io.detail.clone()
+        };
+        Self {
+            code,
+            detail,
+            io: Some(Box::new(io)),
+        }
+    }
+}
+
+/// Hedef sayfa listesini (`reset` / `flatten`) belgeden bağımsız doğrular; boş liste = tüm sayfalar.
+pub fn validate_target_pages(pages: &[u32]) -> Result<(), String> {
+    if pages.len() > crate::job_worker::MAX_JOB_PAGES {
+        return Err(format!(
+            "Sayfa listesi {} sınırını aşıyor",
+            crate::job_worker::MAX_JOB_PAGES
+        ));
+    }
+    let mut seen = HashSet::with_capacity(pages.len());
+    for &page in pages {
+        if !seen.insert(page) {
+            return Err(format!(
+                "Sayfa {} listede birden fazla kez yer alıyor",
+                page + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// PDFium `FPDF_GetFormType` sonucunu mutasyon preflight'ı için denetler:
+/// - `FORMTYPE_ACRO_FORM` ve `FORMTYPE_XFA_FOREGROUND` (hibrit AcroForm katmanı) kabul edilir.
+/// - `FORMTYPE_XFA_FULL` `FORM_XFA_UNSUPPORTED` koduyla fail-closed reddedilir.
+/// - Diğerleri (`FORMTYPE_NONE` vb.) `invalid_code` ile reddedilir.
+pub(crate) fn check_form_type_for_mutation(
+    form_type: c_int,
+    invalid_code: &'static str,
+    error_code: &Cell<Option<&'static str>>,
+) -> Result<(), DocumentIoFailure> {
+    match form_type {
+        FORMTYPE_ACRO_FORM | FORMTYPE_XFA_FOREGROUND => Ok(()),
+        FORMTYPE_XFA_FULL => {
+            error_code.set(Some(FORM_XFA_UNSUPPORTED));
+            Err(DocumentIoFailure::preflight(
+                "Dinamik XFA formları desteklenmiyor; belge salt-okunur olarak görüntülenebilir.",
+            ))
+        }
+        _ => {
+            error_code.set(Some(invalid_code));
+            Err(DocumentIoFailure::preflight(
+                "Belge etkileşimli AcroForm içermiyor",
+            ))
+        }
+    }
+}
 
 /// Bir sayfada döndürülecek en fazla widget sayısı.
 pub const MAX_FORM_WIDGETS_PER_PAGE: usize = 2_000;
@@ -294,7 +391,10 @@ pub(crate) fn read_page_form_fields(
     document: &PdfDocument<'_>,
     page_index: u32,
 ) -> Result<Vec<FormWidgetData>, FormReadError> {
-    if document.form().is_none() {
+    let Some(form) = document.form() else {
+        return Ok(Vec::new());
+    };
+    if form.form_type() == PdfFormType::XfaFull {
         return Ok(Vec::new());
     }
     let page_index = u16::try_from(page_index)
@@ -390,7 +490,13 @@ fn widget_data(
         PdfFormField::RadioButton(radio) => {
             widget.kind = FormFieldKind::RadioButton;
             widget.value = radio.group_value().map(bounded).transpose()?;
-            widget.checked = Some(radio.is_checked().unwrap_or(false));
+            // pdfium-render 0.8.37'nin `is_checked()` işlevi `group_value() == appearance_stream()`
+            // karşılaştırmasında her ikisi de `"Off"` olduğunda yanlışlıkla `true` döndürür;
+            // bu nedenle `/AS` mevcutsa Checkbox ile aynı `is_on_state` kuralı kullanılır.
+            widget.checked = Some(match field.appearance_stream() {
+                Some(state) => is_on_state(&state),
+                None => radio.is_checked().unwrap_or(false),
+            });
         }
         PdfFormField::ComboBox(combo) => {
             widget.kind = FormFieldKind::ComboBox;
@@ -448,7 +554,7 @@ fn bounded(text: String) -> Result<String, FormReadError> {
 // Worker-side structural readback (/MK, /BS, /DA, /TU, /MaxLen, /AA /F, /Tabs)
 // ---------------------------------------------------------------------------
 
-const MAX_STRUCTURAL_DEPTH: usize = 64;
+pub(crate) const MAX_STRUCTURAL_DEPTH: usize = 64;
 const MAX_JS_STREAM_BYTES: usize = 64 * 1024;
 
 /// `#RRGGBB` hex rengini `[0.0..=1.0; 3]` RGB bileşenlerine çevirir.
@@ -611,7 +717,7 @@ pub(crate) fn normalize_rotation(degrees: i64) -> u16 {
     }
 }
 
-fn resolve_obj<'a>(doc: &'a lopdf::Document, mut obj: &'a Object) -> Option<&'a Object> {
+pub(crate) fn resolve_obj<'a>(doc: &'a lopdf::Document, mut obj: &'a Object) -> Option<&'a Object> {
     let mut seen = HashSet::new();
     for _ in 0..MAX_STRUCTURAL_DEPTH {
         match obj {
@@ -649,7 +755,7 @@ fn color_array_from_dict(doc: &lopdf::Document, dict: &Dictionary, key: &[u8]) -
     rgb_unit_to_hex(rgb)
 }
 
-fn inherited_key<'a>(
+pub(crate) fn inherited_key<'a>(
     doc: &'a lopdf::Document,
     start_id: Option<ObjectId>,
     start_dict: &'a Dictionary,
@@ -1169,5 +1275,28 @@ mod tests {
             submit.appearance.as_ref().unwrap().border_style,
             Some(FormBorderStyle::Beveled)
         );
+    }
+
+    #[test]
+    fn xfa_full_is_detected_and_suppresses_interactive_widgets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xfa-full.pdf");
+        xfa_full_fixture(&path);
+        let (info, widgets) = read(&path);
+        assert_eq!(info.form_type, FormType::XfaFull);
+        assert_eq!(widgets.unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn xfa_foreground_is_detected_and_exposes_acroform_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("xfa-foreground.pdf");
+        xfa_foreground_fixture(&path);
+        let (info, widgets) = read(&path);
+        assert_eq!(info.form_type, FormType::XfaForeground);
+        let widgets = widgets.unwrap();
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(widgets[0].field_name, "hybrid_name");
+        assert_eq!(widgets[0].value.as_deref(), Some("Ada"));
     }
 }
