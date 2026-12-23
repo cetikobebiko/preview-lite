@@ -247,7 +247,10 @@ describe("FormLayer", () => {
 
   it("writes drafts when a text field loses focus and reports the new session snapshot", async () => {
     getPageFormFields.mockResolvedValue(PAGE_WIDGETS);
-    fillFormFields.mockResolvedValueOnce({ contentGeneration: 4 });
+    fillFormFields.mockResolvedValueOnce({
+      snapshot: { contentGeneration: 4 },
+      appearanceWarnings: [],
+    });
     const onsessionSnapshot = vi.fn();
     const { getByLabelText, drafts } = renderLayer({ onsessionSnapshot });
     const input = await waitFor(() => getByLabelText("name"));
@@ -261,6 +264,91 @@ describe("FormLayer", () => {
       { pageIndex: 1, annotIndex: 0, fieldName: "name", kind: "text", text: "Ada Lovelace" },
     ]);
     expect(drafts.has("name")).toBe(false);
+  });
+
+  it("renders opaque DOM glyph-fallback overlay on Text and ComboBox after commit warnings, skipping passwords, and clears after clean re-edit", async () => {
+    const unicodeWidgets = [
+      widget({ annot_index: 0, field_name: "ad_soyad", value: "Çağrı" }),
+      widget({
+        annot_index: 1,
+        field_name: "sehir",
+        kind: "ComboBox",
+        value: "Iğdır",
+        options: [
+          { label: "Ankara", selected: false },
+          { label: "Iğdır", selected: true },
+        ],
+      }),
+      widget({ annot_index: 2, field_name: "sifre", kind: "Text", password: true, value: "ğış" }),
+    ];
+    getPageFormFields.mockResolvedValue(unicodeWidgets);
+    const warningText = {
+      pageIndex: 1,
+      annotIndex: 0,
+      fieldName: "ad_soyad",
+      undrawnChars: ["ğ", "ı"],
+      storedValue: "Çağrı Yılmaz",
+    };
+    const warningCombo = {
+      pageIndex: 1,
+      annotIndex: 1,
+      fieldName: "sehir",
+      undrawnChars: ["ğ", "ı"],
+      storedValue: "Iğdır",
+    };
+    fillFormFields
+      .mockResolvedValueOnce({
+        snapshot: { contentGeneration: 4 },
+        appearanceWarnings: [warningText, warningCombo],
+      })
+      .mockResolvedValueOnce({
+        snapshot: { contentGeneration: 5 },
+        appearanceWarnings: [],
+      });
+
+    const onsessionSnapshot = vi.fn();
+    const onAppearanceWarnings = vi.fn();
+    const { getByLabelText, drafts } = renderLayer({ onsessionSnapshot, onAppearanceWarnings });
+    const nameInput = await waitFor(() => getByLabelText("ad_soyad"));
+    const citySelect = getByLabelText("sehir");
+    const passwordInput = getByLabelText("sifre");
+
+    await fireEvent.input(nameInput, { target: { value: "Çağrı Yılmaz" } });
+    await fireEvent.blur(nameInput);
+
+    await waitFor(() => expect(onAppearanceWarnings).toHaveBeenCalledWith([warningText, warningCombo]));
+    expect(drafts.has("ad_soyad")).toBe(false);
+    expect(fieldOf(nameInput).classList.contains("glyph-fallback")).toBe(true);
+    expect(fieldOf(nameInput).dataset.undrawnChars).toBe("ğ,ı");
+    expect(fieldOf(nameInput).getAttribute("title")).toContain("ğ, ı");
+    expect(nameInput.value).toBe("Çağrı Yılmaz");
+
+    expect(fieldOf(citySelect).classList.contains("glyph-fallback")).toBe(true);
+    expect(fieldOf(citySelect).dataset.undrawnChars).toBe("ğ,ı");
+
+    // Even if a warning somehow existed for a password field, password never gets glyph-fallback.
+    drafts.applyAppearanceWarnings(4, [], [
+      { pageIndex: 1, annotIndex: 2, fieldName: "sifre", undrawnChars: ["ğ"], storedValue: "ğış" },
+    ]);
+    expect(fieldOf(passwordInput).classList.contains("glyph-fallback")).toBe(false);
+
+    // Clean re-edit of ad_soyad clears its overlay.
+    await fireEvent.input(nameInput, { target: { value: "Ada" } });
+    await fireEvent.blur(nameInput);
+    await waitFor(() => expect(fieldOf(nameInput).classList.contains("glyph-fallback")).toBe(false));
+  });
+
+  it("disables interactive form overlay when the document is XfaFull", async () => {
+    const drafts = createFormDraftState();
+    drafts.bindSession("form-session");
+    drafts.setFormInfo({ form_type: "XfaFull", signature_count: 0, signatures_forbid_changes: false });
+    getPageFormFields.mockResolvedValue(PAGE_WIDGETS);
+
+    const { container } = renderLayer({}, drafts);
+    await Promise.resolve();
+    expect(getPageFormFields).not.toHaveBeenCalled();
+    expect(container.querySelectorAll(".form-field")).toHaveLength(0);
+    expect(container.querySelectorAll(".form-field-passive")).toHaveLength(0);
   });
 
   it("keeps drafts and marks the fields when the write fails", async () => {

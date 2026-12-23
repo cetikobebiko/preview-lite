@@ -171,4 +171,43 @@ describe("MarkupToolbar", () => {
     await fireEvent.click(view.getByRole("radio", { name: "İmza alanı ekle" }));
     expect(annotation.activeTool).toBe("form-signature");
   });
+
+  it("wires Formu sıfırla and Formu düzleştir buttons in MarkupToolbar and disables them for XfaFull", async () => {
+    const annotation = { activeTool: "pointer", activeColor: "#ffcc00", strokeColor: "#ffffff", strokeSize: 2 };
+    const onResetForm = vi.fn();
+    const onFlattenForm = vi.fn();
+    const view = render(MarkupToolbar, {
+      props: {
+        isPdf: true,
+        annotation,
+        ui: createUiState(),
+        featureUi: feature(["annotation", "form_editing"]),
+        colorPalette: ["#ffffff"],
+        formInfo: { form_type: "AcroForm", signature_count: 0 },
+        onResetForm,
+        onFlattenForm,
+      },
+    });
+
+    await fireEvent.click(view.getByRole("button", { name: "Formu sıfırla" }));
+    await fireEvent.click(view.getByRole("button", { name: "Formu düzleştir" }));
+    expect(onResetForm).toHaveBeenCalledOnce();
+    expect(onFlattenForm).toHaveBeenCalledOnce();
+
+    cleanup();
+    const xfaView = render(MarkupToolbar, {
+      props: {
+        isPdf: true,
+        annotation,
+        ui: createUiState(),
+        featureUi: feature(["annotation", "form_editing"]),
+        colorPalette: ["#ffffff"],
+        formInfo: { form_type: "XfaFull", signature_count: 0 },
+        onResetForm,
+        onFlattenForm,
+      },
+    });
+    expect(xfaView.getByRole("button", { name: "Formu sıfırla" }).disabled).toBe(true);
+    expect(xfaView.getByRole("button", { name: "Formu düzleştir" }).disabled).toBe(true);
+  });
 });

@@ -37,4 +37,73 @@ describe("form draft state", () => {
     drafts.discardAll();
     expect(drafts.count).toBe(0);
   });
+
+  it("tracks appearance warnings per field, preserves them on own generation, and clears on external generation or session change", () => {
+    const drafts = createFormDraftState();
+    drafts.bindSession("session-a");
+
+    drafts.applyAppearanceWarnings(5, ["ad_soyad"], [
+      {
+        pageIndex: 0,
+        annotIndex: 1,
+        fieldName: "ad_soyad",
+        undrawnChars: ["ğ", "ı", "ğ", "İ"],
+        storedValue: "Çağrı Yılmaz İstanbul",
+      },
+    ]);
+    expect(drafts.hasAppearanceWarning("ad_soyad")).toBe(true);
+    expect(drafts.undrawnChars).toEqual(["ğ", "ı", "İ"]);
+    expect(drafts.warningsGeneration).toBe(5);
+
+    // Same generation (from commit's own snapshot) keeps warnings intact.
+    drafts.reconcileGeneration(5);
+    expect(drafts.hasAppearanceWarning("ad_soyad")).toBe(true);
+
+    // Editing another field cleanly preserves ad_soyad's warning and advances warningsGeneration.
+    drafts.dismissGlyphBanner();
+    expect(drafts.glyphBannerDismissed).toBe(true);
+    drafts.applyAppearanceWarnings(6, ["other_field"], []);
+    expect(drafts.hasAppearanceWarning("ad_soyad")).toBe(true);
+    expect(drafts.warningsGeneration).toBe(6);
+    expect(drafts.glyphBannerDismissed).toBe(true);
+
+    // Re-editing ad_soyad cleanly removes its warning.
+    drafts.applyAppearanceWarnings(7, ["ad_soyad"], []);
+    expect(drafts.hasAppearanceWarning("ad_soyad")).toBe(false);
+    expect(drafts.undrawnChars).toEqual([]);
+    expect(drafts.warningsGeneration).toBeNull();
+
+    // New warning re-opens dismissed banner, and external generation (e.g. Undo) clears it.
+    drafts.applyAppearanceWarnings(8, ["city"], [
+      { pageIndex: 0, annotIndex: 2, fieldName: "city", undrawnChars: ["ı"], storedValue: "Iğdır" },
+    ]);
+    expect(drafts.glyphBannerDismissed).toBe(false);
+    drafts.reconcileGeneration(9);
+    expect(drafts.appearanceWarnings).toEqual([]);
+    expect(drafts.warningsGeneration).toBeNull();
+  });
+
+  it("tracks FormInfo XFA state and resets dismissals on session switch", () => {
+    const drafts = createFormDraftState();
+    drafts.bindSession("s1");
+    expect(drafts.formType).toBe("None");
+    expect(drafts.isXfaFull).toBe(false);
+    expect(drafts.isXfaForeground).toBe(false);
+    expect(drafts.hasInteractiveForm).toBe(false);
+
+    drafts.setFormInfo({ form_type: "XfaFull", signature_count: 0, signatures_forbid_changes: false });
+    expect(drafts.isXfaFull).toBe(true);
+    expect(drafts.hasInteractiveForm).toBe(false);
+    drafts.dismissXfaBanner();
+    expect(drafts.xfaBannerDismissed).toBe(true);
+
+    drafts.setFormInfo({ form_type: "XfaForeground", signature_count: 1, signatures_forbid_changes: false });
+    expect(drafts.isXfaFull).toBe(false);
+    expect(drafts.isXfaForeground).toBe(true);
+    expect(drafts.hasInteractiveForm).toBe(true);
+
+    drafts.bindSession("s2");
+    expect(drafts.formInfo).toBeNull();
+    expect(drafts.xfaBannerDismissed).toBe(false);
+  });
 });

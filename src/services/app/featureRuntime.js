@@ -49,6 +49,7 @@ import { createSecureRedactionController } from "./secureRedactionController.js"
 import { createSanitizationController } from "./sanitizationController.js";
 import { createShareActionController } from "./shareActionController.js";
 import { createContinuityScanController } from "./continuityScanController.js";
+import { createFormActionsController } from "./formActionsController.js";
 import { createTtsActionController } from "./ttsActionController.js";
 
 const defaultExportActions = Object.freeze({
@@ -75,6 +76,8 @@ export function createFeatureRuntime({
   viewer,
   annotation,
   documentSession,
+  formDrafts = null,
+  formCommits = null,
   searchState,
   sensitiveScanState,
   secureRedactionState,
@@ -90,6 +93,7 @@ export function createFeatureRuntime({
   exportActions = defaultExportActions,
   blankPageActions = defaultBlankPageActions,
   continuityScanActions = defaultContinuityScanActions,
+  formActions = {},
   exportNotes = exportSessionNotesMarkdown,
   createExportController = createDocumentExportController,
   createSearchController: createSearch = createSearchController,
@@ -316,6 +320,25 @@ export function createFeatureRuntime({
     ...exportActions,
   });
 
+  const formController = createFormActionsController({
+    getContext: () => ({
+      isPdf: documentRuntime.isPdf,
+      sessionId: documentSession.activeSessionId,
+      contentGeneration: documentSession.contentGeneration,
+    }),
+    formDrafts,
+    formCommits,
+    applyMutationSnapshot: (snapshot, options) => documentRuntime.applyMutationSnapshot(snapshot, options),
+    guard: guardFeatureAction,
+    featureContext,
+    isFormEditingRunnable: () => featureUi("form_editing").runnable,
+    reportUnavailable,
+    onToast,
+    onError,
+    tick,
+    ...formActions,
+  });
+
   // Notes come from the document's PDF annotations (Rust job worker, session snapshot). The
   // canvas drawing layer (annotation.annotationsMap) is only drawn on image documents, so it is
   // never part of a PDF's notes.
@@ -381,6 +404,8 @@ export function createFeatureRuntime({
       "open-optimize": () => ui.openModal("optimize"),
       "open-searchable-pdf": () => ui.openModal("searchable_pdf"),
       "open-xfdf": () => ui.openModal("xfdf"),
+      "reset-form-fields": formController.resetForm,
+      "flatten-form-fields": formController.flattenForm,
       "open-batch": () => ui.openModal("batch"),
       "open-sanitization": () => ui.openModal("sanitization"),
       "open-signature-settings": () => ui.openModal("signature_settings"),
@@ -515,5 +540,9 @@ export function createFeatureRuntime({
     exportPdfStructure: documentExportController.exportPdfStructure,
     exportImage: documentExportController.exportImage,
     splitPdf: documentExportController.splitPdf,
+    resetForm: formController.resetForm,
+    flattenForm: formController.flattenForm,
+    reconcileFormInfo: formController.reconcileFormInfo,
+    handleAppearanceWarnings: formController.handleAppearanceWarnings,
   });
 }

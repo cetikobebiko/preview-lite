@@ -1098,6 +1098,16 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     edits: Object.freeze({ type: "array", items: formFieldEdit }),
   }),
+  resetSessionFormFields: command("reset_session_form_fields", {
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    pages: arrayOf(u32Type),
+  }),
+  flattenSessionFormFields: command("flatten_session_form_fields", {
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    pages: arrayOf(u32Type),
+  }),
   addSessionAnnotation: command(
     "add_session_annotation",
     {
@@ -1550,6 +1560,8 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "authorSessionFormFields",
   "detectSessionFormFields",
   "fillSessionFormFields",
+  "resetSessionFormFields",
+  "flattenSessionFormFields",
   "exportAsSearchablePdf",
   "getSessionPageAnnotations",
   "addSessionAnnotation",

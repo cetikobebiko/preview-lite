@@ -760,13 +760,29 @@ push-button tanıma çıkarıldı, proptest yerine sabit örnekli testler var. Y
 7. Ana Tauri process'i kullanıcı PDF'ini açmaz. Tüm PDFium işleri worker'larda yapılır.
 8. Yeni bağımlılık eklenmez. `cargo test`, `cargo clippy` ve `npm test` geçer. Çalıştırılamayan doğrulama "çalıştırılmadı" olarak raporlanır.
 
+### Item 16 — Formu sıfırla, Düzleştir, Türkçe/Unicode glif kaybı (Seçenek A) ve XFA korumaları (2026-12-23)
+
+Faz 4'te açık kalan temel doldurma tamamlayıcıları ve platform güvenlik ağı eklendi:
+
+- **Formu sıfırla (`reset_session_form_fields` / `MutationRecipe::ResetFormFields`):**
+  - İş worker'ında sınırlı salt-okunur `lopdf` incelemesiyle `/DV` (kalıtımlı) ve `/Opt` okunur; yazım PDFium `FORM_*` API + `incremental_save::save_mutation` üzerinden yapılır, ardından `forms::af` yeniden hesaplaması çalışır.
+  - Read-only (`Ff` bit 1), Signature ve PushButton alanları atlanır; sıfırlanabilecek alan yoksa `SESSION_FORM_RESET_NO_FIELDS` ile ön denetimde reddedilir.
+  - Frontend: Komut paleti (`reset-form-fields`), Belge menüsü ve `MarkupToolbar` düğmesi; onay diyaloğu + DocMDP P=1 duyarlı `ensureSignedFormResetAccepted` + taslak/overlay temizliği + `⌘Z` geri alma bildirim toast'ı (`formActionsController.js`).
+- **Formu düzleştir (`flatten_session_form_fields` / `MutationRecipe::FlattenFormFields`):**
+  - PDFium `FPDFPage_Flatten` sayfadaki tüm açıklamaları düzleştirdiği için iş worker'ı sınırlı `lopdf` ile yalnız `/Subtype /Widget` açıklamalarını düzleştirir ve widget dışı açıklamaları (Highlight, Text, Ink, Square vb.) korur; `/AcroForm` / `/Fields` / `/CO` temizlenir.
+  - Tam yeniden yazımdır ve mevcut tüm dijital imzaları geçersiz kılar (`signaturesInvalidated`). Frontend ayrı tam-yeniden-yazım uyarısı (`ensureSignedFormFlattenAccepted`, geri alma sonrası tekrar sorar) ve açık onay diyaloğu ister; `⌘Z` ile oturum içi geri alınabilir.
+- **Türkçe / Unicode glif kaybı — Seçenek A (`appearanceWarnings` + DOM overlay):**
+  - `fill_session_form_fields` artık `{ snapshot, appearanceWarnings }` döndürür. Yazma sonrası iş worker'ı bellek içi geçici açılışta görünür, şifre olmayan metin ve açılır liste widget'larında çizilemeyen karakterleri (`undrawnChars`, sınırlandırılmış DoS bütçesi ve dar kutu taşma korumasıyla) raporlar.
+  - Frontend (`formDraftState.svelte.js`, `formCommitController.svelte.js`, `FormLayer.svelte`, `FormStatusBanner.svelte`): etkilenen alanlar commit sonrasında da `.glyph-fallback` opak DOM katmanıyla gerçek `/V` (`storedValue`) değerini gösterir; kapatılabilir Türkçe uyarı şeridi ve toast etkilenen karakterleri listeler ve diğer AP-tabanlı görüntüleyicilerdeki sınırı açıkça belirtir. Uyarılar alan yeniden temiz yazıldığında veya oturum/harici mutasyon (Reset/Flatten/Undo/Redo) değişiminde temizlenir.
+- **XFA tespiti ve fail-closed korumalar:**
+  - `FormInfo.form_type` (`None | AcroForm | XfaFull | XfaForeground`) oturum ve generation bazında taze tutulur.
+  - `XfaFull`: backend fill/reset/flatten'da `FORM_XFA_UNSUPPORTED` döndürür ve alan listesi `[]` olur; frontend kapatılabilir salt-okunur uyarı şeridi gösterir, `FormLayer` etkileşimini ve Reset/Flatten eylemlerini devre dışı bırakır.
+  - `XfaForeground` (karma): kapatılabilir bilgi şeridi yalnız AcroForm katmanının etkileşimli olduğunu bildirir; AcroForm doldurma/sıfırlama/düzleştirme çalışmaya devam eder.
+
 ## 8. Kapsam dışı
 
 - AF dışı JavaScript ve push button eylemleri (AF format/keystroke/validate/calculate
   2026-10-27'de eklendi, bkz. Faz 4)
-- XFA formları
-- Alan oluşturma ve düzenleme (authoring), alan özellikleri
-- Formu temizle, düzleştirme, FDF/XFDF
-- Incremental save ve imzaların korunması, dijital imza atma
+- Dinamik XFA formları (`XfaFull` salt okunur olarak tespit edilip reddedilir; karma `XfaForeground` yalnız AcroForm katmanında etkileşimlidir)
 - Rich text (`/RV`) değerleri
 - Form gönderme (submit)

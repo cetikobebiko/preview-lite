@@ -368,6 +368,48 @@ describe("validated backend client", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it("validates resetSessionFormFields and flattenSessionFormFields payloads before invoking the backend", async () => {
+    invokeMock.mockResolvedValue({});
+    await callBackend("resetSessionFormFields", {
+      sessionId: "doc",
+      expectedContentGeneration: 2,
+      pages: [0, 1],
+    });
+    expect(invokeMock).toHaveBeenCalledWith("reset_session_form_fields", {
+      sessionId: "doc",
+      expectedContentGeneration: 2,
+      pages: [0, 1],
+    });
+    await callBackend("flattenSessionFormFields", {
+      sessionId: "doc",
+      expectedContentGeneration: 3,
+      pages: [],
+    });
+    expect(invokeMock).toHaveBeenCalledWith("flatten_session_form_fields", {
+      sessionId: "doc",
+      expectedContentGeneration: 3,
+      pages: [],
+    });
+    invokeMock.mockReset();
+
+    await expect(
+      callBackend("resetSessionFormFields", {
+        sessionId: "doc",
+        expectedContentGeneration: 2,
+        pages: [-1],
+      }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("pages[0]") });
+    await expect(
+      callBackend("flattenSessionFormFields", {
+        sessionId: "doc",
+        expectedContentGeneration: 2,
+        pages: [],
+        extra: true,
+      }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("extra") });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("requires a valid session identifier and allows idempotent deactivation", async () => {
     await expect(
       callBackend("setActiveSessionRenderDocument", {

@@ -27,6 +27,20 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-23, Item 16 (Form Filling: Reset, Flatten, Glyph-Loss Option A, XFA Guards):
+> Two new isolated session mutation commands are registered in `generate_handler!`:
+> `reset_session_form_fields(sessionId, expectedContentGeneration, pages)` (`MutationRecipe::ResetFormFields`,
+> returns `{ snapshot, resetCount, skippedReadOnlyCount, skippedSignatureCount }`, incremental save) and
+> `flatten_session_form_fields(sessionId, expectedContentGeneration, pages)` (`MutationRecipe::FlattenFormFields`,
+> returns `{ snapshot, flattenedWidgetCount, preservedAnnotationCount, signaturesInvalidated }`, widget-only
+> flatten preserving non-widget annotations; full rewrite invalidating signatures). Both contracts are listed in
+> `PROTECTED_CONTRACT_IDS` and guarded by `form_editing` + `signatureLossGuard.js` (`ensureSignedFormResetAccepted`
+> / `ensureSignedFormFlattenAccepted`). Existing `fill_session_form_fields` now returns `FormFillResult`
+> (`{ snapshot, appearanceWarnings: [{ pageIndex, annotIndex, fieldName, undrawnChars, storedValue }] }`) for
+> Option A post-write undrawn-glyph detection & DOM fallback overlay. Dynamic XFA (`FormType::XfaFull`) fails closed
+> with `FORM_XFA_UNSUPPORTED` across fill/reset/flatten and returns `[]` from `get_session_page_form_fields`;
+> hybrid `FormType::XfaForeground` allows AcroForm-layer operations with an explicit frontend notice.
+
 > Current-state note — 2026-12-21, Prompt 11 G4 + G5 (`OPTION_4`): Four new signature commands are
 > registered in `generate_handler!`: `get_signature_settings()`, `save_signature_settings(settings)`,
 > `import_trust_anchor_file(filePath, label?)`, and `enable_session_pades_ltv(jobId, sessionId,

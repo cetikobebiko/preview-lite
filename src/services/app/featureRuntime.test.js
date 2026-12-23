@@ -324,6 +324,41 @@ describe("featureRuntime lifecycle & façade assertions", () => {
     expect(ui.setPanel).toHaveBeenCalledWith("aiAssistant", true);
   });
 
+  it("dispatches reset-form-fields and flatten-form-fields through formActionsController", async () => {
+    const onToast = vi.fn();
+    const applyMutationSnapshot = vi.fn(async () => {});
+    const resetForm = vi.fn(async () => ({
+      snapshot: { id: "session-1", contentGeneration: 2 },
+      resetCount: 2,
+      skippedReadOnlyCount: 0,
+      skippedSignatureCount: 0,
+    }));
+    const flattenForm = vi.fn(async () => ({
+      snapshot: { id: "session-1", contentGeneration: 3 },
+      flattenedWidgetCount: 3,
+      preservedAnnotationCount: 1,
+      signaturesInvalidated: false,
+    }));
+    const { runtime } = setupTestRuntime({
+      onToast,
+      documentRuntime: { isPdf: true, isLoadedPdfDocument: true, activeDisplayPath: "/test.pdf", fileName: "document.pdf", openFile: vi.fn(), applyMutationSnapshot },
+      formActions: {
+        getFormInfo: vi.fn(async () => ({ form_type: "AcroForm", signature_count: 0, signatures_forbid_changes: false })),
+        confirmDialog: vi.fn(async () => true),
+        resetForm,
+        flattenForm,
+      },
+    });
+
+    await expect(runtime.commandRouter.dispatch("reset-form-fields")).resolves.toEqual({ status: "handled" });
+    expect(resetForm).toHaveBeenCalledWith("session-1", 1, []);
+    expect(applyMutationSnapshot).toHaveBeenCalledWith({ id: "session-1", contentGeneration: 2 }, undefined);
+
+    await expect(runtime.commandRouter.dispatch("flatten-form-fields")).resolves.toEqual({ status: "handled" });
+    expect(flattenForm).toHaveBeenCalledWith("session-1", 1, []);
+    expect(applyMutationSnapshot).toHaveBeenCalledWith({ id: "session-1", contentGeneration: 3 }, undefined);
+  });
+
   it("does not invoke blocking globalThis.alert anywhere in featureRuntime", async () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");

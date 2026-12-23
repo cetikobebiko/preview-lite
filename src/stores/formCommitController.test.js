@@ -19,23 +19,38 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function setup({ signatureCount = 0, confirm = true } = {}) {
+function fillResult(contentGeneration, appearanceWarnings = []) {
+  return { snapshot: { contentGeneration }, appearanceWarnings };
+}
+
+function setup({ signatureCount = 0, formType = "AcroForm", confirm = true } = {}) {
   const drafts = createFormDraftState();
   drafts.bindSession("session");
-  const timers = [];
+  const timers = new Map();
+  let nextTimerId = 1;
   const dependencies = {
     fill: vi.fn(),
-    getFormInfo: vi.fn(async () => ({ form_type: "AcroForm", signature_count: signatureCount })),
+    getFormInfo: vi.fn(async () => ({ form_type: formType, signature_count: signatureCount })),
     confirmSignatureInvalidation: vi.fn(async () => confirm),
-    delay: (callback) => timers.push(callback),
-    cancelDelay: () => {},
+    delay: (callback) => {
+      const id = nextTimerId++;
+      timers.set(id, callback);
+      return id;
+    },
+    cancelDelay: (id) => {
+      timers.delete(id);
+    },
   };
   const controller = createFormCommitController(drafts, dependencies);
   const flush = async () => {
-    while (timers.length) timers.shift()();
+    while (timers.size > 0) {
+      const [[id, cb]] = timers.entries();
+      timers.delete(id);
+      cb();
+    }
     for (let i = 0; i < 10; i += 1) await Promise.resolve();
   };
-  return { drafts, dependencies, controller, flush };
+  return { drafts, dependencies, controller, flush, timers };
 }
 
 const target = (annotIndex, pageIndex = 0) => ({ pageIndex, annotIndex });
@@ -59,7 +74,9 @@ describe("form commit controller", () => {
   it("sends all drafts in one write and keeps a draft edited while the write was in flight", async () => {
     const { drafts, dependencies, controller, flush } = setup();
     const write = deferred();
-    dependencies.fill.mockReturnValueOnce(write.promise).mockResolvedValueOnce({ contentGeneration: 6 });
+    dependencies.fill
+      .mockReturnValueOnce(write.promise)
+      .mockResolvedValueOnce(fillResult(6));
     const onsessionSnapshot = vi.fn();
     drafts.set("name", { kind: "text", value: "Ada", target: target(0) });
     drafts.set("agree", { kind: "checkbox", checked: true, target: target(1) });
@@ -76,7 +93,7 @@ describe("form commit controller", () => {
     drafts.set("name", { kind: "text", value: "Ada Lovelace", target: target(0) });
     controller.request({ sessionId: "session", contentGeneration: 4, onsessionSnapshot });
     await flush();
-    write.resolve({ contentGeneration: 5 });
+    write.resolve(fillResult(5));
     await flush();
 
     expect(drafts.has("agree")).toBe(false);
@@ -90,6 +107,93 @@ describe("form commit controller", () => {
     expect(controller.status).toBe("idle");
   });
 
+  it("records appearanceWarnings before snapshot callback so generation reconciliation preserves them", async () => {
+    const { drafts, dependencies, controller, flush } = setup();
+    const warning = {
+      pageIndex: 0,
+      annotIndex: 1,
+      fieldName: "ad_soyad",
+      undrawnChars: ["ğ", "ı", "İ"],
+      storedValue: "Çağrı Yılmaz İstanbul",
+    };
+    dependencies.fill.mockResolvedValueOnce(fillResult(5, [warning]));
+    const onAppearanceWarnings = vi.fn();
+    const onsessionSnapshot = vi.fn((snapshot) => {
+      // Simulate App's documentScopedState.reconcile firing immediately on snapshot apply:
+      drafts.reconcileGeneration(snapshot.contentGeneration);
+    });
+
+    drafts.set("ad_soyad", { kind: "text", value: "Çağrı Yılmaz İstanbul", target: target(1) });
+    controller.request({
+      sessionId: "session",
+      contentGeneration: 4,
+      onsessionSnapshot,
+      onAppearanceWarnings,
+    });
+    await flush();
+
+    expect(onsessionSnapshot).toHaveBeenCalledWith({ contentGeneration: 5 });
+    expect(onAppearanceWarnings).toHaveBeenCalledWith([warning]);
+    expect(drafts.hasAppearanceWarning("ad_soyad")).toBe(true);
+    expect(drafts.undrawnChars).toEqual(["ğ", "ı", "İ"]);
+
+    // Subsequent clean edit of the same field clears its warning.
+    dependencies.fill.mockResolvedValueOnce(fillResult(6, []));
+    drafts.set("ad_soyad", { kind: "text", value: "Ada", target: target(1) });
+    controller.request({
+      sessionId: "session",
+      contentGeneration: 5,
+      onsessionSnapshot,
+      onAppearanceWarnings,
+    });
+    await flush();
+
+    expect(drafts.hasAppearanceWarning("ad_soyad")).toBe(false);
+    expect(onAppearanceWarnings).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels pending timer and awaits an in-flight fill via cancelPendingAndWait", async () => {
+    const { drafts, dependencies, controller, flush, timers } = setup();
+    // 1. Cancels pending debounce before it runs
+    drafts.set("a", { kind: "text", value: "1", target: target(0) });
+    controller.request({ sessionId: "session", contentGeneration: 1 });
+    expect(timers.size).toBe(1);
+    await controller.cancelPendingAndWait();
+    expect(timers.size).toBe(0);
+    expect(dependencies.fill).not.toHaveBeenCalled();
+
+    // 2. Awaits in-flight fill and suppresses any queued rerun
+    const write = deferred();
+    dependencies.fill.mockReturnValueOnce(write.promise);
+    const onsessionSnapshot = vi.fn();
+    controller.request({ sessionId: "session", contentGeneration: 1, onsessionSnapshot });
+    await flush();
+    expect(controller.status).toBe("saving");
+
+    let settled = false;
+    const waiter = controller.cancelPendingAndWait().then(() => {
+      settled = true;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    write.resolve(fillResult(2));
+    await waiter;
+    expect(settled).toBe(true);
+    expect(onsessionSnapshot).toHaveBeenCalledWith({ contentGeneration: 2 });
+    expect(dependencies.fill).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses dynamic XfaFull documents fail-closed before calling fill", async () => {
+    const { drafts, dependencies, controller, flush } = setup({ formType: "XfaFull" });
+    drafts.set("x", { kind: "text", value: "test", target: target(0) });
+    controller.request({ sessionId: "session", contentGeneration: 1 });
+    await flush();
+    expect(dependencies.fill).not.toHaveBeenCalled();
+    expect(controller.status).toBe("error");
+    expect(controller.error).toContain("XFA");
+  });
+
   it("asks once before invalidating signatures and keeps drafts when declined", async () => {
     const declined = setup({ signatureCount: 1, confirm: false });
     declined.drafts.set("name", { kind: "text", value: "x", target: target(0) });
@@ -101,7 +205,7 @@ describe("form commit controller", () => {
     expect(declined.drafts.has("name")).toBe(true);
 
     const accepted = setup({ signatureCount: 2, confirm: true });
-    accepted.dependencies.fill.mockResolvedValue({ contentGeneration: 2 });
+    accepted.dependencies.fill.mockResolvedValue(fillResult(2));
     accepted.drafts.set("name", { kind: "text", value: "x", target: target(0) });
     accepted.controller.request({ sessionId: "session", contentGeneration: 1 });
     await accepted.flush();
@@ -140,7 +244,7 @@ describe("form commit controller", () => {
 
   it("never sends a stale generation older than one it already learned", async () => {
     const { drafts, dependencies, controller, flush } = setup();
-    dependencies.fill.mockResolvedValue({ contentGeneration: 8 });
+    dependencies.fill.mockResolvedValue(fillResult(8));
     drafts.set("a", { kind: "checkbox", checked: true, target: target(0) });
     controller.request({ sessionId: "session", contentGeneration: 7 });
     await flush();
@@ -169,7 +273,7 @@ describe("form commit controller", () => {
     controller.reconcileContext({ sessionId: "session-b", contentGeneration: 1 });
     drafts.set("name", { kind: "text", value: "DocB", target: target(0) });
 
-    write.resolve({ contentGeneration: 2 });
+    write.resolve(fillResult(2));
     await flush();
 
     // DocB's draft must not be discarded and DocA's snapshot must not fire

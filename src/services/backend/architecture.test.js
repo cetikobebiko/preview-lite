@@ -111,6 +111,8 @@ describe("backend service boundaries", () => {
       "authorSessionFormFields",
       "detectSessionFormFields",
       "fillSessionFormFields",
+      "resetSessionFormFields",
+      "flattenSessionFormFields",
       "getSessionPageAnnotations",
       "addSessionAnnotation",
       "deleteSessionAnnotation",
@@ -257,6 +259,8 @@ describe("backend service boundaries", () => {
       "addSessionAnnotation",
       "deleteSessionAnnotation",
       "fillSessionFormFields",
+      "resetSessionFormFields",
+      "flattenSessionFormFields",
     ];
 
     for (const key of sessionContractKeys) {

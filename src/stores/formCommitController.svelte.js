@@ -61,26 +61,51 @@ export function draftToEdit(fieldName, draft) {
   }
 }
 
+function unwrapFillResult(result) {
+  if (result && typeof result === "object" && "snapshot" in result) {
+    return {
+      snapshot: result.snapshot,
+      appearanceWarnings: Array.isArray(result.appearanceWarnings)
+        ? result.appearanceWarnings
+        : [],
+    };
+  }
+  return {
+    snapshot: result,
+    appearanceWarnings: [],
+  };
+}
+
 export function createFormCommitController(drafts, dependencies = defaultDependencies) {
   const state = $state({ status: "idle", error: "" });
   let request = null;
   let timer = null;
   let running = false;
+  let inflightPromise = null;
   let rerun = false;
   // İmza denetiminden geçmiş oturum: imzası yok ya da kullanıcı uyarıyı kabul etti.
   let signaturesClearedFor = "";
 
-  async function signaturesAllowed(sessionId, contentGeneration) {
-    if (signaturesClearedFor === sessionId) return true;
+  async function inspectBeforeFill(sessionId, contentGeneration) {
+    if (signaturesClearedFor === sessionId) return { allowed: true, reason: "" };
     const info = await dependencies.getFormInfo(sessionId, contentGeneration);
+    if (drafts.sessionId === sessionId) {
+      drafts.setFormInfo?.(info);
+    }
+    if (info?.form_type === "XfaFull") {
+      return { allowed: false, reason: "Dinamik XFA formları düzenlenemez." };
+    }
     if (info?.signature_count && !(await dependencies.confirmSignatureInvalidation(info))) {
-      return false;
+      return {
+        allowed: false,
+        reason: "İmzalı belge kaydedilmedi; taslaklar korunuyor.",
+      };
     }
     signaturesClearedFor = sessionId;
-    return true;
+    return { allowed: true, reason: "" };
   }
 
-  async function run() {
+  async function executeRun() {
     if (running) {
       rerun = true;
       return;
@@ -94,18 +119,18 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
     state.status = "saving";
     state.error = "";
     try {
-      const allowed = await signaturesAllowed(current.sessionId, current.contentGeneration);
+      const check = await inspectBeforeFill(current.sessionId, current.contentGeneration);
       if (drafts.sessionId !== current.sessionId) {
         state.status = "idle";
         state.error = "";
         return;
       }
-      if (!allowed) {
+      if (!check.allowed) {
         state.status = "error";
-        state.error = "İmzalı belge kaydedilmedi; taslaklar korunuyor.";
+        state.error = check.reason;
         return;
       }
-      const snapshot = await dependencies.fill(
+      const rawResult = await dependencies.fill(
         current.sessionId,
         current.contentGeneration,
         pending.map(([fieldName, draft]) => draftToEdit(fieldName, draft)),
@@ -115,6 +140,8 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
         state.error = "";
         return;
       }
+      const { snapshot, appearanceWarnings } = unwrapFillResult(rawResult);
+      const editedFieldNames = pending.map(([fieldName]) => fieldName);
       for (const [fieldName, draft] of pending) {
         if (drafts.get(fieldName) === draft) drafts.discard(fieldName);
       }
@@ -128,26 +155,51 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
       ) {
         request = { ...request, contentGeneration: generation };
       }
+      // Record warnings BEFORE notifying snapshot so generation reconciliation preserves
+      // warnings produced by this commit while clearing them on later external mutations.
+      drafts.applyAppearanceWarnings?.(
+        Number.isSafeInteger(generation) ? generation : null,
+        editedFieldNames,
+        appearanceWarnings,
+      );
       state.status = "idle";
       current.onsessionSnapshot?.(snapshot);
+      if (appearanceWarnings.length > 0) {
+        current.onAppearanceWarnings?.(appearanceWarnings);
+      }
     } catch (error) {
       if (drafts.sessionId !== current.sessionId) {
         state.status = "idle";
         state.error = "";
         return;
       }
+      const code = error?.code || error?.cause?.code;
       state.status = "error";
-      state.error = error?.message || String(error || "Form alanları kaydedilemedi.");
+      state.error =
+        code === "FORM_XFA_UNSUPPORTED"
+          ? "Dinamik XFA formları düzenlenemez."
+          : error?.message || String(error || "Form alanları kaydedilemedi.");
       console.error("Form alanları kaydedilemedi", error);
     } finally {
       running = false;
+      inflightPromise = null;
       if (rerun) {
         rerun = false;
         if (request?.sessionId && request.sessionId === drafts.sessionId) {
-          void run();
+          startRun();
         }
       }
     }
+  }
+
+  function startRun() {
+    if (running) {
+      rerun = true;
+      return inflightPromise;
+    }
+    const promise = executeRun();
+    inflightPromise = promise;
+    return promise;
   }
 
   return {
@@ -164,8 +216,26 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
       if (timer !== null) dependencies.cancelDelay(timer);
       timer = dependencies.delay(() => {
         timer = null;
-        void run();
+        void startRun();
       });
+    },
+
+    // Reset / Flatten öncesi bekleyen debounce zamanlayıcısını iptal eder ve
+    // uçuşta bir commit varsa tamamlanmasını bekler; böylece generation yarışı oluşmaz.
+    async cancelPendingAndWait() {
+      if (timer !== null) {
+        dependencies.cancelDelay(timer);
+        timer = null;
+      }
+      rerun = false;
+      request = null;
+      if (inflightPromise) {
+        await inflightPromise;
+      }
+      if (!running && state.status === "error") {
+        state.status = "idle";
+        state.error = "";
+      }
     },
 
     reconcileContext({ sessionId = "" } = {}) {
@@ -207,6 +277,10 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
 
     get error() {
       return state.error;
+    },
+
+    get isBusy() {
+      return running || timer !== null;
     },
   };
 }

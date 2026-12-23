@@ -41,6 +41,9 @@ export function createDocumentScopedStateReconciler({
     const normalizedSession = sessionId ?? "";
     void aiController?.cancelActiveRequest?.();
     formDrafts?.bindSession?.(normalizedSession);
+    if (!documentChanged) {
+      formDrafts?.reconcileGeneration?.(nextGeneration);
+    }
     formCommits?.reconcileContext?.({ sessionId: normalizedSession, contentGeneration: nextGeneration });
     formDesign?.reconcileContext?.({ sessionId: normalizedSession, contentGeneration: nextGeneration });
     documentCompareState?.reset?.();

@@ -105,6 +105,7 @@
     searchMatches = [],
     onsearchHighlightReady,
     onsessionSnapshot,
+    onAppearanceWarnings = null,
     // Taranmış sayfa banner'ından aranabilir kopya penceresini açar; null ise düğme gösterilmez.
     onOpenSearchablePdf = null,
   } = $props();
@@ -977,6 +978,7 @@
                     contentGeneration={documentGenerationId}
                     {pageIndex}
                     {onsessionSnapshot}
+                    {onAppearanceWarnings}
                   />
                 {/if}
                 {#if ocrPresentation.runnable}

@@ -3,7 +3,11 @@ import { getRuntimeFeatureContext } from "./featureRegistry.js";
 import * as manipulationBackend from "./services/backend/manipulation.js";
 import * as ocrBackend from "./services/backend/ocr.js";
 import * as sessionBackend from "./services/backend/session.js";
-import { ensureSignedIncrementalEditAccepted } from "./services/signatureLossGuard.js";
+import {
+  ensureSignedFormFlattenAccepted,
+  ensureSignedFormResetAccepted,
+  ensureSignedIncrementalEditAccepted,
+} from "./services/signatureLossGuard.js";
 
 // ==========================================
 // AŞAMA 9: Belge Manipülasyonu
@@ -229,6 +233,32 @@ export async function fillFormFields(
   return await guardFeatureAction("form_editing", context, async () =>
     sessionBackend.fillSessionFormFields(sessionId, generation, edits),
   );
+}
+
+// Form alanlarını varsayılan değerlerine (/DV) veya boş/işaretsiz duruma sıfırlar (artımlı, geri alınabilir).
+export async function resetFormFields(
+  sessionId,
+  generation,
+  pages = [],
+  context = getRuntimeFeatureContext(),
+) {
+  return await guardFeatureAction("form_editing", context, async () => {
+    await ensureSignedFormResetAccepted(sessionId, generation, "Form sıfırlama");
+    return await sessionBackend.resetSessionFormFields(sessionId, generation, pages);
+  });
+}
+
+// Form widget'larını sabit sayfa içeriğine düzleştirir (tam yeniden yazım; imzaları geçersiz kılar, geri alınabilir).
+export async function flattenFormFields(
+  sessionId,
+  generation,
+  pages = [],
+  context = getRuntimeFeatureContext(),
+) {
+  return await guardFeatureAction("form_editing", context, async () => {
+    await ensureSignedFormFlattenAccepted(sessionId, generation, "Form düzleştirme");
+    return await sessionBackend.flattenSessionFormFields(sessionId, generation, pages);
+  });
 }
 
 // `normalizedRect`: sayfa görüntü uzayında normalize dikdörtgen (bkz. contracts.js).

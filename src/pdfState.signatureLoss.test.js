@@ -16,6 +16,8 @@ vi.mock("./services/backend/session.js", () => ({
   autoTagSession: vi.fn(async () => ({ contentGeneration: 2 })),
   setSessionReadingOrder: vi.fn(async () => ({ contentGeneration: 2 })),
   setSessionPageBoxes: vi.fn(async () => ({ contentGeneration: 2 })),
+  resetSessionFormFields: vi.fn(async () => ({ snapshot: { contentGeneration: 2 }, resetCount: 1, skippedReadOnlyCount: 0, skippedSignatureCount: 0 })),
+  flattenSessionFormFields: vi.fn(async () => ({ snapshot: { contentGeneration: 2 }, flattenedWidgetCount: 1, preservedAnnotationCount: 0, signaturesInvalidated: true })),
 }));
 
 afterEach(() => {
@@ -99,5 +101,42 @@ describe("autoTagDocument", () => {
     expect(sessionBackend.autoTagSession).toHaveBeenCalledWith("auto-tag-language", 3, {});
     await pdfState.autoTagDocument("auto-tag-language", 4, " en-US ");
     expect(sessionBackend.autoTagSession).toHaveBeenLastCalledWith("auto-tag-language", 4, { language: "en-US" });
+  });
+});
+
+describe("form reset and flatten signature guards", () => {
+  it("guards resetFormFields with incremental/DocMDP P=1 warning and blocks backend on decline", async () => {
+    confirm.mockResolvedValueOnce(false);
+    const declined = await pdfState.resetFormFields("reset-declined", 1, [], runnable).catch((e) => e);
+    expect(isSignatureLossDeclined(declined)).toBe(true);
+    expect(sessionBackend.resetSessionFormFields).not.toHaveBeenCalled();
+
+    sessionBackend.getSessionFormInfo.mockResolvedValueOnce({
+      form_type: "AcroForm",
+      signature_count: 1,
+      signatures_forbid_changes: true,
+    });
+    confirm.mockResolvedValueOnce(true);
+    await pdfState.resetFormFields("reset-p1", 1, [], runnable);
+    expect(confirm.mock.calls[1][0]).toContain("sertifikayı geçersiz kılar");
+    expect(sessionBackend.resetSessionFormFields).toHaveBeenCalledWith("reset-p1", 1, []);
+  });
+
+  it("guards flattenFormFields with dedicated full-rewrite signature invalidation warning every time", async () => {
+    confirm.mockResolvedValueOnce(false);
+    const declined = await pdfState.flattenFormFields("flatten-declined", 1, [], runnable).catch((e) => e);
+    expect(isSignatureLossDeclined(declined)).toBe(true);
+    expect(sessionBackend.flattenSessionFormFields).not.toHaveBeenCalled();
+
+    confirm.mockResolvedValue(true);
+    await pdfState.flattenFormFields("flatten-accepted", 1, [], runnable);
+    await pdfState.flattenFormFields("flatten-accepted", 2, [], runnable);
+    expect(sessionBackend.flattenSessionFormFields).toHaveBeenCalledTimes(2);
+    const message = confirm.mock.calls[1][0];
+    expect(message).toContain("belgeyi baştan yazar");
+    expect(message).toContain("dijital imzaları geçersiz kılar");
+    expect(message).not.toContain("sonuna eklenir");
+    // remember: false re-asks on subsequent flattens in the same session (e.g. after undo).
+    expect(confirm).toHaveBeenCalledTimes(3);
   });
 });

@@ -18,6 +18,8 @@
   import MousePointerClickIcon from "@lucide/svelte/icons/mouse-pointer-click";
   import PenToolIcon from "@lucide/svelte/icons/pen-tool";
   import WandSparklesIcon from "@lucide/svelte/icons/wand-sparkles";
+  import RotateCcwIcon from "@lucide/svelte/icons/rotate-ccw";
+  import LayersIcon from "@lucide/svelte/icons/layers";
   import FormFieldProperties from "./FormFieldProperties.svelte";
   import { isFormTool } from "../stores/formDesignState.svelte.js";
   import Settings2Icon from "@lucide/svelte/icons/settings-2";
@@ -36,7 +38,10 @@
     featureUi,
     colorPalette,
     formDesign = null,
+    formInfo = null,
     onDetectFormFields = null,
+    onResetForm = null,
+    onFlattenForm = null,
     pageCount = 0,
     pageOrder = [],
     currentPageIndex = 0,
@@ -44,6 +49,18 @@
 
   const annotationState = $derived(featureUi("annotation"));
   const formAuthoringState = $derived(featureUi("form_authoring"));
+  const formEditingState = $derived(featureUi("form_editing"));
+  const formActionsDisabled = $derived(
+    !formEditingState.runnable ||
+      formInfo?.form_type === "XfaFull" ||
+      formInfo?.form_type === "None",
+  );
+  const formActionsHint = $derived.by(() => {
+    if (!formEditingState.runnable) return formEditingState.warning;
+    if (formInfo?.form_type === "XfaFull") return "Dinamik XFA formları desteklenmez.";
+    if (formInfo?.form_type === "None") return "Bu belgede etkileşimli form alanı yok.";
+    return "";
+  });
   const formTools = [
     { value: "form-select", label: "Alan seç ve taşı", icon: SquareMousePointerIcon },
     { value: "form-text", label: "Metin alanı ekle", icon: TextCursorInputIcon },
@@ -131,6 +148,36 @@
       {/if}
       {#if isFormTool(annotation.activeTool)}
         <FormFieldProperties design={formDesign} {pageCount} {pageOrder} {currentPageIndex} />
+      {/if}
+    {/if}
+
+    {#if isPdf && formEditingState.visible && (onResetForm || onFlattenForm)}
+      <div class="h-5 w-px bg-border" aria-hidden="true"></div>
+      {#if onResetForm}
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
+            aria-label="Formu sıfırla"
+            disabled={formActionsDisabled}
+            onclick={() => onResetForm()}
+          >
+            <RotateCcwIcon />
+          </Tooltip.Trigger>
+          <Tooltip.Content side="bottom" sideOffset={6}>{formActionsHint || "Formu sıfırla"}</Tooltip.Content>
+        </Tooltip.Root>
+      {/if}
+      {#if onFlattenForm}
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
+            aria-label="Formu düzleştir"
+            disabled={formActionsDisabled}
+            onclick={() => onFlattenForm()}
+          >
+            <LayersIcon />
+          </Tooltip.Trigger>
+          <Tooltip.Content side="bottom" sideOffset={6}>{formActionsHint || "Formu düzleştir"}</Tooltip.Content>
+        </Tooltip.Root>
       {/if}
     {/if}
 

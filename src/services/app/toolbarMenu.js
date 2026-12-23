@@ -10,7 +10,7 @@ const BADGE_LABELS = {
 
 export const badgeLabel = (badge) => (badge ? BADGE_LABELS[badge] ?? badge : "");
 
-export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction, actions }) {
+export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction, actions, formInfo = null }) {
   const feature = (featureId, label, run, extra = {}, visible = featureUi(featureId).visible) => {
     if (!visible) return null;
     const state = featureUi(featureId);
@@ -23,6 +23,15 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
       onSelect: () => onFeatureAction(featureId, run),
       ...extra,
     };
+  };
+  const formActionExtra = (id) => {
+    if (formInfo?.form_type === "XfaFull") {
+      return { id, disabled: true, hint: "Dinamik XFA formları desteklenmez." };
+    }
+    if (formInfo?.form_type === "None") {
+      return { id, disabled: true, hint: "Bu belgede etkileşimli form alanı yok." };
+    }
+    return { id };
   };
   const item = (id, label, onSelect, extra = {}) => ({ id, label, badge: "", hint: "", disabled: false, onSelect, ...extra });
   const panel = (name) => ({ checked: Boolean(ui.panels[name]) });
@@ -93,6 +102,8 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
       feature("signature_settings", "İmza ayarları (TSA ve güven deposu)…", () => ui.openModal("signature_settings"), { id: "signature_settings" }),
       feature("batch_processing", "Toplu işlem…", () => ui.openModal("batch"), { id: "batch" }),
       isPdf ? item("xfdf", "Açıklamalar ve form verisi (XFDF)…", () => ui.openModal("xfdf")) : null,
+      isPdf ? feature("form_editing", "Formu sıfırla…", actions.onResetForm, formActionExtra("reset_form_fields")) : null,
+      isPdf ? feature("form_editing", "Formu düzleştir…", actions.onFlattenForm, formActionExtra("flatten_form_fields")) : null,
       // Destructive export: listed only while the feature can actually run, never as a disabled preview.
       isPdf ? feature("sanitization", "Belgeyi temizle (gizli içerik ve metadata)…", () => ui.openModal("sanitization"), {},
         featureUi("sanitization").visible && featureUi("sanitization").runnable) : null,
