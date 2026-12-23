@@ -1,16 +1,22 @@
 <script>
   import { getContext, untrack } from "svelte";
-  import { getPageFormFields } from "../pdfState.js";
+  import { getPageFormFields, getPageTabOrder } from "../pdfState.js";
   import {
     createFormDesignState,
     FORM_DESIGN_CONTEXT,
   } from "../stores/formDesignState.svelte.js";
+  import {
+    clampNormalizedWidgetRect,
+    rectChanged,
+    rectsIntersect,
+    translateWidgetsInsidePage,
+  } from "../utils/formAlignment.js";
   import { clientPointToLayerNormalized, normalizedRectBetween } from "../utils/pdfGeometry.js";
 
-  // Form tasarım katmanı (docs/engineering/form-authoring-plan.md, Faz B). Koordinat
+  // Form tasarım katmanı (docs/engineering/form-authoring-plan.md, Faz B & C). Koordinat
   // sözleşmesi AnnotationLayer ile aynıdır: katmanın yerel kutusu sayfanın görüntü uzayıdır,
   // dikdörtgenler sol-üst kökenli normalize [0..1] değerlerdir. Her bitmiş hareket (çizim,
-  // taşıma, boyutlandırma, silme) tek bir mutasyon olarak gönderilir.
+  // tekli/çoklu taşıma, boyutlandırma, silme) tek bir mutasyon olarak gönderilir.
   let {
     sessionId = "",
     contentGeneration = 0,
@@ -27,19 +33,28 @@
   // Tıklamayla (sürüklemeden) eklenen alanların boyutu, pt.
   const DEFAULT_SIZES = Object.freeze({
     "form-text": [180, 22],
+    "form-date": [120, 22],
     "form-checkbox": [14, 14],
     "form-radio": [14, 14],
     "form-combo": [150, 22],
     "form-list": [150, 60],
+    "form-button": [100, 26],
+    "form-signature": [180, 50],
   });
   const MIN_DRAG_PX = 6;
   const DEFAULT_OPTIONS = Object.freeze(["Seçenek 1", "Seçenek 2", "Seçenek 3"]);
+  const DEFAULT_DATE_FORMAT = "dd.mm.yyyy";
+  const DEFAULT_BUTTON_CAPTION = "Düğme";
 
   const design = getContext(FORM_DESIGN_CONTEXT) ?? createFormDesignState();
 
   let widgets = $state([]);
   let layerRef = $state();
-  // Sürüklenen çizim/taşıma/boyutlandırma: { mode, start, origin, rect, widget? }
+  // Sürüklenen işlem:
+  // - draw: { mode: "draw", start, rect }
+  // - marquee: { mode: "marquee", start, rect, additive }
+  // - move: { mode: "move", start, widgets, rects: Map<number, Rect>, collapseToWidget }
+  // - resize: { mode: "resize", start, origin, rect, widget }
   let gesture = $state(null);
 
   $effect(() => {
@@ -54,11 +69,29 @@
       return;
     }
     let current = true;
-    getPageFormFields(request.sessionId, request.contentGeneration, request.pageIndex)
-      .then((result) => {
+    Promise.all([
+      getPageFormFields(request.sessionId, request.contentGeneration, request.pageIndex),
+      typeof getPageTabOrder === "function"
+        ? getPageTabOrder(request.sessionId, request.contentGeneration, request.pageIndex).catch(
+            () => null,
+          )
+        : Promise.resolve(null),
+    ])
+      .then(([result, tabOrder]) => {
         if (!current) return;
-        widgets = Array.isArray(result) ? result.filter((widget) => widget.normalized_rect) : [];
-        untrack(() => reselect(request));
+        const loaded = Array.isArray(result) ? result.filter((widget) => widget.normalized_rect) : [];
+        widgets = loaded;
+        untrack(() => {
+          design.registerPageData?.({
+            sessionId: request.sessionId,
+            contentGeneration: request.contentGeneration,
+            pageIndex: request.pageIndex,
+            widgets: loaded,
+            tabOrder: tabOrder ?? null,
+            onsessionSnapshot,
+          });
+          reselect(request);
+        });
       })
       .catch((error) => {
         if (current) console.error("Form alanları yüklenemedi", error);
@@ -72,10 +105,23 @@
     const pending = design.pendingSelect;
     const selection = design.selection;
     if (pending?.sessionId === request.sessionId && pending.pageIndex === request.pageIndex) {
-      const widget = pending.newest
-        ? widgets.reduce((last, item) => (!last || item.annot_index > last.annot_index ? item : last), null)
-        : widgets.find((item) => item.field_name === pending.fieldName);
       design.clearPendingSelect();
+      if (Array.isArray(pending.annotIndices)) {
+        const indexSet = new Set(pending.annotIndices);
+        const matched = widgets.filter((item) => indexSet.has(item.annot_index));
+        const primary =
+          matched.find((item) => item.annot_index === pending.primaryAnnotIndex) ?? matched[0] ?? null;
+        if (matched.length > 0) {
+          design.selectMany(context(), pageIndex, matched, primary);
+        }
+        return;
+      }
+      const widget = pending.newest
+        ? widgets.reduce(
+            (last, item) => (!last || item.annot_index > last.annot_index ? item : last),
+            null,
+          )
+        : widgets.find((item) => item.field_name === pending.fieldName);
       if (widget) selectWidget(widget);
       return;
     }
@@ -98,12 +144,24 @@
     design.select({ sessionId, contentGeneration, pageIndex, widget, onsessionSnapshot });
   }
 
+  function selectedWidgetsOnPage() {
+    const selection = design.selection;
+    if (!selection || selection.sessionId !== sessionId || selection.pageIndex !== pageIndex) {
+      return [];
+    }
+    return selection.widgets ?? (selection.widget ? [selection.widget] : []);
+  }
+
   function isSelected(widget) {
+    return selectedWidgetsOnPage().some((item) => item.annot_index === widget.annot_index);
+  }
+
+  function isPrimarySelected(widget) {
     const selection = design.selection;
     return (
       selection?.sessionId === sessionId &&
       selection.pageIndex === pageIndex &&
-      selection.widget.annot_index === widget.annot_index
+      selection.widget?.annot_index === widget.annot_index
     );
   }
 
@@ -121,25 +179,9 @@
     });
   }
 
-  function clamp(value, min, max) {
-    return Math.min(Math.max(value, min), max);
-  }
-
-  // Dikdörtgeni sayfanın içinde tutar.
-  function insidePage(rect) {
-    const width = clamp(rect.width, 0.001, 1);
-    const height = clamp(rect.height, 0.001, 1);
-    return {
-      x: clamp(rect.x, 0, 1 - width),
-      y: clamp(rect.y, 0, 1 - height),
-      width,
-      height,
-    };
-  }
-
   function sizedRect(point, [widthPt, heightPt]) {
     if (!(pageWidth > 0) || !(pageHeight > 0)) return null;
-    return insidePage({
+    return clampNormalizedWidgetRect({
       x: point.x,
       y: point.y,
       width: widthPt / pageWidth,
@@ -164,7 +206,9 @@
       while (names.has(`Group${n}`)) n += 1;
       group = `Group${n}`;
     }
-    const members = widgets.filter((widget) => widget.kind === "RadioButton" && widget.field_name === group).length;
+    const members = widgets.filter(
+      (widget) => widget.kind === "RadioButton" && widget.field_name === group,
+    ).length;
     return { group, export: `Choice${members + 1}` };
   }
 
@@ -172,6 +216,8 @@
     switch (tool) {
       case "form-text":
         return { kind: "text", multiline: false };
+      case "form-date":
+        return { kind: "date", format: DEFAULT_DATE_FORMAT };
       case "form-checkbox":
         return { kind: "checkbox" };
       case "form-radio":
@@ -180,6 +226,10 @@
         return { kind: "combo", options: [...DEFAULT_OPTIONS], editable: false };
       case "form-list":
         return { kind: "list", options: [...DEFAULT_OPTIONS], multi: false };
+      case "form-button":
+        return { kind: "push_button", caption: DEFAULT_BUTTON_CAPTION };
+      case "form-signature":
+        return { kind: "signature" };
       default:
         return null;
     }
@@ -187,24 +237,51 @@
 
   function handlePointerDown(event) {
     if (event.button !== 0 || design.busy) return;
+    design.setActivePageIndex?.(pageIndex);
     const point = localPoint(event);
     if (!point) return;
     const box = event.target.closest?.("[data-annot-index]");
     if (activeTool === "form-select") {
       if (!box) {
-        design.clearSelection();
-        return;
+        if (!event.shiftKey) design.clearSelection();
+        gesture = {
+          mode: "marquee",
+          start: point,
+          rect: normalizedRectBetween(point, point),
+          additive: Boolean(event.shiftKey),
+        };
+      } else {
+        const widget = widgets.find((item) => String(item.annot_index) === box.dataset.annotIndex);
+        if (!widget) return;
+        if (event.shiftKey) {
+          design.toggleSelect(context(), pageIndex, widget);
+          event.preventDefault();
+          return;
+        }
+        const alreadyMulti = isSelected(widget) && selectedWidgetsOnPage().length > 1;
+        if (!alreadyMulti) {
+          selectWidget(widget);
+        }
+        if (event.target.dataset.handle === "resize") {
+          gesture = {
+            mode: "resize",
+            start: point,
+            origin: { ...widget.normalized_rect },
+            rect: { ...widget.normalized_rect },
+            widget,
+          };
+        } else {
+          const moving = alreadyMulti ? selectedWidgetsOnPage() : [widget];
+          const rects = new Map(moving.map((item) => [item.annot_index, { ...item.normalized_rect }]));
+          gesture = {
+            mode: "move",
+            start: point,
+            widgets: moving,
+            rects,
+            collapseToWidget: alreadyMulti ? widget : null,
+          };
+        }
       }
-      const widget = widgets.find((item) => String(item.annot_index) === box.dataset.annotIndex);
-      if (!widget) return;
-      selectWidget(widget);
-      gesture = {
-        mode: event.target.dataset.handle === "resize" ? "resize" : "move",
-        start: point,
-        origin: { ...widget.normalized_rect },
-        rect: { ...widget.normalized_rect },
-        widget,
-      };
     } else if (newField(activeTool)) {
       gesture = { mode: "draw", start: point, rect: normalizedRectBetween(point, point) };
     } else {
@@ -220,12 +297,12 @@
     if (!point) return;
     const dx = point.x - gesture.start.x;
     const dy = point.y - gesture.start.y;
-    if (gesture.mode === "draw") {
+    if (gesture.mode === "draw" || gesture.mode === "marquee") {
       gesture.rect = normalizedRectBetween(gesture.start, point);
     } else if (gesture.mode === "move") {
-      gesture.rect = insidePage({ ...gesture.origin, x: gesture.origin.x + dx, y: gesture.origin.y + dy });
-    } else {
-      gesture.rect = insidePage({
+      gesture.rects = translateWidgetsInsidePage(gesture.widgets, dx, dy);
+    } else if (gesture.mode === "resize") {
+      gesture.rect = clampNormalizedWidgetRect({
         ...gesture.origin,
         width: Math.max(gesture.origin.width + dx, 0.005),
         height: Math.max(gesture.origin.height + dy, 0.005),
@@ -241,16 +318,59 @@
     if (finished.mode === "draw") {
       const field = newField(activeTool);
       const rect = largeEnough(finished.rect)
-        ? insidePage(finished.rect)
+        ? clampNormalizedWidgetRect(finished.rect)
         : sizedRect(finished.start, DEFAULT_SIZES[activeTool]);
       if (!field || !rect) return;
       void design.add(context(), { op: "add", pageIndex, normalizedRect: rect, field, name: null });
       return;
     }
-    const moved = ["x", "y", "width", "height"].some(
-      (key) => Math.abs(finished.rect[key] - finished.origin[key]) > 1e-4,
-    );
-    if (moved) void design.moveSelected(finished.rect);
+    if (finished.mode === "marquee") {
+      if (!largeEnough(finished.rect)) return;
+      const hit = widgets.filter((item) => rectsIntersect(item.normalized_rect, finished.rect));
+      if (finished.additive) {
+        const existing = selectedWidgetsOnPage();
+        const merged = [...existing];
+        for (const item of hit) {
+          if (!merged.some((candidate) => candidate.annot_index === item.annot_index)) {
+            merged.push(item);
+          }
+        }
+        design.selectMany(context(), pageIndex, merged, existing[0] ?? merged[0] ?? null);
+      } else {
+        design.selectMany(context(), pageIndex, hit);
+      }
+      return;
+    }
+    if (finished.mode === "resize") {
+      if (rectChanged(finished.rect, finished.origin)) {
+        void design.moveSelected(finished.rect);
+      }
+      return;
+    }
+    if (finished.mode === "move") {
+      const moveOps = [];
+      for (const item of finished.widgets) {
+        const nextRect = finished.rects.get(item.annot_index);
+        if (nextRect && rectChanged(nextRect, item.normalized_rect)) {
+          moveOps.push({
+            op: "move",
+            pageIndex,
+            annotIndex: item.annot_index,
+            fieldName: item.field_name,
+            normalizedRect: nextRect,
+          });
+        }
+      }
+      if (moveOps.length === 0) {
+        if (finished.collapseToWidget) selectWidget(finished.collapseToWidget);
+        return;
+      }
+      if (finished.widgets.length === 1) {
+        void design.moveSelected(moveOps[0].normalizedRect);
+      } else {
+        void design.moveMany(moveOps);
+      }
+    }
   }
 
   function handleKeyDown(event) {
@@ -264,7 +384,25 @@
   }
 
   function displayRect(widget) {
-    return gesture?.widget?.annot_index === widget.annot_index ? gesture.rect : widget.normalized_rect;
+    if (gesture?.mode === "resize" && gesture.widget?.annot_index === widget.annot_index) {
+      return gesture.rect;
+    }
+    if (gesture?.mode === "move" && gesture.rects?.has(widget.annot_index)) {
+      return gesture.rects.get(widget.annot_index);
+    }
+    return widget.normalized_rect;
+  }
+
+  function widgetKindLabel(widget) {
+    if (widget.kind === "Text" && widget.date_format) return "Tarih";
+    return KIND_LABELS[widget.kind] ?? "Alan";
+  }
+
+  function widgetTitle(widget) {
+    const parts = [`${widgetKindLabel(widget)}: ${widget.field_name}`];
+    if (widget.date_format) parts.push(`(${widget.date_format})`);
+    if (widget.rotation) parts.push(`${widget.rotation}°`);
+    return parts.join(" ");
   }
 
   const KIND_LABELS = Object.freeze({
@@ -295,16 +433,33 @@
 >
   {#each widgets as widget (widget.annot_index)}
     {@const selected = isSelected(widget)}
+    {@const primary = isPrimarySelected(widget)}
+    {@const singleSelected = selected && selectedWidgetsOnPage().length === 1}
     <div
-      class="design-field"
+      class="design-field kind-{widget.kind.toLowerCase()}"
       class:selected
+      class:primary-selected={primary && selectedWidgetsOnPage().length > 1}
       class:hidden-field={widget.hidden}
+      class:date-field={widget.kind === "Text" && Boolean(widget.date_format)}
       style={percentStyle(displayRect(widget))}
       data-annot-index={widget.annot_index}
-      title="{KIND_LABELS[widget.kind] ?? 'Alan'}: {widget.field_name}"
+      data-rotation={widget.rotation ?? 0}
+      title={widgetTitle(widget)}
     >
-      <span class="design-label">{widget.field_name}</span>
-      {#if selected && activeTool === "form-select"}
+      <span class="design-label">
+        {widget.field_name}
+        {#if widget.kind === "Text" && widget.date_format}
+          <span class="design-tag">Tarih</span>
+        {/if}
+      </span>
+      {#if widget.kind === "PushButton"}
+        <span class="design-preview-button">{widget.caption || widget.field_name}</span>
+      {:else if widget.kind === "Signature"}
+        <span class="design-preview-signature">İmza alanı</span>
+      {:else if widget.kind === "Text" && widget.date_format}
+        <span class="design-preview-date">{widget.date_format}</span>
+      {/if}
+      {#if singleSelected && activeTool === "form-select"}
         <span class="resize-handle" data-handle="resize" aria-label="Boyutlandır"></span>
       {/if}
     </div>
@@ -312,6 +467,8 @@
 
   {#if gesture?.mode === "draw"}
     <div class="draw-preview" style={percentStyle(gesture.rect)}></div>
+  {:else if gesture?.mode === "marquee"}
+    <div class="marquee-preview" style={percentStyle(gesture.rect)}></div>
   {/if}
 </div>
 
@@ -337,6 +494,9 @@
   .design-field {
     position: absolute;
     box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     border: 1px solid #2563eb;
     background: rgba(37, 99, 235, 0.12);
     cursor: move;
@@ -351,15 +511,34 @@
     opacity: 0.6;
   }
 
+  .design-field.kind-signature {
+    border-style: dashed;
+    border-color: #7c3aed;
+    background: rgba(124, 58, 237, 0.1);
+  }
+
+  .design-field.kind-pushbutton {
+    border-color: #475569;
+    background: rgba(148, 163, 184, 0.25);
+  }
+
   .design-field.selected {
     border: 2px solid #f59e0b;
     background: rgba(245, 158, 11, 0.15);
+  }
+
+  .design-field.primary-selected {
+    outline: 2px solid #d97706;
+    outline-offset: 1px;
   }
 
   .design-label {
     position: absolute;
     left: 0;
     bottom: 100%;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     max-width: 100%;
     overflow: hidden;
     padding: 0 3px;
@@ -372,8 +551,46 @@
     pointer-events: none;
   }
 
+  .design-field.kind-signature .design-label {
+    background: #7c3aed;
+  }
+
   .design-field.selected .design-label {
     background: #f59e0b;
+  }
+
+  .design-tag {
+    padding: 0 2px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.22);
+    font-size: 9px;
+  }
+
+  .design-preview-button,
+  .design-preview-signature,
+  .design-preview-date {
+    max-width: 100%;
+    padding: 0 4px;
+    overflow: hidden;
+    font: 10px/1.2 system-ui, sans-serif;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+
+  .design-preview-button {
+    color: #1e293b;
+    font-weight: 600;
+  }
+
+  .design-preview-signature {
+    color: #5b21b6;
+    font-style: italic;
+  }
+
+  .design-preview-date {
+    color: #1d4ed8;
+    opacity: 0.75;
   }
 
   .resize-handle {
@@ -393,6 +610,14 @@
     box-sizing: border-box;
     border: 1px dashed #2563eb;
     background: rgba(37, 99, 235, 0.1);
+    pointer-events: none;
+  }
+
+  .marquee-preview {
+    position: absolute;
+    box-sizing: border-box;
+    border: 1px dashed #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
     pointer-events: none;
   }
 </style>

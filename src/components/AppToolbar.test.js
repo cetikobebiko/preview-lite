@@ -145,5 +145,30 @@ describe("MarkupToolbar", () => {
     expect(view.queryByRole("radio", { name: "Dalgalı altı çizili" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Elips" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Metin alanı ekle" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Tarih alanı ekle" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Düğme ekle" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "İmza alanı ekle" })).toBeNull();
+  });
+
+  it("shows Faz C form authoring tools (Date, PushButton, Signature) for PDF documents", async () => {
+    const annotation = { activeTool: "pointer", activeColor: "#ffcc00", strokeColor: "#ffffff", strokeSize: 2 };
+    const view = render(MarkupToolbar, {
+      props: {
+        isPdf: true,
+        annotation,
+        ui: createUiState(),
+        featureUi: feature(["annotation", "form_authoring"]),
+        colorPalette: ["#ffffff"],
+        formDesign: { selection: null, activePage: null, busy: false, error: "" },
+        pageCount: 3,
+      },
+    });
+
+    await fireEvent.click(view.getByRole("radio", { name: "Tarih alanı ekle" }));
+    expect(annotation.activeTool).toBe("form-date");
+    await fireEvent.click(view.getByRole("radio", { name: "Düğme ekle" }));
+    expect(annotation.activeTool).toBe("form-button");
+    await fireEvent.click(view.getByRole("radio", { name: "İmza alanı ekle" }));
+    expect(annotation.activeTool).toBe("form-signature");
   });
 });

@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
-import { getPageFormFields } from "../pdfState.js";
+import { getPageFormFields, getPageTabOrder } from "../pdfState.js";
 import { createFormDesignState, FORM_DESIGN_CONTEXT } from "../stores/formDesignState.svelte.js";
 import FormDesignLayer from "./FormDesignLayer.svelte";
 
-vi.mock("../pdfState.js", () => ({ getPageFormFields: vi.fn(), authorFormFields: vi.fn(), detectFormFields: vi.fn() }));
+vi.mock("../pdfState.js", () => ({
+  getPageFormFields: vi.fn(),
+  getPageTabOrder: vi.fn(async () => null),
+  authorFormFields: vi.fn(),
+  detectFormFields: vi.fn(),
+}));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ confirm: vi.fn() }));
 vi.mock("../services/backend/session.js", () => ({ getSessionFormInfo: vi.fn() }));
 
@@ -31,8 +36,9 @@ function stubLayer(layer) {
   layer.releasePointerCapture = () => {};
 }
 
-function setup(props = {}, widgets = WIDGETS) {
+function setup(props = {}, widgets = WIDGETS, tabOrder = null) {
   getPageFormFields.mockResolvedValue(widgets);
+  getPageTabOrder.mockResolvedValue(tabOrder);
   const author = vi.fn(async () => ({ contentGeneration: 6 }));
   const design = createFormDesignState({ author, ensureSigned: vi.fn(async () => {}) });
   const onsessionSnapshot = vi.fn();
@@ -143,5 +149,81 @@ describe("FormDesignLayer", () => {
     expect(design.selection).not.toBeNull();
     await fireEvent.pointerDown(layer, at(0.9, 0.9));
     expect(design.selection).toBeNull();
+  });
+
+  it("adds Date, PushButton, and Signature fields with default sizes and payloads", async () => {
+    for (const [tool, expectedField, expectedSize] of [
+      ["form-date", { kind: "date", format: "dd.mm.yyyy" }, [120 / 600, 22 / 800]],
+      ["form-button", { kind: "push_button", caption: "Düğme" }, [100 / 600, 26 / 800]],
+      ["form-signature", { kind: "signature" }, [180 / 600, 50 / 800]],
+    ]) {
+      const { layer, author, unmount } = setup({ activeTool: tool });
+      await waitFor(() => expect(getPageFormFields).toHaveBeenCalled());
+      await fireEvent.pointerDown(layer, at(0.2, 0.2));
+      await fireEvent.pointerUp(layer, at(0.2, 0.2));
+      await waitFor(() => expect(author).toHaveBeenCalledTimes(1));
+      const [op] = author.mock.calls[0][2];
+      expect(op.field).toEqual(expectedField);
+      expect(op.normalizedRect.width).toBeCloseTo(expectedSize[0], 9);
+      expect(op.normalizedRect.height).toBeCloseTo(expectedSize[1], 9);
+      unmount();
+    }
+  });
+
+  it("supports Shift+click and marquee multi-select, batched multi-drag, and batched multi-delete", async () => {
+    const { container, layer, author, design } = setup({ activeTool: "form-select" }, WIDGETS, "R");
+    const box0 = await findBox(container, 0);
+    const box1 = await findBox(container, 1);
+
+    // Loads and registers page tabOrder alongside widgets
+    await waitFor(() => expect(design.activePage?.tabOrder).toBe("R"));
+
+    // Shift+click selects both widgets
+    await fireEvent.pointerDown(box0, at(0.2, 0.12));
+    await fireEvent.pointerUp(layer, at(0.2, 0.12));
+    await fireEvent.pointerDown(box1, { ...at(0.12, 0.31), shiftKey: true });
+    expect(design.selectedCount).toBe(2);
+
+    // Dragging one selected widget moves both in ONE batched request
+    await fireEvent.pointerDown(box0, at(0.2, 0.12));
+    await fireEvent.pointerMove(layer, at(0.3, 0.22));
+    await fireEvent.pointerUp(layer, at(0.3, 0.22));
+    await waitFor(() => expect(author).toHaveBeenCalledTimes(1));
+    expect(author.mock.calls[0][2]).toHaveLength(2);
+    expect(author.mock.calls[0][2].map((o) => o.op)).toEqual(["move", "move"]);
+
+    // Marquee drag selects both widgets
+    await fireEvent.pointerDown(layer, at(0.05, 0.05));
+    await fireEvent.pointerMove(layer, at(0.6, 0.4));
+    await fireEvent.pointerUp(layer, at(0.6, 0.4));
+    expect(design.selectedCount).toBe(2);
+
+    // Delete key removes both widgets in ONE batched request
+    await fireEvent.keyDown(window, { key: "Delete" });
+    await waitFor(() => expect(author).toHaveBeenCalledTimes(2));
+    expect(author.mock.calls[1][2]).toEqual([
+      { op: "delete", pageIndex: 0, annotIndex: 0, fieldName: "name" },
+      { op: "delete", pageIndex: 0, annotIndex: 1, fieldName: "Group1" },
+    ]);
+  });
+
+  it("renders PushButton caption, Signature badge, Date format badge, and rotated metadata", async () => {
+    const rich = [
+      { ...widget(0, "Date1", "Text", { x: 0.1, y: 0.1, width: 0.2, height: 0.04 }), date_format: "dd.mm.yyyy", rotation: 90 },
+      { ...widget(1, "Button1", "PushButton", { x: 0.1, y: 0.2, width: 0.2, height: 0.05 }), caption: "Onayla", rotation: 180 },
+      { ...widget(2, "Signature1", "Signature", { x: 0.1, y: 0.3, width: 0.3, height: 0.08 }), rotation: 270 },
+    ];
+    const { container } = setup({ activeTool: "form-select" }, rich);
+    const dateBox = await findBox(container, 0);
+    const btnBox = await findBox(container, 1);
+    const sigBox = await findBox(container, 2);
+
+    expect(dateBox.textContent).toContain("Tarih");
+    expect(dateBox.textContent).toContain("dd.mm.yyyy");
+    expect(dateBox.dataset.rotation).toBe("90");
+    expect(btnBox.textContent).toContain("Onayla");
+    expect(btnBox.dataset.rotation).toBe("180");
+    expect(sigBox.textContent).toContain("İmza alanı");
+    expect(sigBox.dataset.rotation).toBe("270");
   });
 });

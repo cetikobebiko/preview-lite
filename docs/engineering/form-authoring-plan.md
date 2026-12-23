@@ -293,11 +293,16 @@ yerde, ama yazı sayfayla birlikte dönmez), etiket için metin tanıma, algıla
 eklemeden önce gösterme. 60 pt'den yüksek kutular (PdfCraft sınırı) çerçeve sayılır ve alan
 almaz.
 
-### Faz C — Sonraki adımlar (ayrı karar)
+### Faz C — Gelişmiş form yazarlığı (2026-12-23)
 
-- Alanı başka sayfalara çoğaltma, sekme sırası (`/Tabs`), hizalama/dağıtma araçları.
-- Push button, imza alanı, tarih alanı (JavaScript format eylemi ister).
-- Görünüm sekmesi: kenar/zemin rengi, font boyutu, kenar stili.
+Uygulandı:
+
+- **Yeni alan türleri:** `PushButton` (`form-button`, `/FT /Btn` + `1<<16`, `/MK /CA` başlık, `/AP /N` yalnızca kutu çizer ve kullanıcı metnini içerik akışına sokmaz), `Signature` (`form-signature`, imzasız `/FT /Sig` yer tutucu, `/V` yazılmaz ve `FormInfo.signature_count` artmaz), `Date` (`form-date`, `/FT /Tx` + `forms::af::format_js(&Format::Date)` ile üretilen `/AA /F` `AFDate_FormatEx` ve `/AA /K` `AFDate_KeystrokeEx`; mevcut `forms/fill.rs` ve `forms/af.rs` ile JS motoru olmadan çalışır).
+- **Görünüm (Appearance) ve okuma modeli:** `FieldAppearancePatch` (`borderColor`, `fillColor`, `borderWidth`, `borderStyle`, `fontFamily` (`Helv`/`TiRo`/`Cour`), `fontSize` (`0` = Otomatik veya `4..=72`), `textColor`). Değerli metin/seçim alanlarında kullanıcı metni içerik akışına yazılmaz; `/AP` kaldırılarak PDFium'un güncel `/DA`/`/MK`/`/BS` ile yeniden sentezlemesi sağlanır.
+- **Worker-only `lopdf` yapısal geri okuma gerekçesi (AGENTS.md):** PDFium public C API'si `/MK` (`/BC`, `/BG`, `/CA`, `/R`), `/BS` (`/W`, `/S`), kalıtılan `/DA`, `/TU`, `/MaxLen`, `/AA /F` tarih biçimi ve sayfa `/Tabs` değerini döndüremez. Render, geometri, widget listesi, `annot_index`, `kind`, değer, bayraklar ve yazım sonrası doğrulama PDFium otoritesinde kalır; yalnızca eksik yapısal anahtarlar izole viewer worker sürecindeki mevcut bounded `WorkerDocument::accessibility_document()` (64 MiB sınırı, credential-aware) ile zenginleştirilir ve okunamayan/büyük belgelerde zarifçe `None` döner. Ana Tauri sürecinde hiçbir PDF ayrıştırması yapılmaz.
+- **Sayfa ve düzenleme işlemleri:** `Duplicate` (tüm/tek/çift/özel aralık, en fazla 500 hedef sayfa, `unique` veya `linked` — Signature için `linked` reddedilir), `SetPageTabOrder` (`/Tabs`: `R`, `C`, `S`, `A`, `W` veya `null` ile kaldırma) + `get_session_page_tab_order`, `ReorderPageWidgets` (yalnız widget yuvalarını yerinde permüte eder; diğer annotation indeksleri korunur), çoklu seçim (Shift+tık ve marquee) + hizalama/dağıtma/boyut eşitleme (tek toplu `Move` mutasyonu; `MAX_AUTHOR_OPS = 200`).
+- **Döndürülmüş sayfalar (`/MK /R`):** `Add`, `Duplicate` ve `detect_form_fields` etkin sayfa döndürmesini (`0/90/180/270`) `/MK /R` olarak yazar ve `/AP /N` `/BBox` + `/Matrix` dönüşümüyle görünümü dik çizer; `Move`/`SetProps` mevcut `/MK /R`'yi korur.
+- **Frontend:** `MarkupToolbar`'da 3 yeni araç, `FormFieldProperties`'te `Genel` + `Görünüm` sekmeli açılır panel, `Çoğalt`, `Hizala / Dağıt` ve `Sekme sırası` açılır panelleri, `FormDesignLayer`'da çoklu seçim + marquee + toplu sürükleme/silme, `FormLayer`'da Tarih ipucu/placeholder ile pasif `PushButton` ve `Signature` yer tutucuları.
 
 ## 6. Mimari riskler
 
@@ -339,6 +344,6 @@ almaz.
 
 ## 10. Kapsam dışı
 
-- Push button, imza alanı, tarih/sayı format eylemleri (JavaScript), hesaplama.
-- Görünüm sekmesi (renk, font, kenar stili), alan çoğaltma, sekme sırası düzenleme.
+- Sayı/yüzde/özel maske/hesaplama yazım arayüzü (mevcut `forms/af.rs` doldurma sırasında çalıştırır).
+- Tam JavaScript motoru (kasıtlı olarak kapsam dışı).
 - XFA formları.

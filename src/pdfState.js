@@ -174,6 +174,27 @@ export async function getFormInfo(
   );
 }
 
+// Sayfanın `/Tabs` sekme sırasını okur (Faz C); yoksa veya okunamazsa `null` döner.
+export async function getPageTabOrder(
+  sessionId,
+  generation,
+  pageIndex,
+  context = getRuntimeFeatureContext(),
+) {
+  return await guardFeatureAction("form_authoring", context, async () => {
+    try {
+      return await sessionBackend.getSessionPageTabOrder(
+        sessionId,
+        generation,
+        pageIndex,
+      );
+    } catch (error) {
+      console.error("Sayfa sekme sırası okuma hatası:", error);
+      return null;
+    }
+  });
+}
+
 // Form alanı ekler, siler, taşır ya da özelliklerini değiştirir (form-authoring-plan.md).
 export async function authorFormFields(
   sessionId,

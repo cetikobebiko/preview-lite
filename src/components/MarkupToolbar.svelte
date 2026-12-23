@@ -10,10 +10,13 @@
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import SquareMousePointerIcon from "@lucide/svelte/icons/square-mouse-pointer";
   import TextCursorInputIcon from "@lucide/svelte/icons/text-cursor-input";
+  import CalendarIcon from "@lucide/svelte/icons/calendar";
   import SquareCheckIcon from "@lucide/svelte/icons/square-check";
   import CircleDotIcon from "@lucide/svelte/icons/circle-dot";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ListIcon from "@lucide/svelte/icons/list";
+  import MousePointerClickIcon from "@lucide/svelte/icons/mouse-pointer-click";
+  import PenToolIcon from "@lucide/svelte/icons/pen-tool";
   import WandSparklesIcon from "@lucide/svelte/icons/wand-sparkles";
   import FormFieldProperties from "./FormFieldProperties.svelte";
   import { isFormTool } from "../stores/formDesignState.svelte.js";
@@ -26,17 +29,31 @@
   import { cn } from "$lib/utils";
   import { badgeLabel } from "../services/app/toolbarMenu.js";
 
-  let { isPdf = true, annotation, ui, featureUi, colorPalette, formDesign = null, onDetectFormFields = null } = $props();
+  let {
+    isPdf = true,
+    annotation,
+    ui,
+    featureUi,
+    colorPalette,
+    formDesign = null,
+    onDetectFormFields = null,
+    pageCount = 0,
+    pageOrder = [],
+    currentPageIndex = 0,
+  } = $props();
 
   const annotationState = $derived(featureUi("annotation"));
   const formAuthoringState = $derived(featureUi("form_authoring"));
   const formTools = [
     { value: "form-select", label: "Alan seç ve taşı", icon: SquareMousePointerIcon },
     { value: "form-text", label: "Metin alanı ekle", icon: TextCursorInputIcon },
+    { value: "form-date", label: "Tarih alanı ekle", icon: CalendarIcon },
     { value: "form-checkbox", label: "Onay kutusu ekle", icon: SquareCheckIcon },
     { value: "form-radio", label: "Radio düğmesi ekle", icon: CircleDotIcon },
     { value: "form-combo", label: "Açılır liste ekle", icon: ChevronDownIcon },
     { value: "form-list", label: "Liste kutusu ekle", icon: ListIcon },
+    { value: "form-button", label: "Düğme ekle", icon: MousePointerClickIcon },
+    { value: "form-signature", label: "İmza alanı ekle", icon: PenToolIcon },
   ];
   const tools = [
     { value: "pointer", label: "Seçim", icon: MousePointerIcon, gated: false, imageSupported: true },
@@ -113,7 +130,7 @@
         </Tooltip.Root>
       {/if}
       {#if isFormTool(annotation.activeTool)}
-        <FormFieldProperties design={formDesign} />
+        <FormFieldProperties design={formDesign} {pageCount} {pageOrder} {currentPageIndex} />
       {/if}
     {/if}
 
