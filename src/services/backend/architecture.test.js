@@ -193,6 +193,7 @@ describe("backend service boundaries", () => {
       "get_session_page_annotations",
       "get_session_form_info",
       "get_session_page_form_fields",
+      "get_session_page_tab_order",
       "render_session_page",
       "render_session_thumbnail",
       "get_session_page_text_layout",

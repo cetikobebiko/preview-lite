@@ -79,14 +79,15 @@
     ])
       .then(([result, tabOrder]) => {
         if (!current) return;
-        const loaded = Array.isArray(result) ? result.filter((widget) => widget.normalized_rect) : [];
+        const allWidgets = Array.isArray(result) ? result : [];
+        const loaded = allWidgets.filter((widget) => widget.normalized_rect);
         widgets = loaded;
         untrack(() => {
           design.registerPageData?.({
             sessionId: request.sessionId,
             contentGeneration: request.contentGeneration,
             pageIndex: request.pageIndex,
-            widgets: loaded,
+            widgets: allWidgets,
             tabOrder: tabOrder ?? null,
             onsessionSnapshot,
           });

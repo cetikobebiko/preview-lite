@@ -226,4 +226,19 @@ describe("FormDesignLayer", () => {
     expect(sigBox.textContent).toContain("İmza alanı");
     expect(sigBox.dataset.rotation).toBe("270");
   });
+
+  it("preserves widgets with null bounds in registered page data while skipping them on the canvas", async () => {
+    const withNullRect = [
+      widget(0, "visible", "Text", { x: 0.1, y: 0.1, width: 0.3, height: 0.05 }),
+      widget(1, "hidden_bounds", "Text", null),
+      widget(2, "second", "Checkbox", { x: 0.5, y: 0.2, width: 0.04, height: 0.04 }),
+    ];
+    const { container, design } = setup({ activeTool: "form-select" }, withNullRect, "C");
+    await findBox(container, 0);
+    await findBox(container, 2);
+
+    expect(container.querySelector('[data-annot-index="1"]')).toBeNull();
+    expect(design.activePage?.widgets.map((item) => item.annot_index)).toEqual([0, 1, 2]);
+    expect(design.activePage?.tabOrder).toBe("C");
+  });
 });
