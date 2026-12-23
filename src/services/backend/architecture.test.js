@@ -58,20 +58,38 @@ function sourceRustFiles(directory) {
 function rustFunctionBody(source, functionName) {
   const signature = new RegExp(
     `\\b(?:pub(?:\\(crate\\))?\\s+)?(?:async\\s+)?fn\\s+${functionName}\\b`,
+    "g",
   );
-  const match = signature.exec(source);
-  if (!match) throw new Error(`Rust function not found: ${functionName}`);
-  const opening = source.indexOf("{", match.index);
-  if (opening < 0) throw new Error(`Rust function body not found: ${functionName}`);
-  let depth = 0;
-  for (let index = opening; index < source.length; index += 1) {
-    if (source[index] === "{") depth += 1;
-    if (source[index] === "}") {
-      depth -= 1;
-      if (depth === 0) return source.slice(opening, index + 1);
+  for (const match of source.matchAll(signature)) {
+    let paren = 0;
+    let bracket = 0;
+    let opening = -1;
+    for (let i = match.index + match[0].length; i < source.length; i += 1) {
+      const ch = source[i];
+      if (ch === "(") paren += 1;
+      else if (ch === ")") paren -= 1;
+      else if (ch === "[") bracket += 1;
+      else if (ch === "]") bracket -= 1;
+      else if (paren === 0 && bracket === 0) {
+        if (ch === ";") break; // Trait method declaration without a body.
+        if (ch === "{") {
+          opening = i;
+          break;
+        }
+      }
     }
+    if (opening < 0) continue;
+    let depth = 0;
+    for (let index = opening; index < source.length; index += 1) {
+      if (source[index] === "{") depth += 1;
+      if (source[index] === "}") {
+        depth -= 1;
+        if (depth === 0) return source.slice(opening, index + 1);
+      }
+    }
+    throw new Error(`Rust function body is unbalanced: ${functionName}`);
   }
-  throw new Error(`Rust function body is unbalanced: ${functionName}`);
+  throw new Error(`Rust function not found: ${functionName}`);
 }
 
 describe("backend service boundaries", () => {
@@ -674,6 +692,8 @@ describe("backend service boundaries", () => {
       "add_session_annotation",
       "delete_session_annotation",
       "fill_session_form_fields",
+      "reset_session_form_fields",
+      "flatten_session_form_fields",
       "author_session_form_fields",
       "detect_session_form_fields",
     ];
@@ -711,7 +731,8 @@ describe("backend service boundaries", () => {
       rustFunctionBody(sessionSource, "mutate_isolated") +
       rustFunctionBody(sessionSource, "execute_mutation_transaction") +
       rustFunctionBody(sessionSource, "run_mutation_worker") +
-      rustFunctionBody(sessionSource, "run_validation_worker");
+      rustFunctionBody(sessionSource, "run_validation_worker") +
+      rustFunctionBody(sessionSource, "commit_prevalidated_pdf");
     expect(orchestration).toMatch(/admit_exclusive/);
     expect(orchestration).toMatch(/write_owned/);
     expect(orchestration).toMatch(/invalidate_document/);

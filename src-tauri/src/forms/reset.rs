@@ -44,7 +44,7 @@ use lopdf::{Dictionary, Document, IncrementalDocument, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 
@@ -529,10 +529,25 @@ fn reset_and_save(
     let mode = if pdfium_mutated || structural_clears.is_empty() {
         incremental_save::save_mutation(&document, Path::new(source_str), temp)?
     } else {
-        std::fs::copy(source, temp).map_err(|error| {
-            DocumentIoFailure::write(format!("Kaynak PDF temp'e kopyalanamadı: {error}"))
-        })?;
-        incremental_save::WriteMode::Appended
+        let source_bytes = crate::document_structure::read_bounded_bytes(
+            source,
+            MAX_RESET_INPUT_BYTES,
+            || "PDF boyutu artımlı sıfırlama sınırını aşıyor".to_string(),
+        )
+        .map_err(DocumentIoFailure::preflight)?;
+        if let Some(reason) = incremental_save::find_xref_inconsistency(&source_bytes) {
+            if bindings.FPDF_GetSignatureCount(document.handle) > 0 {
+                return Err(DocumentIoFailure::preflight(format!(
+                    "İmzalı belge artımlı (incremental) kaydedilemedi; imzaları korumak için tam yeniden yazıma geçilmedi: Belgenin xref zinciri onarım gerektiriyor: {reason}"
+                )));
+            }
+            incremental_save::save_mutation(&document, Path::new(source_str), temp)?
+        } else {
+            std::fs::copy(source, temp).map_err(|error| {
+                DocumentIoFailure::write(format!("Kaynak PDF temp'e kopyalanamadı: {error}"))
+            })?;
+            incremental_save::WriteMode::Appended
+        }
     };
     if !structural_clears.is_empty() {
         apply_incremental_structural_clears(temp, &structural_clears)?;
@@ -919,29 +934,46 @@ fn apply_incremental_structural_clears(
         Ok(())
     };
 
+    let clear_ancestors = |inc: &mut IncrementalDocument,
+                           ancestor_ids: BTreeSet<ObjectId>|
+     -> Result<(), DocumentIoFailure> {
+        for ancestor_id in ancestor_ids {
+            let needs_clear = inc
+                .get_prev_documents()
+                .get_dictionary(ancestor_id)
+                .ok()
+                .is_some_and(|dict| dict.has(b"V") || dict.has(b"I"));
+            if needs_clear {
+                edit_dict(inc, ancestor_id, &|dict| {
+                    dict.remove(b"V");
+                    dict.remove(b"I");
+                })?;
+            }
+        }
+        Ok(())
+    };
+
     for clear in clears {
         match clear {
             IncrementalStructuralClear::RadioGroupOff { widgets } => {
-                let mut parent_ids = HashSet::new();
+                let mut ancestor_ids = BTreeSet::new();
                 for &(page_index, annot_index) in widgets {
                     let Some(widget_id) =
                         lookup_annot_id(inc.get_prev_documents(), page_index, annot_index)
                     else {
                         continue;
                     };
-                    if let Some(pid) = find_parent_field_id(inc.get_prev_documents(), widget_id) {
-                        parent_ids.insert(pid);
-                    }
+                    ancestor_ids.extend(collect_ancestor_field_ids(
+                        inc.get_prev_documents(),
+                        widget_id,
+                    ));
                     edit_dict(&mut inc, widget_id, &|dict| {
                         dict.set("AS", Object::Name(b"Off".to_vec()));
                         dict.remove(b"V");
+                        dict.remove(b"I");
                     })?;
                 }
-                for parent_id in parent_ids {
-                    edit_dict(&mut inc, parent_id, &|dict| {
-                        dict.remove(b"V");
-                    })?;
-                }
+                clear_ancestors(&mut inc, ancestor_ids)?;
             }
             IncrementalStructuralClear::ComboClear {
                 page_index,
@@ -950,18 +982,16 @@ fn apply_incremental_structural_clears(
                 if let Some(widget_id) =
                     lookup_annot_id(inc.get_prev_documents(), *page_index, *annot_index)
                 {
-                    let parent_id = find_parent_field_id(inc.get_prev_documents(), widget_id);
+                    let ancestor_ids: BTreeSet<ObjectId> =
+                        collect_ancestor_field_ids(inc.get_prev_documents(), widget_id)
+                            .into_iter()
+                            .collect();
                     edit_dict(&mut inc, widget_id, &|dict| {
                         dict.remove(b"V");
                         dict.remove(b"I");
                         dict.remove(b"AP");
                     })?;
-                    if let Some(pid) = parent_id {
-                        edit_dict(&mut inc, pid, &|dict| {
-                            dict.remove(b"V");
-                            dict.remove(b"I");
-                        })?;
-                    }
+                    clear_ancestors(&mut inc, ancestor_ids)?;
                 }
             }
         }
@@ -973,21 +1003,25 @@ fn apply_incremental_structural_clears(
     Ok(())
 }
 
-fn find_parent_field_id(doc: &Document, start_id: ObjectId) -> Option<ObjectId> {
+fn collect_ancestor_field_ids(doc: &Document, start_id: ObjectId) -> Vec<ObjectId> {
+    let mut ancestors = Vec::new();
     let mut current = start_id;
     let mut seen = HashSet::new();
     seen.insert(current);
     for _ in 0..MAX_STRUCTURAL_DEPTH {
-        let dict = doc.get_dictionary(current).ok()?;
+        let Ok(dict) = doc.get_dictionary(current) else {
+            return ancestors;
+        };
         let Ok(Object::Reference(parent_id)) = dict.get(b"Parent") else {
-            return (current != start_id).then_some(current);
+            return ancestors;
         };
         if !seen.insert(*parent_id) {
-            return None;
+            return Vec::new();
         }
+        ancestors.push(*parent_id);
         current = *parent_id;
     }
-    None
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -1562,6 +1596,138 @@ mod tests {
             .insert(b, Object::Dictionary(dictionary! { "Parent" => a }));
         let dict_a = cyclic_doc.get_dictionary(a).unwrap();
         assert_eq!(extract_default_value(&cyclic_doc, Some(a), dict_a), DefaultValue::None);
-        assert_eq!(find_parent_field_id(&cyclic_doc, a), None);
+        assert!(collect_ancestor_field_ids(&cyclic_doc, a).is_empty());
+    }
+
+    #[test]
+    fn reset_clears_v_and_i_across_three_level_nested_radio_and_combo_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested-3-level.pdf");
+        let mut f = FormFixture::new();
+        f.radio(
+            "color",
+            &[
+                ("Red", [50.0, 600.0, 66.0, 616.0]),
+                ("Blue", [100.0, 600.0, 116.0, 616.0]),
+            ],
+            "Blue",
+        );
+        f.field_with_kid_widget(
+            dictionary! {
+                "FT" => "Ch", "T" => string("country"), "Ff" => 1 << 17,
+                "Opt" => vec![
+                    Object::Array(vec![string("TR"), string("Türkiye")]),
+                    Object::Array(vec![string("DE"), string("Almanya")]),
+                ],
+                "V" => string("DE"),
+                "I" => vec![Object::Integer(1)],
+            },
+            [50.0, 560.0, 220.0, 580.0],
+        );
+        f.save(&path, true);
+
+        // Wrap both 2-level fields under a 3rd-level root container (`section`) so `/V` and `/I`
+        // live on the intermediate parent field dicts rather than on the root ancestor.
+        let mut doc = Document::load(&path).unwrap();
+        let af_id = doc
+            .catalog()
+            .unwrap()
+            .get(b"AcroForm")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let top_fields = doc
+            .get_dictionary(af_id)
+            .unwrap()
+            .get(b"Fields")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let radio_mid_id = top_fields[0].as_reference().unwrap();
+        let combo_mid_id = top_fields[1].as_reference().unwrap();
+        let root_id = doc.add_object(dictionary! {
+            "T" => string("section"),
+            "Kids" => vec![Object::Reference(radio_mid_id), Object::Reference(combo_mid_id)],
+        });
+        doc.get_dictionary_mut(radio_mid_id)
+            .unwrap()
+            .set("Parent", root_id);
+        doc.get_dictionary_mut(combo_mid_id)
+            .unwrap()
+            .set("Parent", root_id);
+        doc.get_dictionary_mut(af_id)
+            .unwrap()
+            .set("Fields", vec![Object::Reference(root_id)]);
+        doc.save(&path).unwrap();
+
+        let (_, summary) =
+            reset_form_fields_report(path.to_string_lossy().to_string(), vec![], None).unwrap();
+        assert_eq!(summary.reset_count, 2);
+
+        let widgets = read_page(&path, 0);
+        let radios = by_name(&widgets, "section.color");
+        assert_eq!(
+            radios.iter().map(|r| r.checked).collect::<Vec<_>>(),
+            vec![Some(false), Some(false)]
+        );
+        let country = by_name(&widgets, "section.country")[0];
+        assert!(country.options.iter().all(|o| !o.selected));
+        assert_eq!(country.value.as_deref().unwrap_or(""), "");
+
+        // Confirm `/V` and `/I` were actually removed from the intermediate parent dicts.
+        let reloaded = Document::load(&path).unwrap();
+        let radio_mid = reloaded.get_dictionary(radio_mid_id).unwrap();
+        assert!(!radio_mid.has(b"V"), "intermediate radio parent still has /V");
+        let combo_mid = reloaded.get_dictionary(combo_mid_id).unwrap();
+        assert!(!combo_mid.has(b"V"), "intermediate combo parent still has /V");
+        assert!(!combo_mid.has(b"I"), "intermediate combo parent still has /I");
+    }
+
+    #[test]
+    fn signed_radio_only_reset_refuses_inconsistent_xref() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed-radio-bad-xref.pdf");
+        let mut f = FormFixture::new();
+        // Only a NoToggleToOff radio group + signature -> `pdfium_mutated == false`,
+        // `structural_clears` non-empty.
+        f.radio(
+            "color",
+            &[
+                ("Red", [50.0, 600.0, 66.0, 616.0]),
+                ("Blue", [100.0, 600.0, 116.0, 616.0]),
+            ],
+            "Blue",
+        );
+        f.signature_field(Some(2));
+        f.save(&path, true);
+
+        // Shift `startxref` by +7 so PDFium still opens it via recovery while
+        // `find_xref_inconsistency` flags the broken xref chain.
+        let bytes = std::fs::read(&path).unwrap();
+        let keyword = bytes
+            .windows(b"startxref".len())
+            .rposition(|w| w == b"startxref")
+            .unwrap();
+        let offset_str = std::str::from_utf8(&bytes[keyword + b"startxref".len()..])
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let offset: usize = offset_str.parse().unwrap();
+        let mut broken = bytes[..keyword].to_vec();
+        broken.extend_from_slice(format!("startxref\n{}\n%%EOF\n", offset + 7).as_bytes());
+        assert!(incremental_save::find_xref_inconsistency(&broken).is_some());
+        std::fs::write(&path, &broken).unwrap();
+
+        let err = reset_form_fields_report(path.to_string_lossy().to_string(), vec![], None)
+            .unwrap_err();
+        assert_eq!(err.code, super::super::SESSION_FORM_RESET_INVALID);
+        assert!(
+            err.detail.contains("imzaları korumak") && err.detail.contains("xref zinciri"),
+            "unexpected detail: {}",
+            err.detail
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
     }
 }
