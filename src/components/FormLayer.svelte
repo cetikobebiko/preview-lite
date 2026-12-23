@@ -15,10 +15,12 @@
   //
   // Değişmemiş bir alanın görünümünü PDFium bitmap'i zaten çizer; kontrol o yüzden
   // şeffaftır ve yalnız odakta ya da taslak varken opak çizilir. Böylece metin iki kez
-  // görünmez.
+  // görünmez. PushButton ve Signature alanları doldurulmaz; yalnız görsel yer tutucu
+  // olarak gösterilir ve taslak oluşturmaz.
   let { sessionId = "", contentGeneration = 0, pageIndex = 0, onsessionSnapshot } = $props();
 
   const EDITABLE_KINDS = new Set(["Text", "Checkbox", "RadioButton", "ComboBox", "ListBox"]);
+  const PASSIVE_KINDS = new Set(["PushButton", "Signature"]);
   // Tek satırlık alanda font, alan yüksekliğinin bu oranı; üst sınır sayfa yüksekliğine göre.
   const SINGLE_LINE_FONT_RATIO = 0.62;
   const MAX_FONT_CQH = 2.2;
@@ -53,6 +55,12 @@
     ),
   );
 
+  const passiveFields = $derived(
+    widgets.filter(
+      (widget) => !widget.hidden && widget.normalized_rect && PASSIVE_KINDS.has(widget.kind),
+    ),
+  );
+
   function targetOf(widget) {
     return { pageIndex, annotIndex: widget.annot_index };
   }
@@ -72,6 +80,12 @@
       ? MULTILINE_FONT_CQH
       : Math.min(rect.height * 100 * SINGLE_LINE_FONT_RATIO, MAX_FONT_CQH);
     return `left: ${rect.x * 100}%; top: ${rect.y * 100}%; width: ${rect.width * 100}%; height: ${rect.height * 100}%; font-size: ${fontCqh}cqh;`;
+  }
+
+  function fieldTitle(widget, dirty) {
+    if (dirty && commits.status === "error") return commits.error;
+    if (widget.date_format) return `Tarih biçimi: ${widget.date_format}`;
+    return widget.tooltip || undefined;
   }
 
   function originalSelection(widget) {
@@ -141,13 +155,15 @@
     {@const label = widget.field_name || "Form alanı"}
     <div
       class="form-field kind-{widget.kind.toLowerCase()}"
+      class:kind-date={widget.kind === "Text" && Boolean(widget.date_format)}
       class:dirty
       class:saving={dirty && commits.status === "saving"}
       class:commit-failed={dirty && commits.status === "error"}
       class:read-only={widget.read_only}
       style={fieldStyle(widget)}
-      title={dirty && commits.status === "error" ? commits.error : undefined}
+      title={fieldTitle(widget, dirty)}
       data-annot-index={widget.annot_index}
+      data-rotation={widget.rotation ?? 0}
     >
       {#if widget.kind === "Text" && widget.multiline}
         <textarea
@@ -164,6 +180,7 @@
           aria-label={label}
           aria-required={widget.required}
           disabled={widget.read_only}
+          placeholder={widget.date_format || undefined}
           value={textValue(widget)}
           oninput={(event) => setText(widget, event.currentTarget.value)}
           onblur={requestCommit}
@@ -205,6 +222,31 @@
             <option value={index} selected={selected.includes(index)}>{option.label}</option>
           {/each}
         </select>
+      {/if}
+    </div>
+  {/each}
+
+  {#each passiveFields as widget (widget.annot_index)}
+    <div
+      class="form-field-passive kind-{widget.kind.toLowerCase()}"
+      style={fieldStyle(widget)}
+      title={widget.tooltip || (widget.kind === "Signature" ? "İmza alanı" : (widget.caption || widget.field_name))}
+      data-annot-index={widget.annot_index}
+      data-rotation={widget.rotation ?? 0}
+    >
+      {#if widget.kind === "PushButton"}
+        <button
+          type="button"
+          class="passive-button"
+          disabled
+          aria-label={widget.caption || widget.field_name || "Düğme"}
+        >
+          {widget.caption || widget.field_name || "Düğme"}
+        </button>
+      {:else if widget.kind === "Signature"}
+        <span class="passive-signature" aria-label={widget.field_name || "İmza alanı"}>
+          İmza alanı
+        </span>
       {/if}
     </div>
   {/each}
@@ -251,6 +293,14 @@
     caret-color: #111827;
     appearance: none;
     outline: none;
+  }
+
+  .form-field input::placeholder {
+    color: transparent;
+  }
+
+  .form-field input:focus::placeholder {
+    color: #9ca3af;
   }
 
   /* Liste kutusunda WebKit seçenek metnini ve seçim vurgusunu `color` ile gizlemiyor;
@@ -328,5 +378,45 @@
 
   .form-field select option {
     color: #111827;
+  }
+
+  .form-field-passive {
+    position: absolute;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    pointer-events: auto;
+  }
+
+  .passive-button {
+    width: 100%;
+    height: 100%;
+    padding: 0 0.25em;
+    border: 0;
+    background: transparent;
+    color: #111827;
+    font: inherit;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: default;
+  }
+
+  .form-field-passive.kind-signature {
+    border: 1px dashed rgba(124, 58, 237, 0.55);
+    background: rgba(124, 58, 237, 0.06);
+  }
+
+  .passive-signature {
+    max-width: 100%;
+    padding: 0 0.25em;
+    color: #5b21b6;
+    font: inherit;
+    font-style: italic;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

@@ -229,7 +229,7 @@
   />
 
   {#if ui.panels.markup && (documentRuntime.isPdf || viewer.activeImageSourcePath) && featureRuntime.featureUi("annotation").visible}
-    <MarkupToolbar isPdf={documentRuntime.isPdf} {annotation} {ui} featureUi={featureRuntime.featureUi} {colorPalette} {formDesign} onDetectFormFields={detectFormFields} />
+    <MarkupToolbar isPdf={documentRuntime.isPdf} {annotation} {ui} featureUi={featureRuntime.featureUi} {colorPalette} {formDesign} onDetectFormFields={detectFormFields} pageCount={viewer.pageOrder.length} pageOrder={viewer.pageOrder} currentPageIndex={viewer.physicalPageIndex} />
   {/if}
 
   <div class="workspace-body">

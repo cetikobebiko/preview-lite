@@ -107,6 +107,7 @@ describe("backend service boundaries", () => {
       "getBatchStatus",
       "insertSessionBlankPage",
       "getSessionPageFormFields",
+      "getSessionPageTabOrder",
       "authorSessionFormFields",
       "detectSessionFormFields",
       "fillSessionFormFields",

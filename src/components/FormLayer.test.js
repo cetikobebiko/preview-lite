@@ -108,11 +108,45 @@ describe("FormLayer", () => {
     expect(getAllByLabelText("color").map((radio) => radio.checked)).toEqual([true, false]);
     expect(getByLabelText("country").tagName).toBe("SELECT");
     expect(getByLabelText("langs").multiple).toBe(true);
-    for (const skipped of ["secret", "submit", "norect"]) {
+    for (const skipped of ["secret", "norect"]) {
       expect(queryByLabelText(skipped)).toBeNull();
     }
     expect(container.querySelectorAll(".form-field")).toHaveLength(8);
+    expect(container.querySelectorAll(".form-field-passive")).toHaveLength(1);
+    expect(getByLabelText("submit").tagName).toBe("BUTTON");
+    expect(getByLabelText("submit").disabled).toBe(true);
     expect(fieldOf(getByLabelText("name")).getAttribute("style")).toContain("left: 10%");
+  });
+
+  it("renders Date placeholder/tooltip, PushButton caption, Signature placeholder, and rotation cleanly", async () => {
+    const fazCWidgets = [
+      widget({ annot_index: 0, field_name: "birthDate", kind: "Text", date_format: "dd.mm.yyyy", rotation: 90 }),
+      widget({ annot_index: 1, field_name: "btn1", kind: "PushButton", caption: "Gönder", rotation: 180 }),
+      widget({ annot_index: 2, field_name: "sig1", kind: "Signature", rotation: 270 }),
+    ];
+    getPageFormFields.mockResolvedValue(fazCWidgets);
+    const { getByLabelText, container, drafts } = renderLayer();
+
+    const dateInput = await waitFor(() => getByLabelText("birthDate"));
+    expect(dateInput.placeholder).toBe("dd.mm.yyyy");
+    expect(fieldOf(dateInput).getAttribute("title")).toContain("dd.mm.yyyy");
+    expect(fieldOf(dateInput).dataset.rotation).toBe("90");
+
+    const button = getByLabelText("Gönder");
+    expect(button.tagName).toBe("BUTTON");
+    expect(button.disabled).toBe(true);
+    expect(button.closest(".form-field-passive").dataset.rotation).toBe("180");
+
+    const signature = getByLabelText("sig1");
+    expect(signature.textContent).toContain("İmza alanı");
+    expect(signature.closest(".form-field-passive").dataset.rotation).toBe("270");
+
+    // Passive widgets never create drafts
+    await fireEvent.click(button);
+    await fireEvent.click(signature);
+    expect(drafts.count).toBe(0);
+    expect(container.querySelectorAll(".form-field")).toHaveLength(1);
+    expect(container.querySelectorAll(".form-field-passive")).toHaveLength(2);
   });
 
   it("keeps typed text as a draft and drops it when the original value returns", async () => {

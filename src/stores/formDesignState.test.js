@@ -21,6 +21,9 @@ function setup() {
 describe("form design state", () => {
   it("recognizes only form tools", () => {
     expect(isFormTool("form-text")).toBe(true);
+    expect(isFormTool("form-date")).toBe(true);
+    expect(isFormTool("form-button")).toBe(true);
+    expect(isFormTool("form-signature")).toBe(true);
     expect(isFormTool("pointer")).toBe(false);
     expect(isFormTool("highlight")).toBe(false);
   });
@@ -140,5 +143,61 @@ describe("form design state", () => {
     design.reconcileContext({ sessionId: "", contentGeneration: 0 });
     expect(design.pendingSelect).toBeNull();
     errorSpy.mockRestore();
+  });
+
+  it("supports multi-select, batched moveMany, multi-delete, duplicate, and tab order ops", async () => {
+    const { design, author, onsessionSnapshot } = setup();
+    const ctx = { sessionId: "s", contentGeneration: 7, onsessionSnapshot };
+    const w0 = { annot_index: 0, field_name: "A", kind: "Text", normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.04 } };
+    const w1 = { annot_index: 1, field_name: "B", kind: "Text", normalized_rect: { x: 0.4, y: 0.2, width: 0.2, height: 0.04 } };
+
+    design.toggleSelect(ctx, 0, w0);
+    design.toggleSelect(ctx, 0, w1);
+    expect(design.selectedCount).toBe(2);
+    expect(design.selectedWidgets.map((w) => w.annot_index)).toEqual([0, 1]);
+
+    const moveOps = [
+      { op: "move", pageIndex: 0, annotIndex: 0, fieldName: "A", normalizedRect: { x: 0.1, y: 0.15, width: 0.2, height: 0.04 } },
+      { op: "move", pageIndex: 0, annotIndex: 1, fieldName: "B", normalizedRect: { x: 0.4, y: 0.15, width: 0.2, height: 0.04 } },
+    ];
+    await design.moveMany(moveOps);
+    expect(author).toHaveBeenLastCalledWith("s", 7, moveOps);
+    expect(design.pendingSelect).toEqual({
+      sessionId: "s",
+      pageIndex: 0,
+      annotIndices: [0, 1],
+      primaryAnnotIndex: 0,
+    });
+
+    design.selectMany(ctx, 0, [w0, w1]);
+    await design.deleteSelected();
+    expect(author).toHaveBeenLastCalledWith("s", 7, [
+      { op: "delete", pageIndex: 0, annotIndex: 0, fieldName: "A" },
+      { op: "delete", pageIndex: 0, annotIndex: 1, fieldName: "B" },
+    ]);
+
+    design.select({ ...ctx, pageIndex: 0, widget: w0 });
+    await design.duplicateSelected([1, 2], "unique");
+    expect(author).toHaveBeenLastCalledWith("s", 7, [
+      { op: "duplicate", pageIndex: 0, annotIndex: 0, fieldName: "A", targetPages: [1, 2], naming: "unique" },
+    ]);
+
+    design.registerPageData({ ...ctx, pageIndex: 0, widgets: [w0, w1], tabOrder: "R" });
+    expect(design.activePage?.tabOrder).toBe("R");
+
+    await design.setPageTabOrder(design.activePage, "C");
+    expect(author).toHaveBeenLastCalledWith("s", 7, [
+      { op: "set_page_tab_order", pageIndex: 0, tabOrder: "C" },
+    ]);
+
+    await design.setPageTabOrder(design.activePage, null);
+    expect(author).toHaveBeenLastCalledWith("s", 7, [
+      { op: "set_page_tab_order", pageIndex: 0, tabOrder: null },
+    ]);
+
+    await design.reorderPageWidgets(design.activePage, [1, 0]);
+    expect(author).toHaveBeenLastCalledWith("s", 7, [
+      { op: "reorder_page_widgets", pageIndex: 0, widgetAnnotIndices: [1, 0] },
+    ]);
   });
 });

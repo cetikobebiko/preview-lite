@@ -401,6 +401,17 @@ export const getSessionPageFormFields = (
     pageIndex,
   });
 
+export const getSessionPageTabOrder = (
+  sessionId,
+  expectedContentGeneration,
+  pageIndex,
+) =>
+  callBackend("getSessionPageTabOrder", {
+    sessionId,
+    expectedContentGeneration,
+    pageIndex,
+  });
+
 export const authorSessionFormFields = (sessionId, expectedContentGeneration, ops) =>
   callBackend("authorSessionFormFields", {
     sessionId,

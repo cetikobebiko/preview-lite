@@ -216,10 +216,30 @@ const formFieldEdit = objectOf(
 
 // Form alanı tasarımı (form-authoring-plan.md); bkz. `FormAuthorOp`
 // (src-tauri/src/forms/author.rs). Kurallar backend'de de uygulanır.
+const FORM_HEX_COLOR_PATTERN = /^#[0-9A-Fa-f]{6}$/;
+const FORM_DATE_FORMAT_PATTERN = /^[A-Za-z0-9 ./:,-]{1,64}$/;
+const FORM_CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 const formLabelType = Object.freeze({ type: "string", minLength: 1, maxLength: 1024 });
 const formOptionsType = Object.freeze({ type: "array", items: formLabelType });
+const formDateFormatType = Object.freeze({ type: "string", minLength: 1, maxLength: 64 });
+const pageTabOrderType = enumOf("R", "C", "S", "A", "W");
+const formBorderStyleType = enumOf("solid", "dashed", "beveled", "inset", "underline");
+const formFontFamilyType = enumOf("Helv", "TiRo", "Cour");
+const duplicateNamingType = enumOf("unique", "linked");
+
 const newFormField = objectOf(
-  { kind: Object.freeze({ type: "string", enum: Object.freeze(["text", "checkbox", "radio", "combo", "list"]) }) },
+  {
+    kind: enumOf(
+      "text",
+      "checkbox",
+      "radio",
+      "combo",
+      "list",
+      "push_button",
+      "signature",
+      "date",
+    ),
+  },
   {
     multiline: booleanType,
     group: formLabelType,
@@ -227,6 +247,8 @@ const newFormField = objectOf(
     options: formOptionsType,
     editable: booleanType,
     multi: booleanType,
+    caption: formLabelType,
+    format: formDateFormatType,
   },
   (field) => {
     const allowed = {
@@ -235,15 +257,76 @@ const newFormField = objectOf(
       radio: ["group", "export"],
       combo: ["options", "editable"],
       list: ["options", "multi"],
+      push_button: ["caption"],
+      signature: [],
+      date: ["format"],
     }[field.kind];
-    const present = ["multiline", "group", "export", "options", "editable", "multi"].filter(
-      (key) => field[key] !== undefined,
-    );
-    return present.length === allowed.length && allowed.every((key) => present.includes(key))
-      ? null
-      : `form field of kind ${field.kind} must carry exactly: ${allowed.join(", ") || "nothing else"}`;
+    const present = [
+      "multiline",
+      "group",
+      "export",
+      "options",
+      "editable",
+      "multi",
+      "caption",
+      "format",
+    ].filter((key) => field[key] !== undefined);
+    if (present.length !== allowed.length || !allowed.every((key) => present.includes(key))) {
+      return `form field of kind ${field.kind} must carry exactly: ${allowed.join(", ") || "nothing else"}`;
+    }
+    if (field.kind === "push_button" && FORM_CONTROL_CHAR_PATTERN.test(field.caption)) {
+      return "push_button caption must not contain control characters";
+    }
+    if (field.kind === "date" && !FORM_DATE_FORMAT_PATTERN.test(field.format)) {
+      return "date format must contain only ASCII date format characters";
+    }
+    return null;
   },
 );
+
+const fieldAppearancePatch = objectOf(
+  {},
+  {
+    borderColor: Object.freeze({ type: "string", maxLength: 7 }),
+    fillColor: Object.freeze({ type: "string", maxLength: 7 }),
+    borderWidth: Object.freeze({ type: "number", min: 0, max: 12 }),
+    borderStyle: formBorderStyleType,
+    fontFamily: formFontFamilyType,
+    fontSize: Object.freeze({ type: "number", min: 0, max: 72 }),
+    textColor: Object.freeze({ type: "string", minLength: 7, maxLength: 7 }),
+  },
+  (appearance) => {
+    if (
+      appearance.borderColor !== undefined &&
+      appearance.borderColor !== "" &&
+      !FORM_HEX_COLOR_PATTERN.test(appearance.borderColor)
+    ) {
+      return "borderColor must be empty or #RRGGBB";
+    }
+    if (
+      appearance.fillColor !== undefined &&
+      appearance.fillColor !== "" &&
+      !FORM_HEX_COLOR_PATTERN.test(appearance.fillColor)
+    ) {
+      return "fillColor must be empty or #RRGGBB";
+    }
+    if (
+      appearance.fontSize !== undefined &&
+      appearance.fontSize !== 0 &&
+      (appearance.fontSize < 4 || appearance.fontSize > 72)
+    ) {
+      return "fontSize must be 0 (auto) or between 4 and 72";
+    }
+    if (
+      appearance.textColor !== undefined &&
+      !FORM_HEX_COLOR_PATTERN.test(appearance.textColor)
+    ) {
+      return "textColor must be #RRGGBB";
+    }
+    return null;
+  },
+);
+
 const formFieldPropsPatch = objectOf(
   {},
   {
@@ -254,6 +337,22 @@ const formFieldPropsPatch = objectOf(
     multiline: booleanType,
     maxLen: u32Type,
     options: formOptionsType,
+    caption: Object.freeze({ type: "string", maxLength: 1024 }),
+    dateFormat: Object.freeze({ type: "string", maxLength: 64 }),
+    appearance: fieldAppearancePatch,
+  },
+  (props) => {
+    if (props.caption !== undefined && FORM_CONTROL_CHAR_PATTERN.test(props.caption)) {
+      return "caption must not contain control characters";
+    }
+    if (
+      props.dateFormat !== undefined &&
+      props.dateFormat !== "" &&
+      !FORM_DATE_FORMAT_PATTERN.test(props.dateFormat)
+    ) {
+      return "dateFormat must be empty or ASCII date format characters";
+    }
+    return null;
   },
 );
 // Mirrors `document_structure::metadata::DocumentMetadataEdit`; Creator stays read-only.
@@ -512,7 +611,15 @@ const batchRequest = objectOf({
 
 const formAuthorOp = objectOf(
   {
-    op: Object.freeze({ type: "string", enum: Object.freeze(["add", "delete", "move", "set_props"]) }),
+    op: enumOf(
+      "add",
+      "delete",
+      "move",
+      "set_props",
+      "duplicate",
+      "set_page_tab_order",
+      "reorder_page_widgets",
+    ),
     pageIndex: u32Type,
   },
   {
@@ -522,6 +629,10 @@ const formAuthorOp = objectOf(
     annotIndex: u32Type,
     fieldName: formLabelType,
     props: formFieldPropsPatch,
+    targetPages: Object.freeze({ type: "array", items: u32Type, maxItems: 500 }),
+    naming: duplicateNamingType,
+    tabOrder: nullable(pageTabOrderType),
+    widgetAnnotIndices: Object.freeze({ type: "array", items: u32Type, maxItems: 2000 }),
   },
   (op) => {
     const required = {
@@ -529,15 +640,49 @@ const formAuthorOp = objectOf(
       delete: ["annotIndex", "fieldName"],
       move: ["annotIndex", "fieldName", "normalizedRect"],
       set_props: ["annotIndex", "fieldName", "props"],
+      duplicate: ["annotIndex", "fieldName", "targetPages", "naming"],
+      set_page_tab_order: ["tabOrder"],
+      reorder_page_widgets: ["widgetAnnotIndices"],
     }[op.op];
     const optional = op.op === "add" ? ["name"] : [];
-    const present = ["normalizedRect", "field", "name", "annotIndex", "fieldName", "props"].filter(
-      (key) => op[key] !== undefined,
-    );
+    const present = [
+      "normalizedRect",
+      "field",
+      "name",
+      "annotIndex",
+      "fieldName",
+      "props",
+      "targetPages",
+      "naming",
+      "tabOrder",
+      "widgetAnnotIndices",
+    ].filter((key) => op[key] !== undefined);
     const ok =
       required.every((key) => present.includes(key)) &&
       present.every((key) => required.includes(key) || optional.includes(key));
-    return ok ? null : `form op ${op.op} must carry exactly: ${required.join(", ")}`;
+    if (!ok) {
+      return `form op ${op.op} must carry exactly: ${required.join(", ")}`;
+    }
+    if (op.op === "duplicate") {
+      if (op.targetPages.length === 0) {
+        return "duplicate targetPages must not be empty";
+      }
+      if (new Set(op.targetPages).size !== op.targetPages.length) {
+        return "duplicate targetPages must not contain duplicates";
+      }
+      if (op.targetPages.includes(op.pageIndex)) {
+        return "duplicate targetPages must not include source pageIndex";
+      }
+    }
+    if (op.op === "reorder_page_widgets") {
+      if (op.widgetAnnotIndices.length === 0) {
+        return "reorder_page_widgets widgetAnnotIndices must not be empty";
+      }
+      if (new Set(op.widgetAnnotIndices).size !== op.widgetAnnotIndices.length) {
+        return "reorder_page_widgets widgetAnnotIndices must not contain duplicates";
+      }
+    }
+    return null;
   },
 );
 
@@ -933,10 +1078,15 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     pageIndex: u32Type,
   }),
+  getSessionPageTabOrder: command("get_session_page_tab_order", {
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    pageIndex: u32Type,
+  }),
   authorSessionFormFields: command("author_session_form_fields", {
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
-    ops: Object.freeze({ type: "array", items: formAuthorOp }),
+    ops: Object.freeze({ type: "array", items: formAuthorOp, maxItems: 200 }),
   }),
   detectSessionFormFields: command("detect_session_form_fields", {
     sessionId: renderIdentifierType,
@@ -1396,6 +1546,7 @@ export const CONTRACTS = Object.freeze({
 export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "insertSessionBlankPage",
   "getSessionPageFormFields",
+  "getSessionPageTabOrder",
   "authorSessionFormFields",
   "detectSessionFormFields",
   "fillSessionFormFields",

@@ -232,19 +232,60 @@ describe("validated backend client", () => {
     const ops = [
       { op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "radio", group: "G", export: "A" }, name: null },
       { op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "list", options: ["a"], multi: true } },
+      { op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "push_button", caption: "Gönder" }, name: null },
+      { op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "signature" }, name: null },
+      { op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "date", format: "dd.mm.yyyy" }, name: null },
       { op: "move", pageIndex: 0, annotIndex: 1, fieldName: "x", normalizedRect: rect },
-      { op: "set_props", pageIndex: 0, annotIndex: 2, fieldName: "y", props: { required: true, maxLen: 4 } },
+      {
+        op: "set_props",
+        pageIndex: 0,
+        annotIndex: 2,
+        fieldName: "y",
+        props: {
+          required: true,
+          maxLen: 4,
+          caption: "Tamam",
+          dateFormat: "yyyy-mm-dd",
+          appearance: {
+            borderColor: "#808080",
+            fillColor: "",
+            borderWidth: 1.5,
+            borderStyle: "dashed",
+            fontFamily: "TiRo",
+            fontSize: 0,
+            textColor: "#112233",
+          },
+        },
+      },
       { op: "delete", pageIndex: 0, annotIndex: 3, fieldName: "z" },
+      { op: "duplicate", pageIndex: 0, annotIndex: 4, fieldName: "d", targetPages: [1, 2], naming: "unique" },
+      { op: "set_page_tab_order", pageIndex: 0, tabOrder: "R" },
+      { op: "set_page_tab_order", pageIndex: 1, tabOrder: null },
+      { op: "reorder_page_widgets", pageIndex: 0, widgetAnnotIndices: [2, 1, 0] },
     ];
     invokeMock.mockResolvedValue({});
     await callBackend("authorSessionFormFields", { ...base, ops });
     expect(invokeMock).toHaveBeenCalledWith("author_session_form_fields", { ...base, ops });
+    await callBackend("getSessionPageTabOrder", { ...base, pageIndex: 0 });
+    expect(invokeMock).toHaveBeenLastCalledWith("get_session_page_tab_order", { ...base, pageIndex: 0 });
     invokeMock.mockReset();
 
     for (const [op, message] of [
       [{ op: "add", pageIndex: 0, field: { kind: "checkbox" } }, "exactly: normalizedRect, field"],
       [{ op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "checkbox", multiline: true } }, "nothing else"],
       [{ op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "radio", group: "G" } }, "group, export"],
+      [{ op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "push_button", caption: "bad\nline" } }, "control"],
+      [{ op: "add", pageIndex: 0, normalizedRect: rect, field: { kind: "date", format: "dd.mm.yyyy;alert(1)" } }, "ASCII"],
+      [{ op: "set_props", pageIndex: 0, annotIndex: 1, fieldName: "x", props: { appearance: { borderColor: "red" } } }, "borderColor"],
+      [{ op: "set_props", pageIndex: 0, annotIndex: 1, fieldName: "x", props: { appearance: { fontSize: 2 } } }, "fontSize"],
+      [{ op: "set_props", pageIndex: 0, annotIndex: 1, fieldName: "x", props: { appearance: { textColor: "#12345G" } } }, "textColor"],
+      [{ op: "duplicate", pageIndex: 0, annotIndex: 1, fieldName: "x", targetPages: [], naming: "unique" }, "not be empty"],
+      [{ op: "duplicate", pageIndex: 1, annotIndex: 1, fieldName: "x", targetPages: [1, 2], naming: "unique" }, "source pageIndex"],
+      [{ op: "duplicate", pageIndex: 0, annotIndex: 1, fieldName: "x", targetPages: [1, 1], naming: "unique" }, "duplicates"],
+      [{ op: "set_page_tab_order", pageIndex: 0 }, "exactly: tabOrder"],
+      [{ op: "set_page_tab_order", pageIndex: 0, tabOrder: "X" }, "expected one of"],
+      [{ op: "reorder_page_widgets", pageIndex: 0, widgetAnnotIndices: [] }, "not be empty"],
+      [{ op: "reorder_page_widgets", pageIndex: 0, widgetAnnotIndices: [1, 1] }, "duplicates"],
       [{ op: "delete", pageIndex: 0, annotIndex: 1, fieldName: "x", normalizedRect: rect }, "exactly: annotIndex, fieldName"],
       [{ op: "move", pageIndex: 0, annotIndex: 1, fieldName: "x" }, "normalizedRect"],
       [{ op: "rename", pageIndex: 0 }, "op"],
