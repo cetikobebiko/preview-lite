@@ -33,6 +33,7 @@ fn capabilities() -> Vec<WorkerCapability> {
         WorkerCapability::GetPageSizes,
         WorkerCapability::GetFormInfo,
         WorkerCapability::GetPageFormFields,
+        WorkerCapability::GetPageTabOrder,
     ]
 }
 
@@ -342,6 +343,9 @@ fn main() {
             ),
             preview_alternative_lib::worker::ipc::WorkerCommand::GetPageFormFields { .. } => {
                 Ok(WorkerResult::PageFormFields(Vec::new()))
+            }
+            preview_alternative_lib::worker::ipc::WorkerCommand::GetPageTabOrder { .. } => {
+                Ok(WorkerResult::PageTabOrder(None))
             }
             preview_alternative_lib::worker::ipc::WorkerCommand::GetStructureTree { .. } => Ok(
                 WorkerResult::AccessibilityStructure(accessibility_structure_fixture()),

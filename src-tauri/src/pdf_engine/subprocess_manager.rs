@@ -2058,7 +2058,8 @@ fn page_scope(command: &WorkerCommand) -> Option<u32> {
         | WorkerCommand::SearchTextPages { .. }
         | WorkerCommand::GetPageSizes { .. }
         | WorkerCommand::GetFormInfo { .. }
-        | WorkerCommand::GetPageFormFields { .. } => None,
+        | WorkerCommand::GetPageFormFields { .. }
+        | WorkerCommand::GetPageTabOrder { .. } => None,
     }
 }
 
@@ -2165,7 +2166,7 @@ fn prune_instants(events: &mut VecDeque<Instant>, window: Duration) {
     }
 }
 
-fn required_capabilities() -> [WorkerCapability; 19] {
+fn required_capabilities() -> [WorkerCapability; 20] {
     [
         WorkerCapability::OpenDocument,
         WorkerCapability::CloseDocument,
@@ -2186,6 +2187,7 @@ fn required_capabilities() -> [WorkerCapability; 19] {
         WorkerCapability::GetPageSizes,
         WorkerCapability::GetFormInfo,
         WorkerCapability::GetPageFormFields,
+        WorkerCapability::GetPageTabOrder,
     ]
 }
 

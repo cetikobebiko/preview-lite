@@ -10360,6 +10360,39 @@ pub async fn get_session_page_form_fields(
     }
 }
 
+#[tauri::command]
+pub async fn get_session_page_tab_order(
+    session_id: String,
+    expected_content_generation: u64,
+    page_index: u32,
+    store: State<'_, DocumentSessionStore>,
+) -> Result<Option<crate::forms::PageTabOrder>, DocumentSessionError> {
+    let context = store
+        .acquire_worker_read(&session_id, expected_content_generation, false, None)
+        .await?;
+    match store
+        .worker_broker
+        .command_for_document(
+            &context._admission,
+            &context.key,
+            |document_id| WorkerCommand::GetPageTabOrder {
+                document_id,
+                page_index,
+            },
+            CommandTimeout::DocumentRead,
+            None,
+        )
+        .await
+        .map_err(DocumentSessionError::from)?
+    {
+        WorkerResult::PageTabOrder(tab_order) => Ok(tab_order),
+        _ => Err(DocumentSessionError::new(
+            "PDFIUM_WORKER_PROTOCOL_ERROR",
+            "Sayfa sekme sırası beklenmeyen worker cevabı aldı",
+        )),
+    }
+}
+
 static NEXT_TEXT_LAYOUT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveTaskRegistrationGuard<'a> {

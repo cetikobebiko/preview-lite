@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 
-pub const WORKER_PROTOCOL_VERSION: u16 = 7;
+pub const WORKER_PROTOCOL_VERSION: u16 = 8;
 pub const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_WORKER_RESPONSE_BYTES: usize =
     crate::pdf_engine::render_service::MAX_RENDER_BYTES + 64 * 1024;
@@ -81,6 +81,7 @@ pub enum WorkerCapability {
     GetPageSizes,
     GetFormInfo,
     GetPageFormFields,
+    GetPageTabOrder,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -168,6 +169,11 @@ pub enum WorkerCommand {
         document_id: u64,
         page_index: u32,
     },
+    /// Read-only `/Tabs` order of one page.
+    GetPageTabOrder {
+        document_id: u64,
+        page_index: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -217,6 +223,7 @@ pub enum WorkerResult {
     PageSizes(Vec<WorkerPageSize>),
     FormInfo(crate::forms::FormInfo),
     PageFormFields(Vec<crate::forms::FormWidgetData>),
+    PageTabOrder(Option<crate::forms::PageTabOrder>),
 }
 
 /// Page size in PDF points as PDFium reports it (`FPDF_GetPageSizeByIndexF`):

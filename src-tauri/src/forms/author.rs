@@ -13,7 +13,11 @@
 //! akışları yalnız sabit kenar/zemin ve checkbox/radio işaretleridir; kullanıcı metni görünüm
 //! akışına yazılmaz.
 
-use super::{FormFieldKind, FormWidgetData, MAX_FORM_OPTIONS_PER_FIELD, MAX_FORM_WIDGETS_PER_PAGE};
+use super::{
+    af, decode_pdf_text, format_da_string, normalize_rotation, parse_da_string, parse_hex_color,
+    pdf_color_array_to_rgb, read_page_tab_order, FormBorderStyle, FormFieldKind, FormFontFamily,
+    FormWidgetData, PageTabOrder, MAX_FORM_OPTIONS_PER_FIELD, MAX_FORM_WIDGETS_PER_PAGE,
+};
 use crate::annotations::{
     validate_normalized_rect, NormalizedPageRect, PageDisplayTransform, RectData,
 };
@@ -27,11 +31,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Tek istekte en fazla işlem sayısı.
-pub const MAX_AUTHOR_OPS: usize = 50;
+/// Tek istekte en fazla işlem sayısı (çoklu seçim hizalama/taşıma dahil).
+pub const MAX_AUTHOR_OPS: usize = 200;
+/// Çoğaltma (`Duplicate`) işleminde en fazla hedef sayfa sayısı.
+pub const MAX_DUPLICATE_TARGET_PAGES: usize = 500;
+/// Tarih biçimi dizesi için en fazla karakter sayısı.
+pub const MAX_DATE_FORMAT_CHARS: usize = 64;
 /// Alan adı (kısmi ad) ve radio export değeri için karakter sınırı.
 pub const MAX_FIELD_NAME_CHARS: usize = 255;
-/// İpucu ve seçenek etiketi için karakter sınırı.
+/// İpucu, başlık ve seçenek etiketi için karakter sınırı.
 pub const MAX_FIELD_LABEL_CHARS: usize = 1024;
 /// `lopdf` tüm dosyayı belleğe alır; bu boyutun üstündeki belgeler reddedilir.
 pub const MAX_AUTHOR_INPUT_BYTES: usize = 256 * 1024 * 1024;
@@ -47,6 +55,7 @@ const FF_REQUIRED: i64 = 1 << 1;
 const FF_MULTILINE: i64 = 1 << 12;
 const FF_NO_TOGGLE_TO_OFF: i64 = 1 << 14;
 const FF_RADIO: i64 = 1 << 15;
+const FF_PUSHBUTTON: i64 = 1 << 16;
 const FF_COMBO: i64 = 1 << 17;
 const FF_EDIT: i64 = 1 << 18;
 const FF_MULTI_SELECT: i64 = 1 << 21;
@@ -55,8 +64,9 @@ const FF_COMB: i64 = 1 << 24;
 const ANNOT_PRINT: i64 = 4;
 
 const BORDER_GRAY: f32 = 0.5;
+const BUTTON_BG_GRAY: f32 = 0.9;
 
-/// Algılanan alanlar için üst sınır: bir istekte en fazla bu kadar alan eklenir.
+/// Algılanan ve tek istekte eklenen alanlar için üst sınır.
 pub const MAX_DETECTED_FIELDS: usize = 2_000;
 
 /// Yeni widget'ın görünüşü.
@@ -67,10 +77,71 @@ struct FieldStyle {
     bare: bool,
     /// Metin alanı: comb bayrağı ve bu kadar karakter.
     comb: Option<u32>,
+    /// Sayfanın etkin `/Rotate` değeri (`0 | 90 | 180 | 270`); sıfır değilse `/MK /R` yazılır.
+    rotation: u16,
+}
+
+/// Bir widget'ın görünüm akışı (`/AP /N`) ve `/DA` üretimi için çözümlenmiş değerler.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedAppearance {
+    border_color: Option<[f32; 3]>,
+    fill_color: Option<[f32; 3]>,
+    border_width: f32,
+    border_style: FormBorderStyle,
+    font_family: FormFontFamily,
+    font_size: f32,
+    text_color: [f32; 3],
+    rotation: u16,
+}
+
+impl ResolvedAppearance {
+    fn default_box(rotation: u16) -> Self {
+        Self {
+            border_color: Some([BORDER_GRAY, BORDER_GRAY, BORDER_GRAY]),
+            fill_color: Some([1.0, 1.0, 1.0]),
+            border_width: 1.0,
+            border_style: FormBorderStyle::Solid,
+            font_family: FormFontFamily::Helv,
+            font_size: 12.0,
+            text_color: [0.0, 0.0, 0.0],
+            rotation,
+        }
+    }
+
+    fn default_push_button(rotation: u16) -> Self {
+        Self {
+            fill_color: Some([BUTTON_BG_GRAY, BUTTON_BG_GRAY, BUTTON_BG_GRAY]),
+            ..Self::default_box(rotation)
+        }
+    }
+
+    fn bare(rotation: u16) -> Self {
+        Self {
+            border_color: None,
+            fill_color: None,
+            border_width: 0.0,
+            ..Self::default_box(rotation)
+        }
+    }
+}
+
+/// Çoğaltılan alanların hedef sayfalardaki adlandırma stratejisi.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DuplicateNaming {
+    /// Her hedef sayfada bağımsız yeni alan (`<ad>_p<sayfa1>`).
+    Unique,
+    /// Aynı üst alanı paylaşan bağlı widget'lar (değer tüm sayfalarda ortak).
+    Linked,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-#[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "op",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum FormAuthorOp {
     /// Sayfaya yeni alan ekler. `name` yoksa Acrobat kuralıyla üretilir (`Text1` …).
     Add {
@@ -92,12 +163,30 @@ pub enum FormAuthorOp {
         field_name: String,
         normalized_rect: NormalizedPageRect,
     },
-    /// Widget'ın ait olduğu alanın özelliklerini değiştirir.
+    /// Widget'ın ait olduğu alanın özelliklerini ve görünümünü değiştirir.
     SetProps {
         page_index: u32,
         annot_index: u32,
         field_name: String,
         props: FieldPropsPatch,
+    },
+    /// Mevcut widget'ı aynı görsel konumda hedef sayfalara çoğaltır.
+    Duplicate {
+        page_index: u32,
+        annot_index: u32,
+        field_name: String,
+        target_pages: Vec<u32>,
+        naming: DuplicateNaming,
+    },
+    /// Sayfanın `/Tabs` sekme sırasını ayarlar veya temizler (`None`).
+    SetPageTabOrder {
+        page_index: u32,
+        tab_order: Option<PageTabOrder>,
+    },
+    /// Sayfanın `/Annots` içindeki widget sırasını tam permütasyonla günceller.
+    ReorderPageWidgets {
+        page_index: u32,
+        widget_annot_indices: Vec<u32>,
     },
 }
 
@@ -105,13 +194,14 @@ pub enum FormAuthorOp {
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
-    rename_all_fields = "camelCase"
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
 )]
 pub enum NewField {
     Text {
         multiline: bool,
     },
-    Checkbox,
+    Checkbox {},
     /// `group` adında radio grubu varsa ona katılır, yoksa grup oluşturulur.
     Radio {
         group: String,
@@ -125,11 +215,42 @@ pub enum NewField {
         options: Vec<String>,
         multi: bool,
     },
+    /// Eylemsiz düğme (`/FT /Btn`, `FF_PUSHBUTTON`, `/MK /CA`).
+    PushButton {
+        caption: String,
+    },
+    /// Boş, imzasız imza alanı yer tutucusu (`/FT /Sig`, `/V` yok).
+    Signature {},
+    /// `AFDate_FormatEx` / `AFDate_KeystrokeEx` tarih biçimli metin alanı.
+    Date {
+        format: String,
+    },
 }
 
-/// `None` alanlar değişmez. `tooltip: ""` ipucunu, `max_len: 0` sınırı kaldırır.
+/// Widget görünüm yaması (`/MK`, `/BS`, `/DA`). `None` alanlar değişmez.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FieldAppearancePatch {
+    /// `""` kenarlık rengini temizler (`/MK /BC` kalkar); aksi halde `#RRGGBB`.
+    pub border_color: Option<String>,
+    /// `""` zemin rengini temizler (`/MK /BG` kalkar); aksi halde `#RRGGBB`.
+    pub fill_color: Option<String>,
+    /// Kenarlık kalınlığı (pt, `0.0..=12.0`; `0.0` kenarlık yok).
+    pub border_width: Option<f32>,
+    /// Kenarlık stili (`/BS /S`).
+    pub border_style: Option<FormBorderStyle>,
+    /// Yazı tipi ailesi (`/DA`).
+    pub font_family: Option<FormFontFamily>,
+    /// Yazı boyutu (pt; `0.0` otomatik veya `4.0..=72.0`).
+    pub font_size: Option<f32>,
+    /// Metin rengi (`#RRGGBB`, boş olamaz).
+    pub text_color: Option<String>,
+}
+
+/// `None` alanlar değişmez. `tooltip: ""` ipucunu, `max_len: 0` sınırı, `caption: ""` düğme
+/// başlığını, `date_format: ""` tarih biçim eylemini kaldırır.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FieldPropsPatch {
     pub name: Option<String>,
     pub tooltip: Option<String>,
@@ -138,6 +259,9 @@ pub struct FieldPropsPatch {
     pub multiline: Option<bool>,
     pub max_len: Option<u32>,
     pub options: Option<Vec<String>>,
+    pub caption: Option<String>,
+    pub date_format: Option<String>,
+    pub appearance: Option<FieldAppearancePatch>,
 }
 
 impl FormAuthorOp {
@@ -146,7 +270,10 @@ impl FormAuthorOp {
             Self::Add { page_index, .. }
             | Self::Delete { page_index, .. }
             | Self::Move { page_index, .. }
-            | Self::SetProps { page_index, .. } => *page_index,
+            | Self::SetProps { page_index, .. }
+            | Self::Duplicate { page_index, .. }
+            | Self::SetPageTabOrder { page_index, .. }
+            | Self::ReorderPageWidgets { page_index, .. } => *page_index,
         }
     }
 }
@@ -165,14 +292,21 @@ pub fn validate_request(ops: &[FormAuthorOp]) -> Result<(), String> {
         ));
     }
     let mut targets = HashSet::new();
+    let mut tab_order_pages = HashSet::new();
+    let mut reorder_pages = HashSet::new();
+    let mut non_tab_order_pages = HashSet::new();
+    let mut total_added = 0usize;
+
     for op in ops {
         match op {
             FormAuthorOp::Add {
+                page_index,
                 normalized_rect,
                 field,
                 name,
-                ..
             } => {
+                non_tab_order_pages.insert(*page_index);
+                total_added = total_added.saturating_add(1);
                 validate_rect(normalized_rect)?;
                 if let Some(name) = name {
                     validate_partial_name(name)?;
@@ -185,7 +319,13 @@ pub fn validate_request(ops: &[FormAuthorOp]) -> Result<(), String> {
                     NewField::Combo { options, .. } | NewField::List { options, .. } => {
                         validate_options(options)?;
                     }
-                    NewField::Text { .. } | NewField::Checkbox => {}
+                    NewField::PushButton { caption } => {
+                        validate_caption(caption, false)?;
+                    }
+                    NewField::Date { format } => {
+                        validate_date_format(format)?;
+                    }
+                    NewField::Text { .. } | NewField::Checkbox {} | NewField::Signature {} => {}
                 }
             }
             FormAuthorOp::Delete {
@@ -205,6 +345,7 @@ pub fn validate_request(ops: &[FormAuthorOp]) -> Result<(), String> {
                 field_name,
                 ..
             } => {
+                non_tab_order_pages.insert(*page_index);
                 if field_name.is_empty() || field_name.chars().count() > MAX_FIELD_LABEL_CHARS {
                     return Err("Hedef alan adı boş veya çok uzun".to_string());
                 }
@@ -231,8 +372,101 @@ pub fn validate_request(ops: &[FormAuthorOp]) -> Result<(), String> {
                     if let Some(options) = &props.options {
                         validate_options(options)?;
                     }
+                    if let Some(caption) = &props.caption {
+                        validate_caption(caption, true)?;
+                    }
+                    if let Some(date_format) = &props.date_format {
+                        if !date_format.is_empty() {
+                            validate_date_format(date_format)?;
+                        }
+                    }
+                    if let Some(appearance) = &props.appearance {
+                        validate_appearance_patch(appearance)?;
+                    }
                 }
             }
+            FormAuthorOp::Duplicate {
+                page_index,
+                annot_index,
+                field_name,
+                target_pages,
+                ..
+            } => {
+                non_tab_order_pages.insert(*page_index);
+                if field_name.is_empty() || field_name.chars().count() > MAX_FIELD_LABEL_CHARS {
+                    return Err("Hedef alan adı boş veya çok uzun".to_string());
+                }
+                if !targets.insert((*page_index, *annot_index)) {
+                    return Err(format!(
+                        "Sayfa {page_index} annotation {annot_index} istekte birden fazla kez hedefleniyor"
+                    ));
+                }
+                if target_pages.is_empty() || target_pages.len() > MAX_DUPLICATE_TARGET_PAGES {
+                    return Err(format!(
+                        "Çoğaltma hedef sayfa sayısı 1..={MAX_DUPLICATE_TARGET_PAGES} aralığında olmalıdır"
+                    ));
+                }
+                let mut seen_targets = HashSet::new();
+                for &target in target_pages {
+                    if target == *page_index {
+                        return Err(
+                            "Çoğaltma hedef sayfaları kaynak sayfayı içeremez".to_string()
+                        );
+                    }
+                    if !seen_targets.insert(target) {
+                        return Err(format!(
+                            "Çoğaltma isteğinde sayfa {target} birden fazla kez yer alıyor"
+                        ));
+                    }
+                    non_tab_order_pages.insert(target);
+                }
+                total_added = total_added.saturating_add(target_pages.len());
+            }
+            FormAuthorOp::SetPageTabOrder { page_index, .. } => {
+                if !tab_order_pages.insert(*page_index) {
+                    return Err(format!(
+                        "Sayfa {page_index} için istekte birden fazla sekme sırası ayarı var"
+                    ));
+                }
+            }
+            FormAuthorOp::ReorderPageWidgets {
+                page_index,
+                widget_annot_indices,
+            } => {
+                if !reorder_pages.insert(*page_index) {
+                    return Err(format!(
+                        "Sayfa {page_index} için istekte birden fazla widget sıralama işlemi var"
+                    ));
+                }
+                if widget_annot_indices.is_empty()
+                    || widget_annot_indices.len() > MAX_FORM_WIDGETS_PER_PAGE
+                {
+                    return Err(format!(
+                        "Widget sıralama listesi 1..={MAX_FORM_WIDGETS_PER_PAGE} aralığında olmalıdır"
+                    ));
+                }
+                let mut seen_indices = HashSet::new();
+                for &idx in widget_annot_indices {
+                    if !seen_indices.insert(idx) {
+                        return Err(format!(
+                            "Widget sıralama listesinde annotation {idx} birden fazla kez yer alıyor"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if total_added > MAX_DETECTED_FIELDS {
+        return Err(format!(
+            "Tek istekte en fazla {MAX_DETECTED_FIELDS} form widget'ı eklenebilir"
+        ));
+    }
+    for page in &reorder_pages {
+        if non_tab_order_pages.contains(page) {
+            return Err(format!(
+                "Sayfa {page} üzerinde widget sırası değiştirilirken aynı sayfada başka alan işlemi yapılamaz"
+            ));
         }
     }
     Ok(())
@@ -252,6 +486,74 @@ fn validate_partial_name(name: &str) -> Result<(), String> {
     }
     if name.chars().any(char::is_control) {
         return Err("Alan adı kontrol karakteri içeremez".to_string());
+    }
+    Ok(())
+}
+
+fn validate_caption(caption: &str, allow_empty: bool) -> Result<(), String> {
+    let chars = caption.chars().count();
+    if (!allow_empty && chars == 0) || chars > MAX_FIELD_LABEL_CHARS {
+        return Err(format!(
+            "Düğme başlığı{} en fazla {MAX_FIELD_LABEL_CHARS} karakter olabilir",
+            if allow_empty { "" } else { " boş olamaz ve" }
+        ));
+    }
+    if caption.chars().any(char::is_control) {
+        return Err("Düğme başlığı kontrol karakteri içeremez".to_string());
+    }
+    Ok(())
+}
+
+fn validate_date_format(format: &str) -> Result<(), String> {
+    let chars = format.chars().count();
+    if chars == 0 || chars > MAX_DATE_FORMAT_CHARS {
+        return Err(format!(
+            "Tarih biçimi 1..={MAX_DATE_FORMAT_CHARS} karakter olmalıdır"
+        ));
+    }
+    if !format
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'/' | b':' | b',' | b'-'))
+    {
+        return Err(
+            "Tarih biçimi yalnız ASCII harf, rakam ve [ ./:,-] karakterlerini içerebilir"
+                .to_string(),
+        );
+    }
+    let Some((fmt_js, _)) = af::format_js(&af::Format::Date(format.to_string())) else {
+        return Err("Geçersiz tarih biçimi".to_string());
+    };
+    if af::parse_format(&fmt_js) != Some(af::Format::Date(format.to_string())) {
+        return Err("Tarih biçimi AFDate betiğiyle uyumlu değil".to_string());
+    }
+    Ok(())
+}
+
+fn validate_appearance_patch(patch: &FieldAppearancePatch) -> Result<(), String> {
+    if let Some(color) = &patch.border_color {
+        if !color.is_empty() && parse_hex_color(color).is_none() {
+            return Err("Kenarlık rengi #RRGGBB biçiminde veya boş olmalıdır".to_string());
+        }
+    }
+    if let Some(color) = &patch.fill_color {
+        if !color.is_empty() && parse_hex_color(color).is_none() {
+            return Err("Zemin rengi #RRGGBB biçiminde veya boş olmalıdır".to_string());
+        }
+    }
+    if let Some(width) = patch.border_width {
+        if !width.is_finite() || !(0.0..=12.0).contains(&width) {
+            return Err("Kenarlık kalınlığı 0..=12 pt aralığında olmalıdır".to_string());
+        }
+    }
+    if let Some(size) = patch.font_size {
+        if !size.is_finite() || (size != 0.0 && !(4.0..=72.0).contains(&size)) {
+            return Err("Yazı boyutu 0 (otomatik) veya 4..=72 pt aralığında olmalıdır".to_string());
+        }
+    }
+    if let Some(color) = &patch.text_color {
+        if parse_hex_color(color).is_none() {
+            return Err("Metin rengi #RRGGBB biçiminde olmalıdır".to_string());
+        }
     }
     Ok(())
 }
@@ -321,8 +623,11 @@ pub(crate) fn author_form_fields_report(
 /// Kayıttan sonra PDFium ile doğrulanacak sonuç.
 #[derive(Debug)]
 pub(crate) struct Expected {
+    signature_count: u32,
     /// Sayfa → beklenen form widget sayısı.
     widget_counts: BTreeMap<u32, usize>,
+    /// Sayfa → beklenen tam widget ad sırası (`ReorderPageWidgets`).
+    widget_orders: BTreeMap<u32, Vec<String>>,
     checks: Vec<ExpectedWidget>,
 }
 
@@ -338,6 +643,15 @@ struct ExpectedWidget {
     options: Option<Vec<String>>,
 }
 
+fn page_rotation_degrees(page: &PdfPage<'_>) -> u16 {
+    match page.rotation() {
+        Ok(PdfPageRenderRotation::Degrees90) => 90,
+        Ok(PdfPageRenderRotation::Degrees180) => 180,
+        Ok(PdfPageRenderRotation::Degrees270) => 270,
+        _ => 0,
+    }
+}
+
 fn author_and_save(
     pdfium: &Pdfium,
     source: &Path,
@@ -346,13 +660,24 @@ fn author_and_save(
 ) -> Result<Expected, DocumentIoFailure> {
     let bytes = read_input(source)?;
 
-    // PDFium: geometri ve mevcut widget sayıları.
+    // PDFium: geometri, sayfa döndürmesi, imza sayısı ve mevcut widget'lar.
     let geometry = open_geometry(pdfium, source)?;
     let page_count = u32::from(geometry.pages().len());
+    let signature_count = super::read_form_info(&geometry).signature_count;
     let mut widget_counts = BTreeMap::new();
     let mut transforms = BTreeMap::new();
+    let mut rotations = BTreeMap::new();
+    let mut initial_widgets: BTreeMap<u32, Vec<FormWidgetData>> = BTreeMap::new();
+
+    let mut referenced_pages = Vec::new();
     for op in ops {
-        let page_index = op.page_index();
+        referenced_pages.push(op.page_index());
+        if let FormAuthorOp::Duplicate { target_pages, .. } = op {
+            referenced_pages.extend(target_pages.iter().copied());
+        }
+    }
+
+    for page_index in referenced_pages {
         if page_index >= page_count {
             return Err(DocumentIoFailure::preflight(format!(
                 "Sayfa {page_index} yok (sayfa sayısı {page_count})"
@@ -362,13 +687,16 @@ fn author_and_save(
             let page = geometry.pages().get(page_index as u16).map_err(|error| {
                 DocumentIoFailure::preflight(format!("Sayfa açılamadı: {error}"))
             })?;
+            rotations.insert(page_index, page_rotation_degrees(&page));
             entry.insert(
                 PageDisplayTransform::for_page(&page).map_err(DocumentIoFailure::preflight)?,
             );
+            drop(page);
             let widgets = super::read_page_form_fields(&geometry, page_index).map_err(|error| {
                 DocumentIoFailure::preflight(format!("Form okunamadı: {error:?}"))
             })?;
             widget_counts.insert(page_index, widgets.len());
+            initial_widgets.insert(page_index, widgets);
         }
     }
     drop(geometry);
@@ -384,7 +712,9 @@ fn author_and_save(
             DocumentIoFailure::preflight(format!("Sayfa {} yapıda bulunamadı", op.page_index()))
         })?;
         let target = match op {
-            FormAuthorOp::Add { .. } => None,
+            FormAuthorOp::Add { .. }
+            | FormAuthorOp::SetPageTabOrder { .. }
+            | FormAuthorOp::ReorderPageWidgets { .. } => None,
             FormAuthorOp::Delete {
                 annot_index,
                 field_name,
@@ -399,6 +729,11 @@ fn author_and_save(
                 annot_index,
                 field_name,
                 ..
+            }
+            | FormAuthorOp::Duplicate {
+                annot_index,
+                field_name,
+                ..
             } => Some(writer.resolve_widget(page_id, *annot_index, field_name)?),
         };
         resolved.push((page_id, target));
@@ -406,6 +741,9 @@ fn author_and_save(
 
     let mut names = writer.field_names()?;
     let mut checks = Vec::new();
+    let mut widget_orders = BTreeMap::new();
+    let mut tab_order_checks: BTreeMap<u32, Option<PageTabOrder>> = BTreeMap::new();
+
     for (op, (page_id, target)) in ops.iter().zip(resolved) {
         let page_index = op.page_index();
         let transform = &transforms[&page_index];
@@ -416,16 +754,21 @@ fn author_and_save(
                 name,
                 ..
             } => {
+                let count = widget_counts.entry(page_index).or_default();
+                if *count >= MAX_FORM_WIDGETS_PER_PAGE {
+                    return Err(DocumentIoFailure::preflight(format!(
+                        "Sayfa {page_index} en fazla {MAX_FORM_WIDGETS_PER_PAGE} form widget'ı taşıyabilir"
+                    )));
+                }
                 let rect = user_rect(transform, normalized_rect);
-                let full_name = writer.add_field(
-                    page_id,
-                    rect,
-                    field,
-                    name.as_deref(),
-                    &mut names,
-                    FieldStyle::default(),
-                )?;
-                *widget_counts.entry(page_index).or_default() += 1;
+                let style = FieldStyle {
+                    bare: false,
+                    comb: None,
+                    rotation: rotations[&page_index],
+                };
+                let full_name =
+                    writer.add_field(page_id, rect, field, name.as_deref(), &mut names, style)?;
+                *count += 1;
                 checks.push(ExpectedWidget {
                     page_index,
                     field_name: full_name,
@@ -435,6 +778,7 @@ fn author_and_save(
                     read_only: None,
                     multiline: match field {
                         NewField::Text { multiline } => Some(*multiline),
+                        NewField::Date { .. } => Some(false),
                         _ => None,
                     },
                     options: match field {
@@ -447,8 +791,10 @@ fn author_and_save(
             }
             FormAuthorOp::Delete { .. } => {
                 let target = target.expect("resolved");
-                writer.delete_widget(page_id, &target)?;
-                names.remove(&target.full_name);
+                let removed_field = writer.delete_widget(page_id, &target)?;
+                if removed_field {
+                    names.remove(&target.full_name);
+                }
                 if let Some(count) = widget_counts.get_mut(&page_index) {
                     *count = count.saturating_sub(1);
                 }
@@ -486,12 +832,114 @@ fn author_and_save(
                     options: props.options.clone(),
                 });
             }
+            FormAuthorOp::Duplicate {
+                annot_index,
+                target_pages,
+                naming,
+                ..
+            } => {
+                let target = target.expect("resolved");
+                if target.kind == FormFieldKind::Unknown {
+                    return Err(DocumentIoFailure::preflight(
+                        "Bilinmeyen türdeki form alanı çoğaltılamaz",
+                    ));
+                }
+                if *naming == DuplicateNaming::Linked && target.kind == FormFieldKind::Signature {
+                    return Err(DocumentIoFailure::preflight(
+                        "İmza alanları sayfalar arasında bağlanamaz; benzersiz adlandırma kullanın",
+                    ));
+                }
+                let source_rect = initial_widgets[&page_index]
+                    .iter()
+                    .find(|w| w.annot_index == *annot_index)
+                    .and_then(|w| w.normalized_rect.clone())
+                    .or_else(|| {
+                        writer.widget_rect(target.widget).ok().map(|r| {
+                            transform.user_to_normalized_rect(&RectData {
+                                x: r[0],
+                                y: r[1],
+                                width: r[2] - r[0],
+                                height: r[3] - r[1],
+                            })
+                        })
+                    })
+                    .ok_or_else(|| {
+                        DocumentIoFailure::preflight("Kaynak widget dikdörtgeni okunamadı")
+                    })?;
+
+                let mut target_specs = Vec::with_capacity(target_pages.len());
+                for &target_page in target_pages {
+                    let count = widget_counts.entry(target_page).or_default();
+                    if *count >= MAX_FORM_WIDGETS_PER_PAGE {
+                        return Err(DocumentIoFailure::preflight(format!(
+                            "Sayfa {target_page} en fazla {MAX_FORM_WIDGETS_PER_PAGE} form widget'ı taşıyabilir"
+                        )));
+                    }
+                    let target_page_id = *pages.get(&(target_page + 1)).ok_or_else(|| {
+                        DocumentIoFailure::preflight(format!(
+                            "Sayfa {target_page} yapıda bulunamadı"
+                        ))
+                    })?;
+                    let target_rect = user_rect(&transforms[&target_page], &source_rect);
+                    let target_rotation = rotations[&target_page];
+                    target_specs.push((target_page, target_page_id, target_rect, target_rotation));
+                }
+
+                let created =
+                    writer.duplicate_widget(&target, &target_specs, *naming, &mut names)?;
+                for (target_page, new_name) in created {
+                    *widget_counts.entry(target_page).or_default() += 1;
+                    checks.push(ExpectedWidget {
+                        page_index: target_page,
+                        field_name: new_name,
+                        kind: target.kind,
+                        normalized_rect: Some(source_rect.clone()),
+                        required: None,
+                        read_only: None,
+                        multiline: None,
+                        options: None,
+                    });
+                }
+            }
+            FormAuthorOp::SetPageTabOrder { tab_order, .. } => {
+                writer.set_page_tab_order(page_id, *tab_order)?;
+                tab_order_checks.insert(page_index, *tab_order);
+            }
+            FormAuthorOp::ReorderPageWidgets {
+                widget_annot_indices,
+                ..
+            } => {
+                let current_widgets = &initial_widgets[&page_index];
+                let expected_names = writer.reorder_page_widgets(
+                    page_id,
+                    current_widgets,
+                    widget_annot_indices,
+                )?;
+                widget_orders.insert(page_index, expected_names);
+            }
         }
     }
 
     save_incremental(writer, temp, &input)?;
+    if !tab_order_checks.is_empty() {
+        let saved_doc = lopdf::Document::load(temp).map_err(|error| {
+            DocumentIoFailure::invariant(format!(
+                "Kaydedilen PDF /Tabs doğrulaması için açılamadı: {error}"
+            ))
+        })?;
+        for (&page_index, &expected_order) in &tab_order_checks {
+            let actual = read_page_tab_order(&saved_doc, page_index);
+            if actual != expected_order {
+                return Err(DocumentIoFailure::invariant(format!(
+                    "Sayfa {page_index}: beklenen /Tabs {expected_order:?}, okunan {actual:?}"
+                )));
+            }
+        }
+    }
     Ok(Expected {
+        signature_count,
         widget_counts,
+        widget_orders,
         checks,
     })
 }
@@ -655,9 +1103,10 @@ fn detect_and_save(
 ) -> Result<Expected, DocumentIoFailure> {
     let bytes = read_input(source)?;
 
-    // PDFium: her sayfanın kelimeleri, şekilleri, widget'ları ve geometrisi.
+    // PDFium: her sayfanın kelimeleri, şekilleri, widget'ları, döndürmesi ve geometrisi.
     let geometry = open_geometry(pdfium, source)?;
     let page_count = u32::from(geometry.pages().len());
+    let signature_count = super::read_form_info(&geometry).signature_count;
     let list: Vec<u32> = if pages.is_empty() {
         (0..page_count).collect()
     } else {
@@ -675,6 +1124,7 @@ fn detect_and_save(
             .pages()
             .get(page_index as u16)
             .map_err(|error| DocumentIoFailure::preflight(format!("Sayfa açılamadı: {error}")))?;
+        let rotation = page_rotation_degrees(&page);
         let transform =
             PageDisplayTransform::for_page(&page).map_err(DocumentIoFailure::preflight)?;
         let input = super::detect::read_page(&page, &transform, &mut scans)
@@ -683,7 +1133,7 @@ fn detect_and_save(
         let widgets = super::read_page_form_fields(&geometry, page_index)
             .map_err(|error| DocumentIoFailure::preflight(format!("Form okunamadı: {error:?}")))?
             .len();
-        inputs.push((page_index, transform, input, widgets));
+        inputs.push((page_index, transform, rotation, input, widgets));
     }
     drop(geometry);
 
@@ -693,7 +1143,7 @@ fn detect_and_save(
     let mut names = writer.field_names()?;
     let mut widget_counts = BTreeMap::new();
     let mut checks = Vec::new();
-    for (page_index, transform, input, widgets) in inputs {
+    for (page_index, transform, rotation, input, widgets) in inputs {
         let page_id = *page_ids.get(&(page_index + 1)).ok_or_else(|| {
             DocumentIoFailure::preflight(format!("Sayfa {page_index} yapıda bulunamadı"))
         })?;
@@ -712,13 +1162,17 @@ fn detect_and_save(
                     },
                     None,
                 ),
-                super::detect::Kind::CheckBox => (NewField::Checkbox, None),
+                super::detect::Kind::CheckBox => (NewField::Checkbox {}, None),
                 super::detect::Kind::Comb { cells } => (
                     NewField::Text { multiline: false },
                     Some(u32::try_from(cells).unwrap_or(u32::MAX)),
                 ),
             };
-            let style = FieldStyle { bare: true, comb };
+            let style = FieldStyle {
+                bare: true,
+                comb,
+                rotation,
+            };
             let full_name = writer.add_field(
                 page_id,
                 rect,
@@ -759,18 +1213,22 @@ fn detect_and_save(
     }
     save_incremental(writer, temp, &input)?;
     Ok(Expected {
+        signature_count,
         widget_counts,
+        widget_orders: BTreeMap::new(),
         checks,
     })
 }
 
 fn new_field_kind(field: &NewField) -> FormFieldKind {
     match field {
-        NewField::Text { .. } => FormFieldKind::Text,
-        NewField::Checkbox => FormFieldKind::Checkbox,
+        NewField::Text { .. } | NewField::Date { .. } => FormFieldKind::Text,
+        NewField::Checkbox {} => FormFieldKind::Checkbox,
         NewField::Radio { .. } => FormFieldKind::RadioButton,
         NewField::Combo { .. } => FormFieldKind::ComboBox,
         NewField::List { .. } => FormFieldKind::ListBox,
+        NewField::PushButton { .. } => FormFieldKind::PushButton,
+        NewField::Signature {} => FormFieldKind::Signature,
     }
 }
 
@@ -785,6 +1243,13 @@ fn rect_object(rect: [f32; 4]) -> Object {
 }
 
 fn verify_saved(document: &PdfDocument<'_>, expected: &Expected) -> Result<(), DocumentIoFailure> {
+    let actual_sigs = super::read_form_info(document).signature_count;
+    if actual_sigs != expected.signature_count {
+        return Err(DocumentIoFailure::invariant(format!(
+            "Kaydedilen belgede imza sayısı değişti: beklenen {}, okunan {actual_sigs}",
+            expected.signature_count
+        )));
+    }
     let mut pages: BTreeMap<u32, Vec<FormWidgetData>> = BTreeMap::new();
     for (&page_index, &count) in &expected.widget_counts {
         let widgets = super::read_page_form_fields(document, page_index).map_err(|error| {
@@ -797,6 +1262,18 @@ fn verify_saved(document: &PdfDocument<'_>, expected: &Expected) -> Result<(), D
             )));
         }
         pages.insert(page_index, widgets);
+    }
+    for (&page_index, expected_order) in &expected.widget_orders {
+        let actual_names: Vec<&str> = pages[&page_index]
+            .iter()
+            .map(|widget| widget.field_name.as_str())
+            .collect();
+        let expected_names: Vec<&str> = expected_order.iter().map(String::as_str).collect();
+        if actual_names != expected_names {
+            return Err(DocumentIoFailure::invariant(format!(
+                "Sayfa {page_index}: beklenen widget sırası {expected_names:?}, okunan {actual_names:?}"
+            )));
+        }
     }
     for check in &expected.checks {
         let found = pages[&check.page_index].iter().any(|widget| {
@@ -1255,8 +1732,13 @@ impl Writer {
         })
     }
 
-    fn helv(&self) -> Result<Object, DocumentIoFailure> {
-        self.acroform()?
+    /// `/AcroForm /DR /Font`'ta istenen standart fontun (`/Helv`, `/TiRo`, `/Cour`) bulunduğunu
+    /// garanti eder ve referansını döndürür.
+    fn ensure_font(&mut self, family: FormFontFamily) -> Result<Object, DocumentIoFailure> {
+        self.ensure_acroform()?;
+        let font_key = family.pdf_name().as_bytes();
+        if let Some(existing) = self
+            .acroform()?
             .get(b"DR")
             .ok()
             .and_then(|dr| self.resolve(dr).ok())
@@ -1264,26 +1746,317 @@ impl Writer {
             .and_then(|dr| dr.get(b"Font").ok())
             .and_then(|font| self.resolve(font).ok())
             .and_then(|font| font.as_dict().ok())
-            .and_then(|font| font.get(b"Helv").ok())
+            .and_then(|font| font.get(font_key).ok())
             .cloned()
-            .ok_or_else(|| DocumentIoFailure::write("/Helv fontu bulunamadı"))
+        {
+            return Ok(existing);
+        }
+        let catalog = self.catalog_id()?;
+        let id = self.add(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => family.base_font(),
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let key_vec = font_key.to_vec();
+        self.edit_path(catalog, &[b"AcroForm", b"DR", b"Font"], &mut |font| {
+            font.set(key_vec.clone(), id);
+            Ok(())
+        })?;
+        Ok(Object::Reference(id))
     }
 
-    fn appearance(
+    fn appearance_stream(
         &mut self,
-        width: f32,
-        height: f32,
+        rect_w: f32,
+        rect_h: f32,
+        rotation: u16,
+        font_family: FormFontFamily,
         content: String,
     ) -> Result<ObjectId, DocumentIoFailure> {
-        let helv = self.helv()?;
-        Ok(self.add(Stream::new(
-            dictionary! {
-                "Type" => "XObject", "Subtype" => "Form",
-                "BBox" => rect_object([0.0, 0.0, width, height]),
-                "Resources" => dictionary! { "Font" => dictionary! { "Helv" => helv } },
+        let font = self.ensure_font(font_family)?;
+        let (vis_w, vis_h, matrix) = visual_dims_and_matrix(rect_w, rect_h, rotation);
+        let mut dict = dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => rect_object([0.0, 0.0, vis_w, vis_h]),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { font_family.pdf_name() => font }
             },
-            content.into_bytes(),
-        )))
+        };
+        if let Some(m) = matrix {
+            dict.set(
+                "Matrix",
+                Object::Array(m.iter().map(|v| Object::Real(*v)).collect()),
+            );
+        }
+        Ok(self.add(Stream::new(dict, content.into_bytes())))
+    }
+
+    fn widget_rect(&self, widget: ObjectId) -> Result<[f32; 4], DocumentIoFailure> {
+        let dict = self.dict(widget)?;
+        let arr = dict
+            .get(b"Rect")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_array().ok())
+            .ok_or_else(|| DocumentIoFailure::preflight("Widget /Rect bulunamadı"))?;
+        if arr.len() != 4 {
+            return Err(DocumentIoFailure::preflight("Widget /Rect geçersiz"));
+        }
+        let mut vals = [0.0f32; 4];
+        for (slot, entry) in vals.iter_mut().zip(arr.iter()) {
+            let resolved = self.resolve(entry)?;
+            *slot = match resolved {
+                Object::Real(v) if v.is_finite() => *v,
+                Object::Integer(v) => *v as f32,
+                _ => return Err(DocumentIoFailure::preflight("Widget /Rect sayısal değil")),
+            };
+        }
+        Ok([
+            vals[0].min(vals[2]),
+            vals[1].min(vals[3]),
+            vals[0].max(vals[2]),
+            vals[1].max(vals[3]),
+        ])
+    }
+
+    fn read_resolved_appearance(
+        &self,
+        widget: ObjectId,
+    ) -> Result<ResolvedAppearance, DocumentIoFailure> {
+        let dict = self.dict(widget)?;
+        let mk = dict
+            .get(b"MK")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_dict().ok())
+            .cloned();
+        let bs = dict
+            .get(b"BS")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_dict().ok())
+            .cloned();
+
+        let color_from = |d: &Dictionary, key: &[u8]| -> Option<[f32; 3]> {
+            let arr = self.resolve(d.get(key).ok()?).ok()?.as_array().ok()?;
+            if arr.is_empty() {
+                return None;
+            }
+            let mut vals = Vec::with_capacity(arr.len());
+            for item in arr {
+                let r = self.resolve(item).ok()?;
+                let v = match r {
+                    Object::Real(v) if v.is_finite() => *v,
+                    Object::Integer(v) => *v as f32,
+                    _ => return None,
+                };
+                vals.push(v);
+            }
+            pdf_color_array_to_rgb(&vals)
+        };
+
+        let rotation = mk
+            .as_ref()
+            .and_then(|m| m.get(b"R").ok())
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_i64().ok())
+            .map(normalize_rotation)
+            .unwrap_or(0);
+        let border_color = mk.as_ref().and_then(|m| color_from(m, b"BC"));
+        let fill_color = mk.as_ref().and_then(|m| color_from(m, b"BG"));
+
+        let border_width = bs
+            .as_ref()
+            .and_then(|b| b.get(b"W").ok())
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| match obj {
+                Object::Real(v) if v.is_finite() && *v >= 0.0 => Some(*v),
+                Object::Integer(v) if *v >= 0 => Some(*v as f32),
+                _ => None,
+            })
+            .or_else(|| {
+                dict.get(b"Border")
+                    .ok()
+                    .and_then(|obj| self.resolve(obj).ok())
+                    .and_then(|obj| obj.as_array().ok())
+                    .and_then(|arr| arr.get(2))
+                    .and_then(|obj| self.resolve(obj).ok())
+                    .and_then(|obj| match obj {
+                        Object::Real(v) if v.is_finite() && *v >= 0.0 => Some(*v),
+                        Object::Integer(v) if *v >= 0 => Some(*v as f32),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(1.0);
+
+        let border_style = bs
+            .as_ref()
+            .and_then(|b| b.get(b"S").ok())
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_name().ok())
+            .and_then(FormBorderStyle::from_pdf_name)
+            .unwrap_or(FormBorderStyle::Solid);
+
+        let da_text = self
+            .inherited(widget, b"DA")?
+            .and_then(|obj| obj.as_str().ok().map(decode_pdf_text))
+            .or_else(|| {
+                self.acroform()
+                    .ok()
+                    .and_then(|af| af.get(b"DA").ok().cloned())
+                    .and_then(|obj| self.resolve(&obj).ok().and_then(|r| r.as_str().ok().map(decode_pdf_text)))
+            });
+        let parsed_da = da_text.as_deref().map(parse_da_string).unwrap_or_default();
+
+        Ok(ResolvedAppearance {
+            border_color,
+            fill_color,
+            border_width,
+            border_style,
+            font_family: parsed_da.font_family.unwrap_or(FormFontFamily::Helv),
+            font_size: parsed_da.font_size.unwrap_or(12.0),
+            text_color: parsed_da.text_color.unwrap_or([0.0, 0.0, 0.0]),
+            rotation,
+        })
+    }
+
+    fn has_non_empty_value(&self, widget: ObjectId) -> Result<bool, DocumentIoFailure> {
+        let Some(v) = self.inherited(widget, b"V")? else {
+            return Ok(false);
+        };
+        Ok(match v {
+            Object::String(bytes, _) => !bytes.is_empty(),
+            Object::Array(items) => !items.is_empty(),
+            Object::Name(name) => !name.is_empty() && name != b"Off",
+            _ => false,
+        })
+    }
+
+    /// Checkbox veya Radio widget'ının `/AP /N` sözlüğündeki `Off` dışındaki açık durum adını okur.
+    fn on_state_name(&self, widget: ObjectId, fallback: &str) -> Result<String, DocumentIoFailure> {
+        let dict = self.dict(widget)?;
+        let Some(n_dict) = dict
+            .get(b"AP")
+            .ok()
+            .and_then(|ap| self.resolve(ap).ok())
+            .and_then(|ap| ap.as_dict().ok())
+            .and_then(|ap| ap.get(b"N").ok())
+            .and_then(|n| self.resolve(n).ok())
+            .and_then(|n| n.as_dict().ok())
+        else {
+            return Ok(fallback.to_string());
+        };
+        for (key, _) in n_dict.iter() {
+            if key != b"Off" {
+                if let Ok(name) = std::str::from_utf8(key) {
+                    if !name.is_empty() {
+                        return Ok(name.to_string());
+                    }
+                }
+            }
+        }
+        Ok(fallback.to_string())
+    }
+
+    fn build_widget_ap(
+        &mut self,
+        kind: FormFieldKind,
+        rect: [f32; 4],
+        app: &ResolvedAppearance,
+        bare: bool,
+        on_state: &str,
+    ) -> Result<Option<Dictionary>, DocumentIoFailure> {
+        let (rect_w, rect_h) = ((rect[2] - rect[0]).abs(), (rect[3] - rect[1]).abs());
+        if rect_w <= 0.0 || rect_h <= 0.0 {
+            return Ok(None);
+        }
+        let (vis_w, vis_h, _) = visual_dims_and_matrix(rect_w, rect_h, app.rotation);
+        match kind {
+            FormFieldKind::Text | FormFieldKind::ComboBox | FormFieldKind::ListBox => {
+                let content = if bare {
+                    "/Tx BMC EMC".to_string()
+                } else {
+                    draw_box(vis_w, vis_h, app, true)
+                };
+                let ap = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    app.font_family,
+                    content,
+                )?;
+                Ok(Some(dictionary! { "N" => ap }))
+            }
+            FormFieldKind::PushButton => {
+                let content = push_button_appearance(vis_w, vis_h, app);
+                let ap = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    app.font_family,
+                    content,
+                )?;
+                Ok(Some(dictionary! { "N" => ap }))
+            }
+            FormFieldKind::Signature => {
+                let content = signature_appearance(vis_w, vis_h, app);
+                let ap = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    app.font_family,
+                    content,
+                )?;
+                Ok(Some(dictionary! { "N" => ap }))
+            }
+            FormFieldKind::Checkbox => {
+                let on_content = checkbox_on(vis_w, vis_h, app, bare);
+                let off_content = if bare {
+                    String::new()
+                } else {
+                    draw_box(vis_w, vis_h, app, false)
+                };
+                let on = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    FormFontFamily::Helv,
+                    on_content,
+                )?;
+                let off = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    FormFontFamily::Helv,
+                    off_content,
+                )?;
+                Ok(Some(dictionary! {
+                    "N" => dictionary! { on_state.as_bytes().to_vec() => on, "Off" => off }
+                }))
+            }
+            FormFieldKind::RadioButton => {
+                let on = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    FormFontFamily::Helv,
+                    radio_on(vis_w, vis_h, app),
+                )?;
+                let off = self.appearance_stream(
+                    rect_w,
+                    rect_h,
+                    app.rotation,
+                    FormFontFamily::Helv,
+                    radio_off(vis_w, vis_h, app),
+                )?;
+                Ok(Some(dictionary! {
+                    "N" => dictionary! { on_state.as_bytes().to_vec() => on, "Off" => off }
+                }))
+            }
+            FormFieldKind::Unknown => Ok(None),
+        }
     }
 
     fn add_field(
@@ -1297,28 +2070,45 @@ impl Writer {
     ) -> Result<String, DocumentIoFailure> {
         self.ensure_acroform()?;
         let catalog = self.catalog_id()?;
-        let (width, height) = (rect[2] - rect[0], rect[3] - rect[1]);
+        let rotation = normalize_rotation(i64::from(style.rotation));
+        let app = if style.bare {
+            ResolvedAppearance::bare(rotation)
+        } else if matches!(field, NewField::PushButton { .. }) {
+            ResolvedAppearance::default_push_button(rotation)
+        } else {
+            ResolvedAppearance::default_box(rotation)
+        };
+
+        let mut mk = Dictionary::new();
+        if let Some(bc) = app.border_color {
+            mk.set("BC", rgb_array(bc));
+        }
+        if let Some(bg) = app.fill_color {
+            mk.set("BG", rgb_array(bg));
+        }
+        if rotation != 0 {
+            mk.set("R", i64::from(rotation));
+        }
+
         let mut widget = dictionary! {
-            "Type" => "Annot", "Subtype" => "Widget", "Rect" => rect_object(rect),
-            "F" => ANNOT_PRINT, "P" => page, "MK" => Dictionary::new(),
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => rect_object(rect),
+            "F" => ANNOT_PRINT,
+            "P" => page,
+            "MK" => mk,
         };
         if !style.bare {
-            widget.set(
-                "MK",
-                dictionary! {
-                    "BC" => vec![Object::Real(BORDER_GRAY), Object::Real(BORDER_GRAY), Object::Real(BORDER_GRAY)],
-                    "BG" => vec![Object::Real(1.0), Object::Real(1.0), Object::Real(1.0)],
-                },
-            );
             widget.set("BS", dictionary! { "W" => 1, "S" => "S" });
         }
-        let boxed = !style.bare;
 
         if let NewField::Radio { group, export } = field {
-            let on = self.appearance(width, height, radio_on(width, height))?;
-            let off = self.appearance(width, height, radio_off(width, height))?;
+            if let Some(ap) =
+                self.build_widget_ap(FormFieldKind::RadioButton, rect, &app, false, export)?
+            {
+                widget.set("AP", ap);
+            }
             widget.set("AS", "Off");
-            widget.set("AP", dictionary! { "N" => dictionary! { export.as_bytes().to_vec() => on, "Off" => off } });
             widget.set("DA", text_string("/ZaDb 0 Tf 0 g"));
             if let Some(mk) = widget
                 .get_mut(b"MK")
@@ -1381,22 +2171,23 @@ impl Writer {
                     widget.set("Ff", FF_COMB);
                     widget.set("MaxLen", i64::from(cells));
                 }
-                let content = if boxed {
-                    box_appearance(width, height, true)
-                } else {
-                    "/Tx BMC EMC".to_string()
-                };
-                let ap = self.appearance(width, height, content)?;
-                widget.set("AP", dictionary! { "N" => ap });
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::Text, rect, &app, style.bare, "")?
+                {
+                    widget.set("AP", ap);
+                }
             }
-            NewField::Checkbox => {
-                let on = self.appearance(width, height, checkbox_on(width, height, boxed))?;
-                let off_content = if boxed {
-                    box_appearance(width, height, false)
-                } else {
-                    String::new()
-                };
-                let off = self.appearance(width, height, off_content)?;
+            NewField::Date { format } => {
+                widget.set("FT", "Tx");
+                widget.set("DA", text_string("/Helv 12 Tf 0 g"));
+                widget.set("AA", date_aa_dict(format)?);
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::Text, rect, &app, style.bare, "")?
+                {
+                    widget.set("AP", ap);
+                }
+            }
+            NewField::Checkbox {} => {
                 widget.set("FT", "Btn");
                 widget.set("V", "Off");
                 widget.set("AS", "Off");
@@ -1408,10 +2199,11 @@ impl Writer {
                 {
                     mk.set("CA", text_string("4"));
                 }
-                widget.set(
-                    "AP",
-                    dictionary! { "N" => dictionary! { "Yes" => on, "Off" => off } },
-                );
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::Checkbox, rect, &app, style.bare, "Yes")?
+                {
+                    widget.set("AP", ap);
+                }
             }
             NewField::Combo { options, editable } => {
                 widget.set("FT", "Ch");
@@ -1421,8 +2213,11 @@ impl Writer {
                     Object::Array(options.iter().map(|option| text_string(option)).collect()),
                 );
                 widget.set("DA", text_string("/Helv 12 Tf 0 g"));
-                let ap = self.appearance(width, height, box_appearance(width, height, true))?;
-                widget.set("AP", dictionary! { "N" => ap });
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::ComboBox, rect, &app, style.bare, "")?
+                {
+                    widget.set("AP", ap);
+                }
             }
             NewField::List { options, multi } => {
                 widget.set("FT", "Ch");
@@ -1434,8 +2229,37 @@ impl Writer {
                     Object::Array(options.iter().map(|option| text_string(option)).collect()),
                 );
                 widget.set("DA", text_string("/Helv 12 Tf 0 g"));
-                let ap = self.appearance(width, height, box_appearance(width, height, true))?;
-                widget.set("AP", dictionary! { "N" => ap });
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::ListBox, rect, &app, style.bare, "")?
+                {
+                    widget.set("AP", ap);
+                }
+            }
+            NewField::PushButton { caption } => {
+                widget.set("FT", "Btn");
+                widget.set("Ff", FF_PUSHBUTTON);
+                widget.set("DA", text_string("/Helv 12 Tf 0 g"));
+                if let Some(mk) = widget
+                    .get_mut(b"MK")
+                    .ok()
+                    .and_then(|mk| mk.as_dict_mut().ok())
+                {
+                    mk.set("CA", text_string(caption));
+                }
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::PushButton, rect, &app, false, "")?
+                {
+                    widget.set("AP", ap);
+                }
+            }
+            NewField::Signature {} => {
+                widget.set("FT", "Sig");
+                widget.set("DA", text_string("/Helv 12 Tf 0 g"));
+                if let Some(ap) =
+                    self.build_widget_ap(FormFieldKind::Signature, rect, &app, false, "")?
+                {
+                    widget.set("AP", ap);
+                }
             }
             NewField::Radio { .. } => unreachable!("handled above"),
         }
@@ -1488,7 +2312,12 @@ impl Writer {
         Ok(None)
     }
 
-    fn delete_widget(&mut self, page: ObjectId, target: &Target) -> Result<(), DocumentIoFailure> {
+    /// Widget'ı siler; alanın tamamı da kaldırıldıysa `true` döner.
+    fn delete_widget(
+        &mut self,
+        page: ObjectId,
+        target: &Target,
+    ) -> Result<bool, DocumentIoFailure> {
         let widget = target.widget;
         let catalog = self.catalog_id()?;
         let remove = |list: &mut Vec<Object>, id: ObjectId| {
@@ -1509,7 +2338,7 @@ impl Writer {
                     remove(fields, widget)
                 })?,
             }
-            return Ok(());
+            return Ok(true);
         }
         // Widget, alanın çocuğu: alanın son widget'ıysa alan da kalkar.
         let field = target.field;
@@ -1531,8 +2360,9 @@ impl Writer {
                     remove(fields, field)
                 })?,
             }
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn set_props(
@@ -1546,6 +2376,7 @@ impl Writer {
             target.kind,
             FormFieldKind::ComboBox | FormFieldKind::ListBox
         );
+        let is_button = target.kind == FormFieldKind::PushButton;
         if props.multiline.is_some() && !is_text {
             return Err(DocumentIoFailure::preflight(
                 "Çok satırlı yalnız metin alanlarında ayarlanabilir",
@@ -1556,11 +2387,22 @@ impl Writer {
                 "En fazla karakter yalnız metin alanlarında ayarlanabilir",
             ));
         }
+        if props.date_format.is_some() && !is_text {
+            return Err(DocumentIoFailure::preflight(
+                "Tarih biçimi yalnız metin alanlarında ayarlanabilir",
+            ));
+        }
         if props.options.is_some() && !is_choice {
             return Err(DocumentIoFailure::preflight(
                 "Seçenekler yalnız liste ve açılır kutularda ayarlanabilir",
             ));
         }
+        if props.caption.is_some() && !is_button {
+            return Err(DocumentIoFailure::preflight(
+                "Düğme başlığı yalnız düğme (PushButton) alanlarında ayarlanabilir",
+            ));
+        }
+
         let mut full_name = target.full_name.clone();
         if let Some(name) = &props.name {
             let prefix = target
@@ -1596,47 +2438,754 @@ impl Writer {
                 None => {}
             }
         }
-        self.edit(target.field, |field| {
-            if let Some(name) = &props.name {
-                field.set("T", text_string(name));
-            }
-            if let Some(tooltip) = &props.tooltip {
-                if tooltip.is_empty() {
-                    field.remove(b"TU");
+
+        let has_field_changes = props.name.is_some()
+            || props.tooltip.is_some()
+            || flags != current_flags
+            || props.max_len.is_some()
+            || props.options.is_some();
+        if has_field_changes {
+            self.edit(target.field, |field| {
+                if let Some(name) = &props.name {
+                    field.set("T", text_string(name));
+                }
+                if let Some(tooltip) = &props.tooltip {
+                    if tooltip.is_empty() {
+                        field.remove(b"TU");
+                    } else {
+                        field.set("TU", text_string(tooltip));
+                    }
+                }
+                if flags != current_flags {
+                    field.set("Ff", flags);
+                }
+                if let Some(max_len) = props.max_len {
+                    if max_len == 0 {
+                        field.remove(b"MaxLen");
+                    } else {
+                        field.set("MaxLen", i64::from(max_len));
+                    }
+                }
+                if let Some(options) = &props.options {
+                    field.set(
+                        "Opt",
+                        Object::Array(options.iter().map(|option| text_string(option)).collect()),
+                    );
+                }
+                Ok(())
+            })?;
+        }
+
+        if let Some(date_format) = &props.date_format {
+            self.set_date_format(target.field, date_format)?;
+        }
+
+        if let Some(caption) = &props.caption {
+            let caption = caption.clone();
+            self.edit_path(target.widget, &[b"MK"], &mut |mk| {
+                if caption.is_empty() {
+                    mk.remove(b"CA");
                 } else {
-                    field.set("TU", text_string(tooltip));
+                    mk.set("CA", text_string(&caption));
+                }
+                Ok(())
+            })?;
+        }
+
+        if let Some(appearance) = &props.appearance {
+            self.apply_appearance_patch(target, appearance)?;
+        }
+
+        Ok(full_name)
+    }
+
+    fn set_date_format(&mut self, field: ObjectId, format: &str) -> Result<(), DocumentIoFailure> {
+        if format.is_empty() {
+            let aa_ref = self
+                .dict(field)?
+                .get(b"AA")
+                .ok()
+                .and_then(|obj| obj.as_reference().ok());
+            let mut is_empty = false;
+            if let Some(aa_id) = aa_ref {
+                self.edit(aa_id, |aa| {
+                    aa.remove(b"F");
+                    aa.remove(b"K");
+                    is_empty = aa.is_empty();
+                    Ok(())
+                })?;
+                if is_empty {
+                    self.edit(field, |dict| {
+                        dict.remove(b"AA");
+                        Ok(())
+                    })?;
+                }
+            } else if self.dict(field)?.has(b"AA") {
+                self.edit(field, |dict| {
+                    if let Ok(aa) = dict.get_mut(b"AA").and_then(Object::as_dict_mut) {
+                        aa.remove(b"F");
+                        aa.remove(b"K");
+                        is_empty = aa.is_empty();
+                    }
+                    if is_empty {
+                        dict.remove(b"AA");
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
+        let actions = date_aa_dict(format)?;
+        let f_action = actions.get(b"F").expect("F action").clone();
+        let k_action = actions.get(b"K").expect("K action").clone();
+        self.edit_path(field, &[b"AA"], &mut |aa| {
+            aa.set("F", f_action.clone());
+            aa.set("K", k_action.clone());
+            Ok(())
+        })
+    }
+
+    fn apply_appearance_patch(
+        &mut self,
+        target: &Target,
+        patch: &FieldAppearancePatch,
+    ) -> Result<(), DocumentIoFailure> {
+        self.ensure_acroform()?;
+        let mut resolved = self.read_resolved_appearance(target.widget)?;
+
+        if let Some(bc) = &patch.border_color {
+            resolved.border_color = if bc.is_empty() {
+                None
+            } else {
+                parse_hex_color(bc)
+            };
+        }
+        if let Some(bg) = &patch.fill_color {
+            resolved.fill_color = if bg.is_empty() {
+                None
+            } else {
+                parse_hex_color(bg)
+            };
+        }
+        if let Some(w) = patch.border_width {
+            resolved.border_width = w;
+        }
+        if let Some(s) = patch.border_style {
+            resolved.border_style = s;
+        }
+        if let Some(font) = patch.font_family {
+            resolved.font_family = font;
+        }
+        if let Some(size) = patch.font_size {
+            resolved.font_size = size;
+        }
+        if let Some(tc) = &patch.text_color {
+            if let Some(rgb) = parse_hex_color(tc) {
+                resolved.text_color = rgb;
+            }
+        }
+
+        // /MK (BC / BG; /R ve /CA korunur)
+        if patch.border_color.is_some() || patch.fill_color.is_some() {
+            let bc_patch = patch.border_color.is_some();
+            let bg_patch = patch.fill_color.is_some();
+            let bc = resolved.border_color;
+            let bg = resolved.fill_color;
+            self.edit_path(target.widget, &[b"MK"], &mut |mk| {
+                if bc_patch {
+                    match bc {
+                        Some(rgb) => mk.set("BC", rgb_array(rgb)),
+                        None => {
+                            mk.remove(b"BC");
+                        }
+                    }
+                }
+                if bg_patch {
+                    match bg {
+                        Some(rgb) => mk.set("BG", rgb_array(rgb)),
+                        None => {
+                            mk.remove(b"BG");
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        // /BS (W / S / D)
+        if patch.border_width.is_some() || patch.border_style.is_some() {
+            let w_patch = patch.border_width;
+            let s_patch = patch.border_style;
+            self.edit_path(target.widget, &[b"BS"], &mut |bs| {
+                if let Some(w) = w_patch {
+                    bs.set("W", Object::Real(w));
+                }
+                if let Some(s) = s_patch {
+                    bs.set("S", s.pdf_name());
+                    if s == FormBorderStyle::Dashed {
+                        bs.set("D", Object::Array(vec![Object::Integer(3)]));
+                    } else {
+                        bs.remove(b"D");
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        // /DA (font / size / text_color)
+        if patch.font_family.is_some() || patch.font_size.is_some() || patch.text_color.is_some() {
+            self.ensure_font(resolved.font_family)?;
+            let da = format_da_string(resolved.font_family, resolved.font_size, resolved.text_color);
+            self.edit(target.widget, |widget| {
+                widget.set("DA", text_string(&da));
+                Ok(())
+            })?;
+        }
+
+        // /AP /N yenileme (veya dolu metin/seçim alanında /AP kaldırma)
+        let is_text_or_choice = matches!(
+            target.kind,
+            FormFieldKind::Text | FormFieldKind::ComboBox | FormFieldKind::ListBox
+        );
+        if is_text_or_choice && self.has_non_empty_value(target.widget)? {
+            self.edit(target.widget, |widget| {
+                widget.remove(b"AP");
+                Ok(())
+            })?;
+            return Ok(());
+        }
+
+        if let Ok(rect) = self.widget_rect(target.widget) {
+            let fallback_on = match target.kind {
+                FormFieldKind::Checkbox => "Yes",
+                FormFieldKind::RadioButton => "Choice1",
+                _ => "",
+            };
+            let on_state = self.on_state_name(target.widget, fallback_on)?;
+            if let Some(ap) =
+                self.build_widget_ap(target.kind, rect, &resolved, false, &on_state)?
+            {
+                self.edit(target.widget, |widget| {
+                    widget.set("AP", ap);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_widget(
+        &mut self,
+        target: &Target,
+        target_specs: &[(u32, ObjectId, [f32; 4], u16)],
+        naming: DuplicateNaming,
+        names: &mut HashSet<String>,
+    ) -> Result<Vec<(u32, String)>, DocumentIoFailure> {
+        self.ensure_acroform()?;
+        let catalog = self.catalog_id()?;
+        let source_widget = self.dict(target.widget)?;
+        let base_appearance = self.read_resolved_appearance(target.widget)?;
+        self.ensure_font(base_appearance.font_family)?;
+
+        let source_mk = source_widget
+            .get(b"MK")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_dict().ok())
+            .cloned()
+            .unwrap_or_default();
+        let source_bs = source_widget
+            .get(b"BS")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_dict().ok())
+            .cloned();
+        let source_annot_flags = source_widget
+            .get(b"F")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .and_then(|obj| obj.as_i64().ok())
+            .unwrap_or(ANNOT_PRINT);
+        let source_widget_da = source_widget
+            .get(b"DA")
+            .ok()
+            .and_then(|obj| self.resolve(obj).ok())
+            .cloned();
+        let fallback_on = match target.kind {
+            FormFieldKind::Checkbox => "Yes",
+            FormFieldKind::RadioButton => "Choice1",
+            _ => "",
+        };
+        let on_state = self.on_state_name(target.widget, fallback_on)?;
+
+        let mut created = Vec::with_capacity(target_specs.len());
+
+        match naming {
+            DuplicateNaming::Unique => {
+                let partial = target
+                    .full_name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&target.full_name);
+                let inherited_ft = self.inherited(target.widget, b"FT")?;
+                let inherited_ff = self.inherited(target.widget, b"Ff")?;
+                let inherited_da = self.inherited(target.widget, b"DA")?;
+                let inherited_tu = self.inherited(target.widget, b"TU")?;
+                let inherited_max_len = self.inherited(target.widget, b"MaxLen")?;
+                let inherited_opt = self.inherited(target.widget, b"Opt")?;
+                let inherited_aa = self.inherited(target.widget, b"AA")?;
+                let inherited_q = self.inherited(target.widget, b"Q")?;
+                let is_bare = base_appearance.border_color.is_none()
+                    && base_appearance.fill_color.is_none()
+                    && source_bs.is_none();
+
+                for &(target_page, target_page_id, target_rect, target_rotation) in target_specs {
+                    let rot = normalize_rotation(i64::from(target_rotation));
+                    let new_name = unique_duplicate_name(partial, target_page + 1, names);
+                    let mut app = base_appearance;
+                    app.rotation = rot;
+
+                    let mut mk = source_mk.clone();
+                    if rot != 0 {
+                        mk.set("R", i64::from(rot));
+                    } else {
+                        mk.remove(b"R");
+                    }
+
+                    let mut dup = dictionary! {
+                        "Type" => "Annot",
+                        "Subtype" => "Widget",
+                        "Rect" => rect_object(target_rect),
+                        "F" => source_annot_flags,
+                        "P" => target_page_id,
+                        "MK" => mk,
+                    };
+                    if let Some(bs) = &source_bs {
+                        dup.set("BS", bs.clone());
+                    }
+
+                    if target.kind == FormFieldKind::RadioButton {
+                        let ff = inherited_ff
+                            .as_ref()
+                            .and_then(|v| v.as_i64().ok())
+                            .unwrap_or(FF_RADIO | FF_NO_TOGGLE_TO_OFF)
+                            | FF_RADIO;
+                        let mut parent_dict = dictionary! {
+                            "FT" => "Btn",
+                            "T" => text_string(&new_name),
+                            "Ff" => ff,
+                            "V" => "Off",
+                            "Kids" => Object::Array(Vec::new()),
+                            "DA" => inherited_da.clone().unwrap_or_else(|| text_string("/ZaDb 0 Tf 0 g")),
+                        };
+                        if let Some(tu) = &inherited_tu {
+                            parent_dict.set("TU", tu.clone());
+                        }
+                        let parent_id = self.add(parent_dict);
+                        self.edit_array(catalog, &[b"AcroForm"], b"Fields", &mut |fields| {
+                            fields.push(Object::Reference(parent_id));
+                        })?;
+
+                        dup.set("Parent", parent_id);
+                        dup.set("AS", "Off");
+                        if let Some(da) = &source_widget_da {
+                            dup.set("DA", da.clone());
+                        } else if let Some(da) = &inherited_da {
+                            dup.set("DA", da.clone());
+                        }
+                        if let Some(ap) = self.build_widget_ap(
+                            FormFieldKind::RadioButton,
+                            target_rect,
+                            &app,
+                            false,
+                            &on_state,
+                        )? {
+                            dup.set("AP", ap);
+                        }
+                        let dup_id = self.add(dup);
+                        self.edit_array(parent_id, &[], b"Kids", &mut |kids| {
+                            kids.push(Object::Reference(dup_id));
+                        })?;
+                        self.edit_array(target_page_id, &[], b"Annots", &mut |annots| {
+                            annots.push(Object::Reference(dup_id));
+                        })?;
+                    } else {
+                        if let Some(ft) = &inherited_ft {
+                            dup.set("FT", ft.clone());
+                        }
+                        dup.set("T", text_string(&new_name));
+                        if let Some(ff) = &inherited_ff {
+                            dup.set("Ff", ff.clone());
+                        }
+                        if let Some(da) = &inherited_da {
+                            dup.set("DA", da.clone());
+                        }
+                        if let Some(tu) = &inherited_tu {
+                            dup.set("TU", tu.clone());
+                        }
+                        if let Some(max_len) = &inherited_max_len {
+                            dup.set("MaxLen", max_len.clone());
+                        }
+                        if let Some(opt) = &inherited_opt {
+                            dup.set("Opt", opt.clone());
+                        }
+                        if let Some(aa) = &inherited_aa {
+                            dup.set("AA", aa.clone());
+                        }
+                        if let Some(q) = &inherited_q {
+                            dup.set("Q", q.clone());
+                        }
+                        if target.kind == FormFieldKind::Checkbox {
+                            dup.set("V", "Off");
+                            dup.set("AS", "Off");
+                        }
+                        if let Some(ap) = self.build_widget_ap(
+                            target.kind,
+                            target_rect,
+                            &app,
+                            is_bare,
+                            &on_state,
+                        )? {
+                            dup.set("AP", ap);
+                        }
+                        let dup_id = self.add(dup);
+                        self.edit_array(catalog, &[b"AcroForm"], b"Fields", &mut |fields| {
+                            fields.push(Object::Reference(dup_id));
+                        })?;
+                        self.edit_array(target_page_id, &[], b"Annots", &mut |annots| {
+                            annots.push(Object::Reference(dup_id));
+                        })?;
+                    }
+
+                    names.insert(new_name.clone());
+                    created.push((target_page, new_name));
                 }
             }
-            if flags != current_flags {
-                field.set("Ff", flags);
-            }
-            if let Some(max_len) = props.max_len {
-                if max_len == 0 {
-                    field.remove(b"MaxLen");
+            DuplicateNaming::Linked => {
+                let parent_id = if target.widget == target.field {
+                    self.promote_merged_widget_to_parent(target.widget)?
                 } else {
-                    field.set("MaxLen", i64::from(max_len));
+                    target.field
+                };
+
+                let parent_v = self.inherited(parent_id, b"V")?;
+                let has_non_empty_v = self.has_non_empty_value(parent_id)?;
+                let is_bare = base_appearance.border_color.is_none()
+                    && base_appearance.fill_color.is_none()
+                    && source_bs.is_none();
+
+                for &(target_page, target_page_id, target_rect, target_rotation) in target_specs {
+                    let rot = normalize_rotation(i64::from(target_rotation));
+                    let mut app = base_appearance;
+                    app.rotation = rot;
+
+                    let mut mk = source_mk.clone();
+                    if rot != 0 {
+                        mk.set("R", i64::from(rot));
+                    } else {
+                        mk.remove(b"R");
+                    }
+
+                    let mut dup = dictionary! {
+                        "Type" => "Annot",
+                        "Subtype" => "Widget",
+                        "Rect" => rect_object(target_rect),
+                        "F" => source_annot_flags,
+                        "P" => target_page_id,
+                        "Parent" => parent_id,
+                        "MK" => mk,
+                    };
+                    if let Some(bs) = &source_bs {
+                        dup.set("BS", bs.clone());
+                    }
+                    if let Some(da) = &source_widget_da {
+                        dup.set("DA", da.clone());
+                    }
+
+                    match target.kind {
+                        FormFieldKind::Checkbox | FormFieldKind::RadioButton => {
+                            let is_on = parent_v
+                                .as_ref()
+                                .and_then(|v| v.as_name().ok())
+                                .is_some_and(|name| name == on_state.as_bytes());
+                            if is_on {
+                                dup.set("AS", Object::Name(on_state.as_bytes().to_vec()));
+                            } else {
+                                dup.set("AS", "Off");
+                            }
+                            if let Some(ap) = self.build_widget_ap(
+                                target.kind,
+                                target_rect,
+                                &app,
+                                target.kind == FormFieldKind::Checkbox && is_bare,
+                                &on_state,
+                            )? {
+                                dup.set("AP", ap);
+                            }
+                        }
+                        FormFieldKind::Text | FormFieldKind::ComboBox | FormFieldKind::ListBox => {
+                            if !has_non_empty_v {
+                                if let Some(ap) = self.build_widget_ap(
+                                    target.kind,
+                                    target_rect,
+                                    &app,
+                                    is_bare,
+                                    "",
+                                )? {
+                                    dup.set("AP", ap);
+                                }
+                            }
+                        }
+                        FormFieldKind::PushButton => {
+                            if let Some(ap) = self.build_widget_ap(
+                                FormFieldKind::PushButton,
+                                target_rect,
+                                &app,
+                                false,
+                                "",
+                            )? {
+                                dup.set("AP", ap);
+                            }
+                        }
+                        FormFieldKind::Signature | FormFieldKind::Unknown => {
+                            unreachable!("rejected earlier")
+                        }
+                    }
+
+                    let dup_id = self.add(dup);
+                    self.edit_array(parent_id, &[], b"Kids", &mut |kids| {
+                        kids.push(Object::Reference(dup_id));
+                    })?;
+                    self.edit_array(target_page_id, &[], b"Annots", &mut |annots| {
+                        annots.push(Object::Reference(dup_id));
+                    })?;
+                    created.push((target_page, target.full_name.clone()));
                 }
             }
-            if let Some(options) = &props.options {
-                field.set(
-                    "Opt",
-                    Object::Array(options.iter().map(|option| text_string(option)).collect()),
-                );
+        }
+
+        Ok(created)
+    }
+
+    /// Birleşik widget+alan nesnesini artımlı olarak üst alan (`/Kids: [widget]`) + çocuk
+    /// widget (`/Parent: parent`) yapısına yükseltir.
+    fn promote_merged_widget_to_parent(
+        &mut self,
+        widget_id: ObjectId,
+    ) -> Result<ObjectId, DocumentIoFailure> {
+        let catalog = self.catalog_id()?;
+        let source = self.dict(widget_id)?;
+        let grandparent = source.get(b"Parent").and_then(Object::as_reference).ok();
+
+        const FIELD_KEYS: &[&[u8]] = &[
+            b"FT", b"T", b"Ff", b"TU", b"V", b"DV", b"MaxLen", b"Opt", b"AA", b"Q", b"DA", b"TM",
+            b"RV",
+        ];
+        const WIDGET_STRIP_KEYS: &[&[u8]] = &[
+            b"FT", b"T", b"Ff", b"TU", b"V", b"DV", b"MaxLen", b"Opt", b"AA", b"Q", b"TM", b"RV",
+        ];
+
+        let mut parent = Dictionary::new();
+        for &key in FIELD_KEYS {
+            if let Ok(value) = source.get(key) {
+                parent.set(key.to_vec(), value.clone());
             }
+        }
+        if let Some(gp) = grandparent {
+            parent.set("Parent", gp);
+        }
+        parent.set("Kids", Object::Array(vec![Object::Reference(widget_id)]));
+        let parent_id = self.add(parent);
+
+        self.edit(widget_id, |widget| {
+            for &key in WIDGET_STRIP_KEYS {
+                widget.remove(key);
+            }
+            widget.set("Parent", parent_id);
             Ok(())
         })?;
-        Ok(full_name)
+
+        let mut replaced = false;
+        let replace = |list: &mut Vec<Object>, old_id: ObjectId, new_id: ObjectId| -> bool {
+            let mut found = false;
+            for entry in list.iter_mut() {
+                if entry.as_reference().ok() == Some(old_id) {
+                    *entry = Object::Reference(new_id);
+                    found = true;
+                }
+            }
+            found
+        };
+
+        if let Some(gp) = grandparent {
+            self.edit_array(gp, &[], b"Kids", &mut |kids| {
+                replaced = replace(kids, widget_id, parent_id);
+            })?;
+        } else {
+            self.edit_array(catalog, &[b"AcroForm"], b"Fields", &mut |fields| {
+                replaced = replace(fields, widget_id, parent_id);
+                if !replaced {
+                    fields.push(Object::Reference(parent_id));
+                }
+            })?;
+        }
+        Ok(parent_id)
+    }
+
+    fn set_page_tab_order(
+        &mut self,
+        page_id: ObjectId,
+        tab_order: Option<PageTabOrder>,
+    ) -> Result<(), DocumentIoFailure> {
+        self.edit(page_id, |page| {
+            match tab_order {
+                Some(order) => page.set("Tabs", order.pdf_name()),
+                None => {
+                    page.remove(b"Tabs");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Sayfanın `/Annots` dizisinde yalnız form widget yuvalarını yerinde permüte eder;
+    /// widget olmayan açıklamaların indeksleri değişmez.
+    fn reorder_page_widgets(
+        &mut self,
+        page_id: ObjectId,
+        current_widgets: &[FormWidgetData],
+        requested_indices: &[u32],
+    ) -> Result<Vec<String>, DocumentIoFailure> {
+        let current_slots: Vec<u32> = current_widgets.iter().map(|w| w.annot_index).collect();
+        let current_set: HashSet<u32> = current_slots.iter().copied().collect();
+        let requested_set: HashSet<u32> = requested_indices.iter().copied().collect();
+        if current_slots.len() != requested_indices.len() || current_set != requested_set {
+            return Err(DocumentIoFailure::preflight(
+                "Widget sırası sayfadaki mevcut form widget'larının tam permütasyonu olmalıdır",
+            ));
+        }
+
+        let name_by_index: BTreeMap<u32, &str> = current_widgets
+            .iter()
+            .map(|w| (w.annot_index, w.field_name.as_str()))
+            .collect();
+        let expected_names: Vec<String> = requested_indices
+            .iter()
+            .map(|idx| name_by_index[idx].to_string())
+            .collect();
+
+        let page_dict = self.dict(page_id)?;
+        let annots = match page_dict.get(b"Annots") {
+            Ok(obj) => self.resolve(obj)?.as_array().cloned().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        for &idx in &current_slots {
+            if (idx as usize) >= annots.len() {
+                return Err(DocumentIoFailure::preflight(format!(
+                    "Annotation {idx} sayfanın /Annots dizisinde bulunamadı"
+                )));
+            }
+        }
+
+        let reordered: Vec<Object> = requested_indices
+            .iter()
+            .map(|&idx| annots[idx as usize].clone())
+            .collect();
+
+        self.edit_array(page_id, &[], b"Annots", &mut |list| {
+            for (&slot, entry) in current_slots.iter().zip(reordered.iter()) {
+                if let Some(target) = list.get_mut(slot as usize) {
+                    *target = entry.clone();
+                }
+            }
+        })?;
+
+        Ok(expected_names)
     }
 }
 
-/// İlk boş Acrobat adı: `Text1`, `Check Box1`, `Dropdown1`, `List Box1`.
+fn date_aa_dict(format: &str) -> Result<Dictionary, DocumentIoFailure> {
+    let (format_js, keystroke_js) = af::format_js(&af::Format::Date(format.to_string()))
+        .ok_or_else(|| DocumentIoFailure::preflight("Geçersiz tarih biçimi"))?;
+    Ok(dictionary! {
+        "F" => dictionary! {
+            "Type" => "Action",
+            "S" => "JavaScript",
+            "JS" => text_string(&format_js),
+        },
+        "K" => dictionary! {
+            "Type" => "Action",
+            "S" => "JavaScript",
+            "JS" => text_string(&keystroke_js),
+        },
+    })
+}
+
+fn rgb_array(rgb: [f32; 3]) -> Object {
+    Object::Array(
+        rgb.iter()
+            .map(|v| Object::Real(v.clamp(0.0, 1.0)))
+            .collect(),
+    )
+}
+
+/// ISO 32000-1 §12.5.6.19: `/MK /R` için görsel `(vis_w, vis_h)` ve Form XObject `/Matrix`.
+fn visual_dims_and_matrix(rect_w: f32, rect_h: f32, rotation: u16) -> (f32, f32, Option<[f32; 6]>) {
+    match rotation {
+        90 => {
+            let (vis_w, vis_h) = (rect_h, rect_w);
+            (vis_w, vis_h, Some([0.0, 1.0, -1.0, 0.0, vis_h, 0.0]))
+        }
+        180 => {
+            let (vis_w, vis_h) = (rect_w, rect_h);
+            (vis_w, vis_h, Some([-1.0, 0.0, 0.0, -1.0, vis_w, vis_h]))
+        }
+        270 => {
+            let (vis_w, vis_h) = (rect_h, rect_w);
+            (vis_w, vis_h, Some([0.0, -1.0, 1.0, 0.0, 0.0, vis_w]))
+        }
+        _ => (rect_w, rect_h, None),
+    }
+}
+
+/// Çoğaltmada hedef sayfa için tekil alan adı (`<ad>_p<sayfa1>`, çakışmada `_2`, `_3` …).
+fn unique_duplicate_name(partial: &str, page_one_based: u32, names: &HashSet<String>) -> String {
+    let base: String = partial
+        .chars()
+        .filter(|&c| c != '.' && !c.is_control())
+        .collect();
+    let base = if base.is_empty() {
+        "Field"
+    } else {
+        base.as_str()
+    };
+    let build = |suffix: &str| {
+        let max_base_chars = MAX_FIELD_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let trimmed: String = base.chars().take(max_base_chars).collect();
+        format!("{trimmed}{suffix}")
+    };
+    let first = build(&format!("_p{page_one_based}"));
+    if !names.contains(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| build(&format!("_p{page_one_based}_{n}")))
+        .find(|candidate| !names.contains(candidate))
+        .expect("unbounded")
+}
+
+/// İlk boş Acrobat adı: `Text1`, `Check Box1`, `Dropdown1`, `List Box1`, `Button1`,
+/// `Signature1`, `Date1`.
 fn default_name(field: &NewField, names: &HashSet<String>) -> String {
     let base = match field {
         NewField::Text { .. } => "Text",
-        NewField::Checkbox => "Check Box",
+        NewField::Checkbox {} => "Check Box",
         NewField::Combo { .. } => "Dropdown",
         NewField::List { .. } => "List Box",
         NewField::Radio { .. } => "Group",
+        NewField::PushButton { .. } => "Button",
+        NewField::Signature {} => "Signature",
+        NewField::Date { .. } => "Date",
     };
     (1..)
         .map(|n| format!("{base}{n}"))
@@ -1659,55 +3208,171 @@ fn text_string(text: &str) -> Object {
 
 /// PDF text string çözümü: UTF-16BE (BOM) ya da PDFDocEncoding (Latin-1 ile yaklaşık).
 fn decode_text(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = rest
-            .chunks(2)
-            .map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    bytes.iter().map(|&byte| char::from(byte)).collect()
+    decode_pdf_text(bytes)
 }
 
 fn fmt(value: f32) -> String {
     let rounded = (value * 1000.0).round() / 1000.0;
     let text = format!("{rounded:.3}");
-    text.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-/// Beyaz zemin ve gri kenar; metin/seçim alanında boş `/Tx` işaretli içerik bloğu.
-fn box_appearance(width: f32, height: f32, text_block: bool) -> String {
-    let mut content = format!(
-        "1 g 0 0 {w} {h} re f {gray} G 1 w 0.5 0.5 {iw} {ih} re S",
-        w = fmt(width),
-        h = fmt(height),
-        gray = fmt(BORDER_GRAY),
-        iw = fmt((width - 1.0).max(0.0)),
-        ih = fmt((height - 1.0).max(0.0)),
-    );
-    if text_block {
-        content.push_str(" /Tx BMC EMC");
-    }
-    content
-}
-
-/// Kutu (`boxed` ise) ve onay işareti (yollarla; font gerekmez).
-fn checkbox_on(width: f32, height: f32, boxed: bool) -> String {
-    let frame = if boxed {
-        box_appearance(width, height, false) + " "
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
     } else {
-        String::new()
-    };
+        trimmed.to_string()
+    }
+}
+
+fn fmt_rgb(rgb: [f32; 3], op: &str) -> String {
     format!(
-        "{frame}0 g {line} w 1 J 1 j {x1} {y1} m {x2} {y2} l {x3} {y3} l S",
-        line = fmt((width.min(height) / 10.0).max(1.0)),
-        x1 = fmt(width * 0.22),
-        y1 = fmt(height * 0.52),
-        x2 = fmt(width * 0.42),
-        y2 = fmt(height * 0.28),
-        x3 = fmt(width * 0.78),
-        y3 = fmt(height * 0.74),
+        "{} {} {} {op}",
+        fmt(rgb[0].clamp(0.0, 1.0)),
+        fmt(rgb[1].clamp(0.0, 1.0)),
+        fmt(rgb[2].clamp(0.0, 1.0)),
     )
+}
+
+/// Çözümlenmiş görünümle kutu çizimi (dolgu + kenarlık stili); `text_block` ise boş `/Tx` ekler.
+/// Kullanıcı metni kesinlikle içerik akışına yazılmaz.
+fn draw_box(width: f32, height: f32, app: &ResolvedAppearance, text_block: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(bg) = app.fill_color {
+        parts.push(format!(
+            "{} 0 0 {} {} re f",
+            fmt_rgb(bg, "rg"),
+            fmt(width),
+            fmt(height)
+        ));
+    }
+    if let Some(bc) = app.border_color {
+        if app.border_width > 0.0 {
+            let bw = app.border_width;
+            let half = bw / 2.0;
+            let iw = (width - bw).max(0.0);
+            let ih = (height - bw).max(0.0);
+            match app.border_style {
+                FormBorderStyle::Solid => {
+                    parts.push(format!(
+                        "{} {} w {} {} {} {} re S",
+                        fmt_rgb(bc, "RG"),
+                        fmt(bw),
+                        fmt(half),
+                        fmt(half),
+                        fmt(iw),
+                        fmt(ih),
+                    ));
+                }
+                FormBorderStyle::Dashed => {
+                    parts.push(format!(
+                        "{} {} w [3] 0 d {} {} {} {} re S [] 0 d",
+                        fmt_rgb(bc, "RG"),
+                        fmt(bw),
+                        fmt(half),
+                        fmt(half),
+                        fmt(iw),
+                        fmt(ih),
+                    ));
+                }
+                FormBorderStyle::Underline => {
+                    parts.push(format!(
+                        "{} {} w 0 {} m {} {} l S",
+                        fmt_rgb(bc, "RG"),
+                        fmt(bw),
+                        fmt(half),
+                        fmt(width),
+                        fmt(half),
+                    ));
+                }
+                FormBorderStyle::Beveled | FormBorderStyle::Inset => {
+                    parts.push(format!(
+                        "{} {} w {} {} {} {} re S",
+                        fmt_rgb(bc, "RG"),
+                        fmt(bw),
+                        fmt(half),
+                        fmt(half),
+                        fmt(iw),
+                        fmt(ih),
+                    ));
+                    if width > bw * 4.0 && height > bw * 4.0 {
+                        let inset = bw * 1.5;
+                        let (tl_color, br_color) = if app.border_style == FormBorderStyle::Beveled {
+                            ("1 1 1 RG", "0.4 0.4 0.4 RG")
+                        } else {
+                            ("0.4 0.4 0.4 RG", "1 1 1 RG")
+                        };
+                        parts.push(format!(
+                            "q {} w {tl_color} {} {} m {} {} l {} {} l S {br_color} {} {} m {} {} l {} {} l S Q",
+                            fmt(bw),
+                            fmt(inset),
+                            fmt(inset),
+                            fmt(inset),
+                            fmt(height - inset),
+                            fmt(width - inset),
+                            fmt(height - inset),
+                            fmt(width - inset),
+                            fmt(height - inset),
+                            fmt(width - inset),
+                            fmt(inset),
+                            fmt(inset),
+                            fmt(inset),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if text_block {
+        parts.push("/Tx BMC EMC".to_string());
+    }
+    parts.join(" ")
+}
+
+/// Düğme görünümü: yalnız stilize kutu (kullanıcı `caption` metni akışa yazılmaz).
+fn push_button_appearance(width: f32, height: f32, app: &ResolvedAppearance) -> String {
+    draw_box(width, height, app, false)
+}
+
+/// İmza yer tutucusu görünümü: stilize kutu + sabit vektör imza çizgisi (kullanıcı metni yok).
+fn signature_appearance(width: f32, height: f32, app: &ResolvedAppearance) -> String {
+    let mut parts = Vec::new();
+    let frame = draw_box(width, height, app, false);
+    if !frame.is_empty() {
+        parts.push(frame);
+    }
+    if width > 12.0 && height > 12.0 {
+        let pad = (width * 0.08).clamp(4.0, 14.0);
+        let y = height * 0.28;
+        parts.push(format!(
+            "q 0.65 G 0.75 w {} {} m {} {} l S Q",
+            fmt(pad),
+            fmt(y),
+            fmt((width - pad).max(pad)),
+            fmt(y),
+        ));
+    }
+    parts.join(" ")
+}
+
+/// Kutu (`!bare` ise) ve onay işareti (yollarla; font gerekmez).
+fn checkbox_on(width: f32, height: f32, app: &ResolvedAppearance, bare: bool) -> String {
+    let mut parts = Vec::new();
+    if !bare {
+        let frame = draw_box(width, height, app, false);
+        if !frame.is_empty() {
+            parts.push(frame);
+        }
+    }
+    parts.push(format!(
+        "{} {} w 1 J 1 j {} {} m {} {} l {} {} l S",
+        fmt_rgb(app.text_color, "RG"),
+        fmt((width.min(height) / 10.0).max(1.0)),
+        fmt(width * 0.22),
+        fmt(height * 0.52),
+        fmt(width * 0.42),
+        fmt(height * 0.28),
+        fmt(width * 0.78),
+        fmt(height * 0.74),
+    ));
+    parts.join(" ")
 }
 
 /// Çember yolu (4 Bezier eğrisi).
@@ -1745,25 +3410,60 @@ fn circle(cx: f32, cy: f32, r: f32) -> String {
     )
 }
 
-fn radio_off(width: f32, height: f32) -> String {
-    let r = (width.min(height) / 2.0 - 0.5).max(0.5);
+fn radio_off(width: f32, height: f32, app: &ResolvedAppearance) -> String {
+    let bw = if app.border_color.is_some() {
+        app.border_width.max(0.0)
+    } else {
+        0.0
+    };
+    let r = (width.min(height) / 2.0 - bw / 2.0).max(0.5);
     let (cx, cy) = (width / 2.0, height / 2.0);
-    format!(
-        "1 g {} f {} G 1 w {} S",
-        circle(cx, cy, r),
-        fmt(BORDER_GRAY),
-        circle(cx, cy, r)
-    )
+    let mut parts = Vec::new();
+    if let Some(bg) = app.fill_color {
+        parts.push(format!("{} {} f", fmt_rgb(bg, "rg"), circle(cx, cy, r)));
+    }
+    if let Some(bc) = app.border_color {
+        if bw > 0.0 {
+            let dash = if app.border_style == FormBorderStyle::Dashed {
+                "[3] 0 d "
+            } else {
+                ""
+            };
+            let undash = if app.border_style == FormBorderStyle::Dashed {
+                " [] 0 d"
+            } else {
+                ""
+            };
+            parts.push(format!(
+                "{} {} w {dash}{} S{undash}",
+                fmt_rgb(bc, "RG"),
+                fmt(bw),
+                circle(cx, cy, r),
+            ));
+        }
+    }
+    parts.join(" ")
 }
 
-fn radio_on(width: f32, height: f32) -> String {
-    let r = (width.min(height) / 2.0 - 0.5).max(0.5);
+fn radio_on(width: f32, height: f32, app: &ResolvedAppearance) -> String {
+    let bw = if app.border_color.is_some() {
+        app.border_width.max(0.0)
+    } else {
+        0.0
+    };
+    let r = (width.min(height) / 2.0 - bw / 2.0).max(0.5);
     let (cx, cy) = (width / 2.0, height / 2.0);
-    format!(
-        "{} 0 g {} f",
-        radio_off(width, height),
-        circle(cx, cy, r * 0.45)
-    )
+    let mut parts = Vec::new();
+    let off = radio_off(width, height, app);
+    if !off.is_empty() {
+        parts.push(off);
+    }
+    parts.push(format!(
+        "{} {} f",
+        fmt_rgb(app.text_color, "rg"),
+        circle(cx, cy, (r * 0.45).max(0.5)),
+    ));
+    parts.join(" ")
 }
 
 #[cfg(test)]
@@ -2095,7 +3795,7 @@ mod tests {
                     None,
                     rect(0.55, 0.30, 0.30, 0.06),
                 ),
-                add(NewField::Checkbox, None, rect(0.55, 0.40, 0.03, 0.02)),
+                add(NewField::Checkbox {}, None, rect(0.55, 0.40, 0.03, 0.02)),
                 add(
                     NewField::Combo {
                         options: vec!["Bir".into(), "İki".into()],
@@ -2474,7 +4174,7 @@ mod tests {
         author(
             &path,
             vec![add(
-                NewField::Checkbox,
+                NewField::Checkbox {},
                 Some("Onay"),
                 rect(0.1, 0.1, 0.03, 0.02),
             )],
@@ -2491,7 +4191,7 @@ mod tests {
         let (_directory, path) = fixture();
         let error = author_form_fields_report(
             path.to_string_lossy().to_string(),
-            vec![add(NewField::Checkbox, None, rect(0.1, 0.1, 0.03, 0.02))],
+            vec![add(NewField::Checkbox {}, None, rect(0.1, 0.1, 0.03, 0.02))],
             Some("secret".into()),
         )
         .unwrap_err();
@@ -2557,12 +4257,12 @@ mod tests {
         let good = rect(0.1, 0.1, 0.2, 0.05);
         assert!(validate_request(&[]).is_err());
         let many: Vec<_> = (0..=MAX_AUTHOR_OPS)
-            .map(|_| add(NewField::Checkbox, None, good.clone()))
+            .map(|_| add(NewField::Checkbox {}, None, good.clone()))
             .collect();
         assert!(validate_request(&many).is_err());
         for name in ["", "a.b", "tab\there"] {
             assert!(
-                validate_request(&[add(NewField::Checkbox, Some(name), good.clone())]).is_err(),
+                validate_request(&[add(NewField::Checkbox {}, Some(name), good.clone())]).is_err(),
                 "{name:?}"
             );
         }
@@ -2582,7 +4282,7 @@ mod tests {
         };
         assert!(validate_request(&[add(empty_options, None, good.clone())]).is_err());
         assert!(
-            validate_request(&[add(NewField::Checkbox, None, rect(0.9, 0.1, 0.3, 0.1))]).is_err()
+            validate_request(&[add(NewField::Checkbox {}, None, rect(0.9, 0.1, 0.3, 0.1))]).is_err()
         );
         let delete = FormAuthorOp::Delete {
             page_index: 0,
@@ -2627,5 +4327,1115 @@ mod tests {
         assert!(
             matches!(&ops[4], FormAuthorOp::SetProps { props, .. } if props.required == Some(true) && props.max_len == Some(5))
         );
+
+        // Faz C new ops & fields JSON contract
+        let faz_c: Vec<FormAuthorOp> = serde_json::from_str(
+            r##"[
+                {"op":"add","pageIndex":0,"normalizedRect":{"x":0.1,"y":0.1,"width":0.2,"height":0.05},
+                 "field":{"kind":"push_button","caption":"Gönder"},"name":null},
+                {"op":"add","pageIndex":0,"normalizedRect":{"x":0.1,"y":0.2,"width":0.25,"height":0.08},
+                 "field":{"kind":"signature"},"name":null},
+                {"op":"add","pageIndex":0,"normalizedRect":{"x":0.1,"y":0.3,"width":0.2,"height":0.04},
+                 "field":{"kind":"date","format":"dd.mm.yyyy"},"name":null},
+                {"op":"set_props","pageIndex":0,"annotIndex":0,"fieldName":"Text1","props":{
+                    "caption":"Yeni","dateFormat":"yyyy-mm-dd",
+                    "appearance":{"borderColor":"#1E40AF","fillColor":"","borderWidth":2.0,
+                                  "borderStyle":"dashed","fontFamily":"TiRo","fontSize":0.0,"textColor":"#111111"}
+                }},
+                {"op":"duplicate","pageIndex":0,"annotIndex":1,"fieldName":"Text1","targetPages":[1,2],"naming":"unique"},
+                {"op":"set_page_tab_order","pageIndex":0,"tabOrder":"R"},
+                {"op":"set_page_tab_order","pageIndex":1,"tabOrder":null},
+                {"op":"reorder_page_widgets","pageIndex":2,"widgetAnnotIndices":[3,1,2]}
+            ]"##,
+        )
+        .unwrap();
+        assert!(matches!(
+            &faz_c[0],
+            FormAuthorOp::Add {
+                field: NewField::PushButton { caption },
+                ..
+            } if caption == "Gönder"
+        ));
+        assert!(matches!(
+            &faz_c[1],
+            FormAuthorOp::Add {
+                field: NewField::Signature {},
+                ..
+            }
+        ));
+        assert!(matches!(
+            &faz_c[2],
+            FormAuthorOp::Add {
+                field: NewField::Date { format },
+                ..
+            } if format == "dd.mm.yyyy"
+        ));
+        assert!(matches!(
+            &faz_c[4],
+            FormAuthorOp::Duplicate {
+                naming: DuplicateNaming::Unique,
+                target_pages,
+                ..
+            } if target_pages == &[1, 2]
+        ));
+        assert!(matches!(
+            &faz_c[5],
+            FormAuthorOp::SetPageTabOrder {
+                tab_order: Some(PageTabOrder::R),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &faz_c[6],
+            FormAuthorOp::SetPageTabOrder {
+                tab_order: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &faz_c[7],
+            FormAuthorOp::ReorderPageWidgets {
+                widget_annot_indices,
+                ..
+            } if widget_annot_indices == &[3, 1, 2]
+        ));
+
+        // deny_unknown_fields must reject extraneous keys on authoring structs/enums.
+        assert!(serde_json::from_str::<FormAuthorOp>(
+            r#"{"op":"set_page_tab_order","pageIndex":0,"tabOrder":"R","extra":1}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<FieldAppearancePatch>(
+            r##"{"borderColor":"#000000","unknown":true}"##
+        )
+        .is_err());
+        assert!(serde_json::from_str::<FieldPropsPatch>(r#"{"required":true,"bogus":1}"#).is_err());
+        assert!(serde_json::from_str::<NewField>(r#"{"kind":"signature","extra":true}"#).is_err());
+    }
+
+    fn read_page_enriched(path: &Path, page_index: u32) -> Vec<FormWidgetData> {
+        let mut widgets = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            let document = pdfium
+                .load_pdf_from_file(path, None)
+                .map_err(|error| error.to_string())?;
+            super::super::read_page_form_fields(&document, page_index)
+                .map_err(|error| format!("{error:?}"))
+        })
+        .unwrap();
+        let lopdf_doc = lopdf::Document::load(path).unwrap();
+        super::super::enrich_page_form_fields(&lopdf_doc, page_index, &mut widgets);
+        widgets
+    }
+
+    fn rotated_multipage_pdf(pages: &[([f32; 2], i64)]) -> Vec<u8> {
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::with_capacity(pages.len());
+        for &([w, h], rotate) in pages {
+            let content = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+            let mut page_dict = dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => rect_object([0.0, 0.0, w, h]),
+                "Contents" => content,
+            };
+            if rotate != 0 {
+                page_dict.set("Rotate", rotate);
+            }
+            let page_id = doc.add_object(page_dict);
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => pages.len() as i64,
+            }),
+        );
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn adds_push_button_signature_and_date_and_round_trips_with_af_fill() {
+        let (_directory, path) = fixture();
+        let original = std::fs::read(&path).unwrap();
+        author(
+            &path,
+            vec![
+                add(
+                    NewField::PushButton {
+                        caption: "Gönder (Onayla)".into(),
+                    },
+                    None,
+                    rect(0.55, 0.25, 0.20, 0.04),
+                ),
+                add(NewField::Signature {}, None, rect(0.55, 0.35, 0.30, 0.08)),
+                add(
+                    NewField::Date {
+                        format: "dd.mm.yyyy".into(),
+                    },
+                    None,
+                    rect(0.55, 0.48, 0.22, 0.04),
+                ),
+            ],
+        )
+        .unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved.starts_with(&original));
+
+        // Unsigned /FT /Sig must NOT increment FormInfo.signature_count.
+        let sig_count = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            let doc = pdfium
+                .load_pdf_from_file(&path, None)
+                .map_err(|e| e.to_string())?;
+            Ok(super::super::read_form_info(&doc).signature_count)
+        })
+        .unwrap();
+        assert_eq!(sig_count, 0);
+
+        let widgets = read_page_enriched(&path, 0);
+        let btn = named(&widgets, "Button1")[0];
+        assert_eq!(btn.kind, FormFieldKind::PushButton);
+        assert_eq!(btn.caption.as_deref(), Some("Gönder (Onayla)"));
+        assert_eq!(
+            btn.appearance.as_ref().unwrap().fill_color.as_deref(),
+            Some("#E6E6E6")
+        );
+
+        let sig = named(&widgets, "Signature1")[0];
+        assert_eq!(sig.kind, FormFieldKind::Signature);
+
+        let date = named(&widgets, "Date1")[0];
+        assert_eq!(date.kind, FormFieldKind::Text);
+        assert_eq!(date.date_format.as_deref(), Some("dd.mm.yyyy"));
+
+        // Security invariant: user caption is NEVER interpolated into /AP /N stream bytes.
+        let lopdf_doc = lopdf::Document::load(&path).unwrap();
+        let page_id = *lopdf_doc.get_pages().get(&1).unwrap();
+        let annots = lopdf_doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let btn_id = annots[btn.annot_index as usize].as_reference().unwrap();
+        let btn_dict = lopdf_doc.get_dictionary(btn_id).unwrap();
+        let ap_ref = btn_dict
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let ap_stream = lopdf_doc.get_object(ap_ref).unwrap().as_stream().unwrap();
+        let ap_text = String::from_utf8_lossy(&ap_stream.content);
+        assert!(
+            !ap_text.contains("Onayla") && !ap_text.contains("Tj"),
+            "PushButton AP must not contain user caption text: {ap_text}"
+        );
+
+        // Signature1 has no /V.
+        let sig_id = annots[sig.annot_index as usize].as_reference().unwrap();
+        assert!(lopdf_doc.get_dictionary(sig_id).unwrap().get(b"V").is_err());
+
+        // Date field validates & formats through forms/fill.rs + forms/af.rs.
+        let bad = fill_form_fields_report(
+            path.to_string_lossy().to_string(),
+            vec![FormFieldEdit {
+                page_index: 0,
+                annot_index: date.annot_index,
+                field_name: "Date1".into(),
+                value: FormFieldValue::Text {
+                    text: "not-a-date".into(),
+                },
+            }],
+            None,
+        );
+        assert!(bad.is_err());
+
+        fill_form_fields_report(
+            path.to_string_lossy().to_string(),
+            vec![FormFieldEdit {
+                page_index: 0,
+                annot_index: date.annot_index,
+                field_name: "Date1".into(),
+                value: FormFieldValue::Text {
+                    text: "18/10/2026".into(),
+                },
+            }],
+            None,
+        )
+        .unwrap();
+        let filled = read_page_enriched(&path, 0);
+        assert_eq!(named(&filled, "Date1")[0].value.as_deref(), Some("18/10/2026"));
+
+        // SetProps caption & date_format updates + kind rejection.
+        let btn_idx = named(&filled, "Button1")[0].annot_index;
+        let date_idx = named(&filled, "Date1")[0].annot_index;
+        assert!(rejected(
+            &path,
+            vec![FormAuthorOp::SetProps {
+                page_index: 0,
+                annot_index: date_idx,
+                field_name: "Date1".into(),
+                props: FieldPropsPatch {
+                    caption: Some("Nope".into()),
+                    ..Default::default()
+                },
+            }]
+        )
+        .detail
+        .contains("PushButton"));
+        assert!(rejected(
+            &path,
+            vec![FormAuthorOp::SetProps {
+                page_index: 0,
+                annot_index: btn_idx,
+                field_name: "Button1".into(),
+                props: FieldPropsPatch {
+                    date_format: Some("dd.mm.yyyy".into()),
+                    ..Default::default()
+                },
+            }]
+        )
+        .detail
+        .contains("metin"));
+
+        author(
+            &path,
+            vec![
+                FormAuthorOp::SetProps {
+                    page_index: 0,
+                    annot_index: btn_idx,
+                    field_name: "Button1".into(),
+                    props: FieldPropsPatch {
+                        caption: Some(String::new()),
+                        ..Default::default()
+                    },
+                },
+                FormAuthorOp::SetProps {
+                    page_index: 0,
+                    annot_index: date_idx,
+                    field_name: "Date1".into(),
+                    props: FieldPropsPatch {
+                        date_format: Some(String::new()),
+                        ..Default::default()
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        let cleared = read_page_enriched(&path, 0);
+        assert_eq!(named(&cleared, "Button1")[0].caption, None);
+        assert_eq!(named(&cleared, "Date1")[0].date_format, None);
+    }
+
+    #[test]
+    fn appearance_patch_updates_mk_bs_da_and_preserves_filled_values_and_on_states() {
+        let (_directory, path) = fixture();
+        // Patch empty Text ("notes", idx 1), filled Text ("name", idx 0, "Ada"),
+        // Checkbox ("agree", idx 4, on-state "On"), Radio ("color", idx 6, export "Red").
+        author(
+            &path,
+            vec![
+                FormAuthorOp::SetProps {
+                    page_index: 0,
+                    annot_index: 1,
+                    field_name: "notes".into(),
+                    props: FieldPropsPatch {
+                        appearance: Some(FieldAppearancePatch {
+                            border_color: Some("#1E40AF".into()),
+                            fill_color: Some("#FEF3C7".into()),
+                            border_width: Some(2.5),
+                            border_style: Some(FormBorderStyle::Dashed),
+                            font_family: Some(FormFontFamily::TiRo),
+                            font_size: Some(14.5),
+                            text_color: Some("#991B1B".into()),
+                        }),
+                        ..Default::default()
+                    },
+                },
+                FormAuthorOp::SetProps {
+                    page_index: 0,
+                    annot_index: 0,
+                    field_name: "name".into(),
+                    props: FieldPropsPatch {
+                        appearance: Some(FieldAppearancePatch {
+                            border_color: Some("".into()),
+                            fill_color: Some("".into()),
+                            border_width: Some(0.0),
+                            border_style: Some(FormBorderStyle::Underline),
+                            font_family: Some(FormFontFamily::Cour),
+                            font_size: Some(0.0),
+                            text_color: Some("#047857".into()),
+                        }),
+                        ..Default::default()
+                    },
+                },
+                FormAuthorOp::SetProps {
+                    page_index: 0,
+                    annot_index: 4,
+                    field_name: "agree".into(),
+                    props: FieldPropsPatch {
+                        appearance: Some(FieldAppearancePatch {
+                            border_color: Some("#000000".into()),
+                            border_style: Some(FormBorderStyle::Beveled),
+                            text_color: Some("#2563EB".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                },
+                FormAuthorOp::SetProps {
+                    page_index: 0,
+                    annot_index: 6,
+                    field_name: "color".into(),
+                    props: FieldPropsPatch {
+                        appearance: Some(FieldAppearancePatch {
+                            border_color: Some("#374151".into()),
+                            border_style: Some(FormBorderStyle::Inset),
+                            text_color: Some("#DC2626".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+        let widgets = read_page_enriched(&path, 0);
+        let notes_app = named(&widgets, "notes")[0].appearance.as_ref().unwrap();
+        assert_eq!(notes_app.border_color.as_deref(), Some("#1E40AF"));
+        assert_eq!(notes_app.fill_color.as_deref(), Some("#FEF3C7"));
+        assert_eq!(notes_app.border_width, Some(2.5));
+        assert_eq!(notes_app.border_style, Some(FormBorderStyle::Dashed));
+        assert_eq!(notes_app.font_family, Some(FormFontFamily::TiRo));
+        assert_eq!(notes_app.font_size, Some(14.5));
+        assert_eq!(notes_app.text_color.as_deref(), Some("#991B1B"));
+
+        // Filled "name" kept its value "Ada", cleared BC/BG, updated DA, and removed /AP.
+        let name = named(&widgets, "name")[0];
+        assert_eq!(name.value.as_deref(), Some("Ada"));
+        let name_app = name.appearance.as_ref().unwrap();
+        assert_eq!(name_app.border_color, None);
+        assert_eq!(name_app.fill_color, None);
+        assert_eq!(name_app.border_width, Some(0.0));
+        assert_eq!(name_app.border_style, Some(FormBorderStyle::Underline));
+        assert_eq!(name_app.font_family, Some(FormFontFamily::Cour));
+        assert_eq!(name_app.font_size, Some(0.0));
+        assert_eq!(name_app.text_color.as_deref(), Some("#047857"));
+
+        let doc = lopdf::Document::load(&path).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let annots = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let name_dict = doc
+            .get_dictionary(annots[0].as_reference().unwrap())
+            .unwrap();
+        assert!(name_dict.get(b"AP").is_err(), "filled widget /AP should be removed");
+        let notes_dict = doc
+            .get_dictionary(annots[1].as_reference().unwrap())
+            .unwrap();
+        assert!(
+            notes_dict
+                .get(b"BS")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"D")
+                .is_ok(),
+            "Dashed style must set /BS /D [3]"
+        );
+
+        // /AcroForm /DR /Font has /TiRo and /Cour registered on demand.
+        let catalog = doc.catalog().unwrap();
+        let af = doc
+            .dereference(catalog.get(b"AcroForm").unwrap())
+            .unwrap()
+            .1
+            .as_dict()
+            .unwrap();
+        let dr = doc.dereference(af.get(b"DR").unwrap()).unwrap().1.as_dict().unwrap();
+        let fonts = doc.dereference(dr.get(b"Font").unwrap()).unwrap().1.as_dict().unwrap();
+        assert!(fonts.has(b"TiRo") && fonts.has(b"Cour"));
+
+        // Checkbox "agree" kept its checked state ("On") and Radio "color" kept export "Red".
+        assert_eq!(named(&widgets, "agree")[0].checked, Some(true));
+        let agree_dict = doc
+            .get_dictionary(annots[4].as_reference().unwrap())
+            .unwrap();
+        let agree_ap_n = agree_dict
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(agree_ap_n.has(b"On") && agree_ap_n.has(b"Off"));
+    }
+
+    #[test]
+    fn rotated_pages_set_and_preserve_mk_r_and_ap_matrices() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rotated.pdf");
+        std::fs::write(
+            &path,
+            rotated_multipage_pdf(&[
+                ([612.0, 792.0], 0),
+                ([612.0, 792.0], 90),
+                ([612.0, 792.0], 180),
+                ([612.0, 792.0], 270),
+            ]),
+        )
+        .unwrap();
+
+        let box_rect = rect(0.1, 0.1, 0.3, 0.05);
+        author(
+            &path,
+            vec![
+                FormAuthorOp::Add {
+                    page_index: 0,
+                    normalized_rect: box_rect.clone(),
+                    field: NewField::Text { multiline: false },
+                    name: Some("r0".into()),
+                },
+                FormAuthorOp::Add {
+                    page_index: 1,
+                    normalized_rect: box_rect.clone(),
+                    field: NewField::Text { multiline: false },
+                    name: Some("r90".into()),
+                },
+                FormAuthorOp::Add {
+                    page_index: 2,
+                    normalized_rect: box_rect.clone(),
+                    field: NewField::PushButton {
+                        caption: "Btn".into(),
+                    },
+                    name: Some("r180".into()),
+                },
+                FormAuthorOp::Add {
+                    page_index: 3,
+                    normalized_rect: box_rect.clone(),
+                    field: NewField::Signature {},
+                    name: Some("r270".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+        for (page, expected_rot) in [(0u32, 0u16), (1, 90), (2, 180), (3, 270)] {
+            let widgets = read_page_enriched(&path, page);
+            assert_eq!(widgets.len(), 1);
+            assert_eq!(widgets[0].rotation, expected_rot, "page {page}");
+            assert!(close_rect(
+                widgets[0].normalized_rect.as_ref().unwrap(),
+                &box_rect
+            ));
+        }
+
+        // Check /MK /R omission on R=0 and /AP /N /Matrix on R=90/180/270.
+        let doc = lopdf::Document::load(&path).unwrap();
+        let page_map = doc.get_pages();
+        let widget_dict = |page_num: u32| {
+            let pid = *page_map.get(&page_num).unwrap();
+            let annots = doc
+                .get_dictionary(pid)
+                .unwrap()
+                .get(b"Annots")
+                .unwrap()
+                .as_array()
+                .unwrap();
+            doc.get_dictionary(annots[0].as_reference().unwrap())
+                .unwrap()
+                .clone()
+        };
+        assert!(widget_dict(1).get(b"MK").unwrap().as_dict().unwrap().get(b"R").is_err());
+        for (page_num, expect_matrix) in [(2u32, true), (3, true), (4, true)] {
+            let wd = widget_dict(page_num);
+            let ap_ref = wd
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let stream = doc.get_object(ap_ref).unwrap().as_stream().unwrap();
+            assert_eq!(stream.dict.has(b"Matrix"), expect_matrix, "page {page_num}");
+        }
+
+        // Move and SetProps (appearance) on R=90 preserve /MK /R = 90.
+        author(
+            &path,
+            vec![
+                FormAuthorOp::Move {
+                    page_index: 1,
+                    annot_index: 0,
+                    field_name: "r90".into(),
+                    normalized_rect: rect(0.2, 0.2, 0.25, 0.06),
+                },
+                FormAuthorOp::SetProps {
+                    page_index: 2,
+                    annot_index: 0,
+                    field_name: "r180".into(),
+                    props: FieldPropsPatch {
+                        appearance: Some(FieldAppearancePatch {
+                            border_color: Some("#0000FF".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(read_page_enriched(&path, 1)[0].rotation, 90);
+        assert_eq!(read_page_enriched(&path, 2)[0].rotation, 180);
+
+        // detect_form_fields on a rotated 90° page sets /MK /R = 90 even when bare.
+        let detect_path = directory.path().join("rotated-detect.pdf");
+        let mut detect_doc = lopdf::Document::load_mem(&page_pdf(
+            "BT /F1 10 Tf 50 700 Td (Name: ______________________) Tj ET \
+             100 500 180 22 re S",
+            None,
+        ))
+        .unwrap();
+        let pid = *detect_doc.get_pages().get(&1).unwrap();
+        detect_doc
+            .get_dictionary_mut(pid)
+            .unwrap()
+            .set("Rotate", 90);
+        detect_doc.save(&detect_path).unwrap();
+        detect(&detect_path).unwrap();
+        let detected = read_page_enriched(&detect_path, 0);
+        assert!(!detected.is_empty());
+        assert!(detected.iter().all(|w| w.rotation == 90));
+    }
+
+    #[test]
+    fn duplicate_unique_and_linked_handles_rotations_fills_and_rejects_linked_signature() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dup.pdf");
+        std::fs::write(
+            &path,
+            rotated_multipage_pdf(&[
+                ([612.0, 792.0], 0),
+                ([612.0, 792.0], 90),
+                ([595.0, 842.0], 270),
+            ]),
+        )
+        .unwrap();
+
+        let r_text = rect(0.1, 0.1, 0.3, 0.05);
+        let r_sig = rect(0.1, 0.3, 0.3, 0.08);
+        let r_date = rect(0.1, 0.5, 0.25, 0.04);
+        author(
+            &path,
+            vec![
+                FormAuthorOp::Add {
+                    page_index: 0,
+                    normalized_rect: r_text.clone(),
+                    field: NewField::Text { multiline: false },
+                    name: Some("Header".into()),
+                },
+                FormAuthorOp::Add {
+                    page_index: 0,
+                    normalized_rect: r_sig.clone(),
+                    field: NewField::Signature {},
+                    name: Some("Sig".into()),
+                },
+                FormAuthorOp::Add {
+                    page_index: 0,
+                    normalized_rect: r_date.clone(),
+                    field: NewField::Date {
+                        format: "dd.mm.yyyy".into(),
+                    },
+                    name: Some("SignedDate".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+        // Linked duplicate of Signature MUST be rejected at preflight.
+        let err = rejected(
+            &path,
+            vec![FormAuthorOp::Duplicate {
+                page_index: 0,
+                annot_index: 1,
+                field_name: "Sig".into(),
+                target_pages: vec![1],
+                naming: DuplicateNaming::Linked,
+            }],
+        );
+        assert!(
+            err.detail.contains("İmza alanları sayfalar arasında bağlanamaz"),
+            "{}",
+            err.detail
+        );
+
+        // Unique duplicate of Date + Signature, and Linked duplicate of Text (promotes merged widget!).
+        let original = std::fs::read(&path).unwrap();
+        author(
+            &path,
+            vec![
+                FormAuthorOp::Duplicate {
+                    page_index: 0,
+                    annot_index: 0,
+                    field_name: "Header".into(),
+                    target_pages: vec![1, 2],
+                    naming: DuplicateNaming::Linked,
+                },
+                FormAuthorOp::Duplicate {
+                    page_index: 0,
+                    annot_index: 1,
+                    field_name: "Sig".into(),
+                    target_pages: vec![1],
+                    naming: DuplicateNaming::Unique,
+                },
+                FormAuthorOp::Duplicate {
+                    page_index: 0,
+                    annot_index: 2,
+                    field_name: "SignedDate".into(),
+                    target_pages: vec![1, 2],
+                    naming: DuplicateNaming::Unique,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+
+        let p1 = read_page_enriched(&path, 1);
+        let p2 = read_page_enriched(&path, 2);
+        assert_eq!(p1.len(), 3);
+        assert_eq!(p2.len(), 2);
+        assert!(p1.iter().all(|w| w.rotation == 90));
+        assert!(p2.iter().all(|w| w.rotation == 270));
+        assert_eq!(named(&p1, "Sig_p2")[0].kind, FormFieldKind::Signature);
+        assert_eq!(
+            named(&p1, "SignedDate_p2")[0].date_format.as_deref(),
+            Some("dd.mm.yyyy")
+        );
+        assert_eq!(
+            named(&p2, "SignedDate_p3")[0].date_format.as_deref(),
+            Some("dd.mm.yyyy")
+        );
+        assert!(close_rect(
+            named(&p2, "Header")[0].normalized_rect.as_ref().unwrap(),
+            &r_text
+        ));
+
+        // Filling linked "Header" on page 0 updates its value on page 1 and page 2!
+        fill_form_fields_report(
+            path.to_string_lossy().to_string(),
+            vec![FormFieldEdit {
+                page_index: 0,
+                annot_index: 0,
+                field_name: "Header".into(),
+                value: FormFieldValue::Text {
+                    text: "Ortak Başlık".into(),
+                },
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            named(&read_page_enriched(&path, 0), "Header")[0]
+                .value
+                .as_deref(),
+            Some("Ortak Başlık")
+        );
+        assert_eq!(
+            named(&read_page_enriched(&path, 1), "Header")[0]
+                .value
+                .as_deref(),
+            Some("Ortak Başlık")
+        );
+        assert_eq!(
+            named(&read_page_enriched(&path, 2), "Header")[0]
+                .value
+                .as_deref(),
+            Some("Ortak Başlık")
+        );
+    }
+
+    #[test]
+    fn tab_order_and_widget_reordering_preserve_non_widget_annotations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tabs.pdf");
+        let mut f = FormFixture::new();
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("first") },
+            [50.0, 700.0, 200.0, 720.0],
+        );
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("second") },
+            [50.0, 660.0, 200.0, 680.0],
+        );
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("third") },
+            [50.0, 620.0, 200.0, 640.0],
+        );
+        f.save(&path, true);
+
+        // Interleave non-widget Text annotations at /Annots indices 0 and 2:
+        // [Note0(0), first(1), Note2(2), second(3), third(4)]
+        let mut doc = lopdf::Document::load(&path).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let note0 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Text",
+            "Rect" => rect_object([10.0, 10.0, 30.0, 30.0]), "Contents" => string("note-0"),
+        });
+        let note2 = doc.add_object(dictionary! {
+            "Type" => "Annot", "Subtype" => "Text",
+            "Rect" => rect_object([40.0, 10.0, 60.0, 30.0]), "Contents" => string("note-2"),
+        });
+        let orig_annots = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        doc.get_dictionary_mut(page_id).unwrap().set(
+            "Annots",
+            Object::Array(vec![
+                Object::Reference(note0),
+                orig_annots[0].clone(),
+                Object::Reference(note2),
+                orig_annots[1].clone(),
+                orig_annots[2].clone(),
+            ]),
+        );
+        doc.save(&path).unwrap();
+
+        // SetPageTabOrder + ReorderPageWidgets together on same page is allowed.
+        let original = std::fs::read(&path).unwrap();
+        author(
+            &path,
+            vec![
+                FormAuthorOp::SetPageTabOrder {
+                    page_index: 0,
+                    tab_order: Some(PageTabOrder::W),
+                },
+                FormAuthorOp::ReorderPageWidgets {
+                    page_index: 0,
+                    widget_annot_indices: vec![4, 1, 3],
+                },
+            ],
+        )
+        .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+
+        let saved_doc = lopdf::Document::load(&path).unwrap();
+        assert_eq!(read_page_tab_order(&saved_doc, 0), Some(PageTabOrder::W));
+        let annots = saved_doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        // Non-widget annotations stay at exact indices 0 and 2!
+        assert_eq!(annots[0].as_reference().unwrap(), note0);
+        assert_eq!(annots[2].as_reference().unwrap(), note2);
+
+        let widgets = read_page_enriched(&path, 0);
+        let order: Vec<(&str, u32)> = widgets
+            .iter()
+            .map(|w| (w.field_name.as_str(), w.annot_index))
+            .collect();
+        assert_eq!(order, [("third", 1), ("first", 3), ("second", 4)]);
+
+        // Clearing /Tabs to None removes it.
+        author(
+            &path,
+            vec![FormAuthorOp::SetPageTabOrder {
+                page_index: 0,
+                tab_order: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            read_page_tab_order(&lopdf::Document::load(&path).unwrap(), 0),
+            None
+        );
+
+        // Non-permutation (missing widget or including non-widget index 0) is rejected.
+        rejected(
+            &path,
+            vec![FormAuthorOp::ReorderPageWidgets {
+                page_index: 0,
+                widget_annot_indices: vec![1, 3],
+            }],
+        );
+        rejected(
+            &path,
+            vec![FormAuthorOp::ReorderPageWidgets {
+                page_index: 0,
+                widget_annot_indices: vec![0, 1, 3],
+            }],
+        );
+    }
+
+    #[test]
+    fn batched_move_and_signed_pdf_prefix_preservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("signed-batch.pdf");
+        let mut f = FormFixture::new();
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("a") },
+            [50.0, 700.0, 150.0, 720.0],
+        );
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("b") },
+            [200.0, 650.0, 300.0, 670.0],
+        );
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("c") },
+            [350.0, 600.0, 450.0, 620.0],
+        );
+        f.signature_field(Some(2));
+        f.save(&path, true);
+        let original = std::fs::read(&path).unwrap();
+
+        // Single batched Move aligning a, b, c to x = 0.1 + adding unsigned Signature + /Tabs.
+        author(
+            &path,
+            vec![
+                FormAuthorOp::Move {
+                    page_index: 0,
+                    annot_index: 0,
+                    field_name: "a".into(),
+                    normalized_rect: rect(0.1, 0.1, 0.2, 0.03),
+                },
+                FormAuthorOp::Move {
+                    page_index: 0,
+                    annot_index: 1,
+                    field_name: "b".into(),
+                    normalized_rect: rect(0.1, 0.2, 0.2, 0.03),
+                },
+                FormAuthorOp::Move {
+                    page_index: 0,
+                    annot_index: 2,
+                    field_name: "c".into(),
+                    normalized_rect: rect(0.1, 0.3, 0.2, 0.03),
+                },
+                add(NewField::Signature {}, None, rect(0.1, 0.4, 0.25, 0.07)),
+                FormAuthorOp::SetPageTabOrder {
+                    page_index: 0,
+                    tab_order: Some(PageTabOrder::R),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&original));
+
+        // Existing signed signature still counted as 1; new unsigned Signature1 did not increment it.
+        let sig_count = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            let doc = pdfium
+                .load_pdf_from_file(&path, None)
+                .map_err(|e| e.to_string())?;
+            Ok(super::super::read_form_info(&doc).signature_count)
+        })
+        .unwrap();
+        assert_eq!(sig_count, 1);
+
+        let widgets = read_page_enriched(&path, 0);
+        for (name, y) in [("a", 0.1f32), ("b", 0.2), ("c", 0.3)] {
+            assert!(close_rect(
+                named(&widgets, name)[0].normalized_rect.as_ref().unwrap(),
+                &rect(0.1, y, 0.2, 0.03)
+            ));
+        }
+        assert_eq!(named(&widgets, "Signature1")[0].kind, FormFieldKind::Signature);
+    }
+
+    #[test]
+    fn faz_c_request_validation_enforces_all_bounds_and_conflicts() {
+        let good = rect(0.1, 0.1, 0.2, 0.05);
+        // PushButton caption validation
+        assert!(validate_request(&[add(
+            NewField::PushButton { caption: "".into() },
+            None,
+            good.clone()
+        )])
+        .is_err());
+        assert!(validate_request(&[add(
+            NewField::PushButton {
+                caption: "bad\nline".into()
+            },
+            None,
+            good.clone()
+        )])
+        .is_err());
+
+        // Date format validation
+        for bad_fmt in ["", "dd.mm.yyyy;alert(1)", "gün.ay.yıl", &"d".repeat(65)] {
+            assert!(
+                validate_request(&[add(
+                    NewField::Date {
+                        format: bad_fmt.into()
+                    },
+                    None,
+                    good.clone()
+                )])
+                .is_err(),
+                "{bad_fmt:?}"
+            );
+        }
+
+        // Appearance patch validation
+        let with_app = |app: FieldAppearancePatch| {
+            vec![FormAuthorOp::SetProps {
+                page_index: 0,
+                annot_index: 0,
+                field_name: "x".into(),
+                props: FieldPropsPatch {
+                    appearance: Some(app),
+                    ..Default::default()
+                },
+            }]
+        };
+        assert!(validate_request(&with_app(FieldAppearancePatch {
+            border_color: Some("red".into()),
+            ..Default::default()
+        }))
+        .is_err());
+        assert!(validate_request(&with_app(FieldAppearancePatch {
+            text_color: Some("".into()),
+            ..Default::default()
+        }))
+        .is_err());
+        assert!(validate_request(&with_app(FieldAppearancePatch {
+            border_width: Some(12.5),
+            ..Default::default()
+        }))
+        .is_err());
+        assert!(validate_request(&with_app(FieldAppearancePatch {
+            font_size: Some(3.0),
+            ..Default::default()
+        }))
+        .is_err());
+        assert!(validate_request(&with_app(FieldAppearancePatch {
+            font_size: Some(0.0),
+            ..Default::default()
+        }))
+        .is_ok());
+
+        // Duplicate validation
+        assert!(validate_request(&[FormAuthorOp::Duplicate {
+            page_index: 0,
+            annot_index: 0,
+            field_name: "x".into(),
+            target_pages: vec![],
+            naming: DuplicateNaming::Unique,
+        }])
+        .is_err());
+        assert!(validate_request(&[FormAuthorOp::Duplicate {
+            page_index: 1,
+            annot_index: 0,
+            field_name: "x".into(),
+            target_pages: vec![0, 1],
+            naming: DuplicateNaming::Unique,
+        }])
+        .is_err());
+        assert!(validate_request(&[FormAuthorOp::Duplicate {
+            page_index: 0,
+            annot_index: 0,
+            field_name: "x".into(),
+            target_pages: vec![1, 1],
+            naming: DuplicateNaming::Unique,
+        }])
+        .is_err());
+
+        // ReorderPageWidgets conflict with Duplicate (both source page_index AND target_pages!)
+        assert!(validate_request(&[
+            FormAuthorOp::Duplicate {
+                page_index: 0,
+                annot_index: 0,
+                field_name: "x".into(),
+                target_pages: vec![2],
+                naming: DuplicateNaming::Unique,
+            },
+            FormAuthorOp::ReorderPageWidgets {
+                page_index: 2,
+                widget_annot_indices: vec![0],
+            },
+        ])
+        .is_err());
+        assert!(validate_request(&[
+            FormAuthorOp::Duplicate {
+                page_index: 0,
+                annot_index: 0,
+                field_name: "x".into(),
+                target_pages: vec![2],
+                naming: DuplicateNaming::Unique,
+            },
+            FormAuthorOp::ReorderPageWidgets {
+                page_index: 0,
+                widget_annot_indices: vec![0],
+            },
+        ])
+        .is_err());
+
+        // Duplicate + Delete targeting the same (page_index, annot_index) is rejected.
+        assert!(validate_request(&[
+            FormAuthorOp::Duplicate {
+                page_index: 0,
+                annot_index: 0,
+                field_name: "x".into(),
+                target_pages: vec![1],
+                naming: DuplicateNaming::Unique,
+            },
+            FormAuthorOp::Delete {
+                page_index: 0,
+                annot_index: 0,
+                field_name: "x".into(),
+            },
+        ])
+        .is_err());
+
+        // Duplicate SetPageTabOrder on same page rejected.
+        assert!(validate_request(&[
+            FormAuthorOp::SetPageTabOrder {
+                page_index: 0,
+                tab_order: Some(PageTabOrder::R),
+            },
+            FormAuthorOp::SetPageTabOrder {
+                page_index: 0,
+                tab_order: Some(PageTabOrder::C),
+            },
+        ])
+        .is_err());
+
+        // Total added widgets cap (5 * 401 = 2005 > MAX_DETECTED_FIELDS 2000).
+        let five_dups: Vec<_> = (0..5)
+            .map(|i| FormAuthorOp::Duplicate {
+                page_index: 0,
+                annot_index: i,
+                field_name: format!("f{i}"),
+                target_pages: (1..=401).collect(),
+                naming: DuplicateNaming::Unique,
+            })
+            .collect();
+        assert!(validate_request(&five_dups).is_err());
     }
 }

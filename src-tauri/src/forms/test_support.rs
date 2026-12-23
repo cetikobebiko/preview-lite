@@ -100,7 +100,9 @@ impl FormFixture {
             dict.set("F", 4);
         }
         dict.set("P", self.page_id);
-        dict.set("DA", string("/Helv 10 Tf 0 g"));
+        if !dict.has(b"DA") {
+            dict.set("DA", string("/Helv 10 Tf 0 g"));
+        }
         let id = self.doc.add_object(dict);
         self.annots.push(Object::Reference(id));
         if listed {

@@ -3748,6 +3748,159 @@ mod tests {
     }
 
     #[test]
+    fn author_form_fields_faz_c_ops_round_trip_through_job_worker_dispatch() {
+        use crate::forms::author::{
+            DuplicateNaming, FieldAppearancePatch, FieldPropsPatch, FormAuthorOp, NewField,
+        };
+        use crate::forms::{FormBorderStyle, FormFieldKind, FormFontFamily, PageTabOrder};
+        use lopdf::dictionary;
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot.pdf");
+        let mut fixture = crate::forms::test_support::FormFixture::new();
+        fixture.widget(
+            dictionary! {
+                "FT" => "Tx",
+                "T" => crate::forms::test_support::string("fieldA"),
+            },
+            [50.0, 700.0, 200.0, 720.0],
+        );
+        fixture.widget(
+            dictionary! {
+                "FT" => "Tx",
+                "T" => crate::forms::test_support::string("fieldB"),
+            },
+            [50.0, 660.0, 200.0, 680.0],
+        );
+        fixture.next_page();
+        fixture.save(&snapshot, true);
+
+        let command = |ops: Vec<FormAuthorOp>, output_name: &str| {
+            let command = JobCommand::MutatePdf {
+                recipe: MutationRecipe::AuthorFormFields { ops },
+                output_name: output_name.to_string(),
+            };
+            serde_json::from_str::<JobCommand>(&serde_json::to_string(&command).unwrap()).unwrap()
+        };
+        let rect = |y: f32| crate::annotations::NormalizedPageRect {
+            x: 0.5,
+            y,
+            width: 0.3,
+            height: 0.05,
+        };
+
+        let result = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "faz-c-job-1",
+            "faz-c-session",
+            command(
+                vec![
+                    FormAuthorOp::Add {
+                        page_index: 0,
+                        normalized_rect: rect(0.2),
+                        field: NewField::PushButton {
+                            caption: "Onayla".to_string(),
+                        },
+                        name: None,
+                    },
+                    FormAuthorOp::Add {
+                        page_index: 0,
+                        normalized_rect: rect(0.3),
+                        field: NewField::Signature {},
+                        name: None,
+                    },
+                    FormAuthorOp::Add {
+                        page_index: 0,
+                        normalized_rect: rect(0.4),
+                        field: NewField::Date {
+                            format: "dd.mm.yyyy".to_string(),
+                        },
+                        name: None,
+                    },
+                    FormAuthorOp::SetProps {
+                        page_index: 0,
+                        annot_index: 0,
+                        field_name: "fieldA".to_string(),
+                        props: FieldPropsPatch {
+                            appearance: Some(FieldAppearancePatch {
+                                border_color: Some("#1E40AF".to_string()),
+                                border_width: Some(2.0),
+                                border_style: Some(FormBorderStyle::Dashed),
+                                font_family: Some(FormFontFamily::Cour),
+                                font_size: Some(11.0),
+                                text_color: Some("#111827".to_string()),
+                                fill_color: None,
+                            }),
+                            ..Default::default()
+                        },
+                    },
+                    FormAuthorOp::Duplicate {
+                        page_index: 0,
+                        annot_index: 1,
+                        field_name: "fieldB".to_string(),
+                        target_pages: vec![1],
+                        naming: DuplicateNaming::Unique,
+                    },
+                    FormAuthorOp::SetPageTabOrder {
+                        page_index: 0,
+                        tab_order: Some(PageTabOrder::R),
+                    },
+                ],
+                "faz-c-step1.pdf",
+            ),
+        )
+        .unwrap();
+        let step1 = directory.path().join("faz-c-step1.pdf");
+        assert!(matches!(result, JobResult::File(ref path) if path == &step1));
+
+        // Second step: ReorderPageWidgets on page 0.
+        let p0_before = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            let document = pdfium
+                .load_pdf_from_file(&step1, None)
+                .map_err(|error| error.to_string())?;
+            crate::forms::read_page_form_fields(&document, 0).map_err(|error| format!("{error:?}"))
+        })
+        .unwrap();
+        assert_eq!(p0_before.len(), 5);
+        assert!(p0_before
+            .iter()
+            .any(|w| w.field_name == "Button1" && w.kind == FormFieldKind::PushButton));
+        assert!(p0_before
+            .iter()
+            .any(|w| w.field_name == "Signature1" && w.kind == FormFieldKind::Signature));
+        let reversed: Vec<u32> = p0_before.iter().rev().map(|w| w.annot_index).collect();
+
+        execute_command(
+            directory.path(),
+            &step1,
+            None,
+            "faz-c-job-2",
+            "faz-c-session",
+            command(
+                vec![FormAuthorOp::ReorderPageWidgets {
+                    page_index: 0,
+                    widget_annot_indices: reversed,
+                }],
+                "faz-c-step2.pdf",
+            ),
+        )
+        .unwrap();
+        let step2 = directory.path().join("faz-c-step2.pdf");
+        let p0_after = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            let document = pdfium
+                .load_pdf_from_file(&step2, None)
+                .map_err(|error| error.to_string())?;
+            crate::forms::read_page_form_fields(&document, 0).map_err(|error| format!("{error:?}"))
+        })
+        .unwrap();
+        assert_eq!(
+            p0_after.first().unwrap().field_name,
+            p0_before.last().unwrap().field_name
+        );
+    }
+
+    #[test]
     fn detect_form_fields_mutation_round_trips_through_job_worker_dispatch() {
         let directory = tempfile::tempdir().unwrap();
         let snapshot = directory.path().join("snapshot.pdf");
