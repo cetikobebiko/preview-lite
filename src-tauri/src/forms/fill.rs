@@ -32,13 +32,17 @@
 //! AF dışındaki özel betikler çalıştırılmaz; o alanlar biçimsiz/hesaplanmamış kalır.
 
 use super::af;
-use super::{FormFieldKind, MAX_FORM_OPTIONS_PER_FIELD, MAX_FORM_TEXT_CHARS};
+use super::{
+    check_form_type_for_mutation, FormFieldKind, FormMutationError, MAX_FORM_OPTIONS_PER_FIELD,
+    MAX_FORM_TEXT_CHARS, SESSION_FORM_FILL_INVALID,
+};
 use crate::document_io::{
     atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
 };
 use crate::incremental_save::{self, RawDocument};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::raw::{c_int, c_ulong};
 use std::path::{Path, PathBuf};
@@ -49,19 +53,51 @@ pub const MAX_FORM_EDITS: usize = 500;
 pub const MAX_FORM_EDIT_TEXT_TOTAL_CHARS: usize = 256 * 1024;
 
 const OPERATION: &str = "fill_form_fields";
-const FPDF_ANNOT_WIDGET: i32 = 20;
-const FORMTYPE_ACRO_FORM: c_int = 1;
-const FIELD_FLAG_READ_ONLY: c_int = 1;
-const CHOICE_FLAG_MULTI_SELECT: c_int = 1 << 21;
-const FPDF_FORMFIELD_CHECKBOX: c_int = 2;
-const FPDF_FORMFIELD_RADIOBUTTON: c_int = 3;
-const FPDF_FORMFIELD_COMBOBOX: c_int = 4;
-const FPDF_FORMFIELD_LISTBOX: c_int = 5;
-const FPDF_FORMFIELD_TEXTFIELD: c_int = 6;
+pub(super) const FPDF_ANNOT_WIDGET: i32 = 20;
+pub(super) const FIELD_FLAG_READ_ONLY: c_int = 1;
+pub(super) const FIELD_FLAG_PASSWORD: c_int = 1 << 13;
+pub(super) const FIELD_FLAG_NO_TOGGLE_TO_OFF: c_int = 1 << 14;
+pub(super) const FIELD_FLAG_EDIT: c_int = 1 << 18;
+pub(super) const CHOICE_FLAG_MULTI_SELECT: c_int = 1 << 21;
+pub(super) const ANNOT_FLAG_INVISIBLE: c_int = 1;
+pub(super) const ANNOT_FLAG_HIDDEN: c_int = 1 << 1;
+pub(super) const ANNOT_FLAG_NOVIEW: c_int = 1 << 5;
+pub(super) const FPDF_FORMFIELD_PUSHBUTTON: c_int = 1;
+pub(super) const FPDF_FORMFIELD_CHECKBOX: c_int = 2;
+pub(super) const FPDF_FORMFIELD_RADIOBUTTON: c_int = 3;
+pub(super) const FPDF_FORMFIELD_COMBOBOX: c_int = 4;
+pub(super) const FPDF_FORMFIELD_LISTBOX: c_int = 5;
+pub(super) const FPDF_FORMFIELD_TEXTFIELD: c_int = 6;
+pub(super) const FPDF_FORMFIELD_SIGNATURE: c_int = 7;
 const FPDF_ANNOT_AACTION_KEY_STROKE: c_int = 12;
 const FPDF_ANNOT_AACTION_FORMAT: c_int = 13;
 const FPDF_ANNOT_AACTION_VALIDATE: c_int = 14;
 const FPDF_ANNOT_AACTION_CALCULATE: c_int = 15;
+const FLAT_NORMALDISPLAY: c_int = 0;
+const FLATTEN_FAIL: c_int = 0;
+
+/// Option A glif kaybı tespiti sınırları (DoS koruması).
+const MAX_GLYPH_CHECK_PAGES: usize = 32;
+const MAX_GLYPH_CHECK_FIELDS: usize = 100;
+const MAX_GLYPH_CHECK_CHARS_PER_FIELD: usize = 4_096;
+const MAX_GLYPH_CHECK_PAGE_OBJECTS: c_int = 50_000;
+const MAX_GLYPH_EXTRACT_UNITS: usize = 16_384;
+const BOUNDED_TEXT_PADDING_PT: f64 = 2.0;
+
+/// Yazma sonrası PDFium görünüm akışında (`/AP`) çizilemeyen karakterlerin bildirimi
+/// (docs/engineering/form-filling-plan.md, Faz 0b Seçenek A).
+///
+/// `stored_value`, `/AP`'ye çizilmesi beklenen değeri (AF biçimi aktifse biçimli metni, yoksa
+/// ham `/V` değerini) taşır; frontend bunu opak DOM katmanında gösterir.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FormAppearanceWarning {
+    pub page_index: u32,
+    pub annot_index: u32,
+    pub field_name: String,
+    pub undrawn_chars: Vec<String>,
+    pub stored_value: String,
+}
 
 /// Bir alan betiğinin okunacak en fazla uzunluğu (UTF-16LE bayt, sonlandırıcı dahil). Daha
 /// uzun betik okunmaz; alan o betik yokmuş gibi davranır.
@@ -163,37 +199,76 @@ pub fn validate_request(edits: &[FormFieldEdit]) -> Result<(), String> {
     Ok(())
 }
 
+/// `file_path`'teki PDF'in form alanlarını yerinde, atomik olarak doldurur ve Option A
+/// görünüm akışı glif kaybı uyarılarını döndürür.
+pub(crate) fn fill_form_fields_report_with_warnings(
+    file_path: String,
+    edits: Vec<FormFieldEdit>,
+    password: Option<String>,
+) -> Result<(AtomicWriteReport, Vec<FormAppearanceWarning>), FormMutationError> {
+    if let Err(detail) = validate_request(&edits) {
+        let io = DocumentIoError::new(
+            OPERATION,
+            crate::document_io::DocumentIoStage::Preflight,
+            CommitState::Prepared,
+            detail.clone(),
+        );
+        return Err(FormMutationError {
+            code: SESSION_FORM_FILL_INVALID,
+            detail,
+            io: Some(Box::new(io)),
+        });
+    }
+    let path = PathBuf::from(&file_path);
+    let source = path.clone();
+    let typed_error: Cell<Option<&'static str>> = Cell::new(None);
+    let warnings_slot: RefCell<Vec<FormAppearanceWarning>> = RefCell::new(Vec::new());
+    let result = atomic_write_pdf(
+        OPERATION,
+        std::slice::from_ref(&path),
+        &path,
+        |pdfium, temp| {
+            let (expected, warnings) = fill_and_save(
+                pdfium.bindings(),
+                &source,
+                password.as_deref(),
+                &edits,
+                temp,
+                &typed_error,
+            )?;
+            *warnings_slot.borrow_mut() = warnings;
+            Ok(expected)
+        },
+        |document, expected| verify_saved(document, expected),
+    );
+    match result {
+        Ok(report) => Ok((report, warnings_slot.into_inner())),
+        Err(io) => Err(FormMutationError::from_io(
+            io,
+            typed_error.get(),
+            SESSION_FORM_FILL_INVALID,
+        )),
+    }
+}
+
 /// `file_path`'teki PDF'in form alanlarını yerinde, atomik olarak doldurur.
 pub(crate) fn fill_form_fields_report(
     file_path: String,
     edits: Vec<FormFieldEdit>,
     password: Option<String>,
 ) -> Result<AtomicWriteReport, DocumentIoError> {
-    validate_request(&edits).map_err(|detail| {
-        DocumentIoError::new(
-            OPERATION,
-            crate::document_io::DocumentIoStage::Preflight,
-            CommitState::Prepared,
-            detail,
-        )
-    })?;
-    let path = PathBuf::from(&file_path);
-    let source = path.clone();
-    atomic_write_pdf(
-        OPERATION,
-        std::slice::from_ref(&path),
-        &path,
-        move |pdfium, temp| {
-            fill_and_save(
-                pdfium.bindings(),
-                &source,
-                password.as_deref(),
-                &edits,
-                temp,
-            )
-        },
-        |document, expected| verify_saved(document, expected),
-    )
+    fill_form_fields_report_with_warnings(file_path, edits, password)
+        .map(|(report, _)| report)
+        .map_err(|error| {
+            error.io.map(|io| *io).unwrap_or_else(|| {
+                DocumentIoError::new(
+                    OPERATION,
+                    crate::document_io::DocumentIoStage::Preflight,
+                    CommitState::Prepared,
+                    error.detail,
+                )
+            })
+        })
 }
 
 /// Checkbox ve radyo widget'larının dışa aktarma (açık durum) değerleri, `(sayfa, annotation
@@ -260,10 +335,19 @@ pub(crate) fn widget_export_values(
 /// Yazılan bir widget'ın kayıttan sonra okunması beklenen durumu.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExpectedWidget {
+    pub(super) page_index: u32,
+    pub(super) annot_index: u32,
+    pub(super) field_name: String,
+    pub(super) value: FormFieldValue,
+}
+
+#[derive(Debug, Clone)]
+struct GlyphCheckTarget {
     page_index: u32,
     annot_index: u32,
     field_name: String,
-    value: FormFieldValue,
+    expected_display: String,
+    rect: [f64; 4],
 }
 
 fn fill_and_save(
@@ -272,7 +356,8 @@ fn fill_and_save(
     password: Option<&str>,
     edits: &[FormFieldEdit],
     temp: &Path,
-) -> Result<Vec<ExpectedWidget>, DocumentIoFailure> {
+    error_code: &Cell<Option<&'static str>>,
+) -> Result<(Vec<ExpectedWidget>, Vec<FormAppearanceWarning>), DocumentIoFailure> {
     let source = source
         .to_str()
         .ok_or_else(|| DocumentIoFailure::preflight("PDF yolu UTF-8 değil"))?;
@@ -283,11 +368,11 @@ fn fill_and_save(
             "Şifreli PDF mutasyonları henüz desteklenmiyor",
         ));
     }
-    if bindings.FPDF_GetFormType(document.handle) != FORMTYPE_ACRO_FORM {
-        return Err(DocumentIoFailure::preflight(
-            "Belge AcroForm içermiyor (XFA formları desteklenmiyor)",
-        ));
-    }
+    check_form_type_for_mutation(
+        bindings.FPDF_GetFormType(document.handle),
+        SESSION_FORM_FILL_INVALID,
+        error_code,
+    )?;
     let form = FormEnvironment::init(bindings, &document)?;
     let page_count = u32::try_from(bindings.FPDF_GetPageCount(document.handle)).unwrap_or(0);
 
@@ -303,12 +388,14 @@ fn fill_and_save(
     }
 
     let mut expected = Vec::with_capacity(edits.len());
+    let mut glyph_targets: Vec<GlyphCheckTarget> = Vec::new();
     // Edit'lerden sonra alanların `/V` değerleri; hesaplamalar bunları okur.
     let mut edited = BTreeMap::new();
     for (page_index, page_edits) in by_page {
         let page = RawPage::load(bindings, &document, &form, page_index)?;
         for edit in page_edits {
-            let (stored, field_value) = apply_edit(bindings, &form, &page, edit)?;
+            let (stored, field_value, glyph_target) =
+                apply_edit(bindings, &form, &page, page_index, edit)?;
             edited.insert(edit.field_name.clone(), field_value);
             expected.push(ExpectedWidget {
                 page_index,
@@ -316,6 +403,9 @@ fn fill_and_save(
                 field_name: edit.field_name.clone(),
                 value: stored,
             });
+            if let Some(target) = glyph_target {
+                glyph_targets.push(target);
+            }
         }
     }
 
@@ -340,7 +430,7 @@ fn fill_and_save(
                     write.field_name
                 )));
             }
-            write_text(
+            let display_text = write_text(
                 bindings,
                 &form,
                 &page,
@@ -359,27 +449,94 @@ fn fill_and_save(
                     text: write.value.clone(),
                 },
             });
+            glyph_targets.retain(|item| item.field_name != write.field_name);
+            let flags = bindings.FPDFAnnot_GetFormFieldFlags(form.handle, annot.handle);
+            if let Some(target) = build_glyph_check_target(
+                bindings,
+                &annot,
+                page_index,
+                write.annot_index,
+                &write.field_name,
+                flags,
+                display_text,
+            ) {
+                glyph_targets.push(target);
+            }
         }
     }
 
     let mode = incremental_save::save_mutation(&document, Path::new(source), temp)?;
+    let appearance_warnings = detect_undrawn_glyphs(bindings, temp, password, &glyph_targets);
     tracing::info!(
         operation = OPERATION,
         write_mode = ?mode,
         calculated_fields = calculated.len(),
+        appearance_warnings = appearance_warnings.len(),
         "Form değerleri yazıldı"
     );
-    Ok(expected)
+    Ok((expected, appearance_warnings))
 }
 
-/// Bir edit'i yazar. Kayıttan sonra beklenen değeri (metin Keystroke'la normalleşmiş olabilir)
-/// ve alanın hesaplamaların okuyacağı `/V` değerini döndürür.
+fn build_glyph_check_target(
+    bindings: &dyn PdfiumLibraryBindings,
+    annot: &RawAnnotation<'_>,
+    page_index: u32,
+    annot_index: u32,
+    field_name: &str,
+    field_flags: c_int,
+    expected_display: String,
+) -> Option<GlyphCheckTarget> {
+    if field_flags & FIELD_FLAG_PASSWORD != 0 {
+        return None;
+    }
+    let annot_flags = bindings.FPDFAnnot_GetFlags(annot.handle);
+    if annot_flags & (ANNOT_FLAG_INVISIBLE | ANNOT_FLAG_HIDDEN | ANNOT_FLAG_NOVIEW) != 0 {
+        return None;
+    }
+    if !expected_display
+        .chars()
+        .any(|c| !c.is_whitespace() && !c.is_control())
+    {
+        return None;
+    }
+    let mut rect = FS_RECTF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    if !bindings.is_true(bindings.FPDFAnnot_GetRect(annot.handle, &mut rect)) {
+        return None;
+    }
+    let (left, right) = (f64::from(rect.left).min(f64::from(rect.right)), f64::from(rect.left).max(f64::from(rect.right)));
+    let (bottom, top) = (f64::from(rect.bottom).min(f64::from(rect.top)), f64::from(rect.bottom).max(f64::from(rect.top)));
+    if !left.is_finite()
+        || !right.is_finite()
+        || !bottom.is_finite()
+        || !top.is_finite()
+        || (right - left) <= 0.01
+        || (top - bottom) <= 0.01
+    {
+        return None;
+    }
+    Some(GlyphCheckTarget {
+        page_index,
+        annot_index,
+        field_name: field_name.to_string(),
+        expected_display,
+        rect: [left, bottom, right, top],
+    })
+}
+
+/// Bir edit'i yazar. Kayıttan sonra beklenen değeri (metin Keystroke'la normalleşmiş olabilir),
+/// alanın hesaplamaların okuyacağı `/V` değerini ve varsa glif kaybı kontrol hedefini döndürür.
 fn apply_edit(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     page: &RawPage<'_>,
+    page_index: u32,
     edit: &FormFieldEdit,
-) -> Result<(FormFieldValue, String), DocumentIoFailure> {
+) -> Result<(FormFieldValue, String, Option<GlyphCheckTarget>), DocumentIoFailure> {
     let annot_index = c_int::try_from(edit.annot_index)
         .map_err(|_| DocumentIoFailure::preflight("Annotation indeksi sınır dışı"))?;
     if annot_index >= bindings.FPDFPage_GetAnnotCount(page.handle) {
@@ -425,13 +582,14 @@ fn apply_edit(
         )));
     }
 
+    let mut glyph_display: Option<String> = None;
     let stored = match &edit.value {
         FormFieldValue::Text { text } => {
             let actions = field_actions(bindings, form, &annot);
             let raw = af::keystroke(&actions.format, &edit.field_name, text)
                 .map_err(DocumentIoFailure::preflight)?;
             af::validate(&actions.validate, &raw).map_err(DocumentIoFailure::preflight)?;
-            write_text(
+            let displayed = write_text(
                 bindings,
                 form,
                 page,
@@ -440,6 +598,7 @@ fn apply_edit(
                 &raw,
                 &actions.format,
             )?;
+            glyph_display = Some(displayed);
             FormFieldValue::Text { text: raw }
         }
         FormFieldValue::Checkbox { checked } => {
@@ -470,17 +629,33 @@ fn apply_edit(
             write_choice(
                 bindings, form, page, &annot, edit, selected, field_type, flags,
             )?;
+            if field_type == FPDF_FORMFIELD_COMBOBOX {
+                glyph_display = Some(field_value(bindings, form, &annot));
+            }
             edit.value.clone()
         }
     };
-    Ok((stored, field_value(bindings, form, &annot)))
+    let current_value = field_value(bindings, form, &annot);
+    let glyph_target = glyph_display.and_then(|display| {
+        build_glyph_check_target(
+            bindings,
+            &annot,
+            page_index,
+            edit.annot_index,
+            &edit.field_name,
+            flags,
+            display,
+        )
+    });
+    Ok((stored, current_value, glyph_target))
 }
 
-/// Metin alanına ham değeri yazar. Alanın biçimi varsa görünüm akışı biçimli metni çizer ve
-/// `/V` ham değeri tutar (Acrobat'ın saklama biçimi); bu ancak widget sözlüğü alanın kendisiyse
-/// (`/T` taşıyorsa) güvenlidir, yoksa `/V` widget'a yazılırdı. Biçimli metin yazılamazsa (ör.
-/// MaxLen onu keserse) görünüm ham değeri çizer.
-fn write_text(
+/// Metin alanına ham değeri yazar ve görünüm akışına (`/AP`) çizilen metni döndürür. Alanın
+/// biçimi varsa görünüm akışı biçimli metni çizer ve `/V` ham değeri tutar (Acrobat'ın saklama
+/// biçimi); bu ancak widget sözlüğü alanın kendisiyse (`/T` taşıyorsa) güvenlidir, yoksa `/V`
+/// widget'a yazılırdı. Biçimli metin yazılamazsa (ör. MaxLen onu keserse) görünüm ham değeri
+/// çizer.
+pub(super) fn write_text(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     page: &RawPage<'_>,
@@ -488,7 +663,7 @@ fn write_text(
     field_name: &str,
     raw: &str,
     format: &af::Format,
-) -> Result<(), DocumentIoFailure> {
+) -> Result<String, DocumentIoFailure> {
     let display = af::format_value(format, raw);
     if display != raw && bindings.is_true(bindings.FPDFAnnot_HasKey(annot.handle, "T")) {
         replace_text(bindings, form, page, annot, field_name, &display)?;
@@ -501,14 +676,14 @@ fn write_text(
             ))
             && same_text(&field_value(bindings, form, annot), raw)
         {
-            return Ok(());
+            return Ok(display);
         }
     }
     replace_text(bindings, form, page, annot, field_name, raw)?;
 
     let written = field_value(bindings, form, annot);
     if same_text(&written, raw) {
-        return Ok(());
+        return Ok(raw.to_string());
     }
     let requested = normalize_newlines(raw);
     let stored = normalize_newlines(&written);
@@ -523,7 +698,7 @@ fn write_text(
     )))
 }
 
-fn replace_text(
+pub(super) fn replace_text(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     page: &RawPage<'_>,
@@ -539,11 +714,11 @@ fn replace_text(
     Ok(())
 }
 
-fn same_text(left: &str, right: &str) -> bool {
+pub(super) fn same_text(left: &str, right: &str) -> bool {
     normalize_newlines(left) == normalize_newlines(right)
 }
 
-fn field_name(
+pub(super) fn field_name(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     annot: &RawAnnotation<'_>,
@@ -553,7 +728,7 @@ fn field_name(
     })
 }
 
-fn field_value(
+pub(super) fn field_value(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     annot: &RawAnnotation<'_>,
@@ -565,7 +740,7 @@ fn field_value(
 
 /// Alanın Format, Keystroke, Validate ve Calculate betikleri. PDFium betiği alan sözlüğünden
 /// (kalıtımla) okur.
-fn field_actions(
+pub(super) fn field_actions(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     annot: &RawAnnotation<'_>,
@@ -605,30 +780,30 @@ fn field_actions(
 // ---------------------------------------------------------------------------
 
 /// Bir alanın hesaplama için okunan durumu (belge sırasındaki ilk widget'ından).
-struct ScannedField {
-    name: String,
-    page_index: u32,
-    annot_index: u32,
-    field_type: c_int,
-    value: String,
-    actions: af::Actions,
+pub(super) struct ScannedField {
+    pub(super) name: String,
+    pub(super) page_index: u32,
+    pub(super) annot_index: u32,
+    pub(super) field_type: c_int,
+    pub(super) value: String,
+    pub(super) actions: af::Actions,
 }
 
 /// Bir hesaplamanın yazılacak sonucu.
 #[derive(Debug, Clone, PartialEq)]
-struct CalculatedValue {
-    page_index: u32,
-    annot_index: u32,
-    field_name: String,
-    value: String,
-    format: af::Format,
+pub(super) struct CalculatedValue {
+    pub(super) page_index: u32,
+    pub(super) annot_index: u32,
+    pub(super) field_name: String,
+    pub(super) value: String,
+    pub(super) format: af::Format,
 }
 
 /// Belgedeki tüm alanları ayrı, salt-okunur bir PDFium belgesinde tarar. Yazılan belgede
 /// yalnız edit'lerin ve değişen hesaplanan alanların sayfaları yüklenir: bir sayfanın form
 /// görünümünü kurmak `/NeedAppearances` belgelerde o sayfanın widget'larına görünüm akışı
 /// üretir ve bu, dokunulmamış sayfaları da kayda katardı.
-fn scan_fields(
+pub(super) fn scan_fields(
     bindings: &dyn PdfiumLibraryBindings,
     source: &str,
     password: Option<&str>,
@@ -672,7 +847,7 @@ fn scan_fields(
 
 /// Hesaplanan metin alanlarını bağımlılık sırasıyla çalıştırır; değeri değişenleri döndürür.
 /// `edited`, bu istekte yazılan alanların yeni değerleridir.
-fn recalculate(
+pub(super) fn recalculate(
     fields: &[ScannedField],
     edited: &BTreeMap<String, String>,
 ) -> Result<Vec<CalculatedValue>, DocumentIoFailure> {
@@ -842,7 +1017,7 @@ fn write_choice(
     Ok(())
 }
 
-fn focus(
+pub(super) fn focus(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     annot: &RawAnnotation<'_>,
@@ -857,7 +1032,7 @@ fn focus(
     }
 }
 
-fn press_space(
+pub(super) fn press_space(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     page: &RawPage<'_>,
@@ -869,7 +1044,7 @@ fn press_space(
     Ok(())
 }
 
-fn is_checked(
+pub(super) fn is_checked(
     bindings: &dyn PdfiumLibraryBindings,
     form: &FormEnvironment<'_>,
     annot: &RawAnnotation<'_>,
@@ -878,16 +1053,16 @@ fn is_checked(
 }
 
 /// PDFium çok satırlı alanda satır sonunu `\r\n` olarak saklar.
-fn normalize_newlines(text: &str) -> String {
+pub(super) fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// PDFium'un "uzunluğu sor, sonra doldur" UTF-16LE string API'leri için.
-fn wide_string(fetch: impl Fn(*mut FPDF_WCHAR, c_ulong) -> c_ulong) -> String {
+pub(super) fn wide_string(fetch: impl Fn(*mut FPDF_WCHAR, c_ulong) -> c_ulong) -> String {
     let length = fetch(std::ptr::null_mut(), 0);
     if length <= 2 {
         return String::new();
@@ -901,7 +1076,7 @@ fn wide_string(fetch: impl Fn(*mut FPDF_WCHAR, c_ulong) -> c_ulong) -> String {
     String::from_utf16_lossy(&buffer[..end])
 }
 
-fn verify_saved(
+pub(super) fn verify_saved(
     document: &PdfDocument<'_>,
     expected: &[ExpectedWidget],
 ) -> Result<(), DocumentIoFailure> {
@@ -962,20 +1137,294 @@ fn verify_saved(
 }
 
 // ---------------------------------------------------------------------------
+// Seçenek A: Yazma sonrası görünüm akışı (/AP) glif kaybı tespiti (yalnız PDFium)
+// ---------------------------------------------------------------------------
+
+struct RawTextPage<'b> {
+    bindings: &'b dyn PdfiumLibraryBindings,
+    handle: FPDF_TEXTPAGE,
+}
+
+impl<'b> RawTextPage<'b> {
+    fn load(bindings: &'b dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> Option<Self> {
+        let handle = bindings.FPDFText_LoadPage(page);
+        (!handle.is_null()).then_some(Self { bindings, handle })
+    }
+}
+
+impl Drop for RawTextPage<'_> {
+    fn drop(&mut self) {
+        self.bindings.FPDFText_ClosePage(self.handle);
+    }
+}
+
+struct PlainRawPage<'b> {
+    bindings: &'b dyn PdfiumLibraryBindings,
+    handle: FPDF_PAGE,
+}
+
+impl<'b> PlainRawPage<'b> {
+    fn load(
+        bindings: &'b dyn PdfiumLibraryBindings,
+        document: &RawDocument<'_>,
+        page_index: u32,
+    ) -> Option<Self> {
+        let index = c_int::try_from(page_index).ok()?;
+        let handle = bindings.FPDF_LoadPage(document.handle, index);
+        (!handle.is_null()).then_some(Self { bindings, handle })
+    }
+}
+
+impl Drop for PlainRawPage<'_> {
+    fn drop(&mut self) {
+        self.bindings.FPDF_ClosePage(self.handle);
+    }
+}
+
+/// `expected` içindeki boşluk/kontrol dışı karakterlerden `drawn` içinde hiç bulunmayanları
+/// ilk görüldükleri sırayla (tekrarsız) döndürür.
+fn find_missing_chars(expected: &str, drawn: &str) -> Vec<char> {
+    let drawn_chars: HashSet<char> = drawn
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for ch in expected
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take(MAX_GLYPH_CHECK_CHARS_PER_FIELD)
+    {
+        if !drawn_chars.contains(&ch) && seen.insert(ch) {
+            missing.push(ch);
+        }
+    }
+    missing
+}
+
+/// Sayfanın kendi içerik nesnelerini kaldırıp bellekten temizler; yalnızca annotation/widget
+/// görünümleri kalır. Limit aşılırsa `false` döner.
+fn clear_page_objects_bounded(bindings: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> bool {
+    let count = bindings.FPDFPage_CountObjects(page);
+    if !(0..=MAX_GLYPH_CHECK_PAGE_OBJECTS).contains(&count) {
+        return false;
+    }
+    for index in (0..count).rev() {
+        let obj = bindings.FPDFPage_GetObject(page, index);
+        if !obj.is_null() && bindings.is_true(bindings.FPDFPage_RemoveObject(page, obj)) {
+            bindings.FPDFPageObj_Destroy(obj);
+        }
+    }
+    bindings.is_true(bindings.FPDFPage_GenerateContent(page))
+}
+
+fn extract_bounded_text(
+    bindings: &dyn PdfiumLibraryBindings,
+    text_page: FPDF_TEXTPAGE,
+    rect: [f64; 4],
+) -> String {
+    let left = rect[0] - BOUNDED_TEXT_PADDING_PT;
+    let bottom = rect[1] - BOUNDED_TEXT_PADDING_PT;
+    let right = rect[2] + BOUNDED_TEXT_PADDING_PT;
+    let top = rect[3] + BOUNDED_TEXT_PADDING_PT;
+    let needed = bindings.FPDFText_GetBoundedText(
+        text_page,
+        left,
+        top,
+        right,
+        bottom,
+        std::ptr::null_mut(),
+        0,
+    );
+    if needed <= 0 {
+        return String::new();
+    }
+    let cap = (needed as usize).min(MAX_GLYPH_EXTRACT_UNITS);
+    let mut buf = vec![0u16; cap + 1];
+    let written = bindings.FPDFText_GetBoundedText(
+        text_page,
+        left,
+        top,
+        right,
+        bottom,
+        buf.as_mut_ptr(),
+        buf.len() as c_int,
+    );
+    let len = (written.max(0) as usize).min(buf.len());
+    let end = buf[..len]
+        .iter()
+        .position(|u| *u == 0)
+        .unwrap_or(len);
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn extract_full_page_text(bindings: &dyn PdfiumLibraryBindings, text_page: FPDF_TEXTPAGE) -> String {
+    let count = bindings.FPDFText_CountChars(text_page);
+    if count <= 0 {
+        return String::new();
+    }
+    let cap = (count as usize).min(MAX_GLYPH_EXTRACT_UNITS);
+    let mut buf = vec![0u16; cap + 1];
+    let written = bindings.FPDFText_GetText(text_page, 0, cap as c_int, buf.as_mut_ptr());
+    let len = (written.max(0) as usize).min(buf.len());
+    let end = buf[..len]
+        .iter()
+        .position(|u| *u == 0)
+        .unwrap_or(len);
+    String::from_utf16_lossy(&buf[..end])
+}
+
+/// Dar bir kutuda taşan/kaydırılan metnin yanlış pozitif üretmesini önlemek için tek bir
+/// widget'ı yalıtılmış geçici PDFium belgesinde düzleştirip tüm sayfa metnini çıkarır.
+fn extract_isolated_widget_text(
+    bindings: &dyn PdfiumLibraryBindings,
+    temp_path: &str,
+    password: Option<&str>,
+    page_index: u32,
+    keep_annot_index: u32,
+) -> Option<String> {
+    let doc = RawDocument::open(bindings, temp_path, password)?;
+    {
+        let page = PlainRawPage::load(bindings, &doc, page_index)?;
+        if !clear_page_objects_bounded(bindings, page.handle) {
+            return None;
+        }
+        let annot_count = bindings.FPDFPage_GetAnnotCount(page.handle);
+        let keep = c_int::try_from(keep_annot_index).ok()?;
+        for idx in (0..annot_count).rev() {
+            if idx != keep {
+                bindings.FPDFPage_RemoveAnnot(page.handle, idx);
+            }
+        }
+        if bindings.FPDFPage_Flatten(page.handle, FLAT_NORMALDISPLAY) == FLATTEN_FAIL {
+            return None;
+        }
+    }
+    let page = PlainRawPage::load(bindings, &doc, page_index)?;
+    let text_page = RawTextPage::load(bindings, page.handle)?;
+    Some(extract_full_page_text(bindings, text_page.handle))
+}
+
+/// Kaydedilen geçici PDF'i salt bellekte açıp düzenlenen görünür metin/combo alanlarının
+/// `/AP` akışında çizilemeyen karakterlerini tespit eder (Seçenek A). `temp` diske geri
+/// yazılmaz. Beklenmedik PDFium/limit hataları uyarı olarak loglanır ve geçerli kaydı bozmaz.
+fn detect_undrawn_glyphs(
+    bindings: &dyn PdfiumLibraryBindings,
+    temp: &Path,
+    password: Option<&str>,
+    targets: &[GlyphCheckTarget],
+) -> Vec<FormAppearanceWarning> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let Some(temp_str) = temp.to_str() else {
+        return Vec::new();
+    };
+    let mut by_page: BTreeMap<u32, Vec<&GlyphCheckTarget>> = BTreeMap::new();
+    let mut scheduled_fields = 0usize;
+    for target in targets {
+        if scheduled_fields >= MAX_GLYPH_CHECK_FIELDS {
+            tracing::warn!(
+                operation = OPERATION,
+                limit = MAX_GLYPH_CHECK_FIELDS,
+                "Glif kaybı kontrolü alan sınırına ulaştı; kalan alanlar atlandı"
+            );
+            break;
+        }
+        if !by_page.contains_key(&target.page_index) && by_page.len() >= MAX_GLYPH_CHECK_PAGES {
+            tracing::warn!(
+                operation = OPERATION,
+                limit = MAX_GLYPH_CHECK_PAGES,
+                "Glif kaybı kontrolü sayfa sınırına ulaştı; kalan sayfalar atlandı"
+            );
+            continue;
+        }
+        by_page.entry(target.page_index).or_default().push(target);
+        scheduled_fields += 1;
+    }
+
+    let Some(doc) = RawDocument::open(bindings, temp_str, password) else {
+        tracing::warn!(
+            operation = OPERATION,
+            "Glif kaybı kontrolü için geçici PDF açılamadı"
+        );
+        return Vec::new();
+    };
+
+    let mut warnings = Vec::new();
+    for (page_index, page_targets) in by_page {
+        let flattened_ok = {
+            let Some(page) = PlainRawPage::load(bindings, &doc, page_index) else {
+                continue;
+            };
+            if !clear_page_objects_bounded(bindings, page.handle) {
+                tracing::warn!(
+                    operation = OPERATION,
+                    page_index,
+                    "Sayfa nesne limiti nedeniyle glif kaybı kontrolü atlandı"
+                );
+                continue;
+            }
+            bindings.FPDFPage_Flatten(page.handle, FLAT_NORMALDISPLAY) != FLATTEN_FAIL
+        };
+        if !flattened_ok {
+            tracing::warn!(
+                operation = OPERATION,
+                page_index,
+                "Glif kaybı kontrolünde sayfa düzleştirilemedi"
+            );
+            continue;
+        }
+        let Some(page) = PlainRawPage::load(bindings, &doc, page_index) else {
+            continue;
+        };
+        let Some(text_page) = RawTextPage::load(bindings, page.handle) else {
+            continue;
+        };
+
+        for target in page_targets {
+            let bounded = extract_bounded_text(bindings, text_page.handle, target.rect);
+            let mut missing = find_missing_chars(&target.expected_display, &bounded);
+            if !missing.is_empty() {
+                if let Some(isolated) = extract_isolated_widget_text(
+                    bindings,
+                    temp_str,
+                    password,
+                    page_index,
+                    target.annot_index,
+                ) {
+                    missing = find_missing_chars(&target.expected_display, &isolated);
+                }
+            }
+            if !missing.is_empty() {
+                warnings.push(FormAppearanceWarning {
+                    page_index: target.page_index,
+                    annot_index: target.annot_index,
+                    field_name: target.field_name.clone(),
+                    undrawn_chars: missing.into_iter().map(|ch| ch.to_string()).collect(),
+                    stored_value: target.expected_display.clone(),
+                });
+            }
+        }
+    }
+    warnings
+}
+
+// ---------------------------------------------------------------------------
 // Ham PDFium kaynakları. Bırakma sırası önemlidir: annotation → sayfa → form ortamı →
 // belge. Sarmalayıcılar ödünç alma ilişkisiyle bu sırayı derleyiciye zorlatır.
 // ---------------------------------------------------------------------------
 
-struct FormEnvironment<'d> {
+pub(super) struct FormEnvironment<'d> {
     bindings: &'d dyn PdfiumLibraryBindings,
-    handle: FPDF_FORMHANDLE,
+    pub(super) handle: FPDF_FORMHANDLE,
     // PDFium bu yapının adresini ortam kapanana kadar tutar.
     _info: Box<FPDF_FORMFILLINFO>,
     _document: std::marker::PhantomData<&'d RawDocument<'d>>,
 }
 
 impl<'d> FormEnvironment<'d> {
-    fn init(
+    pub(super) fn init(
         bindings: &'d dyn PdfiumLibraryBindings,
         document: &'d RawDocument<'_>,
     ) -> Result<Self, DocumentIoFailure> {
@@ -999,15 +1448,15 @@ impl Drop for FormEnvironment<'_> {
     }
 }
 
-struct RawPage<'f> {
+pub(super) struct RawPage<'f> {
     bindings: &'f dyn PdfiumLibraryBindings,
     form: FPDF_FORMHANDLE,
-    handle: FPDF_PAGE,
+    pub(super) handle: FPDF_PAGE,
     _form: std::marker::PhantomData<&'f FormEnvironment<'f>>,
 }
 
 impl<'f> RawPage<'f> {
-    fn load(
+    pub(super) fn load(
         bindings: &'f dyn PdfiumLibraryBindings,
         document: &'f RawDocument<'_>,
         form: &'f FormEnvironment<'_>,
@@ -1039,14 +1488,14 @@ impl Drop for RawPage<'_> {
     }
 }
 
-struct RawAnnotation<'p> {
+pub(super) struct RawAnnotation<'p> {
     bindings: &'p dyn PdfiumLibraryBindings,
-    handle: FPDF_ANNOTATION,
+    pub(super) handle: FPDF_ANNOTATION,
     _page: std::marker::PhantomData<&'p RawPage<'p>>,
 }
 
 impl<'p> RawAnnotation<'p> {
-    fn get(
+    pub(super) fn get(
         bindings: &'p dyn PdfiumLibraryBindings,
         page: &'p RawPage<'_>,
         index: c_int,
@@ -1940,5 +2389,103 @@ mod tests {
             .map(|i| scanned(&format!("f{i}"), "/** BVCALC 1 EVCALC **/"))
             .collect();
         assert!(calculation_order(&fields).is_err());
+    }
+
+    #[test]
+    fn fill_rejects_xfa_full_with_typed_error_and_allows_xfa_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let full_path = dir.path().join("xfa-full.pdf");
+        xfa_full_fixture(&full_path);
+        let before = std::fs::read(&full_path).unwrap();
+        let err = fill_form_fields_report_with_warnings(
+            full_path.to_string_lossy().to_string(),
+            vec![edit(0, 0, "xfa_fallback", text("attempt"))],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, super::super::FORM_XFA_UNSUPPORTED);
+        assert_eq!(std::fs::read(&full_path).unwrap(), before);
+
+        let hybrid_path = dir.path().join("xfa-hybrid.pdf");
+        xfa_foreground_fixture(&hybrid_path);
+        let (_, warnings) = fill_form_fields_report_with_warnings(
+            hybrid_path.to_string_lossy().to_string(),
+            vec![edit(0, 0, "hybrid_name", text("Grace"))],
+            None,
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(value_of(&hybrid_path, 0, 0).as_deref(), Some("Grace"));
+    }
+
+    #[test]
+    fn detects_undrawn_unicode_glyphs_without_false_positives_on_password_hidden_or_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glyphs.pdf");
+        let mut f = FormFixture::new();
+        // 0: Normal visible text field (BMP unencodable Azeri ə U+0259 + Romanian ș/ț U+0219/U+021B)
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("unencodable") },
+            [50.0, 740.0, 350.0, 765.0],
+        );
+        // 1: Normal visible text field (Turkish — clean on patched macOS, detected on unpatched)
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("turkish") },
+            [50.0, 700.0, 350.0, 725.0],
+        );
+        // 2: Password field (must be skipped even with unencodable chars)
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("pass"), "Ff" => 1 << 13 },
+            [50.0, 660.0, 250.0, 685.0],
+        );
+        // 3: Hidden field (must be skipped)
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("hidden"), "F" => 2 },
+            [50.0, 620.0, 250.0, 645.0],
+        );
+        // 4: Very narrow box with long ASCII text (overflow must NOT false-positive!)
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("narrow") },
+            [50.0, 580.0, 95.0, 600.0],
+        );
+        f.save(&path, true);
+
+        let (_, warnings) = fill_form_fields_report_with_warnings(
+            path.to_string_lossy().to_string(),
+            vec![
+                edit(0, 0, "unencodable", text("Bakı əl ș ț ə")),
+                edit(0, 1, "turkish", text("Çağrı Şişli ığüö")),
+                edit(0, 2, "pass", text("gizli-ə-ș")),
+                edit(0, 4, "narrow", text("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // /V still stores the exact unencodable Unicode text without data loss.
+        assert_eq!(
+            value_of(&path, 0, 0).as_deref(),
+            Some("Bakı əl ș ț ə")
+        );
+        // Only the unencodable visible field should report missing glyphs; password & narrow must NOT!
+        assert!(
+            warnings.iter().all(|w| w.field_name != "pass" && w.field_name != "narrow" && w.field_name != "hidden"),
+            "unexpected false positive in warnings: {warnings:?}"
+        );
+        let unenc = warnings
+            .iter()
+            .find(|w| w.field_name == "unencodable")
+            .expect("expected appearance warning for unencodable Unicode chars");
+        assert_eq!(unenc.page_index, 0);
+        assert_eq!(unenc.annot_index, 0);
+        assert_eq!(unenc.stored_value, "Bakı əl ș ț ə");
+        // Azeri ə (U+0259) and Romanian ș/ț (U+0219/U+021B) are unencodable in WinAnsi/CP1250/CP1254
+        // and must be reported deduplicated in order of appearance.
+        assert_eq!(unenc.undrawn_chars, vec!["ə", "ș", "ț"]);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert!(
+            warnings.iter().all(|w| w.field_name != "turkish"),
+            "patched macOS arm64 should draw Turkish glyphs cleanly: {warnings:?}"
+        );
     }
 }

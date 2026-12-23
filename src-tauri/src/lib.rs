@@ -1575,6 +1575,8 @@ pub fn run() {
             document_session::get_session_page_form_fields,
             document_session::get_session_page_tab_order,
             document_session::fill_session_form_fields,
+            document_session::reset_session_form_fields,
+            document_session::flatten_session_form_fields,
             document_session::author_session_form_fields,
             document_session::detect_session_form_fields,
             document_session::search_session_pdf_text,

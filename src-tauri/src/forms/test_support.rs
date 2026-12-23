@@ -184,6 +184,20 @@ impl FormFixture {
         );
     }
 
+    /// Adds a non-widget annotation (e.g. Highlight, Text, Ink, Square, Link, Popup) to the
+    /// current page's `/Annots` array and returns its `ObjectId`.
+    pub(crate) fn non_widget_annot(&mut self, mut dict: Dictionary, r: [f32; 4]) -> ObjectId {
+        dict.set("Type", "Annot");
+        dict.set("Rect", rect(r));
+        if !dict.has(b"F") {
+            dict.set("F", 4);
+        }
+        dict.set("P", self.page_id);
+        let id = self.doc.add_object(dict);
+        self.annots.push(Object::Reference(id));
+        id
+    }
+
     pub(crate) fn save(mut self, path: &Path, with_acroform: bool) {
         let pages_id = self.doc.new_object_id();
         let mut pages = std::mem::take(&mut self.pages);
@@ -227,6 +241,113 @@ impl FormFixture {
         self.doc.trailer.set("Root", catalog);
         self.doc.save(path).unwrap();
     }
+}
+
+/// Dynamic XFA (`FormType::XfaFull`) fixture: `/AcroForm` carries `/XFA` and `/NeedsRendering`
+/// (with an optional fallback placeholder widget to verify fail-closed read suppression).
+pub(crate) fn xfa_full_fixture(path: &Path) {
+    let mut doc = Document::with_version("1.7");
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let page_id = doc.new_object_id();
+    let placeholder_widget = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+        "T" => string("xfa_fallback"), "V" => string("placeholder"),
+        "Rect" => rect([50.0, 700.0, 250.0, 720.0]), "F" => 4, "P" => page_id,
+        "DA" => string("/Helv 10 Tf 0 g"),
+    });
+    let content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf 50 750 Td (Please wait... Dynamic XFA) Tj ET".to_vec(),
+    ));
+    let pages_id = doc.new_object_id();
+    doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => rect([0.0, 0.0, 612.0, 792.0]),
+            "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "Annots" => vec![Object::Reference(placeholder_widget)],
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+        }),
+    );
+    let xfa_stream = doc.add_object(Stream::new(
+        dictionary! {},
+        b"<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template/></xdp:xdp>".to_vec(),
+    ));
+    let acroform = doc.add_object(dictionary! {
+        "Fields" => vec![Object::Reference(placeholder_widget)],
+        "XFA" => xfa_stream,
+        "DR" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+        "DA" => string("/Helv 0 Tf 0 g"),
+    });
+    let catalog = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => acroform,
+        "NeedsRendering" => true,
+    });
+    doc.trailer.set("Root", catalog);
+    doc.save(path).unwrap();
+}
+
+/// Hybrid XFA + AcroForm (`FormType::XfaForeground`) fixture: `/AcroForm` carries both
+/// AcroForm `/Fields` and an `/XFA` stream, without `/NeedsRendering true`.
+pub(crate) fn xfa_foreground_fixture(path: &Path) {
+    let mut doc = Document::with_version("1.7");
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let page_id = doc.new_object_id();
+    let name_widget = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx",
+        "T" => string("hybrid_name"), "V" => string("Ada"), "DV" => string("DefaultAda"),
+        "Rect" => rect([50.0, 700.0, 250.0, 720.0]), "F" => 4, "P" => page_id,
+        "DA" => string("/Helv 10 Tf 0 g"),
+    });
+    let content = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let pages_id = doc.new_object_id();
+    doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page", "Parent" => pages_id,
+            "MediaBox" => rect([0.0, 0.0, 612.0, 792.0]),
+            "Contents" => content,
+            "Annots" => vec![Object::Reference(name_widget)],
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+        }),
+    );
+    let xfa_stream = doc.add_object(Stream::new(
+        dictionary! {},
+        b"<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template/></xdp:xdp>".to_vec(),
+    ));
+    let acroform = doc.add_object(dictionary! {
+        "Fields" => vec![Object::Reference(name_widget)],
+        "XFA" => xfa_stream,
+        "DR" => dictionary! { "Font" => dictionary! { "Helv" => font } },
+        "DA" => string("/Helv 0 Tf 0 g"),
+    });
+    let catalog = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => acroform,
+    });
+    doc.trailer.set("Root", catalog);
+    doc.save(path).unwrap();
 }
 
 pub(crate) fn standard_fixture(path: &Path) {

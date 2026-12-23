@@ -73,6 +73,19 @@ pub enum MutationRecipe {
     FillFormFields {
         edits: Vec<crate::forms::fill::FormFieldEdit>,
     },
+    /// Form alanlarını varsayılan değerlerine (`/DV`) sıfırlar; bkz. `forms::reset`.
+    ResetFormFields {
+        /// 0 tabanlı; boş: bütün sayfalar.
+        #[serde(default)]
+        pages: Vec<u32>,
+    },
+    /// Form alanlarını statik sayfa içeriğine düzleştirir (widget dışı annotation'lar korunur);
+    /// bkz. `forms::flatten`.
+    FlattenFormFields {
+        /// 0 tabanlı; boş: bütün sayfalar.
+        #[serde(default)]
+        pages: Vec<u32>,
+    },
     /// Form alanı ekler, siler, taşır ya da özelliklerini değiştirir; bkz. `forms::author`.
     AuthorFormFields {
         ops: Vec<crate::forms::author::FormAuthorOp>,
@@ -155,6 +168,8 @@ impl MutationRecipe {
             Self::AddAnnotation { .. } => "add_annotation",
             Self::DeleteAnnotation { .. } => "delete_annotation",
             Self::FillFormFields { .. } => "fill_form_fields",
+            Self::ResetFormFields { .. } => "reset_form_fields",
+            Self::FlattenFormFields { .. } => "flatten_form_fields",
             Self::AuthorFormFields { .. } => "author_form_fields",
             Self::DetectFormFields { .. } => "detect_form_fields",
             Self::ImportPages {
@@ -500,6 +515,18 @@ pub enum JobResult {
     MutatedXfdf {
         path: PathBuf,
         summary: crate::xfdf::XfdfSummary,
+    },
+    MutatedFormFill {
+        path: PathBuf,
+        appearance_warnings: Vec<crate::forms::fill::FormAppearanceWarning>,
+    },
+    MutatedFormReset {
+        path: PathBuf,
+        summary: crate::forms::reset::FormResetSummary,
+    },
+    MutatedFormFlatten {
+        path: PathBuf,
+        summary: crate::forms::flatten::FormFlattenSummary,
     },
     ScannedPages(Vec<bool>),
     File(PathBuf),
@@ -2263,6 +2290,36 @@ fn execute_mutation(
             copy_mutation_input(snapshot_path, output_path)?;
             crate::forms::fill::fill_form_fields_report(output, edits, password)
         }
+        MutationRecipe::ResetFormFields { pages } => {
+            copy_mutation_input(snapshot_path, output_path)?;
+            crate::forms::reset::reset_form_fields_report(output, pages, password)
+                .map(|(report, _)| report)
+                .map_err(|error| {
+                    error.io.map(|io| *io).unwrap_or_else(|| {
+                        crate::document_io::DocumentIoError::new(
+                            "reset_form_fields",
+                            crate::document_io::DocumentIoStage::Preflight,
+                            crate::document_io::CommitState::Prepared,
+                            error.detail,
+                        )
+                    })
+                })
+        }
+        MutationRecipe::FlattenFormFields { pages } => {
+            copy_mutation_input(snapshot_path, output_path)?;
+            crate::forms::flatten::flatten_form_fields_report(output, pages, password)
+                .map(|(report, _)| report)
+                .map_err(|error| {
+                    error.io.map(|io| *io).unwrap_or_else(|| {
+                        crate::document_io::DocumentIoError::new(
+                            "flatten_form_fields",
+                            crate::document_io::DocumentIoStage::Preflight,
+                            crate::document_io::CommitState::Prepared,
+                            error.detail,
+                        )
+                    })
+                })
+        }
         MutationRecipe::AuthorFormFields { ops } => {
             copy_mutation_input(snapshot_path, output_path)?;
             crate::forms::author::author_form_fields_report(output, ops, password)
@@ -2731,6 +2788,45 @@ fn execute_mutate_pdf_command(
     output_name: &str,
 ) -> Result<JobResult, JobFailure> {
     let output_path = checked_output_path(job_dir, output_name)?;
+    if let MutationRecipe::FillFormFields { edits } = recipe {
+        copy_mutation_input(snapshot_path, &output_path)?;
+        let (_, appearance_warnings) = crate::forms::fill::fill_form_fields_report_with_warnings(
+            output_path.to_string_lossy().to_string(),
+            edits,
+            credential.map(str::to_string),
+        )
+        .map_err(|error| JobFailure::new(error.code, error.detail))?;
+        return Ok(JobResult::MutatedFormFill {
+            path: output_path,
+            appearance_warnings,
+        });
+    }
+    if let MutationRecipe::ResetFormFields { pages } = recipe {
+        copy_mutation_input(snapshot_path, &output_path)?;
+        let (_, summary) = crate::forms::reset::reset_form_fields_report(
+            output_path.to_string_lossy().to_string(),
+            pages,
+            credential.map(str::to_string),
+        )
+        .map_err(|error| JobFailure::new(error.code, error.detail))?;
+        return Ok(JobResult::MutatedFormReset {
+            path: output_path,
+            summary,
+        });
+    }
+    if let MutationRecipe::FlattenFormFields { pages } = recipe {
+        copy_mutation_input(snapshot_path, &output_path)?;
+        let (_, summary) = crate::forms::flatten::flatten_form_fields_report(
+            output_path.to_string_lossy().to_string(),
+            pages,
+            credential.map(str::to_string),
+        )
+        .map_err(|error| JobFailure::new(error.code, error.detail))?;
+        return Ok(JobResult::MutatedFormFlatten {
+            path: output_path,
+            summary,
+        });
+    }
     if let MutationRecipe::ImportXfdf {
         input_name, xfdf, ..
     } = recipe
@@ -3642,7 +3738,10 @@ mod tests {
         )
         .unwrap();
         let output = directory.path().join("filled.pdf");
-        assert!(matches!(result, JobResult::File(ref path) if path == &output));
+        assert!(matches!(
+            result,
+            JobResult::MutatedFormFill { ref path, .. } if path == &output
+        ));
         let widgets = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
             let document = pdfium
                 .load_pdf_from_file(&output, None)
@@ -3675,8 +3774,97 @@ mod tests {
             ),
         )
         .unwrap_err();
-        assert_eq!(failure.code, "SESSION_MUTATION_WORKER_FAILED");
+        assert_eq!(failure.code, crate::forms::SESSION_FORM_FILL_INVALID);
         assert!(failure.message.contains("read-only"), "{}", failure.message);
+    }
+
+    #[test]
+    fn reset_and_flatten_and_xfa_round_trip_through_job_worker_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot.pdf");
+        crate::forms::test_support::standard_fixture(&snapshot);
+
+        // 1. ResetFormFields dispatch
+        let reset_cmd: JobCommand = serde_json::from_str(
+            &serde_json::to_string(&JobCommand::MutatePdf {
+                recipe: MutationRecipe::ResetFormFields { pages: vec![] },
+                output_name: "reset.pdf".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let reset_res = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "form-reset-job",
+            "form-reset-session",
+            reset_cmd,
+        )
+        .unwrap();
+        let JobResult::MutatedFormReset { path, summary } = reset_res else {
+            panic!("expected MutatedFormReset, got {reset_res:?}");
+        };
+        assert_eq!(path, directory.path().join("reset.pdf"));
+        assert!(summary.reset_count >= 1);
+        assert_eq!(summary.skipped_read_only_count, 1);
+
+        // 2. FlattenFormFields dispatch
+        let flatten_cmd: JobCommand = serde_json::from_str(
+            &serde_json::to_string(&JobCommand::MutatePdf {
+                recipe: MutationRecipe::FlattenFormFields { pages: vec![] },
+                output_name: "flattened.pdf".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let flatten_res = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "form-flatten-job",
+            "form-flatten-session",
+            flatten_cmd,
+        )
+        .unwrap();
+        let JobResult::MutatedFormFlatten { path, summary } = flatten_res else {
+            panic!("expected MutatedFormFlatten, got {flatten_res:?}");
+        };
+        assert_eq!(path, directory.path().join("flattened.pdf"));
+        assert!(summary.flattened_widget_count >= 10);
+        assert!(!summary.signatures_invalidated);
+
+        // 3. XfaFull fails closed with FORM_XFA_UNSUPPORTED on fill, reset, and flatten
+        let xfa_snapshot = directory.path().join("xfa-full.pdf");
+        crate::forms::test_support::xfa_full_fixture(&xfa_snapshot);
+        for recipe in [
+            MutationRecipe::FillFormFields {
+                edits: vec![crate::forms::fill::FormFieldEdit {
+                    page_index: 0,
+                    annot_index: 0,
+                    field_name: "xfa_fallback".to_string(),
+                    value: crate::forms::fill::FormFieldValue::Text {
+                        text: "blocked".to_string(),
+                    },
+                }],
+            },
+            MutationRecipe::ResetFormFields { pages: vec![] },
+            MutationRecipe::FlattenFormFields { pages: vec![] },
+        ] {
+            let err = execute_command(
+                directory.path(),
+                &xfa_snapshot,
+                None,
+                "xfa-job",
+                "xfa-session",
+                JobCommand::MutatePdf {
+                    recipe,
+                    output_name: "xfa-out.pdf".to_string(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, crate::forms::FORM_XFA_UNSUPPORTED);
+        }
     }
 
     #[test]
