@@ -140,4 +140,38 @@ describe("toolbar overflow menu", () => {
     expect(badgeLabel("")).toBe("");
     expect(badgeLabel("UNKNOWN")).toBe("UNKNOWN");
   });
+
+  it("wires reset and flatten form actions and disables them for XfaFull and None documents", () => {
+    const onResetForm = vi.fn();
+    const onFlattenForm = vi.fn();
+    const acro = menu({
+      featureUi: gates({ form_editing: on("EXPERIMENTAL") }),
+      formInfo: { form_type: "AcroForm", signature_count: 0 },
+      actions: { onResetForm, onFlattenForm },
+    });
+    const resetItem = acro.find("reset_form_fields");
+    const flattenItem = acro.find("flatten_form_fields");
+    expect(resetItem).toMatchObject({ label: "Formu sıfırla…", disabled: false });
+    expect(flattenItem).toMatchObject({ label: "Formu düzleştir…", disabled: false });
+    resetItem.onSelect();
+    flattenItem.onSelect();
+    expect(onResetForm).toHaveBeenCalledOnce();
+    expect(onFlattenForm).toHaveBeenCalledOnce();
+
+    const xfa = menu({
+      featureUi: gates({ form_editing: on() }),
+      formInfo: { form_type: "XfaFull", signature_count: 0 },
+      actions: { onResetForm, onFlattenForm },
+    });
+    expect(xfa.find("reset_form_fields")).toMatchObject({ disabled: true, hint: "Dinamik XFA formları desteklenmez." });
+    expect(xfa.find("flatten_form_fields")).toMatchObject({ disabled: true, hint: "Dinamik XFA formları desteklenmez." });
+
+    const none = menu({
+      featureUi: gates({ form_editing: on() }),
+      formInfo: { form_type: "None", signature_count: 0 },
+      actions: { onResetForm, onFlattenForm },
+    });
+    expect(none.find("reset_form_fields").disabled).toBe(true);
+    expect(none.find("flatten_form_fields").disabled).toBe(true);
+  });
 });

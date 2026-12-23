@@ -14,10 +14,19 @@
   // (docs/engineering/form-filling-plan.md, Faz 3).
   //
   // Değişmemiş bir alanın görünümünü PDFium bitmap'i zaten çizer; kontrol o yüzden
-  // şeffaftır ve yalnız odakta ya da taslak varken opak çizilir. Böylece metin iki kez
-  // görünmez. PushButton ve Signature alanları doldurulmaz; yalnız görsel yer tutucu
-  // olarak gösterilir ve taslak oluşturmaz.
-  let { sessionId = "", contentGeneration = 0, pageIndex = 0, onsessionSnapshot } = $props();
+  // şeffaftır ve yalnız odakta, taslak varken ya da glif kaybı uyarısı (.glyph-fallback)
+  // bulunduğunda opak çizilir. Böylece metin iki kez görünmez ve PDFium /AP'ye çizemediği
+  // karakterler (ör. yamasız Linux/Windows PDFium'da ğ, ı, İ) uygulama içinde her zaman
+  // doğru görünür. PushButton ve Signature alanları doldurulmaz; yalnız görsel yer tutucu
+  // olarak gösterilir ve taslak oluşturmaz. Dinamik XFA belgelerinde (`XfaFull`) katman
+  // devre dışıdır.
+  let {
+    sessionId = "",
+    contentGeneration = 0,
+    pageIndex = 0,
+    onsessionSnapshot,
+    onAppearanceWarnings = null,
+  } = $props();
 
   const EDITABLE_KINDS = new Set(["Text", "Checkbox", "RadioButton", "ComboBox", "ListBox"]);
   const PASSIVE_KINDS = new Set(["PushButton", "Signature"]);
@@ -32,10 +41,16 @@
   let widgets = $state([]);
 
   $effect(() => {
-    const request = { sessionId, contentGeneration, pageIndex };
+    const request = {
+      sessionId,
+      contentGeneration,
+      pageIndex,
+      xfaFull: drafts.isXfaFull,
+    };
     widgets = [];
     if (!request.sessionId || request.pageIndex < 0) return;
     untrack(() => drafts.bindSession(request.sessionId));
+    if (request.xfaFull) return;
     let current = true;
     getPageFormFields(request.sessionId, request.contentGeneration, request.pageIndex)
       .then((result) => {
@@ -50,15 +65,19 @@
   });
 
   const fields = $derived(
-    widgets.filter(
-      (widget) => !widget.hidden && widget.normalized_rect && EDITABLE_KINDS.has(widget.kind),
-    ),
+    drafts.isXfaFull
+      ? []
+      : widgets.filter(
+          (widget) => !widget.hidden && widget.normalized_rect && EDITABLE_KINDS.has(widget.kind),
+        ),
   );
 
   const passiveFields = $derived(
-    widgets.filter(
-      (widget) => !widget.hidden && widget.normalized_rect && PASSIVE_KINDS.has(widget.kind),
-    ),
+    drafts.isXfaFull
+      ? []
+      : widgets.filter(
+          (widget) => !widget.hidden && widget.normalized_rect && PASSIVE_KINDS.has(widget.kind),
+        ),
   );
 
   function targetOf(widget) {
@@ -71,7 +90,18 @@
 
   function requestCommit() {
     if (drafts.count === 0) return;
-    commits.request({ sessionId, contentGeneration, onsessionSnapshot });
+    commits.request({
+      sessionId,
+      contentGeneration,
+      onsessionSnapshot,
+      onAppearanceWarnings,
+    });
+  }
+
+  function warningFor(widget) {
+    if (widget.password) return undefined;
+    if (widget.kind !== "Text" && widget.kind !== "ComboBox") return undefined;
+    return drafts.getAppearanceWarning(widget.field_name);
   }
 
   function fieldStyle(widget) {
@@ -82,8 +112,11 @@
     return `left: ${rect.x * 100}%; top: ${rect.y * 100}%; width: ${rect.width * 100}%; height: ${rect.height * 100}%; font-size: ${fontCqh}cqh;`;
   }
 
-  function fieldTitle(widget, dirty) {
+  function fieldTitle(widget, dirty, warning) {
     if (dirty && commits.status === "error") return commits.error;
+    if (warning) {
+      return `Bazı karakterler (${warning.undrawnChars.join(", ")}) PDF görünüm katmanına çizilemedi; gerçek değer belgede (/V) saklandı ve uygulama içinde gösteriliyor.`;
+    }
     if (widget.date_format) return `Tarih biçimi: ${widget.date_format}`;
     return widget.tooltip || undefined;
   }
@@ -92,9 +125,13 @@
     return widget.options.flatMap((option, index) => (option.selected ? [index] : []));
   }
 
-  function textValue(widget) {
+  function textValue(widget, warning) {
     const draft = drafts.get(widget.field_name);
-    return draft?.kind === "text" ? draft.value : (widget.value ?? "");
+    if (draft?.kind === "text") return draft.value;
+    if (warning && typeof warning.storedValue === "string" && warning.storedValue.length > 0) {
+      return warning.storedValue;
+    }
+    return widget.value ?? "";
   }
 
   function isChecked(widget) {
@@ -152,25 +189,29 @@
 <div class="form-layer" role="group" aria-label="PDF form alanları">
   {#each fields as widget (widget.annot_index)}
     {@const dirty = drafts.has(widget.field_name)}
+    {@const warning = warningFor(widget)}
+    {@const hasGlyphFallback = Boolean(warning)}
     {@const label = widget.field_name || "Form alanı"}
     <div
       class="form-field kind-{widget.kind.toLowerCase()}"
       class:kind-date={widget.kind === "Text" && Boolean(widget.date_format)}
       class:dirty
+      class:glyph-fallback={hasGlyphFallback}
       class:saving={dirty && commits.status === "saving"}
       class:commit-failed={dirty && commits.status === "error"}
       class:read-only={widget.read_only}
       style={fieldStyle(widget)}
-      title={fieldTitle(widget, dirty)}
+      title={fieldTitle(widget, dirty, warning)}
       data-annot-index={widget.annot_index}
       data-rotation={widget.rotation ?? 0}
+      data-undrawn-chars={warning ? warning.undrawnChars.join(",") : undefined}
     >
       {#if widget.kind === "Text" && widget.multiline}
         <textarea
           aria-label={label}
           aria-required={widget.required}
           disabled={widget.read_only}
-          value={textValue(widget)}
+          value={textValue(widget, warning)}
           oninput={(event) => setText(widget, event.currentTarget.value)}
           onblur={requestCommit}
         ></textarea>
@@ -181,7 +222,7 @@
           aria-required={widget.required}
           disabled={widget.read_only}
           placeholder={widget.date_format || undefined}
-          value={textValue(widget)}
+          value={textValue(widget, warning)}
           oninput={(event) => setText(widget, event.currentTarget.value)}
           onblur={requestCommit}
           onkeydown={commitOnEnter}
@@ -216,7 +257,7 @@
           onchange={(event) => setSelection(widget, selectedIndices(event.currentTarget))}
         >
           {#if !multiple && selected.length === 0}
-            <option value="-1" selected disabled></option>
+            <option value="-1" selected disabled>{warning?.storedValue ?? ""}</option>
           {/if}
           {#each widget.options as option, index (index)}
             <option value={index} selected={selected.includes(index)}>{option.label}</option>
@@ -321,7 +362,10 @@
   .form-field select:focus,
   .form-field.dirty input,
   .form-field.dirty textarea,
-  .form-field.dirty select {
+  .form-field.dirty select,
+  .form-field.glyph-fallback input,
+  .form-field.glyph-fallback textarea,
+  .form-field.glyph-fallback select {
     opacity: 1;
     background: #ffffff;
     color: #111827;
@@ -329,6 +373,13 @@
 
   .form-field:focus-within {
     outline: 2px solid #2563eb;
+  }
+
+  /* PDFium /AP akışına çizilemeyen karakterler için opak DOM katmanı:
+     gerçek değer (/V) bitmap'in üstünde okunaklı biçimde gösterilir. */
+  .form-field.glyph-fallback {
+    background: #ffffff;
+    outline: 1.5px solid #d97706;
   }
 
   /* Taslakta widget dikdörtgeninin tamamı örtülür: bitmap'teki eski görünüm

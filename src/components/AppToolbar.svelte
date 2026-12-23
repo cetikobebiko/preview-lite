@@ -18,11 +18,12 @@
 
   let {
     isPdf, viewer, ui, annotation, fileName, activePdfDisplayPath, featureUi, isDirty,
-    sessionId = "", contentGeneration = 0,
+    sessionId = "", contentGeneration = 0, formInfo = null,
     onFeatureAction, onSelectFile, onGoBack, onGoForward, onPreviousPage, onNextPage, onPageInputChange,
     onRotateLeft, onRotateRight, onFlipH, onFlipV, onZoomOut, onResetZoom, onZoomIn,
     onToggleSinglePage, onToggleBookMode, onToggleDarkMode, onOpenBionic, onRunOcr,
     onSpeak, onStopSpeaking, onSave, onExportImage,
+    onResetForm = () => {}, onFlattenForm = () => {},
   } = $props();
 
   const overlayTitleBar = usesOverlayTitleBar();
@@ -35,10 +36,10 @@
     return label && label !== String(viewer.currentPageIndex + 1) ? label : "";
   });
   const menuSections = $derived(buildToolbarMenu({
-    isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction,
+    isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction, formInfo,
     actions: {
       onSelectFile, onGoBack, onGoForward, onToggleSinglePage, onToggleBookMode, onToggleDarkMode,
-      onOpenBionic, onRunOcr, onSpeak, onStopSpeaking,
+      onOpenBionic, onRunOcr, onSpeak, onStopSpeaking, onResetForm, onFlattenForm,
     },
   }));
 

@@ -433,6 +433,20 @@ export const fillSessionFormFields = (sessionId, expectedContentGeneration, edit
     edits,
   });
 
+export const resetSessionFormFields = (sessionId, expectedContentGeneration, pages = []) =>
+  callBackend("resetSessionFormFields", {
+    sessionId,
+    expectedContentGeneration,
+    pages,
+  });
+
+export const flattenSessionFormFields = (sessionId, expectedContentGeneration, pages = []) =>
+  callBackend("flattenSessionFormFields", {
+    sessionId,
+    expectedContentGeneration,
+    pages,
+  });
+
 export const addSessionAnnotation = (
   sessionId,
   expectedContentGeneration,

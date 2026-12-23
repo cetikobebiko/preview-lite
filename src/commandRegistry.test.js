@@ -140,4 +140,16 @@ describe("Command Palette policy", () => {
       runnable: true,
     });
   });
+
+  it("registers reset-form-fields and flatten-form-fields gated by form_editing and requiresPdf", () => {
+    const resetCmd = getCommandById("reset-form-fields");
+    const flattenCmd = getCommandById("flatten-form-fields");
+    expect(resetCmd).toMatchObject({ featureId: "form_editing", requiresPdf: true });
+    expect(flattenCmd).toMatchObject({ featureId: "form_editing", requiresPdf: true });
+    expect(getCommandPresentation(resetCmd, productionMac)).toMatchObject({ visible: true, runnable: true });
+    expect(getCommandPresentation(flattenCmd, { ...productionMac, isPdf: false })).toMatchObject({
+      visible: true,
+      runnable: false,
+    });
+  });
 });

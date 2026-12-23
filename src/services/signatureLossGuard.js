@@ -41,16 +41,28 @@ export function formAuthoringSignatureMessage() {
   return "Bu belge dijital imza içeriyor. Alan değişiklikleri belgenin sonuna eklenir ve imzalı içerik korunur, ancak alan eklemek, silmek veya değiştirmek imzanın izin verdiği değişikliklerden değildir; imza panelleri belgeyi değiştirilmiş gösterir. Devam edilsin mi?";
 }
 
-export function createSignatureLossGuard({ getFormInfo, confirm, message }) {
+// Formu sıfırlama artımlı yazılır; DocMDP P=1 sertifikalı belgede sertifika geçersiz olur.
+export function formResetSignatureMessage(_operation, info) {
+  return info?.signatures_forbid_changes
+    ? "Bu belge değişikliğe kapalı olarak sertifikalanmış. Form alanlarını sıfırlamak sertifikayı geçersiz kılar. Devam edilsin mi?"
+    : "Bu belge dijital imza içeriyor. Formu sıfırlama değişikliği imzalı içeriğin sonuna eklenir; imzalar korunur, ancak belge imzadan sonra değiştirilmiş olarak görünür. Devam edilsin mi?";
+}
+
+// Formu düzleştirme tam yeniden yazımdır ve mevcut tüm dijital imzaları geçersiz kılar.
+export function formFlattenSignatureMessage() {
+  return "Bu belge dijital imza içeriyor. Formu düzleştirmek belgeyi baştan yazar ve mevcut tüm dijital imzaları geçersiz kılar. Devam edilsin mi?";
+}
+
+export function createSignatureLossGuard({ getFormInfo, confirm, message, remember = true }) {
   const cleared = new Set();
 
   return async function ensureAccepted(sessionId, generation, operation) {
-    if (cleared.has(sessionId)) return;
+    if (remember && cleared.has(sessionId)) return;
     const info = await getFormInfo(sessionId, generation);
-    if (info?.signature_count > 0 && !(await confirm(message(operation)))) {
+    if (info?.signature_count > 0 && !(await confirm(message(operation, info)))) {
       throw new SignatureLossDeclinedError();
     }
-    cleared.add(sessionId);
+    if (remember) cleared.add(sessionId);
   };
 }
 
@@ -62,6 +74,20 @@ export const ensureSignedFormAuthoringAccepted = createSignatureLossGuard({
   getFormInfo: defaultLookup,
   confirm: defaultConfirm,
   message: formAuthoringSignatureMessage,
+});
+
+export const ensureSignedFormResetAccepted = createSignatureLossGuard({
+  getFormInfo: defaultLookup,
+  confirm: defaultConfirm,
+  message: formResetSignatureMessage,
+});
+
+// Düzleştirme tam yeniden yazım olduğu için geri alma sonrası yeniden denendiğinde de sorar.
+export const ensureSignedFormFlattenAccepted = createSignatureLossGuard({
+  getFormInfo: defaultLookup,
+  confirm: defaultConfirm,
+  message: formFlattenSignatureMessage,
+  remember: false,
 });
 
 export const ensureSignedIncrementalEditAccepted = createSignatureLossGuard({

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createSignatureLossGuard,
+  formFlattenSignatureMessage,
+  formResetSignatureMessage,
   isSignatureLossDeclined,
   signedIncrementalEditMessage,
   SignatureLossDeclinedError,
@@ -73,5 +75,29 @@ describe("signature loss guard", () => {
     const ensure = createSignatureLossGuard({ getFormInfo, confirm, message: signedIncrementalEditMessage });
     await ensure("s1", 1, "Açıklama ekleme");
     expect(confirm).toHaveBeenCalledWith(signedIncrementalEditMessage("Açıklama ekleme"));
+  });
+
+  it("distinguishes DocMDP P=1 reset warning and full-rewrite flatten warning, and supports remember: false", async () => {
+    expect(formResetSignatureMessage("Form sıfırlama", { signatures_forbid_changes: false }))
+      .toContain("imzalar korunur");
+    expect(formResetSignatureMessage("Form sıfırlama", { signatures_forbid_changes: true }))
+      .toContain("sertifikayı geçersiz kılar");
+
+    const flattenMsg = formFlattenSignatureMessage();
+    expect(flattenMsg).toContain("belgeyi baştan yazar");
+    expect(flattenMsg).toContain("dijital imzaları geçersiz kılar");
+    expect(flattenMsg).not.toContain("sonuna eklenir");
+
+    const getFormInfo = vi.fn(async () => ({ signature_count: 1, signatures_forbid_changes: false }));
+    const confirm = vi.fn(async () => true);
+    const ensureFlatten = createSignatureLossGuard({
+      getFormInfo,
+      confirm,
+      message: formFlattenSignatureMessage,
+      remember: false,
+    });
+    await ensureFlatten("s1", 1, "Form düzleştirme");
+    await ensureFlatten("s1", 2, "Form düzleştirme");
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
 });

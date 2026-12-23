@@ -4,6 +4,7 @@
   import AppOverlayHost from "./components/AppOverlayHost.svelte";
   import AppPresentationHost from "./components/AppPresentationHost.svelte";
   import AppToolbar from "./components/AppToolbar.svelte";
+  import FormStatusBanner from "./components/FormStatusBanner.svelte";
   import MarkupToolbar from "./components/MarkupToolbar.svelte";
   import SearchHost from "./components/SearchHost.svelte";
   import ViewerShell from "./components/ViewerShell.svelte";
@@ -101,7 +102,7 @@
   });
   callbacks.savePosition = documentRuntime.savePosition;
   const featureRuntime = createFeatureRuntime({
-    viewer, annotation, documentSession, searchState, sensitiveScanState, secureRedactionState, sanitizationState, ui, asyncPrompt, tick,
+    viewer, annotation, documentSession, formDrafts, formCommits, searchState, sensitiveScanState, secureRedactionState, sanitizationState, ui, asyncPrompt, tick,
     viewerRuntime, documentRuntime, callbacks,
     onToast: presentation.showToast,
     onError: presentation.setError,
@@ -160,7 +161,10 @@
     documentRuntime.isPdf;
     documentSession.activeSessionId;
     documentSession.contentGeneration;
-    untrack(() => featureRuntime.sanitization?.reconcileContext?.());
+    untrack(() => {
+      featureRuntime.sanitization?.reconcileContext?.();
+      featureRuntime.reconcileFormInfo?.();
+    });
   });
 
   $effect(() => {
@@ -218,6 +222,7 @@
     fileName={documentRuntime.fileName} activePdfDisplayPath={documentRuntime.activeDisplayPath}
     featureUi={featureRuntime.featureUi} isDirty={documentRuntime.isDirty}
     sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration}
+    formInfo={formDrafts.formInfo}
     onFeatureAction={featureRuntime.runUiAction} onSelectFile={documentRuntime.selectFile}
     onGoBack={viewerRuntime.navigation.goBack} onGoForward={viewerRuntime.navigation.goForward}
     onPreviousPage={viewerRuntime.navigation.goToPrevPage} onNextPage={viewerRuntime.navigation.goToNextPage} onPageInputChange={viewerRuntime.navigation.handlePageInputChange}
@@ -226,10 +231,15 @@
     onToggleBookMode={viewerRuntime.navigation.toggleBookMode} onToggleDarkMode={featureRuntime.toggleDarkMode} onOpenBionic={featureRuntime.openBionicReading}
     onRunOcr={featureRuntime.runOcr} onSpeak={featureRuntime.speak} onStopSpeaking={featureRuntime.stopSpeaking}
     onSave={documentRuntime.save} onExportImage={featureRuntime.exportImage}
+    onResetForm={featureRuntime.resetForm} onFlattenForm={featureRuntime.flattenForm}
   />
 
   {#if ui.panels.markup && (documentRuntime.isPdf || viewer.activeImageSourcePath) && featureRuntime.featureUi("annotation").visible}
-    <MarkupToolbar isPdf={documentRuntime.isPdf} {annotation} {ui} featureUi={featureRuntime.featureUi} {colorPalette} {formDesign} onDetectFormFields={detectFormFields} pageCount={viewer.pageOrder.length} pageOrder={viewer.pageOrder} currentPageIndex={viewer.physicalPageIndex} />
+    <MarkupToolbar isPdf={documentRuntime.isPdf} {annotation} {ui} featureUi={featureRuntime.featureUi} {colorPalette} {formDesign} formInfo={formDrafts.formInfo} onDetectFormFields={detectFormFields} onResetForm={featureRuntime.resetForm} onFlattenForm={featureRuntime.flattenForm} pageCount={viewer.pageOrder.length} pageOrder={viewer.pageOrder} currentPageIndex={viewer.physicalPageIndex} />
+  {/if}
+
+  {#if documentRuntime.isPdf && featureRuntime.featureUi("form_editing").runnable}
+    <FormStatusBanner {formDrafts} />
   {/if}
 
   <div class="workspace-body">
@@ -290,6 +300,7 @@
         onPageIntersect={viewerRuntime.navigation.handlePageIntersect}
         onSearchHighlightReady={featureRuntime.handleSearchHighlight}
         onSessionSnapshot={(snapshot) => void documentRuntime.applyMutationSnapshot(snapshot)}
+        onAppearanceWarnings={featureRuntime.handleAppearanceWarnings}
         onCanvasMouseDown={viewerRuntime.annotationCanvas.handleMouseDown}
         onCanvasMouseMove={viewerRuntime.annotationCanvas.handleMouseMove}
         onCanvasMouseUp={viewerRuntime.annotationCanvas.handleMouseUp}

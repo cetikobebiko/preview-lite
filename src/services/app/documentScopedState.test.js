@@ -111,7 +111,7 @@ describe("document-scoped state reconciler", () => {
     const viewer = { documentTextContext: "", documentTextPageIndex: -1, bionicText: "", bionicSource: null };
     const annotation = { annotationsMap: {}, isDrawing: false, currentPoints: [], currentAnnoItem: null };
     const aiController = { cancelActiveRequest: vi.fn() };
-    const formDrafts = { bindSession: vi.fn() };
+    const formDrafts = { bindSession: vi.fn(), reconcileGeneration: vi.fn() };
     const formCommits = { reconcileContext: vi.fn() };
     const formDesign = { reconcileContext: vi.fn() };
     const documentCompareState = { reset: vi.fn() };
@@ -126,6 +126,8 @@ describe("document-scoped state reconciler", () => {
     expect(aiController.cancelActiveRequest).toHaveBeenCalledTimes(3);
     expect(documentCompareState.reset).toHaveBeenCalledTimes(3);
     expect(formDrafts.bindSession).toHaveBeenLastCalledWith("");
+    expect(formDrafts.reconcileGeneration).toHaveBeenCalledTimes(1);
+    expect(formDrafts.reconcileGeneration).toHaveBeenCalledWith(2);
     expect(formCommits.reconcileContext).toHaveBeenLastCalledWith({ sessionId: "", contentGeneration: 0 });
     expect(formDesign.reconcileContext).toHaveBeenLastCalledWith({ sessionId: "", contentGeneration: 0 });
   });

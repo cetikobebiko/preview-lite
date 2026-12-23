@@ -147,6 +147,18 @@ describe("UI feature wiring source contracts", () => {
     expect(featureRuntimeSource).toContain('"insert-blank-page-after-current": insertBlankPageAfterCurrent');
   });
 
+  it("wires form reset, flatten, and FormStatusBanner through form_editing gates", () => {
+    const pdfStateSource = readSource("src/pdfState.js");
+    expect(featureRuntimeSource).toContain('"reset-form-fields": formController.resetForm');
+    expect(featureRuntimeSource).toContain('"flatten-form-fields": formController.flattenForm');
+    expect(toolbarMenuSource).toContain('feature("form_editing", "Formu sıfırla…"');
+    expect(toolbarMenuSource).toContain('feature("form_editing", "Formu düzleştir…"');
+    expect(appSource).toContain("<FormStatusBanner");
+    expect(appSource).toContain('featureRuntime.featureUi("form_editing").runnable');
+    expect(pdfStateSource).toContain("ensureSignedFormResetAccepted");
+    expect(pdfStateSource).toContain("ensureSignedFormFlattenAccepted");
+  });
+
   it("does not mount disabled page overlays from stale local UI state", () => {
     expect(pdfPageSource).toContain(
       "{#if formAuthoringPresentation.runnable && isFormTool(activeTool)}",
