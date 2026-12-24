@@ -512,14 +512,29 @@ Sonuç:
   (+313 MB / 75 MB, +632 MB / 161 MB, +1.645 MB / 392 MB). Sebep: girdi ve PDFium çıktısı
   ayrı ayrı tam olarak lopdf'e yükleniyor ve stream içerikleri her yüklemede kopyalanıyor.
   macOS'ta worker belleğine üst sınır uygulanmadığı da bilinen bir sorun.
-- **Production için zorunlu iyileştirme:** Önceki revizyon yalnız bir kez yüklenir. PDFium
-  çıktısının yalnız **artımlı bölümündeki** nesneler ayrıştırılıp karşılaştırılır (bunlar
-  PDFium'un son xref bölümünden bulunur). Ham çıktının tamamı lopdf'e yüklenmez. Beklenen ek
-  bellek ≈ 1× belge + artımlı bölüm; uygulamada ölçülerek doğrulanmalı.
-- **İyileştirme ölçülene kadar geçici kural:** B yalnız ≤ 64 MiB girdilerde uygulanır (ölçülen
-  ek bellek ≈ +250 MB'a kadar). Daha büyük girdiler ham PDFium artımlı çıktısını kullanır ve
-  `writeMode = appended-unminimized` raporlanır. Eşik, iyileştirilmiş uygulamanın ölçümüyle
-  güncellenir.
+- **Production uygulaması (`incremental_save/compact.rs`, 2026-12-24):** K5-B üretime
+  alındı. 4× bellek artışı tek tamponlu, hedefli filtreli fark algoritmasıyla giderildi:
+  - Ham PDFium çıktısı tek kez `buf: Vec<u8>` içine okunur (`&buf[..input.len]` kaynak,
+    `&buf[..]` PDFium çıktısı). Önce 0 nesneli iskelet geçişiyle (`filter: |_, _| None`)
+    yalnız artımlı kuyruktaki aday nesne kimlikleri (`offset >= input.len`) çıkarılır;
+    dokunulmamış nesneler ve `/ObjStm` konteynerleri ayrıştırılmaz.
+  - Rayon-güvenli hedefli filtre (`FILTER_LOCK` + `ACTIVE_FILTER` RAII) yalnız aday
+    nesneleri ve onların `/ObjStm` konteynerlerini yükler; özyinelemeli, derinlik sınırlı
+    (`<= 64`) `same_object` / `same_stream_dict` karşılaştırması (dolaylı `/Length N 0 R` →
+    doğrudan tam sayı geçişini de kabul eder) değişmemiş nesneleri eler.
+  - `buf.truncate(input.len)` ile sıfır kopyalı `IncrementalDocument::create_from` kurulur;
+    trailer iç anahtarları (`/DecodeParms` dahil) temizlenip `/Prev` korunur ve kardeş
+    geçici dosyaya (`temp_compacted`, RAII temizlikli) akışla yazılır.
+  - Takastan önce `compacted_len < raw_len`, §4.3 (`read_appended_section` +
+    `validate_appended_section`), S4 (`find_xref_inconsistency == None`) ve PDFium yeniden
+    açma + sayfa sayısı/imza sayısı/tüm sayfa boyutları (±0.01 pt) + etkilenen (veya
+    otomatik türetilen, en fazla 16) sayfalarda açıklama sayısı, rotasyon ve piksel-birebir
+    SHA-256 render eşitliği doğrulanır.
+  - Uygunluk kapıları: `input.len <= 64 MiB`, `appended.len() <= 64 MiB`, şifresiz belge
+    (`FPDF_GetSecurityHandlerRevision == -1` ve `lopdf_compat::was_encrypted == false`).
+    Kapı dışında ya da herhangi bir hata/doğrulama uyuşmazlığında fail-closed olarak ham
+    PDFium çıktısı dokunulmadan korunur (`K5B_COMPACT_FALLBACK`, `writeMode =
+    appended-unminimized`).
 
 Not: PDFium ürettiği AP'yi `/PDFIUM_HasGeneratedAP true` özel anahtarıyla işaretliyor; bu bugünkü
 production çıktısında da var ve B'den bağımsızdır.
@@ -593,8 +608,13 @@ Her adım ayrı commit'tir ve kendi testleriyle gelir:
        belgesi ve doğrulama için her sayfanın metin anlık görüntüsüdür.
      - text-3000'de 12 s'lik sürenin çoğu bu anlık görüntülerdir: her sayfanın metni önce ve
        sonra çıkarılır. Bu açık bir iş.
-     - §9.1'deki geçici 64 MiB kuralı yalnız K5-B (lopdf ile yalnız değişen nesneleri yazma)
-       içindi; K5-B üretime alınmadı, bu yüzden bugün hiçbir boyut sınırı yok.
+     - **4d. Yapıldı (K5-B, 2026-12-24):** `incremental_save::save_mutation` /
+       `save_mutation_for_pages` içine K5-B sıkıştırması (`incremental_save/compact.rs`)
+       eklendi; tüm 5 çağıran (`annotations.rs`, `manipulation.rs`, `forms/fill.rs`,
+       `forms/reset.rs`, `page_marks.rs`) etkilenen sayfa ipuçlarını iletir. ≤ 64 MiB şifresiz
+       belgelerde yalnız değişen nesneler artımlı yazılır (`WriteMode::Appended`); şifreli,
+       > 64 MiB veya doğrulaması geçmeyen durumlarda ham PDFium artımlı çıktısı korunur
+       (`WriteMode::AppendedUnminimized`). Bkz. §9.1.
 5. `dirty`'nin digest ile hesaplanması (§5.6). **Yapıldı:** `baseline.digest` kullanılır, ayrı alan
    eklenmedi.
 6. Geçmiş modeli, commit'te geçmişe yazma ve sınırlar (§5.2–5.5). **Yapıldı** (§5.11).

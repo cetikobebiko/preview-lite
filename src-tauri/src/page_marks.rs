@@ -30,7 +30,7 @@ use crate::document_io::{
     atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
     DocumentIoStage,
 };
-use crate::incremental_save::{save_mutation, RawDocument, RawPage};
+use crate::incremental_save::{save_mutation_for_pages, RawDocument, RawPage};
 use lopdf::Object;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -796,13 +796,13 @@ fn write_marks(
         ));
     }
     drop(font);
-    save_mutation(&document, source, temp)?;
+    let affected_pages: Vec<u32> = frames.iter().map(|(page, _)| *page).collect();
+    save_mutation_for_pages(&document, source, temp, &affected_pages)?;
     drop(document);
 
     if op.behind() {
-        let pages: Vec<u32> = frames.iter().map(|(page, _)| *page).collect();
         let above_backgrounds = !matches!(op, PageMarkOp::Background { .. });
-        move_last_stream_behind_content(temp, &pages, above_backgrounds)?;
+        move_last_stream_behind_content(temp, &affected_pages, above_backgrounds)?;
     }
     verify_marks(pdfium, temp, &expected)
 }

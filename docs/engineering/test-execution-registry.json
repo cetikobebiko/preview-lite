@@ -1061,6 +1061,41 @@
       "notes": "2 manual #[ignore] form-fill measurement spike tests (0 run by default; run explicitly with --ignored and never counted as PASS when ignored)."
     },
     {
+      "id": "rust:incremental_save_k5b",
+      "target": "src-tauri/tests/incremental_save_k5b.rs",
+      "language": "rust",
+      "executionClass": "NATIVE_PLATFORM",
+      "usesPdfium": true,
+      "realWorker": true,
+      "supportedPlatforms": [
+        "macos"
+      ],
+      "fixtureIds": [
+        "core-encrypted",
+        "core-three-distinct-pages",
+        "redaction-object-stream",
+        "sanitization-hybrid-xref",
+        "sanitization-incremental-revision",
+        "sanitization-incremental-xref-stream-chain",
+        "sanitization-object-xref-stream",
+        "sanitization-signature",
+        "signature-sig-09-rsa-pkcs1-sha256"
+      ],
+      "syntheticInputs": [
+        "synthetic_tempdir",
+        "synthetic_lopdf_document"
+      ],
+      "nativeRequirements": [
+        "pdfium_dynamic_lib",
+        "job_worker_executable",
+        "pdfium_worker_executable"
+      ],
+      "artifactRequirement": null,
+      "expectedTestCount": 6,
+      "expectedTestPresence": "exact",
+      "notes": "K5-B incremental save compaction end-to-end tests: image-heavy bloat reduction (>90%) across all 5 callers (direct and indirect /Length), classic/xref-stream+ObjStm/hybrid/linearized/chained-3x XRef matrix, signed PDF byte-prefix + G2 cryptographic verification + inconsistent-xref refusal, rotated/cropped pixel-exact render parity, encrypted bypass, and session undo/redo SHA-256 round-trip."
+    },
+    {
       "id": "rust:incremental_undo_spike",
       "target": "src-tauri/tests/incremental_undo_spike.rs",
       "language": "rust",
@@ -1088,14 +1123,14 @@
     }
   ],
   "summary": {
-    "totalTargets": 36,
+    "totalTargets": 37,
     "byExecutionClass": {
       "FAST_LOCAL": 13,
-      "NATIVE_PLATFORM": 20,
+      "NATIVE_PLATFORM": 21,
       "EXACT_ARTIFACT": 3
     },
-    "pdfiumRuntimeRequired": 23,
-    "realWorkerRequired": 13,
+    "pdfiumRuntimeRequired": 24,
+    "realWorkerRequired": 14,
     "exactArtifactRequired": 3
   }
 }
