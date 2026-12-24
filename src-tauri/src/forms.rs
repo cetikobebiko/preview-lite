@@ -600,7 +600,11 @@ pub(crate) fn pdf_color_array_to_rgb(values: &[f32]) -> Option<[f32; 3]> {
                 y.clamp(0.0, 1.0),
                 k.clamp(0.0, 1.0),
             );
-            Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)])
+            Some([
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+            ])
         }
         _ => None,
     }
@@ -810,7 +814,9 @@ fn extract_date_format(
     widget_id: Option<ObjectId>,
     widget_dict: &Dictionary,
 ) -> Option<String> {
-    let aa = inherited_key(doc, widget_id, widget_dict, b"AA")?.as_dict().ok()?;
+    let aa = inherited_key(doc, widget_id, widget_dict, b"AA")?
+        .as_dict()
+        .ok()?;
     let format_action = resolve_obj(doc, aa.get(b"F").ok()?)?.as_dict().ok()?;
     let action_type = resolve_obj(doc, format_action.get(b"S").ok()?)?
         .as_name()

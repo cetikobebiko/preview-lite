@@ -2462,4 +2462,137 @@ mod macos_arm64 {
             assert_eq!(fields.len(), expected_fields);
         }
     }
+
+    #[tokio::test]
+    async fn real_worker_get_page_annotations_enriches_structured_and_irt_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enriched-annots.pdf");
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let content_id = doc.add_object(lopdf::Stream::new(lopdf::dictionary! {}, b"".to_vec()));
+        let arrow_id = doc.new_object_id();
+        let stamp_id = doc.new_object_id();
+        let reply_id = doc.new_object_id();
+
+        doc.objects.insert(
+            arrow_id,
+            lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Line",
+                "Rect" => vec![50.into(), 100.into(), 200.into(), 120.into()],
+                "L" => vec![50.into(), 110.into(), 200.into(), 110.into()],
+                "LE" => vec![
+                    lopdf::Object::Name(b"None".to_vec()),
+                    lopdf::Object::Name(b"ClosedArrow".to_vec()),
+                ],
+                "C" => vec![lopdf::Object::Real(0.8), lopdf::Object::Real(0.0), lopdf::Object::Real(0.0)],
+                "NM" => lopdf::Object::string_literal("ag-arrow-1"),
+                "T" => lopdf::Object::string_literal("Alice"),
+            }),
+        );
+        doc.objects.insert(
+            stamp_id,
+            lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Stamp",
+                "Name" => "Approved",
+                "Rect" => vec![50.into(), 200.into(), 200.into(), 250.into()],
+                "C" => vec![lopdf::Object::Real(0.0), lopdf::Object::Real(0.5), lopdf::Object::Real(0.0)],
+                "NM" => lopdf::Object::string_literal("ag-stamp-1"),
+            }),
+        );
+        doc.objects.insert(
+            reply_id,
+            lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Text",
+                "Rect" => vec![50.into(), 100.into(), 200.into(), 120.into()],
+                "IRT" => lopdf::Object::Reference(arrow_id),
+                "RT" => "R",
+                "NM" => lopdf::Object::string_literal("ag-reply-1"),
+                "T" => lopdf::Object::string_literal("Bob"),
+                "Contents" => lopdf::Object::string_literal("Looks good"),
+                "F" => 2,
+            }),
+        );
+        doc.objects.insert(
+            page_id,
+            lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => content_id,
+                "Annots" => vec![
+                    lopdf::Object::Reference(arrow_id),
+                    lopdf::Object::Reference(stamp_id),
+                    lopdf::Object::Reference(reply_id),
+                ],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![lopdf::Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog =
+            doc.add_object(lopdf::dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        doc.save(&path).unwrap();
+
+        let broker = broker();
+        let key = key("worker-enriched-annots");
+        let admission = broker.admit_read(&key, None).await.unwrap();
+        broker
+            .ensure_document(
+                &admission,
+                key.clone(),
+                path.to_string_lossy().into_owned(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let WorkerResult::PageAnnotations(items) = broker
+            .command_for_document(
+                &admission,
+                &key,
+                |document_id| WorkerCommand::GetPageAnnotations {
+                    document_id,
+                    page_index: 0,
+                },
+                CommandTimeout::DocumentRead,
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected PageAnnotations");
+        };
+
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].nm.as_deref(), Some("ag-arrow-1"));
+        assert_eq!(items[0].author.as_deref(), Some("Alice"));
+        assert_eq!(items[0].color, "#CC0000");
+        assert_eq!(
+            items[0].line_endings,
+            Some(["None".to_string(), "ClosedArrow".to_string()])
+        );
+
+        assert_eq!(items[1].annot_type, "Stamp");
+        assert_eq!(items[1].stamp_name.as_deref(), Some("Approved"));
+        assert_eq!(items[1].nm.as_deref(), Some("ag-stamp-1"));
+        assert_eq!(items[1].color, "#008000");
+
+        assert_eq!(items[2].nm.as_deref(), Some("ag-reply-1"));
+        assert_eq!(items[2].parent_id.as_deref(), Some("0"));
+        assert_eq!(items[2].parent_nm.as_deref(), Some("ag-arrow-1"));
+        assert_eq!(items[2].reply_type.as_deref(), Some("R"));
+        assert_eq!(items[2].author.as_deref(), Some("Bob"));
+        assert_eq!(items[2].contents.as_deref(), Some("Looks good"));
+    }
 }

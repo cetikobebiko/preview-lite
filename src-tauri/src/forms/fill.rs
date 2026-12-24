@@ -508,8 +508,14 @@ fn build_glyph_check_target(
     if !bindings.is_true(bindings.FPDFAnnot_GetRect(annot.handle, &mut rect)) {
         return None;
     }
-    let (left, right) = (f64::from(rect.left).min(f64::from(rect.right)), f64::from(rect.left).max(f64::from(rect.right)));
-    let (bottom, top) = (f64::from(rect.bottom).min(f64::from(rect.top)), f64::from(rect.bottom).max(f64::from(rect.top)));
+    let (left, right) = (
+        f64::from(rect.left).min(f64::from(rect.right)),
+        f64::from(rect.left).max(f64::from(rect.right)),
+    );
+    let (bottom, top) = (
+        f64::from(rect.bottom).min(f64::from(rect.top)),
+        f64::from(rect.bottom).max(f64::from(rect.top)),
+    );
     if !left.is_finite()
         || !right.is_finite()
         || !bottom.is_finite()
@@ -1251,14 +1257,14 @@ fn extract_bounded_text(
         buf.len() as c_int,
     );
     let len = (written.max(0) as usize).min(buf.len());
-    let end = buf[..len]
-        .iter()
-        .position(|u| *u == 0)
-        .unwrap_or(len);
+    let end = buf[..len].iter().position(|u| *u == 0).unwrap_or(len);
     String::from_utf16_lossy(&buf[..end])
 }
 
-fn extract_full_page_text(bindings: &dyn PdfiumLibraryBindings, text_page: FPDF_TEXTPAGE) -> String {
+fn extract_full_page_text(
+    bindings: &dyn PdfiumLibraryBindings,
+    text_page: FPDF_TEXTPAGE,
+) -> String {
     let count = bindings.FPDFText_CountChars(text_page);
     if count <= 0 {
         return String::new();
@@ -1267,10 +1273,7 @@ fn extract_full_page_text(bindings: &dyn PdfiumLibraryBindings, text_page: FPDF_
     let mut buf = vec![0u16; cap + 1];
     let written = bindings.FPDFText_GetText(text_page, 0, cap as c_int, buf.as_mut_ptr());
     let len = (written.max(0) as usize).min(buf.len());
-    let end = buf[..len]
-        .iter()
-        .position(|u| *u == 0)
-        .unwrap_or(len);
+    let end = buf[..len].iter().position(|u| *u == 0).unwrap_or(len);
     String::from_utf16_lossy(&buf[..end])
 }
 
@@ -2463,13 +2466,12 @@ mod tests {
         .unwrap();
 
         // /V still stores the exact unencodable Unicode text without data loss.
-        assert_eq!(
-            value_of(&path, 0, 0).as_deref(),
-            Some("Bakı əl ș ț ə")
-        );
+        assert_eq!(value_of(&path, 0, 0).as_deref(), Some("Bakı əl ș ț ə"));
         // Only the unencodable visible field should report missing glyphs; password & narrow must NOT!
         assert!(
-            warnings.iter().all(|w| w.field_name != "pass" && w.field_name != "narrow" && w.field_name != "hidden"),
+            warnings.iter().all(|w| w.field_name != "pass"
+                && w.field_name != "narrow"
+                && w.field_name != "hidden"),
             "unexpected false positive in warnings: {warnings:?}"
         );
         let unenc = warnings

@@ -3245,3 +3245,176 @@ fn pdf_x_readiness_worker_refuses_an_unsupported_target() {
         "{response}"
     );
 }
+
+#[test]
+fn job_worker_executes_structured_annotations_replies_and_cascade_delete() {
+    let stage = |src: &std::path::Path| -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("snapshot.pdf");
+        fs::copy(src, &snap).unwrap();
+        (dir, snap)
+    };
+
+    // 1. Add FreeText with Turkish text + options
+    let dir1 = tempfile::tempdir().unwrap();
+    let snap1 = copy_fixture_snapshot(dir1.path(), "pdf/minimal.pdf");
+    let resp_ft = run_worker(
+        dir1.path(),
+        201,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snap1,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "AddAnnotation": {
+                            "page_index": 0,
+                            "annot_type": "FreeText",
+                            "normalized_rect": { "x": 0.1, "y": 0.1, "width": 0.4, "height": 0.12 },
+                            "ink_strokes": null,
+                            "color": "#1122AA",
+                            "contents": "İğne, Şişe, Çığlık",
+                            "options": {
+                                "fontSize": 14.0,
+                                "author": "WorkerAuthor"
+                            }
+                        }
+                    },
+                    "output_name": "step1-freetext.pdf"
+                }
+            }
+        }),
+    );
+    let step1 = PathBuf::from(resp_ft["result"]["Ok"]["File"].as_str().unwrap_or_else(|| {
+        panic!("FreeText failed: {resp_ft}");
+    }));
+
+    // 2. Add Stamp
+    let (dir2, snap2) = stage(&step1);
+    let resp_stamp = run_worker(
+        dir2.path(),
+        202,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snap2,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "AddAnnotation": {
+                            "page_index": 0,
+                            "annot_type": "Stamp",
+                            "normalized_rect": { "x": 0.55, "y": 0.1, "width": 0.3, "height": 0.08 },
+                            "ink_strokes": null,
+                            "color": "#1E7E34",
+                            "contents": null,
+                            "options": {
+                                "stampName": "Approved"
+                            }
+                        }
+                    },
+                    "output_name": "step2-stamp.pdf"
+                }
+            }
+        }),
+    );
+    let step2 = PathBuf::from(
+        resp_stamp["result"]["Ok"]["File"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!("Stamp failed: {resp_stamp}");
+            }),
+    );
+
+    // 3. Add IRT Reply to FreeText (index 0)
+    let (dir3, snap3) = stage(&step2);
+    let resp_reply = run_worker(
+        dir3.path(),
+        203,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snap3,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "AddAnnotationReply": {
+                            "page_index": 0,
+                            "parent_annot_id": "0",
+                            "contents": "Onaylandı",
+                            "author": "Reviewer"
+                        }
+                    },
+                    "output_name": "step3-reply.pdf"
+                }
+            }
+        }),
+    );
+    let step3 = PathBuf::from(
+        resp_reply["result"]["Ok"]["File"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!("Reply failed: {resp_reply}");
+            }),
+    );
+
+    // Extract FreeText /NM from step3 so we can cascade-delete by /NM
+    let doc = lopdf::Document::load(&step3).unwrap();
+    let page_id = *doc.get_pages().get(&1).unwrap();
+    let annots = doc
+        .get_dictionary(page_id)
+        .unwrap()
+        .get(b"Annots")
+        .and_then(|o| doc.dereference(o))
+        .and_then(|(_, o)| o.as_array())
+        .unwrap();
+    assert_eq!(annots.len(), 3);
+    let ft_nm = doc
+        .get_dictionary(annots[0].as_reference().unwrap())
+        .unwrap()
+        .get(b"NM")
+        .and_then(lopdf::Object::as_str)
+        .map(|b| std::str::from_utf8(b).unwrap().to_string())
+        .unwrap();
+
+    // 4. Cascade delete FreeText by /NM -> removes FreeText + its Reply, leaves Stamp (1 annot)
+    let (dir4, snap4) = stage(&step3);
+    let resp_del = run_worker(
+        dir4.path(),
+        204,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snap4,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "DeleteAnnotation": {
+                            "page_index": 0,
+                            "annot_id": ft_nm
+                        }
+                    },
+                    "output_name": "step4-deleted.pdf"
+                }
+            }
+        }),
+    );
+    let step4 = PathBuf::from(
+        resp_del["result"]["Ok"]["File"]
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!("Cascade delete failed: {resp_del}");
+            }),
+    );
+    let final_doc = lopdf::Document::load(&step4).unwrap();
+    let final_page_id = *final_doc.get_pages().get(&1).unwrap();
+    let final_annots = final_doc
+        .get_dictionary(final_page_id)
+        .unwrap()
+        .get(b"Annots")
+        .and_then(|o| final_doc.dereference(o))
+        .and_then(|(_, o)| o.as_array())
+        .unwrap();
+    assert_eq!(final_annots.len(), 1, "only the Stamp should remain");
+}

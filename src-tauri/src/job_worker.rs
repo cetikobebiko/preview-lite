@@ -64,6 +64,15 @@ pub enum MutationRecipe {
         ink_strokes: Option<Vec<Vec<crate::annotations::NormalizedPoint>>>,
         color: String,
         contents: Option<String>,
+        #[serde(default)]
+        options: Option<Box<crate::annotations::AnnotationOptions>>,
+    },
+    AddAnnotationReply {
+        page_index: u32,
+        parent_annot_id: String,
+        contents: String,
+        #[serde(default)]
+        author: Option<String>,
     },
     DeleteAnnotation {
         page_index: u32,
@@ -166,6 +175,7 @@ impl MutationRecipe {
             Self::ExtractPages { .. } => "extract_pages",
             Self::InsertBlankPage { .. } => "insert_blank_page",
             Self::AddAnnotation { .. } => "add_annotation",
+            Self::AddAnnotationReply { .. } => "add_annotation_reply",
             Self::DeleteAnnotation { .. } => "delete_annotation",
             Self::FillFormFields { .. } => "fill_form_fields",
             Self::ResetFormFields { .. } => "reset_form_fields",
@@ -2266,9 +2276,10 @@ fn execute_mutation(
             ink_strokes,
             color,
             contents,
+            options,
         } => {
             copy_mutation_input(snapshot_path, output_path)?;
-            crate::annotations::add_annotation_with_ink_report(
+            crate::annotations::add_annotation_with_options_report(
                 output,
                 page_index,
                 annot_type,
@@ -2276,6 +2287,23 @@ fn execute_mutation(
                 ink_strokes,
                 color,
                 contents,
+                options.map(|boxed| *boxed),
+                password,
+            )
+        }
+        MutationRecipe::AddAnnotationReply {
+            page_index,
+            parent_annot_id,
+            contents,
+            author,
+        } => {
+            copy_mutation_input(snapshot_path, output_path)?;
+            crate::annotations::add_annotation_reply_report(
+                output,
+                page_index,
+                parent_annot_id,
+                contents,
+                author,
                 password,
             )
         }
@@ -3410,6 +3438,7 @@ mod tests {
             ink_strokes: Some(strokes),
             color: "#112233".to_string(),
             contents: None,
+            options: None,
         };
 
         // 2. Preflight-valid SetOutline (10k nodes with 120-char titles > 1 MiB JSON).
@@ -4179,6 +4208,7 @@ mod tests {
                         ink_strokes: None,
                         color: "#FFCC00".to_string(),
                         contents: Some(format!("{annot_type} worker round-trip")),
+                        options: None,
                     },
                     output_name: output_name.clone(),
                 },

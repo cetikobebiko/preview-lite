@@ -409,9 +409,7 @@ pub fn validate_request(ops: &[FormAuthorOp]) -> Result<(), String> {
                 let mut seen_targets = HashSet::new();
                 for &target in target_pages {
                     if target == *page_index {
-                        return Err(
-                            "Çoğaltma hedef sayfaları kaynak sayfayı içeremez".to_string()
-                        );
+                        return Err("Çoğaltma hedef sayfaları kaynak sayfayı içeremez".to_string());
                     }
                     if !seen_targets.insert(target) {
                         return Err(format!(
@@ -910,11 +908,8 @@ fn author_and_save(
                 ..
             } => {
                 let current_widgets = &initial_widgets[&page_index];
-                let expected_names = writer.reorder_page_widgets(
-                    page_id,
-                    current_widgets,
-                    widget_annot_indices,
-                )?;
+                let expected_names =
+                    writer.reorder_page_widgets(page_id, current_widgets, widget_annot_indices)?;
                 widget_orders.insert(page_index, expected_names);
             }
         }
@@ -1906,7 +1901,11 @@ impl Writer {
                 self.acroform()
                     .ok()
                     .and_then(|af| af.get(b"DA").ok().cloned())
-                    .and_then(|obj| self.resolve(&obj).ok().and_then(|r| r.as_str().ok().map(decode_pdf_text)))
+                    .and_then(|obj| {
+                        self.resolve(&obj)
+                            .ok()
+                            .and_then(|r| r.as_str().ok().map(decode_pdf_text))
+                    })
             });
         let parsed_da = da_text.as_deref().map(parse_da_string).unwrap_or_default();
 
@@ -1980,35 +1979,20 @@ impl Writer {
                 } else {
                     draw_box(vis_w, vis_h, app, true)
                 };
-                let ap = self.appearance_stream(
-                    rect_w,
-                    rect_h,
-                    app.rotation,
-                    app.font_family,
-                    content,
-                )?;
+                let ap =
+                    self.appearance_stream(rect_w, rect_h, app.rotation, app.font_family, content)?;
                 Ok(Some(dictionary! { "N" => ap }))
             }
             FormFieldKind::PushButton => {
                 let content = push_button_appearance(vis_w, vis_h, app);
-                let ap = self.appearance_stream(
-                    rect_w,
-                    rect_h,
-                    app.rotation,
-                    app.font_family,
-                    content,
-                )?;
+                let ap =
+                    self.appearance_stream(rect_w, rect_h, app.rotation, app.font_family, content)?;
                 Ok(Some(dictionary! { "N" => ap }))
             }
             FormFieldKind::Signature => {
                 let content = signature_appearance(vis_w, vis_h, app);
-                let ap = self.appearance_stream(
-                    rect_w,
-                    rect_h,
-                    app.rotation,
-                    app.font_family,
-                    content,
-                )?;
+                let ap =
+                    self.appearance_stream(rect_w, rect_h, app.rotation, app.font_family, content)?;
                 Ok(Some(dictionary! { "N" => ap }))
             }
             FormFieldKind::Checkbox => {
@@ -2635,7 +2619,11 @@ impl Writer {
         // /DA (font / size / text_color)
         if patch.font_family.is_some() || patch.font_size.is_some() || patch.text_color.is_some() {
             self.ensure_font(resolved.font_family)?;
-            let da = format_da_string(resolved.font_family, resolved.font_size, resolved.text_color);
+            let da = format_da_string(
+                resolved.font_family,
+                resolved.font_size,
+                resolved.text_color,
+            );
             self.edit(target.widget, |widget| {
                 widget.set("DA", text_string(&da));
                 Ok(())
@@ -3130,7 +3118,11 @@ fn rgb_array(rgb: [f32; 3]) -> Object {
 }
 
 /// ISO 32000-1 §12.5.6.19: `/MK /R` için görsel `(vis_w, vis_h)` ve Form XObject `/Matrix`.
-fn visual_dims_and_matrix(rect_w: f32, rect_h: f32, rotation: u16) -> (f32, f32, Option<[f32; 6]>) {
+pub(crate) fn visual_dims_and_matrix(
+    rect_w: f32,
+    rect_h: f32,
+    rotation: u16,
+) -> (f32, f32, Option<[f32; 6]>) {
     match rotation {
         90 => {
             let (vis_w, vis_h) = (rect_h, rect_w);
@@ -4282,7 +4274,8 @@ mod tests {
         };
         assert!(validate_request(&[add(empty_options, None, good.clone())]).is_err());
         assert!(
-            validate_request(&[add(NewField::Checkbox {}, None, rect(0.9, 0.1, 0.3, 0.1))]).is_err()
+            validate_request(&[add(NewField::Checkbox {}, None, rect(0.9, 0.1, 0.3, 0.1))])
+                .is_err()
         );
         let delete = FormAuthorOp::Delete {
             page_index: 0,
@@ -4575,7 +4568,10 @@ mod tests {
         )
         .unwrap();
         let filled = read_page_enriched(&path, 0);
-        assert_eq!(named(&filled, "Date1")[0].value.as_deref(), Some("18/10/2026"));
+        assert_eq!(
+            named(&filled, "Date1")[0].value.as_deref(),
+            Some("18/10/2026")
+        );
 
         // SetProps caption & date_format updates + kind rejection.
         let btn_idx = named(&filled, "Button1")[0].annot_index;
@@ -4746,7 +4742,10 @@ mod tests {
         let name_dict = doc
             .get_dictionary(annots[0].as_reference().unwrap())
             .unwrap();
-        assert!(name_dict.get(b"AP").is_err(), "filled widget /AP should be removed");
+        assert!(
+            name_dict.get(b"AP").is_err(),
+            "filled widget /AP should be removed"
+        );
         let notes_dict = doc
             .get_dictionary(annots[1].as_reference().unwrap())
             .unwrap();
@@ -4769,8 +4768,18 @@ mod tests {
             .1
             .as_dict()
             .unwrap();
-        let dr = doc.dereference(af.get(b"DR").unwrap()).unwrap().1.as_dict().unwrap();
-        let fonts = doc.dereference(dr.get(b"Font").unwrap()).unwrap().1.as_dict().unwrap();
+        let dr = doc
+            .dereference(af.get(b"DR").unwrap())
+            .unwrap()
+            .1
+            .as_dict()
+            .unwrap();
+        let fonts = doc
+            .dereference(dr.get(b"Font").unwrap())
+            .unwrap()
+            .1
+            .as_dict()
+            .unwrap();
         assert!(fonts.has(b"TiRo") && fonts.has(b"Cour"));
 
         // Checkbox "agree" kept its checked state ("On") and Radio "color" kept export "Red".
@@ -4865,7 +4874,13 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        assert!(widget_dict(1).get(b"MK").unwrap().as_dict().unwrap().get(b"R").is_err());
+        assert!(widget_dict(1)
+            .get(b"MK")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"R")
+            .is_err());
         for (page_num, expect_matrix) in [(2u32, true), (3, true), (4, true)] {
             let wd = widget_dict(page_num);
             let ap_ref = wd
@@ -4985,7 +5000,8 @@ mod tests {
             }],
         );
         assert!(
-            err.detail.contains("İmza alanları sayfalar arasında bağlanamaz"),
+            err.detail
+                .contains("İmza alanları sayfalar arasında bağlanamaz"),
             "{}",
             err.detail
         );
@@ -5265,7 +5281,10 @@ mod tests {
                 &rect(0.1, y, 0.2, 0.03)
             ));
         }
-        assert_eq!(named(&widgets, "Signature1")[0].kind, FormFieldKind::Signature);
+        assert_eq!(
+            named(&widgets, "Signature1")[0].kind,
+            FormFieldKind::Signature
+        );
     }
 
     #[test]

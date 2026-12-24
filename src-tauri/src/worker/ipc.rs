@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 
-pub const WORKER_PROTOCOL_VERSION: u16 = 8;
+pub const WORKER_PROTOCOL_VERSION: u16 = 9;
 pub const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_WORKER_RESPONSE_BYTES: usize =
     crate::pdf_engine::render_service::MAX_RENDER_BYTES + 64 * 1024;
@@ -553,5 +553,70 @@ mod tests {
             serialize_bounded(&"top-secret-password".to_string(), MAX_WORKER_REQUEST_BYTES)
                 .unwrap();
         assert_eq!(cred_bytes, plain_bytes);
+    }
+
+    #[test]
+    fn enriched_annotation_data_round_trips_through_bincode_v9() {
+        assert_eq!(WORKER_PROTOCOL_VERSION, 9);
+        let response = WorkerResponse {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            request_id: 77,
+            result: Ok(WorkerResult::PageAnnotations(vec![
+                crate::annotations::AnnotationData {
+                    id: "0".to_string(),
+                    annot_type: "Stamp".to_string(),
+                    color: "#1E7E34".to_string(),
+                    normalized_rect: Some(crate::annotations::NormalizedPageRect {
+                        x: 0.1,
+                        y: 0.2,
+                        width: 0.3,
+                        height: 0.1,
+                    }),
+                    contents: Some("İğne Şişe".to_string()),
+                    nm: Some("ag-1234".to_string()),
+                    parent_id: None,
+                    parent_nm: None,
+                    reply_type: None,
+                    author: Some("Alice".to_string()),
+                    modified_at: Some("D:20261224120000Z00'00'".to_string()),
+                    subject: Some("Stamp".to_string()),
+                    stamp_name: Some("Approved".to_string()),
+                    line_endings: None,
+                },
+                crate::annotations::AnnotationData {
+                    id: "1".to_string(),
+                    annot_type: "Line".to_string(),
+                    color: "#CC0000".to_string(),
+                    normalized_rect: None,
+                    contents: None,
+                    nm: Some("ag-5678".to_string()),
+                    parent_id: Some("0".to_string()),
+                    parent_nm: Some("ag-1234".to_string()),
+                    reply_type: Some("R".to_string()),
+                    author: None,
+                    modified_at: None,
+                    subject: None,
+                    stamp_name: None,
+                    line_endings: Some(["None".to_string(), "ClosedArrow".to_string()]),
+                },
+            ])),
+        };
+        let frame = encode_response(&response).unwrap();
+        let decoded = decode_response(&frame[4..]).unwrap();
+        match decoded.result.unwrap() {
+            WorkerResult::PageAnnotations(items) => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].stamp_name.as_deref(), Some("Approved"));
+                assert_eq!(items[0].nm.as_deref(), Some("ag-1234"));
+                assert_eq!(items[1].parent_id.as_deref(), Some("0"));
+                assert_eq!(items[1].parent_nm.as_deref(), Some("ag-1234"));
+                assert_eq!(items[1].reply_type.as_deref(), Some("R"));
+                assert_eq!(
+                    items[1].line_endings,
+                    Some(["None".to_string(), "ClosedArrow".to_string()])
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

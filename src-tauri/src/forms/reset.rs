@@ -22,12 +22,12 @@
 
 use super::fill::{
     field_actions, field_name, field_value, focus, is_checked, normalize_newlines, press_space,
-    recalculate, replace_text, same_text, scan_fields, wide_string, write_text,
-    ANNOT_FLAG_HIDDEN, ANNOT_FLAG_INVISIBLE, ANNOT_FLAG_NOVIEW, CHOICE_FLAG_MULTI_SELECT,
-    FIELD_FLAG_EDIT, FIELD_FLAG_NO_TOGGLE_TO_OFF, FIELD_FLAG_READ_ONLY, FPDF_ANNOT_WIDGET,
-    FPDF_FORMFIELD_CHECKBOX, FPDF_FORMFIELD_COMBOBOX, FPDF_FORMFIELD_LISTBOX,
+    recalculate, replace_text, same_text, scan_fields, wide_string, write_text, FormEnvironment,
+    RawAnnotation, RawPage, ANNOT_FLAG_HIDDEN, ANNOT_FLAG_INVISIBLE, ANNOT_FLAG_NOVIEW,
+    CHOICE_FLAG_MULTI_SELECT, FIELD_FLAG_EDIT, FIELD_FLAG_NO_TOGGLE_TO_OFF, FIELD_FLAG_READ_ONLY,
+    FPDF_ANNOT_WIDGET, FPDF_FORMFIELD_CHECKBOX, FPDF_FORMFIELD_COMBOBOX, FPDF_FORMFIELD_LISTBOX,
     FPDF_FORMFIELD_PUSHBUTTON, FPDF_FORMFIELD_RADIOBUTTON, FPDF_FORMFIELD_SIGNATURE,
-    FPDF_FORMFIELD_TEXTFIELD, FormEnvironment, RawAnnotation, RawPage,
+    FPDF_FORMFIELD_TEXTFIELD,
 };
 use super::{
     check_form_type_for_mutation, decode_pdf_text, inherited_key, resolve_obj,
@@ -332,7 +332,8 @@ fn reset_and_save(
                     let entry = radio_groups
                         .entry(name.clone())
                         .or_insert_with(|| (defaults.dv.clone(), Vec::new()));
-                    if matches!(entry.0, DefaultValue::None) && !matches!(defaults.dv, DefaultValue::None)
+                    if matches!(entry.0, DefaultValue::None)
+                        && !matches!(defaults.dv, DefaultValue::None)
                     {
                         entry.0 = defaults.dv.clone();
                     }
@@ -529,12 +530,11 @@ fn reset_and_save(
     let mode = if pdfium_mutated || structural_clears.is_empty() {
         incremental_save::save_mutation(&document, Path::new(source_str), temp)?
     } else {
-        let source_bytes = crate::document_structure::read_bounded_bytes(
-            source,
-            MAX_RESET_INPUT_BYTES,
-            || "PDF boyutu artımlı sıfırlama sınırını aşıyor".to_string(),
-        )
-        .map_err(DocumentIoFailure::preflight)?;
+        let source_bytes =
+            crate::document_structure::read_bounded_bytes(source, MAX_RESET_INPUT_BYTES, || {
+                "PDF boyutu artımlı sıfırlama sınırını aşıyor".to_string()
+            })
+            .map_err(DocumentIoFailure::preflight)?;
         if let Some(reason) = incremental_save::find_xref_inconsistency(&source_bytes) {
             if bindings.FPDF_GetSignatureCount(document.handle) > 0 {
                 return Err(DocumentIoFailure::preflight(format!(
@@ -846,7 +846,15 @@ fn reset_list_box(
     if is_non_interactive_hidden && !try_focus(bindings, form, annot) {
         return Ok(None);
     }
-    apply_choice_indices(bindings, form, page, annot, name, option_count, &target_indices)?;
+    apply_choice_indices(
+        bindings,
+        form,
+        page,
+        annot,
+        name,
+        option_count,
+        &target_indices,
+    )?;
     let actual = selected_option_indices(bindings, form, annot, option_count);
     if actual != target_indices {
         return Err(DocumentIoFailure::write(format!(
@@ -906,7 +914,9 @@ fn apply_incremental_structural_clears(
         ));
     }
     let previous = Document::load_mem(&bytes).map_err(|error| {
-        DocumentIoFailure::write(format!("Temp PDF artımlı güncelleme için açılamadı: {error}"))
+        DocumentIoFailure::write(format!(
+            "Temp PDF artımlı güncelleme için açılamadı: {error}"
+        ))
     })?;
     let pages = previous.get_pages();
     let mut inc = IncrementalDocument::create_from(bytes, previous);
@@ -915,7 +925,9 @@ fn apply_incremental_structural_clears(
         let page_num = page_index.checked_add(1)?;
         let &page_id = pages.get(&page_num)?;
         let page_dict = doc.get_dictionary(page_id).ok()?;
-        let annots = resolve_obj(doc, page_dict.get(b"Annots").ok()?)?.as_array().ok()?;
+        let annots = resolve_obj(doc, page_dict.get(b"Annots").ok()?)?
+            .as_array()
+            .ok()?;
         annots.get(annot_index as usize)?.as_reference().ok()
     };
 
@@ -1166,8 +1178,8 @@ fn extract_opt_pairs(
     widget_id: Option<lopdf::ObjectId>,
     widget_dict: &Dictionary,
 ) -> Vec<(String, String)> {
-    let Some(items) = inherited_key(doc, widget_id, widget_dict, b"Opt")
-        .and_then(|obj| obj.as_array().ok())
+    let Some(items) =
+        inherited_key(doc, widget_id, widget_dict, b"Opt").and_then(|obj| obj.as_array().ok())
     else {
         return Vec::new();
     };
@@ -1237,9 +1249,7 @@ fn verify_reset_saved(
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
                 super::read_page_form_fields(document, item.page_index).map_err(|error| {
-                    DocumentIoFailure::invariant(format!(
-                        "Sıfırlanan form okunamadı: {error:?}"
-                    ))
+                    DocumentIoFailure::invariant(format!("Sıfırlanan form okunamadı: {error:?}"))
                 })?,
             ),
         };
@@ -1426,7 +1436,10 @@ mod tests {
             by_name(&widgets, "greeting")[0].value.as_deref(),
             Some("Merhaba")
         );
-        assert_eq!(by_name(&widgets, "age")[0].value.as_deref().unwrap_or(""), "");
+        assert_eq!(
+            by_name(&widgets, "age")[0].value.as_deref().unwrap_or(""),
+            ""
+        );
         assert_eq!(
             by_name(&widgets, "locked")[0].value.as_deref(),
             Some("KeepMe")
@@ -1454,8 +1467,8 @@ mod tests {
 
         // Second reset when everything is already at default -> SESSION_FORM_RESET_NO_FIELDS, file untouched!
         let before_second = std::fs::read(&path).unwrap();
-        let err = reset_form_fields_report(path.to_string_lossy().to_string(), vec![], None)
-            .unwrap_err();
+        let err =
+            reset_form_fields_report(path.to_string_lossy().to_string(), vec![], None).unwrap_err();
         assert_eq!(err.code, SESSION_FORM_RESET_NO_FIELDS);
         assert_eq!(std::fs::read(&path).unwrap(), before_second);
     }
@@ -1497,9 +1510,8 @@ mod tests {
         let full_path = dir.path().join("xfa-full.pdf");
         xfa_full_fixture(&full_path);
         let before = std::fs::read(&full_path).unwrap();
-        let err =
-            reset_form_fields_report(full_path.to_string_lossy().to_string(), vec![], None)
-                .unwrap_err();
+        let err = reset_form_fields_report(full_path.to_string_lossy().to_string(), vec![], None)
+            .unwrap_err();
         assert_eq!(err.code, FORM_XFA_UNSUPPORTED);
         assert_eq!(std::fs::read(&full_path).unwrap(), before);
 
@@ -1572,8 +1584,8 @@ mod tests {
         let plain = dir.path().join("plain.pdf");
         FormFixture::new().save(&plain, false);
         let before = std::fs::read(&plain).unwrap();
-        let err =
-            reset_form_fields_report(plain.to_string_lossy().to_string(), vec![], None).unwrap_err();
+        let err = reset_form_fields_report(plain.to_string_lossy().to_string(), vec![], None)
+            .unwrap_err();
         assert_eq!(err.code, super::super::SESSION_FORM_RESET_INVALID);
         assert_eq!(std::fs::read(&plain).unwrap(), before);
 
@@ -1595,7 +1607,10 @@ mod tests {
             .objects
             .insert(b, Object::Dictionary(dictionary! { "Parent" => a }));
         let dict_a = cyclic_doc.get_dictionary(a).unwrap();
-        assert_eq!(extract_default_value(&cyclic_doc, Some(a), dict_a), DefaultValue::None);
+        assert_eq!(
+            extract_default_value(&cyclic_doc, Some(a), dict_a),
+            DefaultValue::None
+        );
         assert!(collect_ancestor_field_ids(&cyclic_doc, a).is_empty());
     }
 
@@ -1678,10 +1693,19 @@ mod tests {
         // Confirm `/V` and `/I` were actually removed from the intermediate parent dicts.
         let reloaded = Document::load(&path).unwrap();
         let radio_mid = reloaded.get_dictionary(radio_mid_id).unwrap();
-        assert!(!radio_mid.has(b"V"), "intermediate radio parent still has /V");
+        assert!(
+            !radio_mid.has(b"V"),
+            "intermediate radio parent still has /V"
+        );
         let combo_mid = reloaded.get_dictionary(combo_mid_id).unwrap();
-        assert!(!combo_mid.has(b"V"), "intermediate combo parent still has /V");
-        assert!(!combo_mid.has(b"I"), "intermediate combo parent still has /I");
+        assert!(
+            !combo_mid.has(b"V"),
+            "intermediate combo parent still has /V"
+        );
+        assert!(
+            !combo_mid.has(b"I"),
+            "intermediate combo parent still has /I"
+        );
     }
 
     #[test]
@@ -1720,8 +1744,8 @@ mod tests {
         assert!(incremental_save::find_xref_inconsistency(&broken).is_some());
         std::fs::write(&path, &broken).unwrap();
 
-        let err = reset_form_fields_report(path.to_string_lossy().to_string(), vec![], None)
-            .unwrap_err();
+        let err =
+            reset_form_fields_report(path.to_string_lossy().to_string(), vec![], None).unwrap_err();
         assert_eq!(err.code, super::super::SESSION_FORM_RESET_INVALID);
         assert!(
             err.detail.contains("imzaları korumak") && err.detail.contains("xref zinciri"),
