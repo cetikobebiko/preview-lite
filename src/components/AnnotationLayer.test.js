@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
-import { addAnnotation, deleteAnnotation, getPageAnnotations } from "../pdfState.js";
+import {
+  addAnnotation,
+  addAnnotationReply,
+  deleteAnnotation,
+  getPageAnnotations,
+} from "../pdfState.js";
 import { requireAsyncPromptCoordinator } from "../services/asyncPrompt.svelte.js";
 import AnnotationLayer from "./AnnotationLayer.svelte";
 
@@ -10,6 +15,7 @@ const promptRequestMock = vi.hoisted(() => vi.fn());
 vi.mock("../pdfState.js", () => ({
   getPageAnnotations: vi.fn(),
   addAnnotation: vi.fn(),
+  addAnnotationReply: vi.fn(),
   addInkAnnotation: vi.fn(),
   deleteAnnotation: vi.fn(),
 }));
@@ -242,6 +248,8 @@ describe("AnnotationLayer races, errors and pointercancel (M20)", () => {
     });
     const item = await view.findByTitle("Highlight");
     await fireEvent.click(item);
+    const deleteButton = await view.findByRole("button", { name: "Açıklamayı sil" });
+    await fireEvent.click(deleteButton);
     await waitFor(() => expect(confirmDialog).toHaveBeenCalledTimes(1));
 
     await view.rerender({ sessionId: "doc-b", contentGeneration: 1 });
@@ -337,5 +345,256 @@ describe("AnnotationLayer races, errors and pointercancel (M20)", () => {
 
     await fireEvent.pointerUp(layer, { pointerId: 1, clientX: 150, clientY: 150 });
     expect(addAnnotation).not.toHaveBeenCalled();
+  });
+});
+
+describe("AnnotationLayer Madde 17 tools & IRT threading", () => {
+  it("draws a horizontal Line with min 0.004 padded normalizedRect and line options", async () => {
+    getPageAnnotations.mockResolvedValue([]);
+    addAnnotation.mockResolvedValue({ contentGeneration: 2 });
+    const onsessionSnapshot = vi.fn();
+
+    const { container } = render(AnnotationLayer, {
+      props: {
+        sessionId: "s1",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 600,
+        pageHeight: 800,
+        activeTool: "line",
+        activeColor: "#2563eb",
+        strokeWidth: 4,
+        opacity: 0.8,
+        author: "Umut",
+        onsessionSnapshot,
+      },
+    });
+    const layer = container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 600, height: 800, boundingRect: { left: 0, top: 0, width: 600, height: 800 } });
+
+    await fireEvent.pointerDown(layer, { button: 0, pointerId: 1, clientX: 120, clientY: 400 });
+    await fireEvent.pointerMove(layer, { pointerId: 1, clientX: 480, clientY: 400 });
+    expect(container.querySelector(".line-preview line")).not.toBeNull();
+    await fireEvent.pointerUp(layer, { pointerId: 1, clientX: 480, clientY: 400 });
+
+    await waitFor(() => expect(addAnnotation).toHaveBeenCalledTimes(1));
+    const [, , , type, rect, color, contents, options] = addAnnotation.mock.calls[0];
+    expect(type).toBe("Line");
+    expect(color).toBe("#2563eb");
+    expect(contents).toBeNull();
+    expect(rect.x).toBeCloseTo(0.2, 6);
+    expect(rect.width).toBeCloseTo(0.6, 6);
+    expect(rect.height).toBeGreaterThanOrEqual(0.004);
+    expect(options).toEqual({
+      points: [
+        { x: 0.2, y: 0.5 },
+        { x: 0.8, y: 0.5 },
+      ],
+      strokeWidth: 4,
+      opacity: 0.8,
+      author: "Umut",
+    });
+  });
+
+  it("draws an Arrow with OpenArrow preview and lineEnding option", async () => {
+    getPageAnnotations.mockResolvedValue([]);
+    addAnnotation.mockResolvedValue({ contentGeneration: 2 });
+
+    const { container } = render(AnnotationLayer, {
+      props: {
+        sessionId: "s1",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 600,
+        pageHeight: 800,
+        activeTool: "arrow",
+        activeColor: "#dc2626",
+        strokeWidth: 3,
+        arrowStyle: "OpenArrow",
+      },
+    });
+    const layer = container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 600, height: 800, boundingRect: { left: 0, top: 0, width: 600, height: 800 } });
+
+    await fireEvent.pointerDown(layer, { button: 0, pointerId: 1, clientX: 60, clientY: 80 });
+    await fireEvent.pointerMove(layer, { pointerId: 1, clientX: 300, clientY: 320 });
+    expect(container.querySelector(".arrow-preview polyline")).not.toBeNull();
+    await fireEvent.pointerUp(layer, { pointerId: 1, clientX: 300, clientY: 320 });
+
+    await waitFor(() => expect(addAnnotation).toHaveBeenCalledTimes(1));
+    const [, , , type, , , , options] = addAnnotation.mock.calls[0];
+    expect(type).toBe("Arrow");
+    expect(options.lineEnding).toBe("OpenArrow");
+    expect(options.points).toHaveLength(2);
+  });
+
+  it("draws a Polygon with click vertices, Enter/first-vertex close, and Esc cancel", async () => {
+    getPageAnnotations.mockResolvedValue([]);
+    addAnnotation.mockResolvedValue({ contentGeneration: 2 });
+
+    const { container } = render(AnnotationLayer, {
+      props: {
+        sessionId: "s1",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 600,
+        pageHeight: 800,
+        activeTool: "polygon",
+        activeColor: "#16a34a",
+        fillColor: "#bbf7d0",
+        strokeWidth: 2,
+        opacity: 0.9,
+      },
+    });
+    const layer = container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 600, height: 800, boundingRect: { left: 0, top: 0, width: 600, height: 800 } });
+
+    // Start a polygon then cancel with Escape.
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 60, clientY: 80 });
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 180, clientY: 80 });
+    expect(container.querySelector(".polygon-preview")).not.toBeNull();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(container.querySelector(".polygon-preview")).toBeNull();
+    expect(addAnnotation).not.toHaveBeenCalled();
+
+    // Draw 3 vertices and close by clicking the first vertex.
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 60, clientY: 80 });
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 300, clientY: 80 });
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 180, clientY: 320 });
+    await fireEvent.pointerDown(layer, { button: 0, clientX: 62, clientY: 81 });
+
+    await waitFor(() => expect(addAnnotation).toHaveBeenCalledTimes(1));
+    const [, , , type, rect, , , options] = addAnnotation.mock.calls[0];
+    expect(type).toBe("Polygon");
+    expect(rect.x).toBeCloseTo(0.1, 6);
+    expect(rect.y).toBeCloseTo(0.1, 6);
+    expect(rect.width).toBeCloseTo(0.4, 6);
+    expect(rect.height).toBeCloseTo(0.3, 6);
+    expect(options.points).toHaveLength(3);
+    expect(options.fillColor).toBe("#bbf7d0");
+  });
+
+  it("places FreeText with Turkish UTF-8 text and Stamp with stampName", async () => {
+    getPageAnnotations.mockResolvedValue([]);
+    addAnnotation.mockResolvedValue({ contentGeneration: 2 });
+    promptRequestMock.mockResolvedValueOnce("İğne, Şişe, Çığlık, Özgür Ülke");
+
+    const view = render(AnnotationLayer, {
+      props: {
+        sessionId: "s1",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 600,
+        pageHeight: 800,
+        activeTool: "freetext",
+        activeColor: "#111827",
+        fillColor: "#fef9c3",
+        fontSize: 16,
+        opacity: 1,
+      },
+    });
+    const layer = view.container.querySelector(".annotation-layer");
+    stubLayerLayout(layer, { width: 600, height: 800, boundingRect: { left: 0, top: 0, width: 600, height: 800 } });
+
+    // Single click placement for FreeText
+    await fireEvent.pointerDown(layer, { button: 0, pointerId: 1, clientX: 120, clientY: 160 });
+    await fireEvent.pointerUp(layer, { pointerId: 1, clientX: 120, clientY: 160 });
+    await waitFor(() => expect(addAnnotation).toHaveBeenCalledTimes(1));
+    expect(addAnnotation.mock.calls[0][3]).toBe("FreeText");
+    expect(addAnnotation.mock.calls[0][6]).toBe("İğne, Şişe, Çığlık, Özgür Ülke");
+    expect(addAnnotation.mock.calls[0][7]).toMatchObject({ fontSize: 16, fillColor: "#fef9c3", opacity: 1 });
+
+    // Switch to Stamp tool and click to place
+    await view.rerender({ activeTool: "stamp", stampName: "Confidential", activeColor: "#dc2626", opacity: 0.9 });
+    await fireEvent.pointerDown(layer, { button: 0, pointerId: 2, clientX: 180, clientY: 240 });
+    await fireEvent.pointerMove(layer, { pointerId: 2, clientX: 360, clientY: 320 });
+    expect(view.container.querySelector(".stamp-preview-text")?.textContent).toBe("CONFIDENTIAL");
+    await fireEvent.pointerUp(layer, { pointerId: 2, clientX: 360, clientY: 320 });
+
+    await waitFor(() => expect(addAnnotation).toHaveBeenCalledTimes(2));
+    expect(addAnnotation.mock.calls[1][3]).toBe("Stamp");
+    expect(addAnnotation.mock.calls[1][7]).toMatchObject({ stampName: "Confidential", opacity: 0.9 });
+  });
+
+  it("filters Popup/Widget/Link/replies, handles IRT cycles, shows reply badge, and submits/deletes replies", async () => {
+    getPageAnnotations.mockResolvedValue([
+      {
+        id: "0",
+        nm: "ag-parent",
+        annot_type: "Line",
+        line_endings: ["None", "ClosedArrow"],
+        color: "#ef4444",
+        normalized_rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 },
+        contents: "Ok notu",
+        author: "Ali",
+      },
+      {
+        id: "1",
+        nm: "ag-reply-1",
+        annot_type: "Text",
+        color: "#ef4444",
+        normalized_rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 },
+        contents: "İlk yanıt",
+        parent_nm: "ag-parent",
+        parent_id: "0",
+        reply_type: "R",
+        author: "Ayşe",
+      },
+      {
+        id: "2",
+        nm: "ag-reply-2",
+        annot_type: "Text",
+        color: "#ef4444",
+        normalized_rect: { x: 0.1, y: 0.2, width: 0.3, height: 0.05 },
+        contents: "İç içe yanıt",
+        parent_nm: "ag-reply-1",
+        reply_type: "R",
+      },
+      // Filtered non-overlay annotations
+      { id: "3", annot_type: "Popup", color: "#000000", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+      { id: "4", annot_type: "Widget", color: "#000000", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+      { id: "5", annot_type: "XfaWidget", color: "#000000", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+      { id: "6", annot_type: "Link", color: "#000000", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+      // Cycle replies (must not hang or render as top-level)
+      { id: "7", nm: "cyc-a", annot_type: "Text", parent_nm: "cyc-b", reply_type: "R", color: "#000000", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+      { id: "8", nm: "cyc-b", annot_type: "Text", parent_nm: "cyc-a", reply_type: "R", color: "#000000", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+    ]);
+    addAnnotationReply.mockResolvedValue({ contentGeneration: 2 });
+    deleteAnnotation.mockResolvedValue({ contentGeneration: 3 });
+    confirmDialog.mockResolvedValue(true);
+    const onsessionSnapshot = vi.fn();
+
+    const view = render(AnnotationLayer, {
+      props: {
+        sessionId: "s1",
+        contentGeneration: 1,
+        pageIndex: 0,
+        author: "Umut",
+        onsessionSnapshot,
+      },
+    });
+
+    const parentBtn = await view.findByTitle("Ok notu");
+    expect(view.container.querySelectorAll(".annot-item")).toHaveLength(1);
+    expect(parentBtn.getAttribute("data-annot-subtype")).toBe("arrow");
+    expect(view.getByLabelText("2 yanıt").textContent).toBe("2");
+
+    // Open thread popover
+    await fireEvent.click(parentBtn);
+    expect(view.getByRole("dialog", { name: "Ok detayları" })).toBeTruthy();
+    expect(view.getByText("İlk yanıt")).toBeTruthy();
+    expect(view.getByText("İç içe yanıt")).toBeTruthy();
+
+    // Submit a new reply
+    await fireEvent.input(view.getByLabelText("Yanıt metni"), { target: { value: "Yeni yanıt" } });
+    await fireEvent.click(view.getByRole("button", { name: "Yanıtla" }));
+    await waitFor(() =>
+      expect(addAnnotationReply).toHaveBeenCalledWith("s1", 1, 0, "ag-parent", "Yeni yanıt", "Umut"),
+    );
+
+    // Cascade delete confirmation mentions reply count
+    await fireEvent.click(view.getByRole("button", { name: "Açıklamayı sil" }));
+    await waitFor(() => expect(deleteAnnotation).toHaveBeenCalledWith("s1", 1, 0, "ag-parent"));
+    expect(confirmDialog.mock.calls[0][0]).toContain("2 yanıtı");
   });
 });

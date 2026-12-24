@@ -82,6 +82,13 @@
     onIntersect = null,
     activeTool = "pointer",
     activeColor = "#facc15",
+    strokeWidth = 2,
+    fillColor = "",
+    opacity = 1,
+    fontSize = 12,
+    stampName = "Approved",
+    arrowStyle = "ClosedArrow",
+    author = "",
     colorMode = "normal",
 
     isSinglePageMode = false,
@@ -1001,6 +1008,13 @@
                     pageHeight={unscaledHeight}
                     {activeTool}
                     {activeColor}
+                    {strokeWidth}
+                    {fillColor}
+                    {opacity}
+                    {fontSize}
+                    {stampName}
+                    {arrowStyle}
+                    {author}
                     {onsessionSnapshot}
                   />
                 {/if}

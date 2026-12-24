@@ -144,6 +144,11 @@ describe("MarkupToolbar", () => {
     expect(view.queryByRole("radio", { name: "Üstünü çiz" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Dalgalı altı çizili" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Elips" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Çizgi" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Ok" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Çokgen" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Serbest metin" })).toBeNull();
+    expect(view.queryByRole("radio", { name: "Damga" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Metin alanı ekle" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Tarih alanı ekle" })).toBeNull();
     expect(view.queryByRole("radio", { name: "Düğme ekle" })).toBeNull();
@@ -209,5 +214,47 @@ describe("MarkupToolbar", () => {
     });
     expect(xfaView.getByRole("button", { name: "Formu sıfırla" }).disabled).toBe(true);
     expect(xfaView.getByRole("button", { name: "Formu düzleştir" }).disabled).toBe(true);
+  });
+
+  it("shows Madde 17 PDF-only tools and contextual options (Arrow, FreeText, Stamp)", async () => {
+    const annotation = {
+      activeTool: "pointer",
+      activeColor: "#ef4444",
+      strokeColor: "#ef4444",
+      strokeSize: 3,
+      fillColor: "",
+      opacity: 1,
+      fontSize: 12,
+      stampName: "Approved",
+      arrowStyle: "ClosedArrow",
+      author: "",
+    };
+    const view = render(MarkupToolbar, {
+      props: {
+        isPdf: true,
+        annotation,
+        ui: createUiState(),
+        featureUi: feature(["annotation"]),
+        colorPalette: ["#ef4444"],
+      },
+    });
+
+    for (const label of ["Çizgi", "Ok", "Çokgen", "Serbest metin", "Damga"]) {
+      expect(view.getByRole("radio", { name: label })).toBeTruthy();
+    }
+
+    await fireEvent.click(view.getByRole("radio", { name: "Ok" }));
+    expect(annotation.activeTool).toBe("arrow");
+    await view.rerender({ annotation: { ...annotation } });
+    const arrowSelect = view.getByRole("combobox", { name: "Ok ucu stili" });
+    await fireEvent.change(arrowSelect, { target: { value: "OpenArrow" } });
+
+    await fireEvent.click(view.getByRole("radio", { name: "Serbest metin" }));
+    await view.rerender({ annotation: { ...annotation, activeTool: "freetext" } });
+    expect(view.getByRole("combobox", { name: "Yazı boyutu" })).toBeTruthy();
+
+    await fireEvent.click(view.getByRole("radio", { name: "Damga" }));
+    await view.rerender({ annotation: { ...annotation, activeTool: "stamp" } });
+    expect(view.getByRole("combobox", { name: "Damga türü" })).toBeTruthy();
   });
 });

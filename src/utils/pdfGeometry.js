@@ -411,6 +411,90 @@ export function normalizedRectBetween(start, end) {
   };
 }
 
+export const MIN_LINE_NORMALIZED_SPAN = 0.004;
+
+export function clampNormalizedPoint(point) {
+  const x = finiteNumber(point?.x);
+  const y = finiteNumber(point?.y);
+  if (x === null || y === null) return null;
+  return {
+    x: cleanNumber(clampUnit(x)),
+    y: cleanNumber(clampUnit(y)),
+  };
+}
+
+function ensureNormalizedSpan(minVal, maxVal, minSpan) {
+  const span = maxVal - minVal;
+  if (span >= minSpan) {
+    return { start: minVal, extent: span };
+  }
+  const extent = Math.min(1, minSpan);
+  const mid = (minVal + maxVal) / 2;
+  const start = Math.min(Math.max(0, mid - extent / 2), 1 - extent);
+  return { start, extent };
+}
+
+/**
+ * Nokta listesinden (Line/Arrow 2 nokta, Polygon 3+ nokta) birim kare [0..1] içinde
+ * kalan, yatay/dikey sıfır-kalınlıklı çizgiler için her eksende en az `minSpan` (0.004)
+ * genişlik/yükseklik garantili normalize sınırlayıcı dikdörtgen üretir.
+ * @returns {{ x: number, y: number, width: number, height: number } | null}
+ */
+export function paddedNormalizedRectForPoints(points, minSpan = MIN_LINE_NORMALIZED_SPAN) {
+  if (!Array.isArray(points) || points.length === 0) return null;
+  if (!(finiteNumber(minSpan) > 0)) return null;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const point of points) {
+    const clamped = clampNormalizedPoint(point);
+    if (!clamped) return null;
+    if (clamped.x < minX) minX = clamped.x;
+    if (clamped.x > maxX) maxX = clamped.x;
+    if (clamped.y < minY) minY = clamped.y;
+    if (clamped.y > maxY) maxY = clamped.y;
+  }
+
+  const xAxis = ensureNormalizedSpan(minX, maxX, minSpan);
+  const yAxis = ensureNormalizedSpan(minY, maxY, minSpan);
+
+  return {
+    x: cleanNumber(xAxis.start),
+    y: cleanNumber(yAxis.start),
+    width: cleanNumber(xAxis.extent),
+    height: cleanNumber(yAxis.extent),
+  };
+}
+
+/**
+ * Sol-üst köşesi `point` olan, PDF point cinsinden `widthPt × heightPt` sabit boyutlu
+ * normalize dikdörtgen. Sayfa sınırına taşarsa içeri kaydırılır.
+ * @returns {{ x: number, y: number, width: number, height: number } | null}
+ */
+export function fixedBoxNormalizedRect(point, widthPt, heightPt, pageWidthPt, pageHeightPt) {
+  const clamped = clampNormalizedPoint(point);
+  if (
+    !clamped ||
+    !(finiteNumber(widthPt) > 0) ||
+    !(finiteNumber(heightPt) > 0) ||
+    !(finiteNumber(pageWidthPt) > 0) ||
+    !(finiteNumber(pageHeightPt) > 0)
+  ) {
+    return null;
+  }
+  const width = Math.min(1, widthPt / pageWidthPt);
+  const height = Math.min(1, heightPt / pageHeightPt);
+  return {
+    x: cleanNumber(Math.min(clamped.x, 1 - width)),
+    y: cleanNumber(Math.min(clamped.y, 1 - height)),
+    width: cleanNumber(width),
+    height: cleanNumber(height),
+  };
+}
+
 /**
  * Sol-üst köşesi `point` olan, PDF point cinsinden sabit boyutlu normalize dikdörtgen.
  * Sayfa sınırına taşarsa içeri kaydırılır. `pageWidthPt/pageHeightPt` görüntü
@@ -418,13 +502,5 @@ export function normalizedRectBetween(start, end) {
  * @returns {{ x: number, y: number, width: number, height: number } | null}
  */
 export function fixedSizeNormalizedRect(point, sizePt, pageWidthPt, pageHeightPt) {
-  if (!(sizePt > 0) || !(pageWidthPt > 0) || !(pageHeightPt > 0)) return null;
-  const width = Math.min(1, sizePt / pageWidthPt);
-  const height = Math.min(1, sizePt / pageHeightPt);
-  return {
-    x: Math.min(clampUnit(point.x), 1 - width),
-    y: Math.min(clampUnit(point.y), 1 - height),
-    width,
-    height,
-  };
+  return fixedBoxNormalizedRect(point, sizePt, sizePt, pageWidthPt, pageHeightPt);
 }

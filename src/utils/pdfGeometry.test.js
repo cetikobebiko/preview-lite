@@ -11,6 +11,10 @@ import {
   clientPointToLayerNormalized,
   normalizedRectBetween,
   fixedSizeNormalizedRect,
+  fixedBoxNormalizedRect,
+  clampNormalizedPoint,
+  paddedNormalizedRectForPoints,
+  MIN_LINE_NORMALIZED_SPAN,
 } from "./pdfGeometry.js";
 import { normalizeSensitiveScanReport } from "../services/backend/redaction.js";
 
@@ -591,5 +595,46 @@ describe("normalized annotation rect helpers", () => {
     expect(atEdge.x + atEdge.width).toBeCloseTo(1, 12);
     expect(atEdge.y + atEdge.height).toBeCloseTo(1, 12);
     expect(fixedSizeNormalizedRect({ x: 0, y: 0 }, 24, 0, 600)).toBeNull();
+  });
+
+  it("pads horizontal and vertical lines to at least MIN_LINE_NORMALIZED_SPAN (0.004) inside [0, 1]", () => {
+    const horizontal = paddedNormalizedRectForPoints([
+      { x: 0.2, y: 0.5 },
+      { x: 0.8, y: 0.5 },
+    ]);
+    expect(horizontal.x).toBeCloseTo(0.2, 12);
+    expect(horizontal.width).toBeCloseTo(0.6, 12);
+    expect(horizontal.height).toBe(MIN_LINE_NORMALIZED_SPAN);
+    expect(horizontal.y).toBeCloseTo(0.5 - MIN_LINE_NORMALIZED_SPAN / 2, 12);
+
+    const verticalAtEdge = paddedNormalizedRectForPoints([
+      { x: 1, y: 0.1 },
+      { x: 1, y: 0.9 },
+    ]);
+    expect(verticalAtEdge.width).toBe(MIN_LINE_NORMALIZED_SPAN);
+    expect(verticalAtEdge.x + verticalAtEdge.width).toBeCloseTo(1, 12);
+    expect(verticalAtEdge.y).toBeCloseTo(0.1, 12);
+    expect(verticalAtEdge.height).toBeCloseTo(0.8, 12);
+
+    const polygon = paddedNormalizedRectForPoints([
+      { x: 0.1, y: 0.2 },
+      { x: 0.6, y: 0.3 },
+      { x: 0.4, y: 0.7 },
+    ]);
+    expect(polygon).toEqual({ x: 0.1, y: 0.2, width: 0.5, height: 0.5 });
+
+    expect(paddedNormalizedRectForPoints([])).toBeNull();
+    expect(paddedNormalizedRectForPoints([{ x: Number.NaN, y: 0.5 }])).toBeNull();
+  });
+
+  it("builds fixed non-square boxes clamped inside the page and clamps points", () => {
+    const box = fixedBoxNormalizedRect({ x: 0.95, y: 0.95 }, 160, 60, 800, 600);
+    expect(box.width).toBeCloseTo(0.2, 12);
+    expect(box.height).toBeCloseTo(0.1, 12);
+    expect(box.x + box.width).toBeCloseTo(1, 12);
+    expect(box.y + box.height).toBeCloseTo(1, 12);
+
+    expect(clampNormalizedPoint({ x: -0.2, y: 1.5 })).toEqual({ x: 0, y: 1 });
+    expect(clampNormalizedPoint({ x: Number.POSITIVE_INFINITY, y: 0 })).toBeNull();
   });
 });
