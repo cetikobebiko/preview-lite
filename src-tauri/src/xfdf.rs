@@ -930,6 +930,11 @@ fn read_annotations(
             if handle.is_null() {
                 continue;
             }
+            // /IRT taşıyan yanıtları dışa aktarmada atla ki yetim <text> notuna düzleşmesin.
+            if bindings.is_true(bindings.FPDFAnnot_HasKey(handle, "IRT")) {
+                bindings.FPDFPage_CloseAnnot(handle);
+                continue;
+            }
             let kind = AnnotKind::from_pdfium(bindings.FPDFAnnot_GetSubtype(handle));
             let appearance = reader_annotations
                 .as_ref()
@@ -1480,5 +1485,36 @@ mod tests {
         assert!(xml.contains("<value>leaf</value>"));
         assert_eq!(xml.matches("<field name=\"s\">").count(), depth);
         assert_eq!(xml.matches("</field>").count(), depth);
+    }
+
+    #[test]
+    fn export_skips_irt_replies_without_flattening_into_orphan_text_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("with-reply.pdf");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/annotations.pdf"),
+            &path,
+        )
+        .unwrap();
+
+        crate::annotations::add_annotation_reply_report(
+            path.to_string_lossy().to_string(),
+            0,
+            "0".to_string(),
+            "Bu yanıt XFDF dışa aktarmasında atlanmalı".to_string(),
+            Some("Reviewer".to_string()),
+            None,
+        )
+        .unwrap();
+
+        let xml = export_snapshot(&path, None, true, false, "with-reply.pdf").unwrap();
+        let parsed = parse(&xml).unwrap();
+        assert_eq!(
+            parsed.annotations.len(),
+            1,
+            "only parent note should export"
+        );
+        assert!(xml.contains("Fixture note"));
+        assert!(!xml.contains("Bu yanıt XFDF"));
     }
 }

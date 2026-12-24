@@ -985,6 +985,7 @@ mod pdfium_runtime_targets {
                 "#FFCC00".to_string(),
                 Some(DELETED_NOTE.to_string()),
                 None,
+                None,
                 app.state(),
                 app.state(),
             )

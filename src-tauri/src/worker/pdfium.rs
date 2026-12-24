@@ -342,12 +342,21 @@ fn handle_command<'a>(
             document_id,
             page_index,
         } => {
-            let document = get_document(documents, *document_id)?;
-            let annotations =
+            let document = get_document_mut(documents, *document_id)?;
+            let mut annotations =
                 crate::annotations::read_page_annotations(&document.document, *page_index)
                     .map_err(|message| {
                         WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message)
                     })?;
+            if !annotations.is_empty() {
+                if let Ok(accessibility) = document.accessibility_document() {
+                    crate::annotations::enrich_page_annotations(
+                        accessibility,
+                        *page_index,
+                        &mut annotations,
+                    );
+                }
+            }
             Ok(WorkerResult::PageAnnotations(annotations))
         }
         WorkerCommand::GetFormInfo { document_id } => {
@@ -361,17 +370,15 @@ fn handle_command<'a>(
             page_index,
         } => {
             let document = get_document_mut(documents, *document_id)?;
-            let mut widgets =
-                crate::forms::read_page_form_fields(&document.document, *page_index).map_err(
-                    |error| match error {
-                        crate::forms::FormReadError::Pdfium(message) => {
-                            WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message)
-                        }
-                        crate::forms::FormReadError::LimitExceeded(message) => {
-                            WorkerFailure::new(WorkerFailureKind::MessageTooLarge, message)
-                        }
-                    },
-                )?;
+            let mut widgets = crate::forms::read_page_form_fields(&document.document, *page_index)
+                .map_err(|error| match error {
+                    crate::forms::FormReadError::Pdfium(message) => {
+                        WorkerFailure::new(WorkerFailureKind::PdfiumLoadError, message)
+                    }
+                    crate::forms::FormReadError::LimitExceeded(message) => {
+                        WorkerFailure::new(WorkerFailureKind::MessageTooLarge, message)
+                    }
+                })?;
             if !widgets.is_empty() {
                 if let Ok(accessibility) = document.accessibility_document() {
                     crate::forms::enrich_page_form_fields(accessibility, *page_index, &mut widgets);

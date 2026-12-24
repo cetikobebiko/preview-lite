@@ -1593,6 +1593,7 @@ pub fn run() {
             document_session::reorder_session_pages,
             document_session::insert_session_blank_page,
             document_session::add_session_annotation,
+            document_session::add_session_annotation_reply,
             document_session::delete_session_annotation,
             document_session::update_session_metadata,
             document_session::set_session_page_labels,

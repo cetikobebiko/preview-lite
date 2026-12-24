@@ -1,3 +1,11 @@
+mod enrich;
+mod structured;
+#[cfg(test)]
+mod structured_tests;
+
+pub(crate) use enrich::enrich_page_annotations;
+pub(crate) use structured::add_annotation_reply_report;
+
 use crate::document_io::{
     atomic_write_pdf, ensure_unprotected, AtomicWriteReport, CommitState, DocumentIoError,
     DocumentIoFailure, DocumentIoStage,
@@ -37,6 +45,31 @@ pub struct NormalizedPoint {
 /// Tek mürekkep açıklamasında en fazla çizgi ve çizgi başına en fazla nokta.
 pub const MAX_INK_STROKES: usize = 64;
 pub const MAX_INK_STROKE_POINTS: usize = 4_096;
+/// Çokgen açıklamasında en fazla köşe sayısı.
+pub const MAX_POLYGON_VERTICES: usize = 256;
+/// Açıklama ve yanıt metni karakter sınırı.
+pub const MAX_ANNOTATION_TEXT_CHARS: usize = 32_768;
+/// Yazar (`/T`) karakter sınırı.
+pub const MAX_AUTHOR_CHARS: usize = 255;
+/// `/NM` veya `parentAnnotId` karakter sınırı.
+pub const MAX_ANNOT_ID_CHARS: usize = 256;
+/// İzin verilen standart Stamp `/Name` değerleri.
+pub const STAMP_NAMES: &[&str] = &[
+    "Approved",
+    "Draft",
+    "Confidential",
+    "Reviewed",
+    "Final",
+    "NotApproved",
+];
+/// Line / Arrow için user space minimum uzunluk (pt).
+pub(crate) const MIN_LINE_LENGTH_PT: f32 = 1.0;
+const MIN_STROKE_WIDTH: f32 = 0.5;
+const MAX_STROKE_WIDTH: f32 = 24.0;
+const MIN_OPACITY: f32 = 0.05;
+const MAX_OPACITY: f32 = 1.0;
+const MIN_FONT_SIZE: f32 = 6.0;
+const MAX_FONT_SIZE: f32 = 72.0;
 /// Kare, daire ve mürekkep açıklamalarının çizgi kalınlığı (pt).
 const SHAPE_BORDER_WIDTH: f32 = 2.0;
 
@@ -57,6 +90,42 @@ pub struct AnnotationData {
     /// Annotation `/Rect`'inin görüntü uzayındaki karşılığı; bounds okunamazsa `None`.
     pub normalized_rect: Option<NormalizedPageRect>,
     pub contents: Option<String>,
+    pub nm: Option<String>,
+    pub parent_id: Option<String>,
+    pub parent_nm: Option<String>,
+    pub reply_type: Option<String>,
+    pub author: Option<String>,
+    pub modified_at: Option<String>,
+    pub subject: Option<String>,
+    pub stamp_name: Option<String>,
+    pub line_endings: Option<[String; 2]>,
+}
+
+/// Yeni annotation seçenekleri (Madde 17). Bincode'da kullanılmaz; yalnız Tauri JSON IPC ve
+/// job worker JSON recipe'sinde taşınır.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnnotationOptions {
+    #[serde(default)]
+    pub points: Option<Vec<NormalizedPoint>>,
+    #[serde(default)]
+    pub stroke_width: Option<f32>,
+    #[serde(default)]
+    pub fill_color: Option<String>,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub line_ending: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<f32>,
+    #[serde(default)]
+    pub stamp_name: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+pub(crate) fn new_annotation_nm() -> String {
+    format!("ag-{}", uuid::Uuid::new_v4())
 }
 
 /// Normalize sınır toleransı: frontend'in [0, 1]'e kıstığı değerlerdeki float hatası.
@@ -706,18 +775,29 @@ fn last_annotation_has_appearance_objects(
 /// `/AP` taşıyan annotation'larda PDFium `FPDFAnnot_GetColor`'ı başarısız döndürür ve
 /// pdfium-render 0.8.37 bu durumda annotation handle'ını page object handle'ı gibi
 /// `FPDFPageObj_Get*Color`'a geçirir. O yola girmemek için AP nesnesi varsa renk
-/// görünüm akışındaki ilk path nesnesinden okunur.
+/// görünüm akışındaki path veya text nesnelerinden okunur.
 pub(crate) fn annotation_display_color(annotation: &PdfPageAnnotation<'_>) -> PdfColor {
     const FALLBACK: PdfColor = PdfColor::new(0, 0, 0, 255);
-    if let Some(object) = annotation.objects().iter().next() {
-        return object
-            .as_path_object()
-            .and_then(|path| match path.fill_mode() {
+    let mut saw_object = false;
+    for object in annotation.objects().iter().take(32) {
+        saw_object = true;
+        if let Some(path) = object.as_path_object() {
+            let color = match path.fill_mode() {
                 Ok(PdfPathFillMode::None) => path.stroke_color().ok(),
                 Ok(_) => path.fill_color().ok(),
                 Err(_) => None,
-            })
-            .unwrap_or(FALLBACK);
+            };
+            if let Some(c) = color {
+                return c;
+            }
+        } else if let Some(text) = object.as_text_object() {
+            if let Some(c) = text.fill_color().ok().or_else(|| text.stroke_color().ok()) {
+                return c;
+            }
+        }
+    }
+    if saw_object {
+        return FALLBACK;
     }
     annotation.fill_color().unwrap_or(FALLBACK)
 }
@@ -733,10 +813,206 @@ fn expected_annotation_type(value: &str) -> Result<&'static str, DocumentIoFailu
         "Circle" => Ok("Circle"),
         "Ink" => Ok("Ink"),
         "Text" => Ok("Text"),
+        "Line" | "Arrow" => Ok("Line"),
+        "Polygon" => Ok("Polygon"),
+        "FreeText" => Ok("FreeText"),
+        "Stamp" => Ok("Stamp"),
         _ => Err(DocumentIoFailure::preflight(format!(
             "Desteklenmeyen annotation tipi: {value}"
         ))),
     }
+}
+
+fn is_structured_annotation_type(annot_type: &str) -> bool {
+    matches!(
+        annot_type,
+        "Line" | "Arrow" | "Polygon" | "FreeText" | "Stamp"
+    )
+}
+
+pub(crate) fn validate_hex_color(value: &str, field: &str) -> Result<(), DocumentIoFailure> {
+    if crate::forms::parse_hex_color(value).is_none() {
+        return Err(DocumentIoFailure::preflight(format!(
+            "{field} #RRGGBB biçiminde olmalı: {value}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_text_contents(
+    value: &str,
+    required_non_empty: bool,
+) -> Result<(), DocumentIoFailure> {
+    if required_non_empty && value.trim().is_empty() {
+        return Err(DocumentIoFailure::preflight("Açıklama içeriği boş olamaz"));
+    }
+    if value.chars().count() > MAX_ANNOTATION_TEXT_CHARS {
+        return Err(DocumentIoFailure::preflight(format!(
+            "Açıklama içeriği {MAX_ANNOTATION_TEXT_CHARS} karakter sınırını aşıyor"
+        )));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(DocumentIoFailure::preflight(
+            "Açıklama içeriği izin verilmeyen kontrol karakteri içeriyor",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_author(value: Option<&str>) -> Result<(), DocumentIoFailure> {
+    let Some(author) = value else {
+        return Ok(());
+    };
+    if author.chars().count() > MAX_AUTHOR_CHARS {
+        return Err(DocumentIoFailure::preflight(format!(
+            "Yazar adı {MAX_AUTHOR_CHARS} karakter sınırını aşıyor"
+        )));
+    }
+    if author.chars().any(char::is_control) {
+        return Err(DocumentIoFailure::preflight(
+            "Yazar adı kontrol karakteri içeremez",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_normalized_point(point: &NormalizedPoint) -> bool {
+    point.x.is_finite()
+        && point.y.is_finite()
+        && (-NORMALIZED_RECT_EPSILON..=1.0 + NORMALIZED_RECT_EPSILON).contains(&point.x)
+        && (-NORMALIZED_RECT_EPSILON..=1.0 + NORMALIZED_RECT_EPSILON).contains(&point.y)
+}
+
+pub(crate) fn validate_annotation_options(
+    annot_type: &str,
+    options: &AnnotationOptions,
+    contents: Option<&str>,
+) -> Result<(), DocumentIoFailure> {
+    if annot_type == "FreeText" {
+        let text = contents.ok_or_else(|| {
+            DocumentIoFailure::preflight("FreeText açıklaması boş olmayan metin gerektirir")
+        })?;
+        validate_text_contents(text, true)?;
+    } else if let Some(text) = contents {
+        validate_text_contents(text, false)?;
+    }
+
+    validate_author(options.author.as_deref())?;
+
+    if let Some(fill) = options.fill_color.as_deref() {
+        if !fill.is_empty() {
+            validate_hex_color(fill, "fillColor")?;
+        }
+    }
+
+    if let Some(w) = options.stroke_width {
+        if !w.is_finite() || !(MIN_STROKE_WIDTH..=MAX_STROKE_WIDTH).contains(&w) {
+            return Err(DocumentIoFailure::preflight(format!(
+                "strokeWidth {MIN_STROKE_WIDTH}–{MAX_STROKE_WIDTH} aralığında olmalı"
+            )));
+        }
+    }
+
+    if let Some(alpha) = options.opacity {
+        if !alpha.is_finite() || !(MIN_OPACITY..=MAX_OPACITY).contains(&alpha) {
+            return Err(DocumentIoFailure::preflight(format!(
+                "opacity {MIN_OPACITY}–{MAX_OPACITY} aralığında olmalı"
+            )));
+        }
+    }
+
+    match annot_type {
+        "Line" | "Arrow" => {
+            let points = options.points.as_deref().ok_or_else(|| {
+                DocumentIoFailure::preflight(format!("{annot_type} tam 2 nokta gerektirir"))
+            })?;
+            if points.len() != 2 {
+                return Err(DocumentIoFailure::preflight(format!(
+                    "{annot_type} tam 2 nokta gerektirir (alınan: {})",
+                    points.len()
+                )));
+            }
+            if !points.iter().all(validate_normalized_point) {
+                return Err(DocumentIoFailure::preflight(
+                    "Noktalar normalize görüntü uzayında [0, 1] aralığında olmalı",
+                ));
+            }
+        }
+        "Polygon" => {
+            let points = options.points.as_deref().ok_or_else(|| {
+                DocumentIoFailure::preflight("Polygon 3–256 köşe noktası gerektirir")
+            })?;
+            if !(3..=MAX_POLYGON_VERTICES).contains(&points.len()) {
+                return Err(DocumentIoFailure::preflight(format!(
+                    "Polygon 3–{MAX_POLYGON_VERTICES} köşe noktası taşımalı (alınan: {})",
+                    points.len()
+                )));
+            }
+            if !points.iter().all(validate_normalized_point) {
+                return Err(DocumentIoFailure::preflight(
+                    "Polygon köşeleri normalize görüntü uzayında [0, 1] aralığında olmalı",
+                ));
+            }
+        }
+        _ => {
+            if options.points.is_some() {
+                return Err(DocumentIoFailure::preflight(format!(
+                    "{annot_type} açıklaması points seçeneği taşıyamaz"
+                )));
+            }
+        }
+    }
+
+    if let Some(ending) = options.line_ending.as_deref() {
+        if annot_type != "Arrow" {
+            return Err(DocumentIoFailure::preflight(format!(
+                "lineEnding yalnız Arrow tipinde kullanılabilir (alınan tip: {annot_type})"
+            )));
+        }
+        if !matches!(ending, "ClosedArrow" | "OpenArrow") {
+            return Err(DocumentIoFailure::preflight(format!(
+                "Geçersiz lineEnding değeri: {ending}"
+            )));
+        }
+    }
+
+    if let Some(fs) = options.font_size {
+        if annot_type != "FreeText" {
+            return Err(DocumentIoFailure::preflight(format!(
+                "fontSize yalnız FreeText tipinde kullanılabilir (alınan tip: {annot_type})"
+            )));
+        }
+        if !fs.is_finite() || !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&fs) {
+            return Err(DocumentIoFailure::preflight(format!(
+                "fontSize {MIN_FONT_SIZE}–{MAX_FONT_SIZE} aralığında olmalı"
+            )));
+        }
+    }
+
+    match (annot_type, options.stamp_name.as_deref()) {
+        ("Stamp", Some(name)) if STAMP_NAMES.contains(&name) => {}
+        ("Stamp", Some(name)) => {
+            return Err(DocumentIoFailure::preflight(format!(
+                "Desteklenmeyen stampName değeri: {name}"
+            )));
+        }
+        ("Stamp", None) => {
+            return Err(DocumentIoFailure::preflight(
+                "Stamp açıklaması stampName gerektirir",
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(DocumentIoFailure::preflight(format!(
+                "stampName yalnız Stamp tipinde kullanılabilir (alınan tip: {annot_type})"
+            )));
+        }
+        (_, None) => {}
+    }
+
+    Ok(())
 }
 
 pub(crate) fn read_page_annotations(
@@ -765,6 +1041,9 @@ pub(crate) fn read_page_annotations(
 
             let annot_type = format!("{:?}", annot.annotation_type());
             let contents = annot.contents();
+            let nm = annot.name().filter(|s| !s.is_empty());
+            let author = annot.creator().filter(|s| !s.is_empty());
+            let modified_at = annot.modification_date().filter(|s| !s.is_empty());
 
             result.push(AnnotationData {
                 id: i.to_string(),
@@ -772,6 +1051,15 @@ pub(crate) fn read_page_annotations(
                 color: rgb_to_hex(color.red(), color.green(), color.blue()),
                 normalized_rect,
                 contents,
+                nm,
+                parent_id: None,
+                parent_nm: None,
+                reply_type: None,
+                author,
+                modified_at,
+                subject: None,
+                stamp_name: None,
+                line_endings: None,
             });
         }
     }
@@ -849,6 +1137,7 @@ pub(crate) fn add_annotation_report(
 
 /// `normalized_rect` Ink'te yalnız istemcinin sınır kutusudur; `/Rect` çizgilerden ve kalınlıktan
 /// hesaplanır.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_annotation_with_ink_report(
     file_path: String,
@@ -860,8 +1149,33 @@ pub(crate) fn add_annotation_with_ink_report(
     contents: Option<String>,
     password: Option<String>,
 ) -> Result<AtomicWriteReport, DocumentIoError> {
-    let path = PathBuf::from(&file_path);
-    let source = path.clone();
+    add_annotation_with_options_report(
+        file_path,
+        page_index,
+        annot_type,
+        normalized_rect,
+        ink_strokes,
+        color,
+        contents,
+        None,
+        password,
+    )
+}
+
+/// Tüm 13 annotation tipini (eski 8 tip PDFium + yeni 5 tip `StructureWriter`) destekleyen
+/// kanonik artımlı yazım giriş noktası.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_annotation_with_options_report(
+    file_path: String,
+    page_index: u32,
+    annot_type: String,
+    normalized_rect: NormalizedPageRect,
+    ink_strokes: Option<Vec<Vec<NormalizedPoint>>>,
+    color: String,
+    contents: Option<String>,
+    options: Option<AnnotationOptions>,
+    password: Option<String>,
+) -> Result<AtomicWriteReport, DocumentIoError> {
     let expected_type = expected_annotation_type(&annot_type)
         .map_err(|error| {
             DocumentIoError::new(
@@ -872,8 +1186,35 @@ pub(crate) fn add_annotation_with_ink_report(
             )
         })?
         .to_string();
+
+    if is_structured_annotation_type(&annot_type) {
+        if ink_strokes.is_some() {
+            return Err(DocumentIoError::new(
+                "add_annotation",
+                DocumentIoStage::Preflight,
+                CommitState::Prepared,
+                format!("{annot_type} açıklaması mürekkep çizgisi taşıyamaz"),
+            ));
+        }
+        return structured::add_structured_annotation_report(
+            file_path,
+            page_index,
+            annot_type,
+            normalized_rect,
+            color,
+            contents,
+            options,
+            password,
+        );
+    }
+
+    let opts = options.unwrap_or_default();
+    let path = PathBuf::from(&file_path);
+    let source = path.clone();
     validate_normalized_rect(&normalized_rect)
+        .and_then(|()| validate_hex_color(&color, "Renk"))
         .and_then(|()| validate_ink_strokes(&annot_type, ink_strokes.as_deref()))
+        .and_then(|()| validate_annotation_options(&annot_type, &opts, contents.as_deref()))
         .map_err(|error| {
             DocumentIoError::new(
                 "add_annotation",
@@ -882,6 +1223,13 @@ pub(crate) fn add_annotation_with_ink_report(
                 error.detail,
             )
         })?;
+    let stroke_width = opts.stroke_width.unwrap_or(SHAPE_BORDER_WIDTH);
+    let author = opts
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     atomic_write_pdf(
         "add_annotation",
@@ -941,11 +1289,16 @@ pub(crate) fn add_annotation_with_ink_report(
             };
             let bindings = pdfium.bindings();
             let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+            let nm = new_annotation_nm();
             let saved_bounds = {
                 let page = RawPage::load(&document, page_index)?;
                 {
                     let annotation = RawAnnotation::create(&page, subtype, &annot_type)?;
+                    annotation.set_string("NM", &nm)?;
                     annotation.set_string("CreationDate", &pdf_date_utc(SystemTime::now()))?;
+                    if let Some(ref a) = author {
+                        annotation.set_string("T", a)?;
+                    }
                     if subtype == FPDF_ANNOT_TEXT {
                         // pdfium-render'ın `create_text_annotation("")`'ı gibi.
                         annotation.set_string("Contents", "")?;
@@ -957,11 +1310,11 @@ pub(crate) fn add_annotation_with_ink_report(
                         FPDF_ANNOT_TEXT => annotation.set_rect(&bounds)?,
                         FPDF_ANNOT_SQUARE | FPDF_ANNOT_CIRCLE => {
                             annotation.set_rect(&bounds)?;
-                            annotation.set_border_width(SHAPE_BORDER_WIDTH)?;
+                            annotation.set_border_width(stroke_width)?;
                         }
                         FPDF_ANNOT_INK => {
-                            annotation.set_rect(&ink_bounds(&strokes, SHAPE_BORDER_WIDTH))?;
-                            annotation.set_border_width(SHAPE_BORDER_WIDTH)?;
+                            annotation.set_rect(&ink_bounds(&strokes, stroke_width))?;
+                            annotation.set_border_width(stroke_width)?;
                             for stroke in &strokes {
                                 annotation.add_ink_stroke(stroke)?;
                             }
@@ -992,9 +1345,9 @@ pub(crate) fn add_annotation_with_ink_report(
                 bounds: saved_bounds,
                 contents: contents.clone().filter(|contents| !contents.is_empty()),
             };
-            Ok((page_count, before.len(), expected))
+            Ok((page_count, before.len(), expected, nm))
         },
-        move |document, (page_count, previous_count, expected)| {
+        move |document, (page_count, previous_count, expected, expected_nm)| {
             if document.pages().len() != *page_count {
                 return Err(DocumentIoFailure::invariant(
                     "Annotation ekleme sayfa sayısını değiştirdi",
@@ -1022,6 +1375,20 @@ pub(crate) fn add_annotation_with_ink_report(
                     "Eklenen {} annotation'ın normal görünüm akışı (/AP /N) yok veya boş",
                     expected.annotation_type
                 )));
+            }
+            let page = document.pages().get(page_index as u16).map_err(|error| {
+                DocumentIoFailure::invariant(format!("Sayfa doğrulanamadı: {error}"))
+            })?;
+            let last_annot = page
+                .annotations()
+                .get((after.len() - 1) as PdfPageAnnotationIndex)
+                .map_err(|error| {
+                    DocumentIoFailure::invariant(format!("Annotation açılamadı: {error}"))
+                })?;
+            if last_annot.name().as_deref() != Some(expected_nm.as_str()) {
+                return Err(DocumentIoFailure::invariant(
+                    "Eklenen annotation /NM alanı PDFium'dan okunamadı",
+                ));
             }
             Ok(())
         },
@@ -1184,88 +1551,7 @@ pub(crate) fn delete_annotation_report(
     annot_id: String,
     password: Option<String>,
 ) -> Result<AtomicWriteReport, DocumentIoError> {
-    let annotation_index = annot_id.parse::<usize>().map_err(|_| {
-        DocumentIoError::new(
-            "delete_annotation",
-            DocumentIoStage::Preflight,
-            CommitState::Prepared,
-            "Annotation ID geçerli bir indeks değil",
-        )
-    })?;
-    let path = PathBuf::from(&file_path);
-    let source = path.clone();
-    atomic_write_pdf(
-        "delete_annotation",
-        std::slice::from_ref(&path),
-        &path,
-        move |pdfium, temp| {
-            // Okumalar pdfium-render ile, silme ve artımlı kayıt ham PDFium ile (bkz. ekleme).
-            let (page_count, before) = {
-                let reader = open_pdfium_doc(
-                    pdfium,
-                    source.to_string_lossy().as_ref(),
-                    password.as_deref(),
-                )
-                .map_err(DocumentIoFailure::preflight)?;
-                ensure_unprotected(&reader)?;
-                let page_count = validate_page_index(&reader, page_index)?;
-                (
-                    page_count,
-                    page_annotation_fingerprints(&reader, page_index as u16)?,
-                )
-            };
-            let target_fingerprint = before.get(annotation_index).cloned().ok_or_else(|| {
-                DocumentIoFailure::preflight(format!(
-                    "Annotation indeksi aralık dışında: {annotation_index} >= {}",
-                    before.len()
-                ))
-            })?;
-            let matching_before = before
-                .iter()
-                .filter(|item| item.matches(&target_fingerprint))
-                .count();
-            let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
-            {
-                let page = RawPage::load(&document, page_index)?;
-                let index = c_int::try_from(annotation_index).map_err(|_| {
-                    DocumentIoFailure::preflight("Annotation indeksi PDFium sınırını aşıyor")
-                })?;
-                if !bindings.is_true(bindings.FPDFPage_RemoveAnnot(page.handle, index)) {
-                    return Err(DocumentIoFailure::write("Annotation silinemedi"));
-                }
-            }
-            let mode = save_mutation(&document, &source, temp)?;
-            tracing::info!(operation = "delete_annotation", write_mode = ?mode, "Annotation silindi");
-            Ok((
-                page_count,
-                before.len(),
-                target_fingerprint,
-                matching_before,
-            ))
-        },
-        move |document, (page_count, previous_count, deleted, matching_before)| {
-            if document.pages().len() != *page_count {
-                return Err(DocumentIoFailure::invariant(
-                    "Annotation silme sayfa sayısını değiştirdi",
-                ));
-            }
-            let after = page_annotation_fingerprints(document, page_index as u16)?;
-            if after.len() + 1 != *previous_count {
-                return Err(DocumentIoFailure::invariant(format!(
-                    "Annotation sayısı -1 olmadı: önce {previous_count}, sonra {}",
-                    after.len()
-                )));
-            }
-            let matching_after = after.iter().filter(|item| item.matches(deleted)).count();
-            if matching_after + 1 != *matching_before {
-                return Err(DocumentIoFailure::invariant(
-                    "Silinen annotation fingerprint'i çıktıdan kaybolmadı",
-                ));
-            }
-            Ok(())
-        },
-    )
+    structured::delete_annotation_structured_report(file_path, page_index, annot_id, password)
 }
 
 #[cfg(test)]

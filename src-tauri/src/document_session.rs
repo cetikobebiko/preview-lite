@@ -11226,6 +11226,7 @@ pub async fn add_session_annotation(
     color: String,
     contents: Option<String>,
     ink_strokes: Option<Vec<Vec<crate::annotations::NormalizedPoint>>>,
+    options: Option<crate::annotations::AnnotationOptions>,
     store: State<'_, DocumentSessionStore>,
     vector_store: State<'_, crate::ai::VectorStore>,
 ) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
@@ -11240,6 +11241,37 @@ pub async fn add_session_annotation(
                 ink_strokes,
                 color,
                 contents,
+                options: options.map(Box::new),
+            },
+        )
+        .await?;
+    vector_store.prune_generation(&snapshot.id, snapshot.content_generation);
+    Ok(snapshot)
+}
+
+/// Mevcut bir annotation'a `/IRT` + `/RT /R` yanıtı ekler.
+#[tauri::command]
+// Tauri IPC contract intentionally exposes each frontend field as a top-level argument.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_session_annotation_reply(
+    session_id: String,
+    expected_content_generation: u64,
+    page_index: u32,
+    parent_annot_id: String,
+    contents: String,
+    author: Option<String>,
+    store: State<'_, DocumentSessionStore>,
+    vector_store: State<'_, crate::ai::VectorStore>,
+) -> Result<DocumentSessionSnapshot, DocumentSessionError> {
+    let snapshot = store
+        .mutate_isolated(
+            session_id,
+            expected_content_generation,
+            MutationRecipe::AddAnnotationReply {
+                page_index,
+                parent_annot_id,
+                contents,
+                author,
             },
         )
         .await?;
@@ -11309,8 +11341,9 @@ pub async fn fill_session_form_fields(
     store: State<'_, DocumentSessionStore>,
     vector_store: State<'_, crate::ai::VectorStore>,
 ) -> Result<FormFillResult, DocumentSessionError> {
-    crate::forms::fill::validate_request(&edits)
-        .map_err(|message| DocumentSessionError::new(crate::forms::SESSION_FORM_FILL_INVALID, message))?;
+    crate::forms::fill::validate_request(&edits).map_err(|message| {
+        DocumentSessionError::new(crate::forms::SESSION_FORM_FILL_INVALID, message)
+    })?;
     let captured_warnings = Arc::new(Mutex::new(None));
     let engine = Arc::new(FormFillMutationEngine {
         warnings: Arc::clone(&captured_warnings),

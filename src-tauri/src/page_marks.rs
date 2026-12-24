@@ -49,7 +49,7 @@ const FPDF_FILLMODE_WINDING: c_int = 2;
 
 /// Türkçe gibi WinAnsi dışı karakterler için gömülecek TrueType fontu adayları, sırayla.
 /// Uygulama font taşımaz; bulunan ilk sistem fontu kullanılır.
-const SYSTEM_FONT_CANDIDATES: &[&str] = &[
+pub(crate) const SYSTEM_FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "/Library/Fonts/Arial.ttf",
     "C:\\Windows\\Fonts\\arial.ttf",
@@ -468,7 +468,7 @@ impl DisplayFrame {
 }
 
 /// `text` WinAnsi (Windows-1252) ile yazılabilir mi; değilse TrueType gömülür.
-fn win_ansi(text: &str) -> bool {
+pub(crate) fn win_ansi(text: &str) -> bool {
     const EXTRA: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
     text.chars().all(|c| {
         matches!(c as u32, 0x20..=0x7E | 0xA0..=0xFF)

@@ -223,11 +223,23 @@ fn flatten_and_save(
     // 3. Adım A: Eksik `/AP` akışlarını PDFium ile üret (NeedAppearances / yeni alanlar)
     //    ve widget dışı annotation'ları `/AGY_StashedAnnots` altına ayır.
     let prepared_path = work_dir.path().join("stage0-ap.pdf");
-    materialize_missing_appearances(bindings, source_str, password, &target_pages, &prepared_path)?;
+    materialize_missing_appearances(
+        bindings,
+        source_str,
+        password,
+        &target_pages,
+        &prepared_path,
+    )?;
     stash_non_widget_annotations(&prepared_path, &target_pages, &stage1_path)?;
 
     // 4. Adım B: Kanonik PDFium `FPDFPage_Flatten(FLAT_NORMALDISPLAY)` (yalnız widget'lar).
-    flatten_pages_with_pdfium(bindings, &stage1_path, password, &target_pages, &stage2_path)?;
+    flatten_pages_with_pdfium(
+        bindings,
+        &stage1_path,
+        password,
+        &target_pages,
+        &stage2_path,
+    )?;
 
     // 5. Adım C: Widget dışı annotation'ları geri yükle, `/AGY_StashedAnnots` sil,
     //    `/AcroForm` (`/Fields`, `/CO`) ve gerekirse `/Perms /DocMDP` temizle.
@@ -266,7 +278,9 @@ fn create_sibling_tempdir(temp: &Path) -> Result<tempfile::TempDir, DocumentIoFa
         Some(parent) => builder.tempdir_in(parent),
         None => builder.tempdir(),
     }
-    .map_err(|error| DocumentIoFailure::write(format!("Geçici düzleştirme dizini açılamadı: {error}")))
+    .map_err(|error| {
+        DocumentIoFailure::write(format!("Geçici düzleştirme dizini açılamadı: {error}"))
+    })
 }
 
 fn resolve_target_pages(requested: &[u32], page_count: u32) -> Result<Vec<u32>, DocumentIoFailure> {
@@ -438,8 +452,9 @@ fn restore_annotations_and_clean_acroform(
     signatures_invalidated: bool,
     output_path: &Path,
 ) -> Result<(), DocumentIoFailure> {
-    let bytes = std::fs::read(input_path)
-        .map_err(|error| DocumentIoFailure::write(format!("Düzleştirilmiş PDF okunamadı: {error}")))?;
+    let bytes = std::fs::read(input_path).map_err(|error| {
+        DocumentIoFailure::write(format!("Düzleştirilmiş PDF okunamadı: {error}"))
+    })?;
     let mut doc = Document::load_mem(&bytes).map_err(|error| {
         DocumentIoFailure::write(format!("Düzleştirilmiş PDF ayrıştırılamadı: {error}"))
     })?;
@@ -529,8 +544,9 @@ fn restore_annotations_and_clean_acroform(
         remove_doc_mdp(&mut doc);
     }
 
-    doc.save(output_path)
-        .map_err(|error| DocumentIoFailure::write(format!("Düzleştirilmiş PDF kaydedilemedi: {error}")))?;
+    doc.save(output_path).map_err(|error| {
+        DocumentIoFailure::write(format!("Düzleştirilmiş PDF kaydedilemedi: {error}"))
+    })?;
     Ok(())
 }
 
@@ -563,7 +579,14 @@ fn prune_acroform_fields_and_co(doc: &mut Document, remaining_widgets: &HashSet<
     let mut pruned_fields = Vec::new();
     for entry in fields {
         if let Ok(id) = entry.as_reference() {
-            if prune_field_node(doc, id, remaining_widgets, &mut surviving_nodes, &mut visited, 0) {
+            if prune_field_node(
+                doc,
+                id,
+                remaining_widgets,
+                &mut surviving_nodes,
+                &mut visited,
+                0,
+            ) {
                 pruned_fields.push(Object::Reference(id));
             }
         }
@@ -869,7 +892,10 @@ mod tests {
 
         // Verify flattened text became real static page content (even though original had no /AP!).
         let text = page_text(&path, 0);
-        assert!(text.contains("Ada Lovelace"), "flattened text missing: {text:?}");
+        assert!(
+            text.contains("Ada Lovelace"),
+            "flattened text missing: {text:?}"
+        );
 
         // Verify zero stash keys, zero /AcroForm, zero /Perms /DocMDP, and Popup + Link still intact!
         let doc = Document::load(&path).unwrap();
@@ -885,10 +911,7 @@ mod tests {
             .filter_map(|d| d.get(b"Subtype").ok()?.as_name().ok())
             .map(|n| String::from_utf8_lossy(n).into_owned())
             .collect();
-        assert_eq!(
-            subtypes,
-            vec!["Highlight", "Text", "Popup", "Ink", "Link"]
-        );
+        assert_eq!(subtypes, vec!["Highlight", "Text", "Popup", "Ink", "Link"]);
     }
 
     #[test]
@@ -910,7 +933,13 @@ mod tests {
 
         // Add /CO referencing both fields to verify partial flatten prunes /CO cleanly.
         let mut doc = Document::load(&path).unwrap();
-        let af_id = doc.catalog().unwrap().get(b"AcroForm").unwrap().as_reference().unwrap();
+        let af_id = doc
+            .catalog()
+            .unwrap()
+            .get(b"AcroForm")
+            .unwrap()
+            .as_reference()
+            .unwrap();
         let fields = doc
             .get_dictionary(af_id)
             .unwrap()
@@ -970,9 +999,8 @@ mod tests {
         let full_path = dir.path().join("xfa-full.pdf");
         xfa_full_fixture(&full_path);
         let before = std::fs::read(&full_path).unwrap();
-        let err =
-            flatten_form_fields_report(full_path.to_string_lossy().to_string(), vec![], None)
-                .unwrap_err();
+        let err = flatten_form_fields_report(full_path.to_string_lossy().to_string(), vec![], None)
+            .unwrap_err();
         assert_eq!(err.code, FORM_XFA_UNSUPPORTED);
         assert_eq!(std::fs::read(&full_path).unwrap(), before);
 
