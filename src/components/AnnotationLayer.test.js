@@ -597,4 +597,166 @@ describe("AnnotationLayer Madde 17 tools & IRT threading", () => {
     await waitFor(() => expect(deleteAnnotation).toHaveBeenCalledWith("s1", 1, 0, "ag-parent"));
     expect(confirmDialog.mock.calls[0][0]).toContain("2 yanıtı");
   });
+
+  it("keeps the thread popover open after /NM backfill on first reply and warns on nested reply delete", async () => {
+    getPageAnnotations
+      .mockResolvedValueOnce([
+        {
+          id: "0",
+          nm: null,
+          annot_type: "Highlight",
+          color: "#facc15",
+          normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 },
+          contents: "Eski vurgu",
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: "0",
+          nm: "ag-backfilled-uuid",
+          annot_type: "Highlight",
+          color: "#facc15",
+          normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 },
+          contents: "Eski vurgu",
+        },
+        {
+          id: "1",
+          nm: "ag-reply-root",
+          annot_type: "Text",
+          color: "#facc15",
+          normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 },
+          contents: "İlk yanıt",
+          parent_nm: "ag-backfilled-uuid",
+          parent_id: "0",
+          reply_type: "R",
+        },
+        {
+          id: "2",
+          nm: "ag-reply-child",
+          annot_type: "Text",
+          color: "#facc15",
+          normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 },
+          contents: "Alt yanıt",
+          parent_nm: "ag-reply-root",
+          parent_id: "1",
+          reply_type: "R",
+        },
+      ]);
+    addAnnotationReply.mockResolvedValue({ contentGeneration: 2 });
+    deleteAnnotation.mockResolvedValue({ contentGeneration: 3 });
+    confirmDialog.mockResolvedValue(true);
+
+    const view = render(AnnotationLayer, {
+      props: { sessionId: "s1", contentGeneration: 1, pageIndex: 0 },
+    });
+    await fireEvent.click(await view.findByTitle("Eski vurgu"));
+    expect(view.getByRole("dialog", { name: "Vurgulama detayları" })).toBeTruthy();
+
+    // First reply targets index "0" since parent had no /NM yet
+    await fireEvent.input(view.getByLabelText("Yanıt metni"), { target: { value: "İlk yanıt" } });
+    await fireEvent.click(view.getByRole("button", { name: "Yanıtla" }));
+    await waitFor(() =>
+      expect(addAnnotationReply).toHaveBeenCalledWith("s1", 1, 0, "0", "İlk yanıt", undefined),
+    );
+
+    // Parent bumps contentGeneration and backend returns backfilled /NM + replies
+    await view.rerender({ contentGeneration: 2 });
+    await waitFor(() => expect(view.getByText("İlk yanıt")).toBeTruthy());
+    // Popover remained open across /NM backfill
+    expect(view.getByRole("dialog", { name: "Vurgulama detayları" })).toBeTruthy();
+
+    // Subsequent reply now uses the backfilled stable /NM
+    await fireEvent.input(view.getByLabelText("Yanıt metni"), { target: { value: "İkinci yanıt" } });
+    await fireEvent.click(view.getByRole("button", { name: "Yanıtla" }));
+    await waitFor(() =>
+      expect(addAnnotationReply).toHaveBeenLastCalledWith(
+        "s1",
+        2,
+        0,
+        "ag-backfilled-uuid",
+        "İkinci yanıt",
+        undefined,
+      ),
+    );
+
+    // Deleting depth-1 reply that has 1 nested child warns about the nested reply
+    const replyDeleteButtons = view.getAllByRole("button", { name: "Yanıtı sil" });
+    await fireEvent.click(replyDeleteButtons[0]);
+    await waitFor(() =>
+      expect(deleteAnnotation).toHaveBeenCalledWith("s1", 2, 0, "ag-reply-root"),
+    );
+    expect(confirmDialog.mock.calls[0][0]).toContain("1 alt yanıtı");
+  });
+
+  it("handles duplicate /NM, pure-digit /NM, and untrimmed /NM without crashing Svelte #each", async () => {
+    getPageAnnotations.mockResolvedValue([
+      {
+        id: "0",
+        nm: "42",
+        annot_type: "Square",
+        color: "#2563eb",
+        normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+        contents: "Sayısal NM",
+      },
+      {
+        id: "1",
+        nm: " spaced-nm ",
+        annot_type: "Square",
+        color: "#16a34a",
+        normalized_rect: { x: 0.4, y: 0.1, width: 0.2, height: 0.1 },
+        contents: "Boşluklu NM",
+      },
+      {
+        id: "2",
+        nm: "dup-nm",
+        annot_type: "Highlight",
+        color: "#facc15",
+        normalized_rect: { x: 0.1, y: 0.4, width: 0.2, height: 0.05 },
+        contents: "Çift NM 1",
+      },
+      {
+        id: "3",
+        nm: "dup-nm",
+        annot_type: "Highlight",
+        color: "#facc15",
+        normalized_rect: { x: 0.4, y: 0.4, width: 0.2, height: 0.05 },
+        contents: "Çift NM 2",
+      },
+    ]);
+    addAnnotationReply.mockResolvedValue({ contentGeneration: 2 });
+
+    const view = render(AnnotationLayer, {
+      props: { sessionId: "s1", contentGeneration: 1, pageIndex: 0 },
+    });
+
+    // All 4 overlays render without Svelte each_key_duplicate error
+    expect(await view.findByTitle("Sayısal NM")).toBeTruthy();
+    expect(view.getByTitle("Boşluklu NM")).toBeTruthy();
+    expect(view.getByTitle("Çift NM 1")).toBeTruthy();
+    expect(view.getByTitle("Çift NM 2")).toBeTruthy();
+
+    // Pure-digit /NM "42" on index "0" must send "0", not "42"
+    await fireEvent.click(view.getByTitle("Sayısal NM"));
+    await fireEvent.input(view.getByLabelText("Yanıt metni"), { target: { value: "r1" } });
+    await fireEvent.click(view.getByRole("button", { name: "Yanıtla" }));
+    await waitFor(() =>
+      expect(addAnnotationReply).toHaveBeenCalledWith("s1", 1, 0, "0", "r1", undefined),
+    );
+
+    // Leading/trailing whitespace /NM must be preserved untrimmed
+    await fireEvent.click(view.getByTitle("Boşluklu NM"));
+    await fireEvent.input(view.getByLabelText("Yanıt metni"), { target: { value: "r2" } });
+    await fireEvent.click(view.getByRole("button", { name: "Yanıtla" }));
+    await waitFor(() =>
+      expect(addAnnotationReply).toHaveBeenLastCalledWith("s1", 1, 0, " spaced-nm ", "r2", undefined),
+    );
+
+    // Duplicate /NM must fall back to 0-based index ("3")
+    await fireEvent.click(view.getByTitle("Çift NM 2"));
+    await fireEvent.input(view.getByLabelText("Yanıt metni"), { target: { value: "r3" } });
+    await fireEvent.click(view.getByRole("button", { name: "Yanıtla" }));
+    await waitFor(() =>
+      expect(addAnnotationReply).toHaveBeenLastCalledWith("s1", 1, 0, "3", "r3", undefined),
+    );
+  });
 });

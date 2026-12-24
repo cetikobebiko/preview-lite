@@ -6,7 +6,8 @@
   import XIcon from "@lucide/svelte/icons/x";
   import { Button } from "$lib/components/ui/button";
   import {
-    annotationKey,
+    annotationDomKey,
+    annotationIpcRef,
     formatAnnotationDate,
     getAnnotationDisplayLabel,
   } from "../utils/annotationThreading.js";
@@ -14,6 +15,7 @@
   let {
     annotation,
     replies = [],
+    duplicateNms = null,
     defaultAuthor = "",
     busy = false,
     errorMessage = "",
@@ -24,21 +26,26 @@
 
   let replyContents = $state("");
   let replyAuthor = $state("");
-  let initializedForKey = $state("");
+  let initializedForId = $state("");
+  let initializedForNm = $state("");
 
-  const currentKey = $derived(annotationKey(annotation));
+  const currentIpcRef = $derived(annotationIpcRef(annotation, duplicateNms));
   const displayLabel = $derived(getAnnotationDisplayLabel(annotation));
   const formattedDate = $derived(formatAnnotationDate(annotation?.modified_at));
   const replyCount = $derived(Array.isArray(replies) ? replies.length : 0);
   const canSubmit = $derived(!busy && replyContents.trim().length > 0 && typeof onAddReply === "function");
 
   $effect(() => {
-    const key = currentKey;
-    if (key !== initializedForKey) {
-      initializedForKey = key;
+    const id = String(annotation?.id ?? "");
+    const nm = typeof annotation?.nm === "string" ? annotation.nm : "";
+    const sameByNm = Boolean(nm && initializedForNm && nm === initializedForNm);
+    const sameById = Boolean(id && initializedForId && id === initializedForId);
+    if (!sameByNm && !sameById) {
       replyContents = "";
       replyAuthor = defaultAuthor ?? "";
     }
+    initializedForId = id;
+    initializedForNm = nm;
   });
 
   const popoverPositionStyle = $derived.by(() => {
@@ -60,7 +67,7 @@
     if (!canSubmit) return;
     const trimmedAuthor = replyAuthor.trim();
     const ok = await onAddReply({
-      parentAnnotId: currentKey,
+      parentAnnotId: currentIpcRef,
       contents: replyContents,
       author: trimmedAuthor ? trimmedAuthor : undefined,
     });
@@ -116,7 +123,7 @@
           aria-label="Açıklamayı sil"
           title={replyCount > 0 ? `Açıklamayı ve ${replyCount} yanıtı sil` : "Açıklamayı sil"}
           disabled={busy}
-          onclick={() => onDeleteAnnotation({ annotId: currentKey, isParent: true, replyCount })}
+          onclick={() => onDeleteAnnotation({ annotId: currentIpcRef, isParent: true, replyCount })}
         >
           <TrashIcon class="size-3.5" />
         </Button>
@@ -152,9 +159,10 @@
 
   {#if replyCount > 0}
     <ul class="reply-list" aria-label="Yanıtlar">
-      {#each replies as item (annotationKey(item.annotation))}
+      {#each replies as item, replyIdx (annotationDomKey(item.annotation, replyIdx))}
         {@const reply = item.annotation}
-        {@const replyKey = annotationKey(reply)}
+        {@const replyRef = annotationIpcRef(reply, duplicateNms)}
+        {@const replyDescendantCount = item.descendantCount ?? 0}
         {@const replyDate = formatAnnotationDate(reply.modified_at)}
         {@const indentPx = Math.min(Math.max(0, (item.depth ?? 1) - 1), 3) * 12}
         <li class="reply-item" style:margin-left="{indentPx}px">
@@ -171,9 +179,14 @@
                 type="button"
                 class="reply-delete-btn"
                 aria-label="Yanıtı sil"
-                title="Yanıtı sil"
+                title={replyDescendantCount > 0 ? `Yanıtı ve ${replyDescendantCount} alt yanıtı sil` : "Yanıtı sil"}
                 disabled={busy}
-                onclick={() => onDeleteAnnotation({ annotId: replyKey, isParent: false, replyCount: 0 })}
+                onclick={() =>
+                  onDeleteAnnotation({
+                    annotId: replyRef,
+                    isParent: false,
+                    replyCount: replyDescendantCount,
+                  })}
               >
                 <TrashIcon class="size-3" />
               </button>

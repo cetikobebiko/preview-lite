@@ -1,6 +1,7 @@
 import { STANDARD_STAMP_OPTIONS } from "../stores/annotationState.svelte.js";
 
 const NON_OVERLAY_TYPES = new Set(["popup", "widget", "xfawidget", "link"]);
+const PURE_ASCII_DIGITS = /^\d+$/;
 
 const STAMP_BY_VALUE = new Map(
   STANDARD_STAMP_OPTIONS.map((item) => [item.value, item]),
@@ -22,9 +23,45 @@ const TYPE_LABELS = Object.freeze({
   stamp: "Damga",
 });
 
-export function annotationKey(ann) {
+/**
+ * Returns true if `nm` can safely be passed as a `/NM` identifier to the backend
+ * per #99 §1: backend treats pure ASCII digits as a 0-based `/Annots` index and
+ * non-digit strings as an exact (untrimmed) `/NM` match.
+ */
+export function isSafeNmRef(nm) {
+  return (
+    typeof nm === "string" &&
+    nm.length > 0 &&
+    nm.trim().length > 0 &&
+    !PURE_ASCII_DIGITS.test(nm)
+  );
+}
+
+/**
+ * Resolves the authoritative backend `annot_id` / `parent_annot_id` string for IPC.
+ * Prefers the exact untrimmed `/NM` when it is non-blank, non-pure-digits, and unique
+ * on the page; otherwise falls back to the 0-based `id` index string.
+ */
+export function annotationIpcRef(ann, duplicateNms = null) {
   if (!ann || typeof ann !== "object") return "";
-  return (typeof ann.nm === "string" && ann.nm.trim()) || String(ann.id ?? "");
+  if (isSafeNmRef(ann.nm) && (!duplicateNms || !duplicateNms.has(ann.nm))) {
+    return ann.nm;
+  }
+  return String(ann.id ?? "");
+}
+
+/**
+ * Produces a collision-free key for Svelte 5 `{#each}` blocks even when external
+ * or merged PDFs contain duplicate `/NM` values on the same page.
+ */
+export function annotationDomKey(ann, index = 0) {
+  const idPart = ann?.id != null ? String(ann.id) : "";
+  const nmPart = typeof ann?.nm === "string" ? ann.nm : "";
+  return `${index}:${idPart}:${nmPart}`;
+}
+
+export function annotationKey(ann, duplicateNms = null) {
+  return annotationIpcRef(ann, duplicateNms);
 }
 
 export function isNonOverlayAnnotation(ann) {
@@ -97,27 +134,38 @@ export function formatAnnotationDate(raw) {
 /**
  * Filters out non-overlay annotations (`Popup`, `Widget`, `XfaWidget`, `Link`) and
  * `/RT /R` replies from top-level page overlays, then groups replies under their root
- * top-level parent (`parent_nm || parent_id`) with cycle protection.
+ * top-level parent (`parent_nm || parent_id`) with cycle protection and descendant counts.
+ *
+ * `repliesByParent` is keyed by the top-level annotation object reference, making it
+ * immune to duplicate `/NM` values in external/merged PDFs.
  *
  * @param {Array<Record<string, any>>} rawAnnotations
  * @returns {{
  *   topLevel: Array<Record<string, any>>,
- *   repliesByParent: Map<string, Array<{ annotation: Record<string, any>, depth: number }>>,
+ *   repliesByParent: Map<Record<string, any>, Array<{ annotation: Record<string, any>, depth: number, descendantCount: number }>>,
+ *   duplicateNms: Set<string>,
  * }}
  */
 export function partitionPageAnnotations(rawAnnotations) {
   const list = Array.isArray(rawAnnotations) ? rawAnnotations : [];
+  const nmCounts = new Map();
   const byNm = new Map();
   const byId = new Map();
 
   for (const ann of list) {
     if (!ann || typeof ann !== "object") continue;
-    if (typeof ann.nm === "string" && ann.nm.length > 0 && !byNm.has(ann.nm)) {
-      byNm.set(ann.nm, ann);
+    if (typeof ann.nm === "string" && ann.nm.length > 0) {
+      nmCounts.set(ann.nm, (nmCounts.get(ann.nm) ?? 0) + 1);
+      if (!byNm.has(ann.nm)) byNm.set(ann.nm, ann);
     }
     if (ann.id != null && !byId.has(String(ann.id))) {
       byId.set(String(ann.id), ann);
     }
+  }
+
+  const duplicateNms = new Set();
+  for (const [nm, count] of nmCounts) {
+    if (count > 1) duplicateNms.add(nm);
   }
 
   const topLevel = [];
@@ -135,22 +183,38 @@ export function partitionPageAnnotations(rawAnnotations) {
     topLevelSet.add(ann);
   }
 
+  const resolveParent = (ann) => {
+    const hasUniqueNm =
+      typeof ann.parent_nm === "string" &&
+      ann.parent_nm.length > 0 &&
+      !duplicateNms.has(ann.parent_nm);
+    if (hasUniqueNm) {
+      const match = byNm.get(ann.parent_nm);
+      if (match) return match;
+    }
+    if (ann.parent_id != null && String(ann.parent_id).length > 0) {
+      const match = byId.get(String(ann.parent_id));
+      if (match) return match;
+    }
+    if (typeof ann.parent_nm === "string" && ann.parent_nm.length > 0) {
+      return byNm.get(ann.parent_nm);
+    }
+    return undefined;
+  };
+
   const repliesByParent = new Map();
+  const replyAncestorChain = new Map();
+  const descendantCounts = new Map();
 
   for (const reply of replyCandidates) {
     const visited = new Set([reply]);
+    const replyAncestors = [];
     let current = reply;
     let depth = 0;
     let rootParent = null;
 
     while (current) {
-      const parent =
-        (typeof current.parent_nm === "string" && current.parent_nm.length > 0
-          ? byNm.get(current.parent_nm)
-          : undefined) ??
-        (current.parent_id != null && String(current.parent_id).length > 0
-          ? byId.get(String(current.parent_id))
-          : undefined);
+      const parent = resolveParent(current);
 
       if (!parent || visited.has(parent)) {
         // Broken reference or cycle detected — stop safely.
@@ -169,18 +233,28 @@ export function partitionPageAnnotations(rawAnnotations) {
         rootParent = null;
         break;
       }
+      replyAncestors.push(parent);
       current = parent;
     }
 
     if (!rootParent) continue;
-    const key = annotationKey(rootParent);
-    const bucket = repliesByParent.get(key);
-    const entry = { annotation: reply, depth };
+    replyAncestorChain.set(reply, replyAncestors);
+    for (const ancestor of replyAncestors) {
+      descendantCounts.set(ancestor, (descendantCounts.get(ancestor) ?? 0) + 1);
+    }
+    const entry = { annotation: reply, depth, descendantCount: 0 };
+    const bucket = repliesByParent.get(rootParent);
     if (bucket) bucket.push(entry);
-    else repliesByParent.set(key, [entry]);
+    else repliesByParent.set(rootParent, [entry]);
   }
 
-  return { topLevel, repliesByParent };
+  for (const bucket of repliesByParent.values()) {
+    for (const entry of bucket) {
+      entry.descendantCount = descendantCounts.get(entry.annotation) ?? 0;
+    }
+  }
+
+  return { topLevel, repliesByParent, duplicateNms };
 }
 
 /**

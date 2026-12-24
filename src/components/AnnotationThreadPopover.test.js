@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import AnnotationThreadPopover from "./AnnotationThreadPopover.svelte";
+import {
+  annotationDomKey,
+  annotationIpcRef,
+  partitionPageAnnotations,
+} from "../utils/annotationThreading.js";
 
 afterEach(() => cleanup());
 
@@ -134,5 +139,27 @@ describe("AnnotationThreadPopover", () => {
     // Escape closes popover
     await fireEvent.keyDown(view.getByRole("dialog"), { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("enforces #99 §1 annot_id IPC ref rules and collision-free DOM keys for external PDFs", () => {
+    expect(annotationIpcRef({ id: "0", nm: "ag-123" })).toBe("ag-123");
+    expect(annotationIpcRef({ id: "0", nm: "42" })).toBe("0");
+    expect(annotationIpcRef({ id: "1", nm: "  ext-nm  " })).toBe("  ext-nm  ");
+    expect(annotationIpcRef({ id: "2", nm: "   " })).toBe("2");
+    expect(annotationIpcRef({ id: "3", nm: "dup" }, new Set(["dup"]))).toBe("3");
+
+    const k0 = annotationDomKey({ id: "0", nm: "dup" }, 0);
+    const k1 = annotationDomKey({ id: "1", nm: "dup" }, 1);
+    expect(k0).not.toBe(k1);
+
+    const partitioned = partitionPageAnnotations([
+      { id: "0", nm: "p1", annot_type: "Text", normalized_rect: { x: 0, y: 0, width: 0.1, height: 0.1 } },
+      { id: "1", nm: "r1", annot_type: "Text", parent_nm: "p1", reply_type: "R" },
+      { id: "2", nm: "r2", annot_type: "Text", parent_nm: "r1", reply_type: "R" },
+    ]);
+    const entries = partitioned.repliesByParent.get(partitioned.topLevel[0]);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({ depth: 1, descendantCount: 1 });
+    expect(entries[1]).toMatchObject({ depth: 2, descendantCount: 0 });
   });
 });

@@ -19,7 +19,7 @@
     paddedNormalizedRectForPoints,
   } from "../utils/pdfGeometry.js";
   import {
-    annotationKey,
+    annotationDomKey,
     computeArrowheadGeometry,
     getStampPreviewText,
     isArrowAnnotation,
@@ -104,7 +104,9 @@
   let polygonPoints = $state([]);
   let polygonHoverPoint = $state(null);
 
-  let selectedAnnotKey = $state(null);
+  // Tracks both `/NM` (if present and safe) and fallback 0-based `id` so selection
+  // stays open when the first reply backfills `/NM` on a previously `/NM`-less parent.
+  let selectedAnnotRef = $state(null);
   let popoverBusy = $state(false);
   let popoverError = $state("");
 
@@ -117,14 +119,36 @@
   const partitioned = $derived(partitionPageAnnotations(annotations));
   const topLevelAnnotations = $derived(partitioned.topLevel);
   const repliesByParent = $derived(partitioned.repliesByParent);
-  const selectedAnnotation = $derived(
-    selectedAnnotKey
-      ? topLevelAnnotations.find((ann) => annotationKey(ann) === selectedAnnotKey) ?? null
-      : null,
-  );
+  const duplicateNms = $derived(partitioned.duplicateNms);
+  const selectedAnnotation = $derived.by(() => {
+    if (!selectedAnnotRef) return null;
+    if (selectedAnnotRef.nm && !duplicateNms.has(selectedAnnotRef.nm)) {
+      const byNm = topLevelAnnotations.find((ann) => ann.nm === selectedAnnotRef.nm);
+      if (byNm) return byNm;
+    }
+    return (
+      topLevelAnnotations.find((ann) => String(ann.id ?? "") === selectedAnnotRef.id) ?? null
+    );
+  });
   const selectedReplies = $derived(
-    selectedAnnotation ? repliesByParent.get(annotationKey(selectedAnnotation)) ?? [] : [],
+    selectedAnnotation ? repliesByParent.get(selectedAnnotation) ?? [] : [],
   );
+
+  // Sync `/NM` into `selectedAnnotRef` once the backend backfills `/NM` on a parent.
+  $effect(() => {
+    const ann = selectedAnnotation;
+    untrack(() => {
+      if (!ann || !selectedAnnotRef) return;
+      const resolvedNm =
+        typeof ann.nm === "string" && ann.nm.length > 0 && !duplicateNms.has(ann.nm)
+          ? ann.nm
+          : null;
+      const resolvedId = String(ann.id ?? "");
+      if (selectedAnnotRef.nm !== resolvedNm || selectedAnnotRef.id !== resolvedId) {
+        selectedAnnotRef = { nm: resolvedNm, id: resolvedId };
+      }
+    });
+  });
 
   const previewWidth = $derived(
     layerRef?.offsetWidth > 0 ? layerRef.offsetWidth : pageWidth > 0 ? pageWidth : 600,
@@ -219,7 +243,7 @@
         polygonHoverPoint = null;
       }
       if (Object.hasOwn(ANNOT_TYPES, tool)) {
-        selectedAnnotKey = null;
+        selectedAnnotRef = null;
         popoverError = "";
       }
     });
@@ -231,7 +255,7 @@
       if (!request.sessionId || request.pageIndex < 0) {
         loadSequence += 1;
         annotations = [];
-        selectedAnnotKey = null;
+        selectedAnnotRef = null;
         popoverError = "";
         resetDrawingState();
         lastSessionId = "";
@@ -240,7 +264,7 @@
       }
       if (request.sessionId !== lastSessionId || request.pageIndex !== lastPageIndex) {
         annotations = [];
-        selectedAnnotKey = null;
+        selectedAnnotRef = null;
         popoverError = "";
         resetDrawingState();
         lastSessionId = request.sessionId;
@@ -337,8 +361,8 @@
         event.preventDefault();
         void commitPolygon(snapshotIdentity());
       }
-    } else if (event.key === "Escape" && selectedAnnotKey) {
-      selectedAnnotKey = null;
+    } else if (event.key === "Escape" && selectedAnnotRef) {
+      selectedAnnotRef = null;
       popoverError = "";
     }
   }
@@ -728,9 +752,11 @@
     const message =
       isParent && replyCount > 0
         ? `Bu açıklamayı ve bağlı ${replyCount} yanıtı silmek istediğinize emin misiniz?`
-        : isParent
-          ? "Bu açıklamayı silmek istediğinize emin misiniz?"
-          : "Bu yanıtı silmek istediğinize emin misiniz?";
+        : !isParent && replyCount > 0
+          ? `Bu yanıtı ve bağlı ${replyCount} alt yanıtı silmek istediğinize emin misiniz?`
+          : isParent
+            ? "Bu açıklamayı silmek istediğinize emin misiniz?"
+            : "Bu yanıtı silmek istediğinize emin misiniz?";
     const confirmed = await confirmDialog(message, {
       title: isParent ? "Açıklamayı Sil" : "Yanıtı Sil",
       kind: "warning",
@@ -746,7 +772,7 @@
         annotId,
       );
       if (!destroyed && identity.sessionId === sessionId) {
-        if (isParent) selectedAnnotKey = null;
+        if (isParent) selectedAnnotRef = null;
         onsessionSnapshot?.(sessionSnapshot);
       }
     } catch (err) {
@@ -773,10 +799,9 @@
   onpointercancel={handlePointerCancel}
   ondblclick={handleDblClick}
 >
-  {#each topLevelAnnotations as ann (annotationKey(ann))}
-    {@const key = annotationKey(ann)}
-    {@const replies = repliesByParent.get(key) ?? []}
-    {@const isSelected = selectedAnnotKey === key}
+  {#each topLevelAnnotations as ann, annIdx (annotationDomKey(ann, annIdx))}
+    {@const replies = repliesByParent.get(ann) ?? []}
+    {@const isSelected = selectedAnnotation === ann}
     {#if ann.normalized_rect}
       <button
         type="button"
@@ -787,7 +812,12 @@
         onclick={(event) => {
           if (drawing) return;
           event.stopPropagation();
-          selectedAnnotKey = isSelected ? null : key;
+          selectedAnnotRef = isSelected
+            ? null
+            : {
+                nm: typeof ann.nm === "string" && ann.nm.length > 0 && !duplicateNms.has(ann.nm) ? ann.nm : null,
+                id: String(ann.id ?? ""),
+              };
           popoverError = "";
         }}
       >
@@ -939,13 +969,14 @@
     <AnnotationThreadPopover
       annotation={selectedAnnotation}
       replies={selectedReplies}
+      {duplicateNms}
       defaultAuthor={author}
       busy={popoverBusy}
       errorMessage={popoverError}
       onAddReply={handleAddReply}
       onDeleteAnnotation={handleDeleteAnnotation}
       onClose={() => {
-        selectedAnnotKey = null;
+        selectedAnnotRef = null;
         popoverError = "";
       }}
     />
