@@ -27,6 +27,23 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-24, Item 17 (Annotations: Line, Arrow, Polygon, FreeText, Stamp, and IRT Replies):
+> `add_session_annotation` (`addSessionAnnotation`, `PROTECTED_CONTRACT_IDS`) is extended to support 13
+> `annotType` values (`Highlight`, `Underline`, `StrikeOut`, `Squiggly`, `Square`, `Circle`, `Ink`,
+> `Text`, `Line`, `Arrow`, `Polygon`, `FreeText`, `Stamp`) and an optional validated `options` object
+> (`AnnotationOptions`, camelCase, `deny_unknown_fields`): `points` (2 normalized points for `Line`/`Arrow`,
+> 3..=256 for `Polygon`), `strokeWidth` (`0.5..=24.0`), `fillColor` (`""` or `#RRGGBB`), `opacity`
+> (`0.05..=1.0`), `lineEnding` (`"ClosedArrow" | "OpenArrow"`, `Arrow` only), `fontSize` (`6.0..=72.0`,
+> `FreeText` only), `stampName` (`"Approved" | "Draft" | "Confidential" | "Reviewed" | "Final" | "NotApproved"`,
+> `Stamp` only), and `author` (`<= 255` chars, no control chars). A new isolated session mutation command
+> `add_session_annotation_reply(sessionId, expectedContentGeneration, pageIndex, parentAnnotId, contents, author?)`
+> (`addSessionAnnotationReply`, `PROTECTED_CONTRACT_IDS`, `MutationRecipe::AddAnnotationReply`) writes an
+> `/IRT` indirect reference + `/RT /R` reply incrementally and is guarded by `guardFeatureAction("annotation", ...)`
+> and `ensureSignedIncrementalEditAccepted(...)`. `get_session_page_annotations` enriches `AnnotationData` with
+> `/NM`, `/IRT` (`parent_id`, `parent_nm`, `reply_type`), `author`, `modified_at`, `subject`, `stamp_name`, and
+> `line_endings`; `delete_session_annotation` accepts either a 0-based index or `/NM` and cascade-deletes
+> transitive `/IRT` replies and linked `/Popup` annotations in one atomic incremental save.
+
 > Current-state note — 2026-12-23, Item 16 (Form Filling: Reset, Flatten, Glyph-Loss Option A, XFA Guards):
 > Two new isolated session mutation commands are registered in `generate_handler!`:
 > `reset_session_form_fields(sessionId, expectedContentGeneration, pages)` (`MutationRecipe::ResetFormFields`,

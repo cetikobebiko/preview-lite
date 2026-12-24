@@ -133,6 +133,7 @@ describe("backend service boundaries", () => {
       "flattenSessionFormFields",
       "getSessionPageAnnotations",
       "addSessionAnnotation",
+      "addSessionAnnotationReply",
       "deleteSessionAnnotation",
     ]) {
       expect(PROTECTED_CONTRACT_IDS).toContain(requiredId);
@@ -275,6 +276,7 @@ describe("backend service boundaries", () => {
       "reorderSessionPages",
       "insertSessionBlankPage",
       "addSessionAnnotation",
+      "addSessionAnnotationReply",
       "deleteSessionAnnotation",
       "fillSessionFormFields",
       "resetSessionFormFields",
@@ -690,6 +692,7 @@ describe("backend service boundaries", () => {
       "reorder_session_pages",
       "insert_session_blank_page",
       "add_session_annotation",
+      "add_session_annotation_reply",
       "delete_session_annotation",
       "fill_session_form_fields",
       "reset_session_form_fields",

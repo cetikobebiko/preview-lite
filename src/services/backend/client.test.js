@@ -226,6 +226,134 @@ describe("validated backend client", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it("validates Madde 17 annotation types, options bounds, and IRT replies", async () => {
+    const base = {
+      sessionId: "document",
+      expectedContentGeneration: 1,
+      pageIndex: 0,
+      normalizedRect: { x: 0.1, y: 0.1, width: 0.3, height: 0.2 },
+      color: "#2563EB",
+    };
+    invokeMock.mockResolvedValue({ id: "document", contentGeneration: 2 });
+
+    await callBackend("addSessionAnnotation", {
+      ...base,
+      annotType: "Line",
+      contents: null,
+      options: {
+        points: [{ x: 0.1, y: 0.2 }, { x: 0.4, y: 0.2 }],
+        strokeWidth: 2.5,
+        opacity: 0.85,
+        author: "Umut",
+      },
+    });
+    await callBackend("addSessionAnnotation", {
+      ...base,
+      annotType: "Arrow",
+      options: {
+        points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.3 }],
+        strokeWidth: 3,
+        lineEnding: "OpenArrow",
+      },
+    });
+    await callBackend("addSessionAnnotation", {
+      ...base,
+      annotType: "Polygon",
+      options: {
+        points: [{ x: 0.1, y: 0.1 }, { x: 0.4, y: 0.1 }, { x: 0.25, y: 0.3 }],
+        fillColor: "#FEF08A",
+        strokeWidth: 1.5,
+        opacity: 0.7,
+      },
+    });
+    await callBackend("addSessionAnnotation", {
+      ...base,
+      annotType: "FreeText",
+      contents: "İğne, Şişe, Çığlık, Özgür Ülke",
+      options: { fontSize: 14, fillColor: "", opacity: 1 },
+    });
+    await callBackend("addSessionAnnotation", {
+      ...base,
+      annotType: "Stamp",
+      options: { stampName: "Confidential", opacity: 0.9 },
+    });
+    await callBackend("addSessionAnnotationReply", {
+      sessionId: "document",
+      expectedContentGeneration: 1,
+      pageIndex: 0,
+      parentAnnotId: "ag-1234",
+      contents: "Katılıyorum, güncellendi.",
+      author: "Denetçi",
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(6);
+    invokeMock.mockReset();
+
+    const invalidAnnotations = [
+      [{ ...base, annotType: "Popup" }, "expected one of"],
+      [{ ...base, annotType: "Highlight", color: "red" }, "color"],
+      [{ ...base, annotType: "Highlight", color: "#GGGGGG" }, "color must be #RRGGBB"],
+      [{ ...base, annotType: "Line" }, "exactly 2 points"],
+      [{ ...base, annotType: "Arrow", options: { points: [{ x: 0.1, y: 0.1 }] } }, "exactly 2 points"],
+      [{ ...base, annotType: "Polygon", options: { points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] } }, "3 to 256"],
+      [
+        {
+          ...base,
+          annotType: "Polygon",
+          options: { points: Array.from({ length: 257 }, (_, i) => ({ x: i / 300, y: 0.1 })) },
+        },
+        "at most 256",
+      ],
+      [{ ...base, annotType: "Square", options: { points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }] } }, "only allowed for Line"],
+      [{ ...base, annotType: "Line", options: { points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }], lineEnding: "ClosedArrow" } }, "only allowed for Arrow"],
+      [{ ...base, annotType: "Arrow", options: { points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }], lineEnding: "Diamond" } }, "expected one of"],
+      [{ ...base, annotType: "Line", options: { points: [{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.2 }], fontSize: 12 } }, "only allowed for FreeText"],
+      [{ ...base, annotType: "FreeText", contents: "   " }, "non-empty contents"],
+      [{ ...base, annotType: "FreeText", contents: "abc\u0007def" }, "control characters"],
+      [{ ...base, annotType: "FreeText", contents: "a".repeat(32_769) }, "32768"],
+      [{ ...base, annotType: "FreeText", contents: "ok", options: { fontSize: 5 } }, "fontSize"],
+      [{ ...base, annotType: "FreeText", contents: "ok", options: { fontSize: 73 } }, "fontSize"],
+      [{ ...base, annotType: "Stamp" }, "options.stampName"],
+      [{ ...base, annotType: "Stamp", options: { stampName: "CustomStamp" } }, "expected one of"],
+      [{ ...base, annotType: "Highlight", options: { stampName: "Approved" } }, "only allowed for Stamp"],
+      [{ ...base, annotType: "Highlight", options: { strokeWidth: 0.4 } }, "strokeWidth"],
+      [{ ...base, annotType: "Highlight", options: { strokeWidth: 25 } }, "strokeWidth"],
+      [{ ...base, annotType: "Highlight", options: { opacity: 0.04 } }, "opacity"],
+      [{ ...base, annotType: "Highlight", options: { fillColor: "#12345G" } }, "fillColor"],
+      [{ ...base, annotType: "Highlight", options: { author: "bad\nauthor" } }, "control characters"],
+      [{ ...base, annotType: "Highlight", options: { author: "a".repeat(256) } }, "255"],
+      [{ ...base, annotType: "Highlight", options: { unexpected: 1 } }, "unknown field"],
+    ];
+    for (const [payload, message] of invalidAnnotations) {
+      await expect(callBackend("addSessionAnnotation", payload)).rejects.toMatchObject({
+        command: "add_session_annotation",
+        message: expect.stringContaining(message),
+      });
+    }
+
+    const replyBase = {
+      sessionId: "document",
+      expectedContentGeneration: 1,
+      pageIndex: 0,
+      parentAnnotId: "0",
+      contents: "Yanıt",
+    };
+    for (const [payload, message] of [
+      [{ ...replyBase, parentAnnotId: "   " }, "parentAnnotId"],
+      [{ ...replyBase, contents: "   " }, "contents"],
+      [{ ...replyBase, contents: "bad\u0000text" }, "control characters"],
+      [{ ...replyBase, contents: "x".repeat(32_769) }, "32768"],
+      [{ ...replyBase, author: "bad\tauthor" }, "control characters"],
+      [{ ...replyBase, author: "x".repeat(256) }, "255"],
+      [{ ...replyBase, extra: true }, "unknown field"],
+    ]) {
+      await expect(callBackend("addSessionAnnotationReply", payload)).rejects.toMatchObject({
+        command: "add_session_annotation_reply",
+        message: expect.stringContaining(message),
+      });
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("validates form authoring ops before invoking the backend", async () => {
     const base = { sessionId: "document", expectedContentGeneration: 2 };
     const rect = { x: 0.1, y: 0.1, width: 0.2, height: 0.05 };

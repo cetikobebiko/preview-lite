@@ -8,6 +8,11 @@
   import SquareIcon from "@lucide/svelte/icons/square";
   import CircleIcon from "@lucide/svelte/icons/circle";
   import PencilIcon from "@lucide/svelte/icons/pencil";
+  import MinusIcon from "@lucide/svelte/icons/minus";
+  import MoveUpRightIcon from "@lucide/svelte/icons/move-up-right";
+  import PentagonIcon from "@lucide/svelte/icons/pentagon";
+  import TypeOutlineIcon from "@lucide/svelte/icons/type-outline";
+  import StampIcon from "@lucide/svelte/icons/stamp";
   import SquareMousePointerIcon from "@lucide/svelte/icons/square-mouse-pointer";
   import TextCursorInputIcon from "@lucide/svelte/icons/text-cursor-input";
   import CalendarIcon from "@lucide/svelte/icons/calendar";
@@ -21,12 +26,10 @@
   import RotateCcwIcon from "@lucide/svelte/icons/rotate-ccw";
   import LayersIcon from "@lucide/svelte/icons/layers";
   import FormFieldProperties from "./FormFieldProperties.svelte";
+  import AnnotationStyleControls from "./AnnotationStyleControls.svelte";
   import { isFormTool } from "../stores/formDesignState.svelte.js";
-  import Settings2Icon from "@lucide/svelte/icons/settings-2";
-  import * as Popover from "$lib/components/ui/popover";
   import * as ToggleGroup from "$lib/components/ui/toggle-group";
   import * as Tooltip from "$lib/components/ui/tooltip";
-  import { Slider } from "$lib/components/ui/slider";
   import { buttonVariants } from "$lib/components/ui/button";
   import { cn } from "$lib/utils";
   import { badgeLabel } from "../services/app/toolbarMenu.js";
@@ -80,8 +83,13 @@
     { value: "squiggly", label: "Dalgalı altı çizili", icon: SplineIcon, gated: true, imageSupported: false },
     { value: "square", label: "Dikdörtgen", icon: SquareIcon, gated: true, imageSupported: true },
     { value: "circle", label: "Elips", icon: CircleIcon, gated: true, imageSupported: false },
+    { value: "line", label: "Çizgi", icon: MinusIcon, gated: true, imageSupported: false },
+    { value: "arrow", label: "Ok", icon: MoveUpRightIcon, gated: true, imageSupported: false },
+    { value: "polygon", label: "Çokgen", icon: PentagonIcon, gated: true, imageSupported: false },
     { value: "ink", label: "Serbest çizim", icon: PencilIcon, gated: true, imageSupported: true },
     { value: "text", label: "Metin notu", icon: TypeIcon, gated: true, imageSupported: true },
+    { value: "freetext", label: "Serbest metin", icon: TypeOutlineIcon, gated: true, imageSupported: false },
+    { value: "stamp", label: "Damga", icon: StampIcon, gated: true, imageSupported: false },
   ];
   const visibleTools = $derived(
     tools.filter((tool) => (!tool.gated || annotationState.visible) && (isPdf || tool.imageSupported)),
@@ -184,46 +192,13 @@
     {#if annotationState.visible && !isFormTool(annotation.activeTool)}
       <div class="h-5 w-px bg-border" aria-hidden="true"></div>
 
-      <label
-        class={cn("relative size-6 cursor-pointer rounded-full border border-black/10 shadow-xs dark:border-white/15", !annotationState.runnable && "pointer-events-none opacity-50")}
-        style:background-color={annotation.activeColor}
-        title="Açıklama rengi"
-      >
-        <input type="color" class="sr-only" aria-label="Açıklama rengi" bind:value={annotation.activeColor} disabled={!annotationState.runnable} />
-      </label>
-
-      <Popover.Root bind:open={() => ui.settingsPopover && annotationState.runnable, (open) => (ui.settingsPopover = open)}>
-        <Popover.Trigger
-          class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
-          aria-label="Çizim ayarları"
-          disabled={!annotationState.runnable}
-        >
-          <Settings2Icon />
-        </Popover.Trigger>
-        <Popover.Content align="start" class="w-56 space-y-3">
-          <div class="space-y-1.5">
-            <p class="text-xs font-medium text-muted-foreground">Kalem rengi</p>
-            <div class="flex gap-2">
-              {#each colorPalette as color (color)}
-                <button
-                  type="button"
-                  class={cn("size-6 rounded-full border border-black/10 dark:border-white/15", annotation.strokeColor === color && "ring-2 ring-primary ring-offset-2 ring-offset-popover")}
-                  style:background-color={color}
-                  aria-label="Renk {color}"
-                  aria-pressed={annotation.strokeColor === color}
-                  onclick={() => (annotation.strokeColor = color)}
-                ></button>
-              {/each}
-            </div>
-          </div>
-          <div class="space-y-1.5">
-            <p class="flex justify-between text-xs font-medium text-muted-foreground">
-              Kalınlık <span class="tabular-nums">{annotation.strokeSize} px</span>
-            </p>
-            <Slider type="single" min={1} max={16} step={1} bind:value={annotation.strokeSize} aria-label="Kalem kalınlığı" />
-          </div>
-        </Popover.Content>
-      </Popover.Root>
+      <AnnotationStyleControls
+        {isPdf}
+        {annotation}
+        {ui}
+        runnable={annotationState.runnable}
+        {colorPalette}
+      />
 
       {#if annotationState.badge}
         <span class="rounded-sm bg-muted px-1.5 text-[10px] text-muted-foreground" title={annotationState.warning}>{badgeLabel(annotationState.badge)}</span>

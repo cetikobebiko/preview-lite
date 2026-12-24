@@ -261,6 +261,14 @@ export async function flattenFormFields(
   });
 }
 
+function isFeatureContextArg(value) {
+  return (
+    value != null &&
+    typeof value === "object" &&
+    ("build" in value || "platform" in value)
+  );
+}
+
 // `normalizedRect`: sayfa görüntü uzayında normalize dikdörtgen (bkz. contracts.js).
 export async function addAnnotation(
   sessionId,
@@ -270,14 +278,39 @@ export async function addAnnotation(
   normalizedRect,
   color,
   contents,
-  context = getRuntimeFeatureContext(),
+  optionsOrContext = undefined,
+  context = undefined,
 ) {
+  const hasExplicitContext = context !== undefined;
+  const annotOptions =
+    !hasExplicitContext && isFeatureContextArg(optionsOrContext)
+      ? undefined
+      : optionsOrContext;
+  const effectiveContext = hasExplicitContext
+    ? context
+    : isFeatureContextArg(optionsOrContext)
+      ? optionsOrContext
+      : getRuntimeFeatureContext();
+
   return await guardFeatureAction(
     "annotation",
-    context,
+    effectiveContext,
     async () => {
       await ensureSignedIncrementalEditAccepted(sessionId, generation, "Açıklama ekleme");
       try {
+        if (annotOptions !== undefined) {
+          return await sessionBackend.addSessionAnnotation(
+            sessionId,
+            generation,
+            pageIndex,
+            annotType,
+            normalizedRect,
+            color,
+            contents,
+            undefined,
+            annotOptions,
+          );
+        }
         return await sessionBackend.addSessionAnnotation(
           sessionId,
           generation,
@@ -289,6 +322,37 @@ export async function addAnnotation(
         );
       } catch (error) {
         console.error("Açıklama ekleme hatası:", error);
+        throw error;
+      }
+    },
+  );
+}
+
+export async function addAnnotationReply(
+  sessionId,
+  generation,
+  pageIndex,
+  parentAnnotId,
+  contents,
+  author = undefined,
+  context = getRuntimeFeatureContext(),
+) {
+  return await guardFeatureAction(
+    "annotation",
+    context,
+    async () => {
+      await ensureSignedIncrementalEditAccepted(sessionId, generation, "Açıklama yanıtı ekleme");
+      try {
+        return await sessionBackend.addSessionAnnotationReply(
+          sessionId,
+          generation,
+          pageIndex,
+          parentAnnotId,
+          contents,
+          author,
+        );
+      } catch (error) {
+        console.error("Açıklama yanıtı ekleme hatası:", error);
         throw error;
       }
     },

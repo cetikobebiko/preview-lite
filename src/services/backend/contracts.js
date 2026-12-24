@@ -115,8 +115,89 @@ const normalizedPageRect = objectOf(
       : null,
 );
 
-// print_imposition::PrintLayoutRequest: paper by print_layout::PAPERS name, mode tagged by kind.
 const enumOf = (...values) => Object.freeze({ type: "string", enum: Object.freeze(values) });
+
+// Annotation validation bounds (Madde 17; mirrors `annotations.rs` preflight).
+const ANNOTATION_HEX_COLOR_PATTERN = /^#[0-9A-Fa-f]{6}$/;
+const ANNOTATION_TEXT_CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const ANNOTATION_AUTHOR_CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
+const ANNOTATION_TEXT_MAX_LENGTH = 32_768;
+const ANNOTATION_AUTHOR_MAX_LENGTH = 255;
+const ANNOTATION_MAX_POLYGON_VERTICES = 256;
+const annotationTypeEnum = enumOf(
+  "Highlight",
+  "Underline",
+  "StrikeOut",
+  "Squiggly",
+  "Square",
+  "Circle",
+  "Ink",
+  "Text",
+  "Line",
+  "Arrow",
+  "Polygon",
+  "FreeText",
+  "Stamp",
+);
+const annotationLineEndingEnum = enumOf("ClosedArrow", "OpenArrow");
+const annotationStampNameEnum = enumOf(
+  "Approved",
+  "Draft",
+  "Confidential",
+  "Reviewed",
+  "Final",
+  "NotApproved",
+);
+const annotationPointCoordType = Object.freeze({
+  type: "number",
+  min: -NORMALIZED_RECT_EPSILON,
+  max: 1 + NORMALIZED_RECT_EPSILON,
+});
+const annotationNormalizedPoint = objectOf({
+  x: annotationPointCoordType,
+  y: annotationPointCoordType,
+});
+const annotationOptionsWire = objectOf(
+  {},
+  {
+    points: nullable(
+      Object.freeze({
+        type: "array",
+        items: annotationNormalizedPoint,
+        maxItems: ANNOTATION_MAX_POLYGON_VERTICES,
+      }),
+    ),
+    strokeWidth: nullable(Object.freeze({ type: "number", min: 0.5, max: 24 })),
+    fillColor: nullable(Object.freeze({ type: "string", maxLength: 7 })),
+    opacity: nullable(Object.freeze({ type: "number", min: 0.05, max: 1 })),
+    lineEnding: nullable(annotationLineEndingEnum),
+    fontSize: nullable(Object.freeze({ type: "number", min: 6, max: 72 })),
+    stampName: nullable(annotationStampNameEnum),
+    author: nullable(
+      Object.freeze({ type: "string", maxLength: ANNOTATION_AUTHOR_MAX_LENGTH }),
+    ),
+  },
+  (options) => {
+    if (
+      options.fillColor !== undefined &&
+      options.fillColor !== null &&
+      options.fillColor !== "" &&
+      !ANNOTATION_HEX_COLOR_PATTERN.test(options.fillColor)
+    ) {
+      return "fillColor must be empty or #RRGGBB";
+    }
+    if (
+      options.author !== undefined &&
+      options.author !== null &&
+      ANNOTATION_AUTHOR_CONTROL_CHAR_PATTERN.test(options.author)
+    ) {
+      return "author must not contain control characters";
+    }
+    return null;
+  },
+);
+
+// print_imposition::PrintLayoutRequest: paper by print_layout::PAPERS name, mode tagged by kind.
 const printLayoutWire = objectOf({
   paper: stringType,
   orientation: enumOf("auto", "portrait", "landscape"),
@@ -1114,14 +1195,103 @@ export const CONTRACTS = Object.freeze({
       sessionId: renderIdentifierType,
       expectedContentGeneration: safeIntegerType,
       pageIndex: u32Type,
-      annotType: stringType,
+      annotType: annotationTypeEnum,
       normalizedRect: normalizedPageRect,
-      color: stringType,
+      color: Object.freeze({ type: "string", minLength: 7, maxLength: 7 }),
     },
     {
-      contents: nullable(stringType),
+      contents: nullable(
+        Object.freeze({ type: "string", maxLength: ANNOTATION_TEXT_MAX_LENGTH }),
+      ),
       // Ink only: strokes of display-space points, as `annotations::NormalizedPoint`.
       inkStrokes: nullable(arrayOf(arrayOf(objectOf({ x: numberType, y: numberType })))),
+      options: nullable(annotationOptionsWire),
+    },
+    (payload) => {
+      if (!ANNOTATION_HEX_COLOR_PATTERN.test(payload.color)) {
+        return "color must be #RRGGBB";
+      }
+      if (
+        payload.contents !== undefined &&
+        payload.contents !== null &&
+        ANNOTATION_TEXT_CONTROL_CHAR_PATTERN.test(payload.contents)
+      ) {
+        return "contents must not contain control characters";
+      }
+      const opts = payload.options ?? null;
+      const points = opts?.points ?? null;
+      if (payload.annotType === "Line" || payload.annotType === "Arrow") {
+        if (!Array.isArray(points) || points.length !== 2) {
+          return `${payload.annotType} requires options.points with exactly 2 points`;
+        }
+      } else if (payload.annotType === "Polygon") {
+        if (
+          !Array.isArray(points) ||
+          points.length < 3 ||
+          points.length > ANNOTATION_MAX_POLYGON_VERTICES
+        ) {
+          return `Polygon requires options.points with 3 to ${ANNOTATION_MAX_POLYGON_VERTICES} points`;
+        }
+      } else if (points !== null) {
+        return "options.points is only allowed for Line, Arrow, and Polygon";
+      }
+      if (opts?.lineEnding != null && payload.annotType !== "Arrow") {
+        return "options.lineEnding is only allowed for Arrow";
+      }
+      if (opts?.fontSize != null && payload.annotType !== "FreeText") {
+        return "options.fontSize is only allowed for FreeText";
+      }
+      if (payload.annotType === "FreeText") {
+        if (typeof payload.contents !== "string" || payload.contents.trim().length === 0) {
+          return "FreeText requires non-empty contents";
+        }
+      }
+      if (payload.annotType === "Stamp") {
+        if (!opts?.stampName) {
+          return "Stamp requires options.stampName";
+        }
+      } else if (opts?.stampName != null) {
+        return "options.stampName is only allowed for Stamp";
+      }
+      return null;
+    },
+  ),
+  addSessionAnnotationReply: command(
+    "add_session_annotation_reply",
+    {
+      sessionId: renderIdentifierType,
+      expectedContentGeneration: safeIntegerType,
+      pageIndex: u32Type,
+      parentAnnotId: Object.freeze({ type: "string", minLength: 1, maxLength: 256 }),
+      contents: Object.freeze({
+        type: "string",
+        minLength: 1,
+        maxLength: ANNOTATION_TEXT_MAX_LENGTH,
+      }),
+    },
+    {
+      author: nullable(
+        Object.freeze({ type: "string", maxLength: ANNOTATION_AUTHOR_MAX_LENGTH }),
+      ),
+    },
+    (payload) => {
+      if (payload.parentAnnotId.trim().length === 0) {
+        return "parentAnnotId must not be empty";
+      }
+      if (payload.contents.trim().length === 0) {
+        return "contents must not be empty";
+      }
+      if (ANNOTATION_TEXT_CONTROL_CHAR_PATTERN.test(payload.contents)) {
+        return "contents must not contain control characters";
+      }
+      if (
+        payload.author !== undefined &&
+        payload.author !== null &&
+        ANNOTATION_AUTHOR_CONTROL_CHAR_PATTERN.test(payload.author)
+      ) {
+        return "author must not contain control characters";
+      }
+      return null;
     },
   ),
   deleteSessionAnnotation: command("delete_session_annotation", {
@@ -1565,6 +1735,7 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "exportAsSearchablePdf",
   "getSessionPageAnnotations",
   "addSessionAnnotation",
+  "addSessionAnnotationReply",
   "deleteSessionAnnotation",
   "planSecureRedaction",
   "executeSecureRedaction",

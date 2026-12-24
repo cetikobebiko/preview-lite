@@ -106,4 +106,34 @@ describe("document structure contracts", () => {
     await callBackend("addSessionAnnotation", { ...annotation, inkStrokes });
     expect(invokeMock).toHaveBeenCalledWith("add_session_annotation", { ...annotation, inkStrokes });
   });
+
+  it("sends Madde 17 annotation options and IRT reply payloads cleanly", async () => {
+    const rect = { x: 0.1, y: 0.2, width: 0.4, height: 0.004 };
+    const arrow = {
+      ...base,
+      pageIndex: 0,
+      annotType: "Arrow",
+      normalizedRect: rect,
+      color: "#ef4444",
+      contents: null,
+      options: {
+        points: [{ x: 0.1, y: 0.202 }, { x: 0.5, y: 0.202 }],
+        strokeWidth: 2,
+        opacity: 1,
+        lineEnding: "ClosedArrow",
+      },
+    };
+    await callBackend("addSessionAnnotation", arrow);
+    expect(invokeMock).toHaveBeenCalledWith("add_session_annotation", arrow);
+
+    const reply = {
+      ...base,
+      pageIndex: 0,
+      parentAnnotId: "ag-uuid-1",
+      contents: "İncelendi, onaylandı.",
+      author: "Gözden Geçiren",
+    };
+    await callBackend("addSessionAnnotationReply", reply);
+    expect(invokeMock).toHaveBeenLastCalledWith("add_session_annotation_reply", reply);
+  });
 });

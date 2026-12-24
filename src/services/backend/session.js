@@ -456,6 +456,7 @@ export const addSessionAnnotation = (
   color,
   contents,
   inkStrokes = undefined,
+  options = undefined,
 ) =>
   callBackend("addSessionAnnotation", {
     sessionId,
@@ -466,6 +467,24 @@ export const addSessionAnnotation = (
     color,
     contents,
     inkStrokes,
+    options,
+  });
+
+export const addSessionAnnotationReply = (
+  sessionId,
+  expectedContentGeneration,
+  pageIndex,
+  parentAnnotId,
+  contents,
+  author = undefined,
+) =>
+  callBackend("addSessionAnnotationReply", {
+    sessionId,
+    expectedContentGeneration,
+    pageIndex,
+    parentAnnotId,
+    contents,
+    author,
   });
 
 export const deleteSessionAnnotation = (
