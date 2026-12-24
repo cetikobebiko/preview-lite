@@ -495,46 +495,60 @@ fn compute_minimal_diff(
         return Err("dolaylı /Length çözülemeyen akış tespit edildi".to_string());
     }
 
-    let mut changed: Vec<(ObjectId, Object)> = Vec::new();
+    let outcome = diff_loaded_candidates(&candidate_ids, &prev_objs, &mut next_objs)?;
+    drop(prev_objs);
+    drop(next_objs);
+    Ok(outcome)
+}
+
+fn diff_loaded_candidates(
+    candidate_ids: &BTreeMap<u32, u16>,
+    prev_objs: &Document,
+    next_objs: &mut Document,
+) -> Result<DiffOutcome, String> {
+    let mut changed_object_ids: Vec<ObjectId> = Vec::new();
     let mut changed_ids: HashSet<u32> = HashSet::new();
     let mut omitted: usize = 0;
 
-    for (&obj_num, &next_gen) in &candidate_ids {
+    // 1. geçiş: `next_objs.objects` değiştirilmeden ödünç alınır; böylece dolaylı `/Length`
+    // nesnesinin numarası akış nesnesinden küçük olsa bile (`len_id.0 < stream_id.0`)
+    // `same_stream_dict` her iki nesneyi de sıradan bağımsız görür.
+    for (&obj_num, &next_gen) in candidate_ids {
         let next_id = (obj_num, next_gen);
-        let Some(next_obj) = next_objs.objects.remove(&next_id) else {
+        let Some(next_obj) = next_objs.objects.get(&next_id) else {
             return Err(format!(
                 "aday nesne {obj_num} {next_gen} yeni revizyonda yüklenemedi"
             ));
         };
-        if is_regenerated_structural(&next_obj) {
+        if is_regenerated_structural(next_obj) {
             continue;
         }
         let unchanged = prev_objs.objects.get(&next_id).is_some_and(|prev_obj| {
-            same_object(
-                prev_obj,
-                &next_obj,
-                &candidate_ids,
-                &prev_objs,
-                &next_objs,
-                0,
-            )
+            same_object(prev_obj, next_obj, candidate_ids, prev_objs, next_objs, 0)
         });
         if unchanged {
             omitted += 1;
         } else {
             changed_ids.insert(obj_num);
-            changed.push((next_id, next_obj));
+            changed_object_ids.push(next_id);
         }
     }
 
-    drop(prev_objs);
-    drop(next_objs);
-
-    if changed.is_empty() {
+    if changed_object_ids.is_empty() {
         return Err("anlamsal fark 0 değişen nesne buldu (fail-closed geri dönüş)".to_string());
     }
     if omitted == 0 {
         return Ok(DiffOutcome::AlreadyMinimal);
+    }
+
+    // 2. geçiş: yalnız değişen nesneleri klonlamadan taşı.
+    let mut changed = Vec::with_capacity(changed_object_ids.len());
+    for id in changed_object_ids {
+        let obj = next_objs
+            .objects
+            .remove(&id)
+            .ok_or_else(|| format!("değişen nesne {} {} taşınamadı", id.0, id.1))?;
+        changed.push((id, obj));
     }
     Ok(DiffOutcome::Compacted {
         changed,
@@ -615,13 +629,37 @@ fn find_newly_freed_in_tail_xref(
                 rest = skip_pdf_ws(&next[1..]);
             }
         }
+        if !rest.starts_with(b"trailer") {
+            return Err("klasik xref tablosu trailer ile sonlanmıyor".to_string());
+        }
+        let trailer_end = super::find_last(rest, b"startxref").unwrap_or(rest.len());
+        let trailer_bytes = &rest[..trailer_end];
+        if let Some(xref_stm) = parse_trailer_key_offset(trailer_bytes, b"/XRefStm") {
+            match xref_stm {
+                Some(offset) if offset >= input_len => {
+                    return Err(format!(
+                        "artımlı kuyruk hibrit /XRefStm ({offset}) içeriyor (fail-closed)"
+                    ));
+                }
+                None => {
+                    return Err(
+                        "artımlı kuyrukta okunamayan /XRefStm var (fail-closed)".to_string()
+                    );
+                }
+                Some(_) => {}
+            }
+        }
         return Ok(freed);
     }
 
     let (xref_obj_num, _) = parse_ascii_u64(trimmed)
         .ok_or_else(|| "artımlı kuyruk XRef akışı nesne numarası okunamadı".to_string())?;
     let xref_obj_num = u32::try_from(xref_obj_num)
-        .map_err(|_| "artımlı kuyruk XRef akışı nesne numarası u32 sınırını aşıyor".to_string())?;
+        .ok()
+        .filter(|&n| n > 0 && n < u32::MAX)
+        .ok_or_else(|| {
+            "artımlı kuyruk XRef akışı nesne numarası geçerli aralıkta değil".to_string()
+        })?;
     let mut stream = load_single_xref_stream(buf, xref_start, xref_obj_num)?;
     if stream.is_compressed() {
         stream
@@ -647,8 +685,11 @@ fn find_newly_freed_in_tail_xref(
                 .ok_or_else(|| "XRef akışı /W geçersiz".to_string())
         })
         .collect::<Result<_, _>>()?;
-    if widths.len() < 3 {
-        return Err("XRef akışı /W en az 3 elemanlı olmalı".to_string());
+    if widths.len() != 3 {
+        return Err(format!(
+            "XRef akışı /W tam 3 elemanlı olmalı (bulunan: {})",
+            widths.len()
+        ));
     }
     let entry_width = widths[0] + widths[1] + widths[2];
     if entry_width == 0 {
@@ -666,6 +707,9 @@ fn find_newly_freed_in_tail_xref(
             .collect::<Result<_, _>>()?,
         Err(_) => vec![0, size],
     };
+    if !index_pairs.len().is_multiple_of(2) {
+        return Err("XRef akışı /Index çift sayıda eleman içermeli".to_string());
+    }
     let mut cursor = 0usize;
     let mut freed = Vec::new();
     for pair in index_pairs.chunks_exact(2) {
@@ -699,6 +743,10 @@ fn load_single_xref_stream(
     xref_start: usize,
     obj_num: u32,
 ) -> Result<lopdf::Stream, String> {
+    let size = obj_num
+        .checked_add(1)
+        .filter(|_| obj_num > 0)
+        .ok_or_else(|| "XRef akışı nesne numarası /Size için taşma üretiyor".to_string())?;
     let startxref_kw = super::find_last(buf, b"startxref")
         .filter(|&pos| pos > xref_start)
         .ok_or_else(|| "artımlı kuyrukta startxref bulunamadı".to_string())?;
@@ -711,8 +759,7 @@ fn load_single_xref_stream(
     let mini_xref = mini.len();
     mini.extend_from_slice(
         format!(
-            "xref\n0 1\n0000000000 65535 f \n{obj_num} 1\n{obj_offset:010} 00000 n \ntrailer\n<</Size {}>>\nstartxref\n{mini_xref}\n%%EOF\n",
-            obj_num.saturating_add(1)
+            "xref\n0 1\n0000000000 65535 f \n{obj_num} 1\n{obj_offset:010} 00000 n \ntrailer\n<</Size {size}>>\nstartxref\n{mini_xref}\n%%EOF\n",
         )
         .as_bytes(),
     );
@@ -726,6 +773,24 @@ fn load_single_xref_stream(
         .and_then(|obj| obj.as_stream().ok())
         .cloned()
         .ok_or_else(|| "artımlı kuyruk XRef akışı bulunamadı".to_string())
+}
+
+/// Trailer sözlüğü baytları içinde tam `key` (ör. `b"/XRefStm"`) anahtarı varsa `Some(parsed_offset)`
+/// döner (`None` -> anahtar yok; `Some(None)` -> anahtar var ama geçerli ofset okunamadı).
+fn parse_trailer_key_offset(trailer: &[u8], key: &[u8]) -> Option<Option<usize>> {
+    let mut from = 0;
+    while let Some(at) = super::find_first(&trailer[from..], key) {
+        let after = &trailer[from + at + key.len()..];
+        if after.first().is_some_and(|b| {
+            matches!(b, b'\0' | b'\t' | b'\n' | b'\x0C' | b'\r' | b' ') || b.is_ascii_digit()
+        }) {
+            let offset =
+                parse_ascii_u64(skip_pdf_ws(after)).and_then(|(val, _)| usize::try_from(val).ok());
+            return Some(offset);
+        }
+        from += at + 1;
+    }
+    None
 }
 
 fn skip_pdf_ws(bytes: &[u8]) -> &[u8] {
@@ -1494,5 +1559,133 @@ mod tests {
             .err()
             .expect("changed.is_empty() must bail out");
         assert!(err.contains("0 değişen nesne"), "{err}");
+    }
+
+    #[test]
+    fn newly_freed_objects_in_xref_stream_tail_trigger_fail_closed_bailout() {
+        let mut base = Document::with_version("1.5");
+        let pages_id = base.new_object_id();
+        let extra_id = base.add_object(Object::Integer(99));
+        let page_id = base.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        base.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = base.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        base.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        base.save_to(&mut bytes).unwrap();
+        let input_len = bytes.len();
+        let prev_xref = super::super::last_startxref(&bytes).unwrap().1;
+
+        // Append a PDF 1.5 XRef stream with a type-0 entry freeing live `extra_id`.
+        let xref_obj_num = base.max_id + 1;
+        let xref_offset = bytes.len();
+        let size = xref_obj_num + 1;
+        // W = [1 4 1] (6 bytes/entry): type=0 (free), next_free=0, gen=1.
+        let entry: [u8; 6] = [0, 0, 0, 0, 0, 1];
+        bytes.extend_from_slice(
+            format!(
+                "{xref_obj_num} 0 obj\n<</Type /XRef /Size {size} /Root {} 0 R /Prev {prev_xref} /W [1 4 1] /Index [{} 1] /Length {}>>\nstream\n",
+                catalog_id.0,
+                extra_id.0,
+                entry.len()
+            )
+            .as_bytes(),
+        );
+        bytes.extend_from_slice(&entry);
+        bytes.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+
+        let (prev_meta, next_meta) = load_skeleton_pair(&bytes, input_len, prev_xref).unwrap();
+        let err = compute_minimal_diff(&bytes, input_len, &prev_meta, &next_meta)
+            .err()
+            .expect("XRef stream type-0 free entry must bail out");
+        assert!(err.contains("serbest"), "{err}");
+    }
+
+    #[test]
+    fn diff_loaded_candidates_is_order_independent_when_indirect_length_precedes_stream() {
+        // len_id (2, 0) has a LOWER object number than stream_id (5, 0) in BTreeMap order.
+        let len_id: ObjectId = (2, 0);
+        let stream_id: ObjectId = (5, 0);
+        let page_id: ObjectId = (7, 0);
+
+        let mut prev_objs = Document::new();
+        prev_objs.objects.insert(len_id, Object::Integer(4));
+        let mut s_old = Stream::new(dictionary! {}, b"WXYZ".to_vec());
+        s_old.dict.set("Length", Object::Reference(len_id));
+        prev_objs.objects.insert(stream_id, Object::Stream(s_old));
+        prev_objs.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! { "Type" => "Page", "Rotate" => 0 }),
+        );
+
+        let mut next_objs = Document::new();
+        next_objs.objects.insert(len_id, Object::Integer(4));
+        let s_new = Stream::new(dictionary! {}, b"WXYZ".to_vec());
+        next_objs.objects.insert(stream_id, Object::Stream(s_new));
+        next_objs.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! { "Type" => "Page", "Rotate" => 90 }),
+        );
+
+        let mut candidate_ids = BTreeMap::new();
+        candidate_ids.insert(len_id.0, 0);
+        candidate_ids.insert(stream_id.0, 0);
+        candidate_ids.insert(page_id.0, 0);
+
+        let DiffOutcome::Compacted {
+            changed,
+            changed_ids,
+        } = diff_loaded_candidates(&candidate_ids, &prev_objs, &mut next_objs).unwrap()
+        else {
+            panic!("expected Compacted outcome omitting both len_id and stream_id");
+        };
+        assert_eq!(changed.len(), 1, "only page_id should remain changed");
+        assert_eq!(changed[0].0, page_id);
+        assert!(changed_ids.contains(&page_id.0));
+        assert!(!changed_ids.contains(&stream_id.0));
+        assert!(!changed_ids.contains(&len_id.0));
+    }
+
+    #[test]
+    fn tail_xref_fails_closed_on_missing_trailer_hybrid_xrefstm_and_malformed_w_or_index() {
+        let prev_meta = Document::new();
+
+        // 1. Classic xref truncated before `trailer`.
+        let truncated = b"%PDF-1.7\nxref\n0 1\n0000000000 65535 f \n";
+        let err = find_newly_freed_in_tail_xref(truncated, 9, 9, &prev_meta).unwrap_err();
+        assert!(err.contains("trailer"), "{err}");
+
+        // 2. Classic tail trailer carrying hybrid `/XRefStm >= input_len`.
+        let hybrid_tail =
+            b"%PDF-1.7\nxref\n0 1\n0000000000 65535 f \ntrailer\n<</Size 2/XRefStm 200>>\nstartxref\n9\n%%EOF\n";
+        let err = find_newly_freed_in_tail_xref(hybrid_tail, 9, 9, &prev_meta).unwrap_err();
+        assert!(err.contains("/XRefStm"), "{err}");
+
+        // 3. XRef stream with 4-element `/W`.
+        let bad_w = b"%PDF-1.5\n5 0 obj\n<</Type /XRef /Size 6 /W [1 2 1 1] /Length 5>>\nstream\n\x00\x00\x00\x00\x00\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        let err = find_newly_freed_in_tail_xref(bad_w, 9, 9, &prev_meta).unwrap_err();
+        assert!(err.contains("tam 3 elemanlı"), "{err}");
+
+        // 4. XRef stream with odd-length `/Index`.
+        let bad_index = b"%PDF-1.5\n5 0 obj\n<</Type /XRef /Size 6 /W [1 2 1] /Index [0 1 2] /Length 4>>\nstream\n\x00\x00\x00\x00\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        let err = find_newly_freed_in_tail_xref(bad_index, 9, 9, &prev_meta).unwrap_err();
+        assert!(err.contains("çift sayıda"), "{err}");
+
+        // 5. XRef stream with `obj_num == 0` or `u32::MAX`.
+        let bad_num = b"%PDF-1.5\n0 0 obj\n<</Type /XRef /Size 1 /W [1 2 1] /Length 0>>\nstream\n\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        let err = find_newly_freed_in_tail_xref(bad_num, 9, 9, &prev_meta).unwrap_err();
+        assert!(err.contains("geçerli aralıkta değil"), "{err}");
     }
 }
