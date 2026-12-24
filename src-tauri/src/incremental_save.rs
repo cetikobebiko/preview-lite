@@ -11,6 +11,8 @@
 //! zinciri üzerine artımlı kayıtta `/Prev`'i sessizce düşürür ve zinciri koparır (tasarım §8.1,
 //! S4); PDFium bunu bildiren bir API sunmaz.
 
+mod compact;
+
 use crate::document_io::DocumentIoFailure;
 use pdfium_render::prelude::*;
 use serde::Serialize;
@@ -26,7 +28,7 @@ pub(crate) const FPDF_FULL_REWRITE: FPDF_DWORD = 0;
 /// Bir mutasyonun working PDF'i nasıl yazdığı (tasarım §4.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum WriteMode {
+pub enum WriteMode {
     /// Girdinin baytları aynen korundu, değişiklikler sona eklendi; §4.3 denetimleri geçti.
     Appended,
     /// Artımlı, ancak değişmemiş nesneler de yazıldı (ham PDFium çıktısı, karar K5).
@@ -37,14 +39,14 @@ pub(crate) enum WriteMode {
 
 /// Ham PDFium belge handle'ı. pdfium-render 0.8.37 `PdfDocument`'in handle'ını açmadığı için
 /// artımlı kayıt (`FPDF_SaveAsCopy` bayrakları) yalnız ham binding'lerle açılan belgede yapılabilir.
-pub(crate) struct RawDocument<'b> {
-    pub(crate) bindings: &'b dyn PdfiumLibraryBindings,
-    pub(crate) handle: FPDF_DOCUMENT,
+pub struct RawDocument<'b> {
+    pub bindings: &'b dyn PdfiumLibraryBindings,
+    pub handle: FPDF_DOCUMENT,
 }
 
 impl<'b> RawDocument<'b> {
     /// PDFium belgeyi açamazsa `None`; hata metnini çağıran kendi bağlamında verir.
-    pub(crate) fn open(
+    pub fn open(
         bindings: &'b dyn PdfiumLibraryBindings,
         path: &str,
         password: Option<&str>,
@@ -128,24 +130,63 @@ impl Drop for RawPage<'_> {
 }
 
 /// PDFium ile düzenlenmiş `document`'i `source`'un artımlı güncellemesi olarak `temp`'e yazar
-/// (tasarım §4.3–§4.4). Sıra:
+/// (tasarım §4.3–§4.4, §9.1 K5-B). Sıra:
 ///
 /// 1. `source`'un xref zinciri tutarsızsa eklenecek sağlam bir zincir yoktur (S4).
 /// 2. `FPDF_INCREMENTAL` ile kayıt ve PDFium'un xref stream kusurunun onarımı.
 /// 3. `validate_append_only`: çıktı `source`'un baytlarıyla başlar ve zincire doğru bağlanır.
+/// 4. K5-B sıkıştırma (`compact::try_compact_appended_pdf`): uygunsa (≤ 64 MiB, şifresiz) yalnız
+///    değişen nesneler artımlı yazılır ve takas öncesi §4.3 + S4 + PDFium render eşdeğerliği
+///    doğrulanır; aksi durumda ham PDFium çıktısı dokunulmadan korunur (`AppendedUnminimized`).
 ///
-/// Ne girdi ne çıktı bütünüyle bellekte tutulur: girdi yalnız xref denetimi ve parmak izi için
-/// bir kez okunup bırakılır, çıktının öneki diskten akışla doğrulanır ve yalnız eklenen bölüm
-/// belleğe alınır. Büyük belgede tepe bellek böylece belge boyutunun üç katından bir katına iner.
-///
-/// Bunlardan biri tutmazsa imzalı belge hata verir (imzaları korumak için tam yeniden yazıma
+/// Bunlardan 1–3 tutmazsa imzalı belge hata verir (imzaları korumak için tam yeniden yazıma
 /// geçilmez); imzasız belge tam yeniden yazılır. Sonuç asla sessiz değildir: dönen `WriteMode`
 /// ve log hangi yolun seçildiğini söyler. PDFium ile yeniden açma ve recipe'ye özgü denetim
 /// `atomic_write_pdf`'in doğrulama adımıdır.
+#[allow(dead_code)]
 pub(crate) fn save_mutation(
     document: &RawDocument<'_>,
     source: &Path,
     temp: &Path,
+) -> Result<WriteMode, DocumentIoFailure> {
+    save_mutation_for_pages(document, source, temp, &[])
+}
+
+/// [`save_mutation`]'ın etkilenen 0-tabanlı sayfa indeksleri ipucu alan sürümü. K5-B render
+/// doğrulaması öncelikle bu sayfalarda çalıştırılır; liste boşsa değişen nesnelerden türetilir.
+pub(crate) fn save_mutation_for_pages(
+    document: &RawDocument<'_>,
+    source: &Path,
+    temp: &Path,
+    affected_pages: &[u32],
+) -> Result<WriteMode, DocumentIoFailure> {
+    save_mutation_with_config(
+        document,
+        source,
+        temp,
+        affected_pages,
+        compact::CompactConfig::default(),
+    )
+}
+
+/// Entegrasyon testleri için özel hata türü sızdırmayan [`save_mutation_for_pages`] sarmalayıcısı.
+#[doc(hidden)]
+pub fn save_mutation_for_pages_checked(
+    document: &RawDocument<'_>,
+    source: &Path,
+    temp: &Path,
+    affected_pages: &[u32],
+) -> Result<WriteMode, String> {
+    save_mutation_for_pages(document, source, temp, affected_pages)
+        .map_err(|failure| failure.detail)
+}
+
+fn save_mutation_with_config(
+    document: &RawDocument<'_>,
+    source: &Path,
+    temp: &Path,
+    affected_pages: &[u32],
+    compact_config: compact::CompactConfig,
 ) -> Result<WriteMode, DocumentIoFailure> {
     let bindings = document.bindings;
     let signed = bindings.FPDF_GetSignatureCount(document.handle) > 0;
@@ -197,7 +238,17 @@ pub(crate) fn save_mutation(
     if let Err(failure) = validate_appended_section(&input, &appended) {
         return fall_back(failure);
     }
-    Ok(WriteMode::AppendedUnminimized)
+    let appended_len = appended.len();
+    drop(appended);
+
+    Ok(compact::try_compact_appended_pdf_with_config(
+        document,
+        temp,
+        &input,
+        appended_len,
+        affected_pages,
+        compact_config,
+    ))
 }
 
 /// Artımlı çıktıyı girdiyle karşılaştırmak için girdiden gereken her şey; girdinin kendisi
@@ -352,7 +403,6 @@ fn repair_appended_xref_stream(output: &mut Vec<u8>, base: usize) -> bool {
 /// baytları aynen korunmuş), son `startxref` girdinin ötesindeki yeni bölümü gösterir ve o
 /// bölümün `/Prev`'i girdinin son `startxref` değeridir. PDFium ile yeniden açma ve recipe'ye
 /// özgü denetim (§4.3, 4) çağıranın işidir.
-#[cfg(test)]
 pub(crate) fn validate_append_only(
     input: &[u8],
     before_digest: &str,
@@ -372,6 +422,16 @@ pub(crate) fn validate_append_only(
         ));
     }
     validate_appended_section(&InputFingerprint::of(input), &output[input.len()..])
+}
+
+/// Entegrasyon testleri için özel hata türü sızdırmayan [`validate_append_only`] sarmalayıcısı.
+#[doc(hidden)]
+pub fn validate_append_only_checked(
+    input: &[u8],
+    before_digest: &str,
+    output: &[u8],
+) -> Result<(), String> {
+    validate_append_only(input, before_digest, output).map_err(|failure| failure.detail)
 }
 
 /// [`validate_append_only`]'nin önek denetiminden sonraki kısmı, yalnız eklenen bölüm üzerinde
@@ -413,7 +473,7 @@ pub(crate) fn validate_appended_section(
 /// gösterir. Şifreli belgeler parola gerektirmeden denetlenir.
 /// lopdf nesneleri yine ayrıştırır ama her birini hemen bırakır; bellekte yalnız xref tablosu
 /// kalır.
-pub(crate) fn find_xref_inconsistency(bytes: &[u8]) -> Option<String> {
+pub fn find_xref_inconsistency(bytes: &[u8]) -> Option<String> {
     // Only the xref data is needed; dropping every object while loading keeps the check from
     // holding a parsed copy of the whole document. Encrypted files ignore the filter in lopdf.
     let options = lopdf::LoadOptions::with_filter(|_, _| None);
@@ -639,12 +699,13 @@ mod tests {
         (offset, bytes[offset..startxref].to_vec())
     }
 
-    /// `input`'un ilk sayfasını PDFium ile 90° döndürüp `save_mutation` ile kaydeder; sonucu
-    /// ve (başarılıysa) temp çıktısını döner.
-    fn rotate_and_save(
+    /// `input`'un ilk sayfasını PDFium ile 90° döndürüp `save_mutation_with_config` ile kaydeder;
+    /// sonucu ve (başarılıysa) temp çıktısını döner.
+    fn rotate_and_save_with_config(
         input: &[u8],
         password: Option<&str>,
-    ) -> (Result<WriteMode, DocumentIoFailure>, Vec<u8>) {
+        config: compact::CompactConfig,
+    ) -> (Result<WriteMode, DocumentIoFailure>, Vec<u8>, Vec<String>) {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.pdf");
         let temp = directory.path().join("temp.pdf");
@@ -656,19 +717,51 @@ mod tests {
             let page = bindings.FPDF_LoadPage(document.handle, 0);
             bindings.FPDFPage_SetRotation(page, 1);
             bindings.FPDF_ClosePage(page);
-            Ok(save_mutation(&document, &source, &temp))
+            Ok(save_mutation_with_config(
+                &document,
+                &source,
+                &temp,
+                &[0],
+                config,
+            ))
         })
         .unwrap();
         assert_eq!(std::fs::read(&source).unwrap(), input, "kaynak değişmemeli");
-        (result, std::fs::read(&temp).unwrap_or_default())
+        let leftovers: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                (name != "source.pdf" && name != "temp.pdf").then_some(name)
+            })
+            .collect();
+        (result, std::fs::read(&temp).unwrap_or_default(), leftovers)
     }
 
-    /// Fixture'ı döndürüp kaydeder; ham PDFium artımlı yolu seçilmiş olmalı.
+    fn rotate_and_save(
+        input: &[u8],
+        password: Option<&str>,
+    ) -> (Result<WriteMode, DocumentIoFailure>, Vec<u8>) {
+        let (result, output, leftovers) =
+            rotate_and_save_with_config(input, password, compact::CompactConfig::default());
+        assert!(
+            leftovers.is_empty(),
+            "kardeş geçici dosya artığı kalmamalı: {leftovers:?}"
+        );
+        (result, output)
+    }
+
+    /// Fixture'ı döndürüp kaydeder; şifresiz belgeler K5-B (`Appended`), şifreli belgeler
+    /// `AppendedUnminimized` dönmeli.
     fn rotate_first_page(relative: &str, password: Option<&str>) -> (Vec<u8>, Vec<u8>) {
         let input = std::fs::read(fixture(relative)).unwrap();
         let (result, output) = rotate_and_save(&input, password);
         let mode = result.unwrap_or_else(|failure| panic!("{relative}: {}", failure.detail));
-        assert_eq!(mode, WriteMode::AppendedUnminimized, "{relative}");
+        let expected = if password.is_some() {
+            WriteMode::AppendedUnminimized
+        } else {
+            WriteMode::Appended
+        };
+        assert_eq!(mode, expected, "{relative}");
         (input, output)
     }
 
@@ -771,8 +864,280 @@ mod tests {
         let (offset, object) = last_xref_object(&output);
         assert!(offset >= input.len());
         let text = String::from_utf8_lossy(&object);
-        assert!(text.contains("/Type/XRef"), "{text}");
+        assert!(
+            text.contains("/Type/XRef") || text.contains("/Type /XRef"),
+            "{text}"
+        );
         assert!(text.trim_end().ends_with("endobj"), "{text}");
+    }
+
+    #[test]
+    fn k5b_oversized_threshold_falls_back_cleanly_without_failing() {
+        let input = std::fs::read(fixture("pdf/three-distinct-pages.pdf")).unwrap();
+        let (result, output, leftovers) = rotate_and_save_with_config(
+            &input,
+            None,
+            compact::CompactConfig {
+                max_input_bytes: 16,
+                max_appended_bytes: compact::MAX_K5B_APPENDED_BYTES,
+                fault_injection: None,
+            },
+        );
+        assert_eq!(result.unwrap(), WriteMode::AppendedUnminimized);
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        validate_append_only(&input, &digest(&input), &output).unwrap();
+        assert_eq!(find_xref_inconsistency(&output), None);
+    }
+
+    #[test]
+    fn k5b_verification_and_render_mismatch_fall_back_with_zero_leftovers() {
+        let input = std::fs::read(fixture("pdf/three-distinct-pages.pdf")).unwrap();
+        let (baseline_res, baseline_raw, _) = rotate_and_save_with_config(
+            &input,
+            None,
+            compact::CompactConfig {
+                max_input_bytes: 0,
+                max_appended_bytes: compact::MAX_K5B_APPENDED_BYTES,
+                fault_injection: None,
+            },
+        );
+        assert_eq!(baseline_res.unwrap(), WriteMode::AppendedUnminimized);
+
+        for fault in [
+            compact::CompactFault::CorruptCompactedBeforeVerify,
+            compact::CompactFault::ForceRenderMismatch,
+        ] {
+            let (result, output, leftovers) = rotate_and_save_with_config(
+                &input,
+                None,
+                compact::CompactConfig {
+                    fault_injection: Some(fault),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.unwrap(), WriteMode::AppendedUnminimized, "{fault:?}");
+            assert!(
+                leftovers.is_empty(),
+                "fault={fault:?} left temp files: {leftovers:?}"
+            );
+            assert_eq!(
+                output.len(),
+                baseline_raw.len(),
+                "fault={fault:?} must keep raw PDFium output intact"
+            );
+            validate_append_only(&input, &digest(&input), &output).unwrap();
+            assert_eq!(find_xref_inconsistency(&output), None);
+        }
+    }
+
+    #[test]
+    fn k5b_bypasses_owner_only_encrypted_pdf_and_preserves_encryption() {
+        let input = crate::lopdf_compat::owner_only_encrypted_pdf(2);
+        let (result, output) = rotate_and_save(&input, None);
+        assert_eq!(result.unwrap(), WriteMode::AppendedUnminimized);
+        validate_append_only(&input, &digest(&input), &output).unwrap();
+        assert_eq!(find_xref_inconsistency(&output), None);
+
+        let loaded = lopdf::Document::load_mem(&output).unwrap();
+        assert!(crate::lopdf_compat::was_encrypted(&loaded));
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            let bindings = pdfium.bindings();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("owner.pdf");
+            std::fs::write(&path, &output).unwrap();
+            let doc = RawDocument::open(bindings, path.to_str().unwrap(), None)
+                .ok_or("owner-only encrypted output did not reopen")?;
+            assert_ne!(
+                bindings.FPDF_GetSecurityHandlerRevision(doc.handle),
+                -1,
+                "output must remain encrypted"
+            );
+            let page = RawPage::load(&doc, 0).map_err(|e| e.detail)?;
+            assert_eq!(bindings.FPDFPage_GetRotation(page.handle), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn k5b_compacts_xref_stream_with_flate_predictor_without_leaking_decode_parms() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        use miniz_oxide::deflate::compress_to_vec_zlib;
+
+        // Build a PDF 1.5 with an image stream (so PDFium bloats the tail) and a Flate+PNG-Up
+        // predictor XRef stream carrying `/DecodeParms << /Predictor 12 /Columns 5 >>`.
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let img_data = vec![0xABu8; 64 * 1024];
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 128,
+                "Height" => 128,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            img_data,
+        ));
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            b"q 100 0 0 100 50 50 cm /Im0 Do Q".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 400.into(), 400.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id } },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+
+        // Serialize objects manually into a clean PDF 1.5 with a PNG-Up predictor XRef stream.
+        let mut bytes = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets: std::collections::BTreeMap<u32, usize> = Default::default();
+        for (&(obj_num, gen_num), obj) in &doc.objects {
+            offsets.insert(obj_num, bytes.len());
+            bytes.extend_from_slice(format!("{obj_num} {gen_num} obj\n").as_bytes());
+            match obj {
+                Object::Stream(stream) => {
+                    let mut d = stream.dict.clone();
+                    d.set("Length", stream.content.len() as i64);
+                    let mut tmp = Vec::new();
+                    // Minimal dictionary writer via lopdf Save
+                    let mut single = Document::new();
+                    single.objects.insert((1, 0), Object::Dictionary(d));
+                    single.save_to(&mut tmp).unwrap();
+                    let start = find_first(&tmp, b"<<").unwrap();
+                    let end = find_first(&tmp[start..], b"endobj").unwrap() + start;
+                    bytes.extend_from_slice(tmp[start..end].trim_ascii_end());
+                    bytes.extend_from_slice(b"\nstream\n");
+                    bytes.extend_from_slice(&stream.content);
+                    bytes.extend_from_slice(b"\nendstream\nendobj\n");
+                }
+                _ => {
+                    let mut tmp = Vec::new();
+                    let mut single = Document::new();
+                    single.objects.insert((1, 0), obj.clone());
+                    single.save_to(&mut tmp).unwrap();
+                    let start = find_first(&tmp, b"1 0 obj").unwrap() + b"1 0 obj".len();
+                    let end = find_first(&tmp[start..], b"endobj").unwrap() + start;
+                    bytes.extend_from_slice(tmp[start..end].trim_ascii());
+                    bytes.extend_from_slice(b"\nendobj\n");
+                }
+            }
+        }
+        let xref_obj_num = doc.max_id + 1;
+        let xref_offset = bytes.len();
+        offsets.insert(xref_obj_num, xref_offset);
+        let size = xref_obj_num + 1;
+
+        // Build W = [1, 3, 1] -> 5 bytes/row, PNG Predictor 12 (Up = filter byte 2 + delta from prev row).
+        let mut raw_rows = Vec::with_capacity(size as usize * 5);
+        for num in 0..size {
+            if num == 0 {
+                raw_rows.extend_from_slice(&[0u8, 0, 0, 0, 0xFF]);
+            } else if let Some(&off) = offsets.get(&num) {
+                raw_rows.push(1);
+                raw_rows.push(((off >> 16) & 0xFF) as u8);
+                raw_rows.push(((off >> 8) & 0xFF) as u8);
+                raw_rows.push((off & 0xFF) as u8);
+                raw_rows.push(0);
+            } else {
+                raw_rows.extend_from_slice(&[0u8, 0, 0, 0, 0]);
+            }
+        }
+        let mut predicted = Vec::with_capacity(size as usize * 6);
+        let mut prev_row = [0u8; 5];
+        for row in raw_rows.chunks_exact(5) {
+            predicted.push(2); // PNG Up filter
+            for i in 0..5 {
+                predicted.push(row[i].wrapping_sub(prev_row[i]));
+            }
+            prev_row.copy_from_slice(row);
+        }
+        let compressed = compress_to_vec_zlib(&predicted, 6);
+        bytes.extend_from_slice(
+            format!(
+                "{xref_obj_num} 0 obj\n<</Type /XRef /Size {size} /Root {} 0 R /W [1 3 1] /Filter /FlateDecode /DecodeParms <</Predictor 12 /Columns 5>> /Length {}>>\nstream\n",
+                catalog_id.0,
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        bytes.extend_from_slice(&compressed);
+        bytes.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+
+        assert_eq!(
+            find_xref_inconsistency(&bytes),
+            None,
+            "fixture must be valid"
+        );
+        assert!(
+            find_first(&bytes[xref_offset..], b"/DecodeParms").is_some(),
+            "fixture XRef stream must carry /DecodeParms"
+        );
+
+        let (result, output) = rotate_and_save(&bytes, None);
+        assert_eq!(result.unwrap(), WriteMode::Appended);
+        validate_append_only(&bytes, &digest(&bytes), &output).unwrap();
+        assert_eq!(find_xref_inconsistency(&output), None);
+
+        let (offset, xref_obj) = last_xref_object(&output);
+        assert!(offset >= bytes.len());
+        let text = String::from_utf8_lossy(&xref_obj);
+        assert!(
+            !text.contains("/DecodeParms"),
+            "compacted XRef stream must not leak stale /DecodeParms: {text}"
+        );
+        assert!(
+            output.len() - bytes.len() < 4096,
+            "64 KB image should not be re-emitted; tail was {} bytes",
+            output.len() - bytes.len()
+        );
+        Document::load_mem_with_options(
+            &output,
+            lopdf::LoadOptions {
+                strict: true,
+                ..Default::default()
+            },
+        )
+        .expect("compacted output must pass strict lopdf load");
+    }
+
+    #[test]
+    fn k5b_rejects_compacted_output_when_not_smaller_than_raw() {
+        let input = std::fs::read(fixture("pdf/minimal.pdf")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let raw_temp = dir.path().join("raw.pdf");
+        let comp_temp = dir.path().join("comp.pdf");
+        std::fs::write(&raw_temp, &input).unwrap();
+        std::fs::write(&comp_temp, &input).unwrap();
+        let fp = InputFingerprint::of(&input);
+
+        let err = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            Ok(compact::verify_compacted_output_for_test(
+                pdfium.bindings(),
+                &raw_temp,
+                &comp_temp,
+                &fp,
+                input.len(),
+            ))
+        })
+        .unwrap()
+        .unwrap_err();
+        assert!(err.contains("küçük değil"), "{err}");
     }
 
     fn invariant_detail(input: &[u8], output: &[u8]) -> String {

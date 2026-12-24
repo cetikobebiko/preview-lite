@@ -10,7 +10,7 @@ use crate::document_io::{
     atomic_write_pdf, ensure_unprotected, AtomicWriteReport, CommitState, DocumentIoError,
     DocumentIoFailure, DocumentIoStage,
 };
-use crate::incremental_save::{save_mutation, RawDocument, RawPage};
+use crate::incremental_save::{save_mutation_for_pages, RawDocument, RawPage};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::os::raw::c_int;
@@ -1338,7 +1338,7 @@ pub(crate) fn add_annotation_with_options_report(
                 let rect = RawAnnotation::get(&page, count - 1)?.rect()?;
                 rect
             };
-            let mode = save_mutation(&document, &source, temp)?;
+            let mode = save_mutation_for_pages(&document, &source, temp, &[page_index])?;
             tracing::info!(operation = "add_annotation", write_mode = ?mode, "Annotation eklendi");
             let expected = AnnotationFingerprint {
                 annotation_type: expected_type.clone(),
@@ -1523,7 +1523,8 @@ pub(crate) fn import_annotations_report(
                     generate_annotation_appearances_batch(&page, (0..before).chain(text_indices))?;
                 }
             }
-            let mode = save_mutation(&document, &source, temp)?;
+            let affected_pages: Vec<u32> = added.keys().copied().collect();
+            let mode = save_mutation_for_pages(&document, &source, temp, &affected_pages)?;
             tracing::info!(operation = "import_annotations", write_mode = ?mode, count = annotations.len(), "Açıklamalar içe aktarıldı");
             Ok(added)
         },

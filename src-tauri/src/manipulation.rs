@@ -3,8 +3,8 @@ use crate::document_io::{
     DocumentIoFailure, DocumentIoStage,
 };
 use crate::incremental_save::{
-    find_xref_inconsistency, read_appended_section, save_mutation, validate_appended_section,
-    InputFingerprint, RawDocument, RawPage, WriteMode,
+    find_xref_inconsistency, read_appended_section, save_mutation_for_pages,
+    validate_appended_section, InputFingerprint, RawDocument, RawPage, WriteMode,
 };
 use pdfium_render::prelude::*;
 use std::collections::HashSet;
@@ -52,8 +52,9 @@ fn save_logged(
     document: &RawDocument<'_>,
     source: &Path,
     temp: &Path,
+    affected_pages: &[u32],
 ) -> Result<(), DocumentIoFailure> {
-    let mode = save_mutation(document, source, temp)?;
+    let mode = save_mutation_for_pages(document, source, temp, affected_pages)?;
     tracing::info!(operation, write_mode = ?mode, "Sayfa mutasyonu kaydedildi");
     Ok(())
 }
@@ -619,7 +620,7 @@ pub(crate) fn rotate_page_report(
                 bindings.FPDFPage_SetRotation(page.handle, degrees_from_rotation(rotation) / 90);
                 rotation
             };
-            save_logged("rotate_page", &document, &source, temp)?;
+            save_logged("rotate_page", &document, &source, temp, &[page_index])?;
             Ok((page_count, format!("{rotation:?}")))
         },
         move |document, (expected_count, expected_rotation)| {
@@ -692,7 +693,7 @@ pub(crate) fn delete_pages_report(
                     "Sayfalar silinemedi: beklenen {expected_count} sayfa"
                 )));
             }
-            save_logged("delete_pages", &document, &source, temp)?;
+            save_logged("delete_pages", &document, &source, temp, &[])?;
             Ok(expected_count)
         },
         |document, expected_count| {
@@ -756,7 +757,7 @@ pub(crate) fn insert_blank_page_report(
                 return Err(DocumentIoFailure::write("Boş sayfa oluşturulamadı"));
             }
             bindings.FPDF_ClosePage(page);
-            save_logged("insert_blank_page", &document, &source, temp)?;
+            save_logged("insert_blank_page", &document, &source, temp, &[at_index])?;
             Ok((page_count + 1, width, height))
         },
         move |document, (expected_count, expected_width, expected_height)| {
@@ -896,7 +897,8 @@ pub(crate) fn import_pages_report(
             for offset in (0..replace_count).rev() {
                 bindings.FPDFPage_Delete(document.handle, (at_index + inserted + offset) as c_int);
             }
-            save_logged("import_pages", &document, &target, temp)?;
+            let affected_pages: Vec<u32> = (at_index..at_index + inserted).collect();
+            save_logged("import_pages", &document, &target, temp, &affected_pages)?;
             Ok((page_count + inserted - replace_count, at_index, sizes))
         },
         move |document, (expected_count, at_index, sizes)| {

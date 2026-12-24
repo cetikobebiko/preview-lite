@@ -465,7 +465,13 @@ fn fill_and_save(
         }
     }
 
-    let mode = incremental_save::save_mutation(&document, Path::new(source), temp)?;
+    let affected_pages: Vec<u32> = expected.iter().map(|item| item.page_index).collect();
+    let mode = incremental_save::save_mutation_for_pages(
+        &document,
+        Path::new(source),
+        temp,
+        &affected_pages,
+    )?;
     let appearance_warnings = detect_undrawn_glyphs(bindings, temp, password, &glyph_targets);
     tracing::info!(
         operation = OPERATION,

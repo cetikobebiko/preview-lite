@@ -25,7 +25,8 @@ pub mod export;
 pub mod external_validation;
 pub mod forms;
 pub mod images_to_pdf;
-pub(crate) mod incremental_save;
+#[doc(hidden)]
+pub mod incremental_save;
 pub mod job_worker;
 #[doc(hidden)]
 pub mod lopdf_compat;

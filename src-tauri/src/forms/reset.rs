@@ -527,8 +527,14 @@ fn reset_and_save(
         ));
     }
 
+    let affected_pages: Vec<u32> = expected.iter().map(|item| item.page_index).collect();
     let mode = if pdfium_mutated || structural_clears.is_empty() {
-        incremental_save::save_mutation(&document, Path::new(source_str), temp)?
+        incremental_save::save_mutation_for_pages(
+            &document,
+            Path::new(source_str),
+            temp,
+            &affected_pages,
+        )?
     } else {
         let source_bytes =
             crate::document_structure::read_bounded_bytes(source, MAX_RESET_INPUT_BYTES, || {
@@ -541,7 +547,12 @@ fn reset_and_save(
                     "İmzalı belge artımlı (incremental) kaydedilemedi; imzaları korumak için tam yeniden yazıma geçilmedi: Belgenin xref zinciri onarım gerektiriyor: {reason}"
                 )));
             }
-            incremental_save::save_mutation(&document, Path::new(source_str), temp)?
+            incremental_save::save_mutation_for_pages(
+                &document,
+                Path::new(source_str),
+                temp,
+                &affected_pages,
+            )?
         } else {
             std::fs::copy(source, temp).map_err(|error| {
                 DocumentIoFailure::write(format!("Kaynak PDF temp'e kopyalanamadı: {error}"))
