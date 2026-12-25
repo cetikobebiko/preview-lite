@@ -154,6 +154,28 @@ describe("feature policy", () => {
     expect(getFeature("batch_processing").warning).toMatch(/Parola isteyen dosyalar atlanır/);
   });
 
+  it("describes delta storage and saved-document persistence accurately for undo_redo", () => {
+    const undoRedo = getFeaturePresentation("undo_redo", productionMac);
+    expect(undoRedo.status).toBe("experimental");
+    expect(undoRedo.runnable).toBe(true);
+    expect(undoRedo.visible).toBe(true);
+    expect(undoRedo.badge).toBe("EXPERIMENTAL");
+    for (const phrase of [
+      "fark (delta)",
+      "tam kopya",
+      "50 adım",
+      "yeniden başlatmalar arasında",
+      "64 MiB",
+      "256 MiB",
+      "64 belge",
+      "dışarıdan değiştirilirse",
+      "şifreli PDF'ler kalıcı olarak saklanmaz",
+    ]) {
+      expect(undoRedo.warning).toContain(phrase);
+    }
+    expect(undoRedo.warning).not.toContain("uygulama kapanınca silinir");
+  });
+
   it("runs blank page insert and direct merge as experimental", () => {
     const blank = getFeaturePresentation("page_insert_blank", productionMac);
     expect(blank.status).toBe("experimental");

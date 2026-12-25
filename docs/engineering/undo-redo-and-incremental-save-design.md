@@ -370,6 +370,102 @@ digest bilinmediğinde kural da zaten `true` verir.
   tarayıcının kendi undo'su çalışır. Komut paletinde iki komut var, yeni deneysel `undo_redo`
   özelliği arkasında. Kayıt sürerken ya da önceki istek bitmeden yeni istek gönderilmez.
 
+### 5.12 Artımlı (delta) depolama ve yeniden başlatmalar arasında kalıcı geçmiş (Madde 19)
+
+§5.11'deki tam dosya kopyalı geçici geçmişin iki ana kısıtı (büyük PDF'lerde adım başına tam
+kopya maliyeti ve kapanışta geçmişin kaybolması) `src-tauri/src/session_history.rs` modülüyle
+giderilir. Yeni crate/paket/plugin veya `lopdf` kullanımı eklenmez; yalnızca bayt düzeyinde
+64 KiB akış kopyalama, SHA-256 doğrulaması ve mevcut izole `commit_prevalidated_pdf` hattı
+kullanılır.
+
+- **Hibrit geri döndürülebilir adım modeli (`AppendDelta` + `FullSnapshot`):**
+  Her adım ardışık iki belge durumu ($S_{\text{prev}} \leftrightarrow S_{\text{next}}$)
+  arasında kendi kendine yeterli bir kenardır (`HistoryStep`: `operation`, `prev_digest`,
+  `prev_len`, `next_digest`, `next_len`, `payload`):
+  - `HistoryStepPayload::AppendDelta { delta_blob, delta_len, delta_digest }`: commit edilen
+    `working.pdf` üzerinde tek geçişli 64 KiB akışla `after_len >= before_len` ve
+    `sha256(after[..before_len]) == before_digest` sağlandığında kullanılır (K5-B,
+    `StructureWriter`, `ReorderPages`, form doldurma/tasarım/sıfırlama, açıklamalar, sayfa
+    kutuları, otomatik etiketleme, okuma sırası, döndürme/silme/boş sayfa). Yalnız artımlı
+    kuyruk `[before_len..]` `session_dir/history/delta-<uuid>.bin` (`0o600` / Windows mevcut
+    kullanıcı DACL) dosyasına akıtılır ve `tx_context.snapshot_path` atılır.
+    - **Undo ($S_{\text{next}} \to S_{\text{prev}}$):** `before_digest == step.next_digest` ve
+      `delta_blob` bütünlüğü (uzunluk, SHA-256, non-symlink) doğrulanır; `working.pdf[..prev_len]`
+      akışla `exchange_dir/restored.pdf`'e yazılıp `step.prev_digest` ile doğrulanır ve
+      `commit_prevalidated_pdf` ile commit edilir. Aynı `HistoryStep` doğrudan `undo` → `redo`
+      yığınına taşınır ve gereksiz tam `tx_context.snapshot_path` kopyası atlanır.
+    - **Redo ($S_{\text{prev}} \to S_{\text{next}}$):** `working.pdf` + `delta_blob` akışla
+      `exchange_dir/restored.pdf`'e birleştirilirken eşzamanlı olarak `prev_digest`,
+      `delta_digest` ve `next_digest` doğrulanır; commit sonrası aynı `HistoryStep` `redo` →
+      `undo` yığınına döner.
+  - `HistoryStepPayload::FullSnapshot { blob, blob_len, blob_digest }`: artımlı olmayan tam
+    yeniden yazımlar için kesintisiz geri dönüş (ör. `flatten_form_fields`, imzasız tam yeniden
+    yazım geri dönüşü, artımlı olmayan `import_pages`). `undo` yığınında $S_{\text{prev}}$
+    (`snap-<uuid>.pdf`, `tx_context.snapshot_path`'in yeniden adlandırılmasıyla ek kopyasız),
+    `redo` yığınında $S_{\text{next}}$ saklanır.
+  - **Hibrit zincirler ve UUID dosya adları:** Her `AppendDelta` kendi küçük kuyruğunu, her
+    `FullSnapshot` ise karşı uç noktayı tuttuğu için karışık zincirler (`Append → Rewrite →
+    Append`) blob yeniden bağlaması olmadan ileri/geri yürür. Oturum içi UUID dosya adları
+    aynı digest'li (ör. 0 baytlık) adımların birbirinin dosyasını silmesini önler.
+  - **Oturum içi sınırlar ve tahliye:** yön başına en fazla 50 adım (`MAX_HISTORY_ENTRIES = 50`)
+    ve oturum içi toplam 1 GiB (`MAX_SESSION_HISTORY_BYTES = 1 GiB`). Bütçe aşılınca önce
+    `undo[0]` (en eski), hâlâ aşılıyorsa `redo[0]` (en uzak) düşürülür; her adım yalnız komşu
+    duruma bağlı olduğundan kalan adımların yeniden kurulumu bozulmaz.
+  - **Fail-closed bozulma ve kurtarma:** Eksik, symlink, uzunluk veya SHA-256 uyuşmazlığı
+    taşıyan blob'da Undo/Redo `HISTORY_ENTRY_CORRUPTED` döner, `working.pdf` değişmeden kalır
+    ve `state.history` temizlenir. Normal commit yolu dışındaki `ReplacementCommitted`
+    uzlaştırmalarında (`reconcile_post_commit_authority`, `apply_failed_mutation_reconciled`)
+    de `state.history` temizlenir.
+
+- **Kaydedilmiş belge geçmişinin kalıcılığı (`<app_data_dir>/undo-history/<doc-key>/`):**
+  - `DocumentSessionStore`, `.setup()` içinde `configure_persistent_history_dir(app_data_dir.join("undo-history"))`
+    ile yapılandırılır (`initialize()` testlerinde varsayılan `None` kalır). `reject_private_path`
+    / `reject_private_target` kontrolleri `persistent_history_root` içindeki yolları da
+    açma/kaydetmeye karşı reddeder.
+  - **Gizlilik ve şifreleme dışlaması:**
+    - `doc-key = sha256("antigravity-undo-history-v1\0" || canonical_path_bytes)` (64 küçük
+      harfli hex); dizin adlarında veya `manifest.json` içinde düz metin dosya yolu tutulmaz.
+    - `DocumentSession::encrypted` (`encryption != CandidateEncryption::None`, hem kullanıcı
+      parolalı hem yalnız sahip parolalı PDF'ler) `true` olduğunda kalıcı geçmiş **asla**
+      yazılmaz veya yüklenmez (varsa eski `<doc-key>` silinir). `app_data_dir` altına şifresi
+      çözülmüş belge verisi veya parola yazılmaz.
+  - **Harici düzenleme koruması (digest sabitleme) ve yaşam döngüsü:**
+    - **Save:** `save_core_with_gate_held` commit'inden (`NewCommitted | NewCommittedDurabilityUnconfirmed`)
+      sonra `(undo, redo)` anlık görüntüsü `(canonical(target), committed_digest, working_len)`
+      ile sabitlenerek yazılır; geçmiş boşsa eski `<doc-key>` temizlenir. Yazım hatası
+      `HISTORY_PERSIST_WRITE_FAILED` günlüğüne düşer ve Save işlemini başarısız kılmaz.
+    - **Save As:** Geçmiş yeni hedefin `<new-doc-key>` dizinine yazılır; özgün dosyanın
+      `<old-doc-key>` dizinine dokunulmaz.
+    - **Open:** Yalnız şifresiz belgelerde `manifest.json` okunur; şema, sınırlar, zincir
+      sürekliliği ve `anchored_digest == opened_digest && anchored_len == opened_len` doğrulanır.
+      Dosya dışarıdan değiştirilmişse eski `<doc-key>` silinir (`HISTORY_PERSIST_STALE_DIGEST`)
+      ve belge boş geçmişle açılır; manifest/blob bozuksa temizlenir (`HISTORY_PERSIST_CORRUPT_CLEARED`)
+      ve açılış başarısız kılınmaz. Geçerli geçmişin blob'ları SHA-256 doğrulamasıyla
+      `session_dir/history/` altına UUID adlarıyla kopyalanır, böylece açılışta dönen
+      `DocumentSessionSnapshot` (`dirty: false`, `contentGeneration: 1`) hemen `undoOperation`
+      ve `redoOperation` taşır.
+    - **Close / Discard / Shutdown:** Yalnız `session_dir` silinir; kaydedilmeden kapatılan
+      düzenlemeler kalıcı depoya sızmaz, daha önce kaydedilmiş geçmiş korunur.
+  - **Atomik manifest ve blob güvenliği:** Kalıcı G/Ç `persistent_history_io_lock` altında
+    `spawn_blocking` ile serileştirilir. Dizinler `create_secure_dir` (`0o700`, sahip UID,
+    symlink/reparse point reddi, Windows mevcut kullanıcı DACL) ile oluşturulur. İçerik adresli
+    blob'lar (`delta-<64hex>.bin` / `snap-<64hex>.pdf`, symlink ve Unix `nlink > 1` reddi)
+    `create_secure_file` (`0o600` + DACL) → akış kopyası → `sync_all()` → `fs::rename` ile
+    yerleştirilir. `manifest.json` (`schema_version: 1`, `#[serde(deny_unknown_fields)]`, en
+    fazla 512 KiB, sıkı işlem adı izin listesi ve blob ad biçimi doğrulaması)
+    `document_io::write_atomically` ile yayımlanır; ardından başvurusu kalmayan blob'lar silinir.
+  - **Kalıcı bütçeler ve küresel LRU tahliyesi:** Belge başına kalıcı üst sınır `64 MiB` ve yön
+    başına en fazla 50 adımdır; oturum içi geçmiş `64 MiB`'ı aşarsa oturum içi geçmiş
+    kısaltılmadan yalnız kalıcı kopya en eski `undo` → en uzak `redo` sırasıyla kırpılır (hiç
+    adım sığmazsa eski `<doc-key>` silinir ve `HISTORY_PERSIST_SKIPPED_BUDGET` günlüğe yazılır).
+    Küresel kalıcı üst sınır `256 MiB` ve en fazla `64` belgedir; Save sırasında en eski
+    `updated_at_ms` değerine sahip diğer `<doc-key>` dizinleri `secure_remove_tree` ile tahliye
+    edilir (etkin `<doc-key>` asla tahliye edilmez).
+  - **Frontend ve IPC:** `DocumentSessionSnapshot` zaten `undoOperation` ve `redoOperation`
+    alanlarını taşıdığından IPC sözleşmesi değişmez. `mutationHistoryController.js` içindeki
+    `OPERATION_LABELS` tablosu tüm `MutationRecipe::operation_name()` değerlerini (24 işlem kodu)
+    kapsayacak biçimde tamamlanmıştır.
+
 ## 6. Güvenlik değerlendirmesi
 
 - `history/` dizini oturum dizininin altındadır ve mevcut temp sahipliği kurallarını
