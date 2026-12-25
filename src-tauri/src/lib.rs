@@ -58,6 +58,7 @@ pub mod secure_redaction;
 pub mod secure_redaction_inspection;
 pub mod secure_redaction_raster;
 pub mod secure_redaction_verifier;
+pub(crate) mod session_history;
 pub mod signature_ltv;
 pub mod signature_settings;
 pub mod signature_signing;
@@ -299,9 +300,14 @@ fn validate_external_share_path(
 fn share_external_path_macos(
     path: &str,
     private_root: &Path,
+    history_root: Option<&Path>,
     anchor: Option<macos_helper::ShareAnchor>,
 ) -> Result<(), String> {
     let canonical = validate_external_share_path(Path::new(path), private_root)?;
+    if let Some(history_root) = history_root {
+        document_session::reject_private_target(&canonical, history_root)
+            .map_err(|error| error.message)?;
+    }
     let (status, stderr) = run_child_with_timeout(
         &mut macos_share_command(&canonical, anchor)?,
         macos_helper::SHARE_PROCESS_TIMEOUT,
@@ -478,10 +484,14 @@ async fn share_external_file_macos(
     window: tauri::WebviewWindow,
     store: tauri::State<'_, document_session::DocumentSessionStore>,
 ) -> Result<(), String> {
+    store
+        .reject_private_path(Path::new(&path))
+        .map_err(|error| error.message)?;
     let anchor = share_anchor_for_window(&window);
     let private_root = store.temp_root.clone();
+    let history_root = store.persistent_history_root();
     tauri::async_runtime::spawn_blocking(move || {
-        share_external_path_macos(&path, &private_root, anchor)
+        share_external_path_macos(&path, &private_root, history_root.as_deref(), anchor)
     })
     .await
     .map_err(|error| format!("macOS Paylaşım menüsü görevi tamamlanamadı: {error}"))?
@@ -763,7 +773,8 @@ async fn create_pdf_from_images(
     options: images_to_pdf::ImagesToPdfOptions,
     store: tauri::State<'_, document_session::DocumentSessionStore>,
 ) -> Result<(), String> {
-    document_session::reject_private_target(Path::new(&target_path), &store.temp_root)
+    store
+        .reject_private_path(Path::new(&target_path))
         .map_err(|error| error.to_string())?;
     images_to_pdf::validate_request(&source_paths, &options)?;
     run_image_job(move || {
@@ -785,6 +796,9 @@ async fn convert_and_save_image(
     flip_v: bool,
     store: tauri::State<'_, document_session::DocumentSessionStore>,
 ) -> Result<(), String> {
+    store
+        .reject_private_path(Path::new(&target_path))
+        .map_err(|error| error.to_string())?;
     convert_and_save_image_outside(
         &store.temp_root,
         source_path,
@@ -1511,6 +1525,9 @@ pub fn run() {
             let store = app.state::<document_session::DocumentSessionStore>();
             if let Ok(resource_dir) = app.path().resource_dir() {
                 store.configure_resource_dir(resource_dir);
+            }
+            if let Ok(app_data_dir) = app.path().app_data_dir() {
+                store.configure_persistent_history_dir(app_data_dir.join("undo-history"));
             }
             store.start_job_reaper();
             // Bitiş olaylarını yayınlamak için AppHandle gerekir; komutlar setup'tan sonra çalışır.

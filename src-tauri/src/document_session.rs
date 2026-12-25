@@ -16,6 +16,12 @@ use crate::pdf_engine::render_service::{RenderRequestIdentity, RenderScope, Rend
 use crate::pdf_engine::subprocess_manager::{
     BrokerError, CommandTimeout, PdfiumWorkerBroker, WorkerAdmissionPermit, WorkerDocumentKey,
 };
+pub(crate) use crate::session_history::{
+    capture_mutation_step, load_persisted_history, persist_session_history, prepare_restore_output,
+    retain_swapped_full_snapshot, HistoryDirection, HistoryStep, SessionHistory,
+};
+#[cfg(test)]
+use crate::session_history::{HistoryStepPayload, MAX_HISTORY_ENTRIES, MAX_SESSION_HISTORY_BYTES};
 use crate::worker::ipc::{WorkerCommand, WorkerRenderTarget, WorkerResult};
 use crate::{
     ActiveRenderTasks, ActiveSearchId, PasswordCache, PdfMetadata, SearchCache, SearchResult,
@@ -333,6 +339,7 @@ pub(crate) struct DocumentSession {
     dirty: bool,
     lifecycle: SessionLifecycle,
     editable: bool,
+    encrypted: bool,
     read_only_reason: Option<String>,
     opened_at_ms: u64,
     baseline: BaselineFingerprint,
@@ -342,135 +349,6 @@ pub(crate) struct DocumentSession {
     active_transition: Option<SessionTransition>,
     last_save_commit: Option<SaveCommitDiagnostic>,
     history: SessionHistory,
-}
-
-/// En fazla geri alınabilecek adım sayısı (tasarım §5.5, K4).
-const MAX_HISTORY_ENTRIES: usize = 50;
-/// Geçmiş dosyalarının toplam boyut bütçesi. Her giriş tam bir PDF kopyasıdır (§5.5); büyük
-/// belgede bütçe adım sayısından önce dolar (392 MB'lık belgede yaklaşık iki adım, S6).
-const MAX_HISTORY_BYTES: u64 = 1 << 30;
-
-/// Undo/redo geçmişi (docs/engineering/undo-redo-and-incremental-save-design.md §5).
-///
-/// Her giriş, bir mutasyondan ya da geri yüklemeden **önceki** working PDF'in değişmez bir
-/// kopyasıdır ve `session_dir/history/` altında durur. Kopya yeni yazılmaz: mutasyon işleminin
-/// zaten aldığı snapshot commit'ten sonra oraya taşınır. Girdiler yalnız işlemin exclusive
-/// lease'i altında değişir; geri yükleme digest eşleşmezse reddedilir ve geçmiş temizlenir.
-#[derive(Debug, Default)]
-pub(crate) struct SessionHistory {
-    undo: Vec<HistoryEntry>,
-    redo: Vec<HistoryEntry>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct HistoryEntry {
-    /// Bu durumdan çıkaran (geri alınınca geri dönülen) işlemin kodu.
-    operation: &'static str,
-    /// Girişin geri yükleyeceği working PDF'in digest'i.
-    digest: String,
-    blob: PathBuf,
-    bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HistoryDirection {
-    Undo,
-    Redo,
-}
-
-impl SessionHistory {
-    fn total_bytes(&self) -> u64 {
-        self.undo
-            .iter()
-            .chain(&self.redo)
-            .map(|entry| entry.bytes)
-            .sum()
-    }
-
-    /// Yeni bir mutasyon commit edildi: redo geçersizleşir, önceki durum undo'ya girer.
-    fn record_mutation(&mut self, entry: HistoryEntry) {
-        for stale in self.redo.drain(..) {
-            remove_history_blob(&stale.blob);
-        }
-        self.undo.push(entry);
-        self.enforce_limits();
-    }
-
-    /// `direction` yönündeki en üst giriş geri yüklendi; geri yüklemeden önceki durum (`previous`)
-    /// ters yöne girer. Geri yüklenen girişin dosyası artık working PDF'tedir ve silinir.
-    fn record_restore(&mut self, direction: HistoryDirection, previous: HistoryEntry) {
-        let (from, to) = match direction {
-            HistoryDirection::Undo => (&mut self.undo, &mut self.redo),
-            HistoryDirection::Redo => (&mut self.redo, &mut self.undo),
-        };
-        if let Some(restored) = from.pop() {
-            remove_history_blob(&restored.blob);
-        }
-        to.push(previous);
-        self.enforce_limits();
-    }
-
-    fn top(&self, direction: HistoryDirection) -> Option<&HistoryEntry> {
-        match direction {
-            HistoryDirection::Undo => self.undo.last(),
-            HistoryDirection::Redo => self.redo.last(),
-        }
-    }
-
-    /// En eski undo girişlerinden başlayarak adım ve bayt sınırlarına iner; undo boşalırsa en
-    /// uzaktaki redo girişleri düşer.
-    fn enforce_limits(&mut self) {
-        while self.undo.len() > MAX_HISTORY_ENTRIES
-            || (self.total_bytes() > MAX_HISTORY_BYTES && !self.undo.is_empty())
-        {
-            let oldest = self.undo.remove(0);
-            remove_history_blob(&oldest.blob);
-        }
-        while self.redo.len() > MAX_HISTORY_ENTRIES || self.total_bytes() > MAX_HISTORY_BYTES {
-            let farthest = self.redo.remove(0);
-            remove_history_blob(&farthest.blob);
-        }
-    }
-
-    fn clear(&mut self) {
-        for entry in self.undo.drain(..).chain(self.redo.drain(..)) {
-            remove_history_blob(&entry.blob);
-        }
-    }
-}
-
-fn remove_history_blob(path: &Path) {
-    if let Err(error) = fs::remove_file(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(
-                code = "HISTORY_BLOB_REMOVE_FAILED",
-                error = %error,
-                "Geçmiş dosyası silinemedi; oturum dizini kapanışta temizlenir"
-            );
-        }
-    }
-}
-
-/// İşlem snapshot'ını (işlem öncesi working PDF'in kopyası) geçmiş dizinine taşır. Snapshot
-/// ile session dizini aynı instance dizinindedir; taşıma bir rename'dir, kopya değildir.
-fn retain_transaction_snapshot(
-    snapshot_path: &Path,
-    snapshot_digest: Option<&str>,
-    before_digest: Option<&str>,
-    session_dir: &Path,
-) -> Result<(PathBuf, u64), String> {
-    match (snapshot_digest, before_digest) {
-        (Some(snapshot), Some(before)) if snapshot == before => {}
-        _ => return Err("işlem snapshot'ı işlem öncesi working PDF ile eşleşmiyor".to_string()),
-    }
-    let directory = session_dir.join("history");
-    create_secure_dir(&directory).map_err(|error| error.message)?;
-    let blob = directory.join(format!("{}.pdf", Uuid::new_v4()));
-    fs::rename(snapshot_path, &blob).map_err(|error| format!("snapshot taşınamadı: {error}"))?;
-    let bytes = fs::metadata(&blob)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    Ok((blob, bytes))
 }
 
 pub(crate) struct SessionEntry {
@@ -4248,6 +4126,8 @@ type SecureRedactionSaveLeaseTestHook = Option<Arc<dyn Fn(bool) + Send + Sync + 
 pub struct DocumentSessionStore {
     pub memory_limit: usize,
     pub temp_root: PathBuf,
+    persistent_history_root: parking_lot::RwLock<Option<PathBuf>>,
+    persistent_history_io_lock: Arc<std::sync::Mutex<()>>,
     instance_dir: PathBuf,
     instance_lock_path: PathBuf,
     instance_lock: Mutex<Option<File>>,
@@ -4392,6 +4272,8 @@ impl DocumentSessionStore {
         Ok(Self {
             memory_limit: 500 * 1024 * 1024,
             temp_root,
+            persistent_history_root: parking_lot::RwLock::new(None),
+            persistent_history_io_lock: Arc::new(std::sync::Mutex::new(())),
             instance_dir,
             instance_lock_path,
             instance_lock: Mutex::new(Some(lock_file)),
@@ -4527,6 +4409,22 @@ impl DocumentSessionStore {
         self.worker_broker.configure_resource_dir(resource_dir);
     }
 
+    pub fn configure_persistent_history_dir(&self, history_dir: PathBuf) {
+        *self.persistent_history_root.write() = Some(history_dir);
+    }
+
+    pub(crate) fn persistent_history_root(&self) -> Option<PathBuf> {
+        self.persistent_history_root.read().clone()
+    }
+
+    pub(crate) fn reject_private_path(&self, path: &Path) -> Result<(), DocumentSessionError> {
+        reject_private_target(path, &self.temp_root)?;
+        if let Some(history_root) = self.persistent_history_root() {
+            reject_private_target(path, &history_root)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn session_snapshot(
         &self,
         session_id: &str,
@@ -4657,6 +4555,7 @@ impl DocumentSessionStore {
         self.instance_dir.join("scans")
     }
 
+    #[cfg(test)]
     fn insert_candidate(
         &self,
         original_path: PathBuf,
@@ -4664,6 +4563,25 @@ impl DocumentSessionStore {
         session_dir: PathBuf,
         digest: String,
         encryption: CandidateEncryption,
+    ) -> OpenDocumentSessionResult {
+        self.insert_candidate_with_history(
+            original_path,
+            working_path,
+            session_dir,
+            digest,
+            encryption,
+            SessionHistory::default(),
+        )
+    }
+
+    fn insert_candidate_with_history(
+        &self,
+        original_path: PathBuf,
+        working_path: PathBuf,
+        session_dir: PathBuf,
+        digest: String,
+        encryption: CandidateEncryption,
+        history: SessionHistory,
     ) -> OpenDocumentSessionResult {
         let encrypted = encryption != CandidateEncryption::None;
         let password_required = encryption == CandidateEncryption::PasswordRequired;
@@ -4688,6 +4606,7 @@ impl DocumentSessionStore {
             dirty: false,
             lifecycle,
             editable: !encrypted,
+            encrypted,
             read_only_reason: encrypted
                 .then(|| "Şifreli PDF mutasyonları desteklenmiyor".to_string()),
             opened_at_ms: now_ms(),
@@ -4699,7 +4618,7 @@ impl DocumentSessionStore {
             credential: None,
             active_transition: None,
             last_save_commit: None,
-            history: SessionHistory::default(),
+            history,
         };
         let snapshot = snapshot(&session);
         self.sessions.write().insert(
@@ -4718,6 +4637,213 @@ impl DocumentSessionStore {
             session_id: id,
             snapshot: (!password_required).then_some(snapshot),
         }
+    }
+
+    async fn finalize_candidate_open(
+        &self,
+        canonical: PathBuf,
+        working_path: PathBuf,
+        session_dir: PathBuf,
+        digest: String,
+        encryption: CandidateEncryption,
+    ) -> OpenDocumentSessionResult {
+        let encrypted = encryption != CandidateEncryption::None;
+        let history = if let Some(history_root) = self.persistent_history_root() {
+            let io_lock = Arc::clone(&self.persistent_history_io_lock);
+            let canonical_clone = canonical.clone();
+            let working_clone = working_path.clone();
+            let session_dir_clone = session_dir.clone();
+            let digest_clone = digest.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                let opened_len = fs::metadata(&working_clone)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                load_persisted_history(
+                    &history_root,
+                    &io_lock,
+                    &canonical_clone,
+                    &digest_clone,
+                    opened_len,
+                    &session_dir_clone,
+                    encrypted,
+                )
+            })
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::warn!(
+                        code = "HISTORY_PERSIST_CORRUPT_CLEARED",
+                        error = %error,
+                        "Kalıcı geçmiş yükleme görevi tamamlanamadı; boş geçmişle devam ediliyor"
+                    );
+                    SessionHistory::default()
+                }
+            }
+        } else {
+            SessionHistory::default()
+        };
+
+        self.insert_candidate_with_history(
+            canonical,
+            working_path,
+            session_dir,
+            digest,
+            encryption,
+            history,
+        )
+    }
+
+    pub async fn open_session_candidate(
+        &self,
+        path: String,
+    ) -> Result<OpenDocumentSessionResult, DocumentSessionError> {
+        self.open_session_candidate_with_broker(path, &self.worker_broker)
+            .await
+    }
+
+    pub(crate) async fn open_session_candidate_with_broker(
+        &self,
+        path: String,
+        worker_broker: &PdfiumWorkerBroker,
+    ) -> Result<OpenDocumentSessionResult, DocumentSessionError> {
+        let source = PathBuf::from(path);
+        let canonical = source.canonicalize().map_err(|error| {
+            DocumentSessionError::new(
+                "DOCUMENT_SESSION_SOURCE_NOT_FOUND",
+                format!("Belge yolu çözümlenemedi: {error}"),
+            )
+        })?;
+        self.reject_private_path(&canonical)?;
+
+        let session_id = Uuid::new_v4().to_string();
+        let session_dir = self
+            .instance_dir
+            .join("sessions")
+            .join(format!("session-{session_id}"));
+        create_secure_dir(&session_dir)?;
+        let working_path = session_dir.join("working.pdf");
+
+        let copy_result = {
+            let canonical = canonical.clone();
+            let working_path = working_path.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                copy_source_consistent(&canonical, &working_path)
+            })
+            .await
+            .map_err(|error| {
+                DocumentSessionError::new(
+                    "DOCUMENT_SESSION_THREAD_ERROR",
+                    format!("Open copy worker tamamlanamadı: {error}"),
+                )
+            })?
+        };
+        let digest = match copy_result {
+            Ok(digest) => digest,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(error);
+            }
+        };
+
+        let key = WorkerDocumentKey {
+            session_id: session_id.clone(),
+            content_generation: 1,
+        };
+        let admission = match worker_broker.admit_read(&key, None).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(DocumentSessionError::from(error));
+            }
+        };
+        let open_result = worker_broker
+            .reserve_document(
+                &admission,
+                key.clone(),
+                working_path.to_string_lossy().to_string(),
+                None,
+                None,
+            )
+            .await;
+        let mut pending_document = None;
+        let encryption = match open_result {
+            Ok(reservation) if !reservation.protected() => {
+                pending_document = Some(reservation);
+                CandidateEncryption::None
+            }
+            // The worker opened it without a password, so the user password is empty and only
+            // an owner password restricts the file. Every viewer opens such a file without a
+            // prompt; it stays open, read-only like any encrypted session.
+            Ok(reservation) => {
+                pending_document = Some(reservation);
+                CandidateEncryption::OwnerPasswordOnly
+            }
+            Err(error) if error.code == "DOCUMENT_SESSION_PASSWORD_REQUIRED" => {
+                CandidateEncryption::PasswordRequired
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(DocumentSessionError::from(error));
+            }
+        };
+
+        let candidate = self
+            .finalize_candidate_open(canonical, working_path, session_dir, digest, encryption)
+            .await;
+        if let Some(reservation) = pending_document {
+            reservation.commit();
+        }
+        Ok(candidate)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_test_candidate_with_encryption(
+        &self,
+        path: &Path,
+        encryption: CandidateEncryption,
+    ) -> Result<OpenDocumentSessionResult, DocumentSessionError> {
+        let canonical = path.canonicalize().map_err(|error| {
+            DocumentSessionError::new(
+                "DOCUMENT_SESSION_SOURCE_NOT_FOUND",
+                format!("Belge yolu çözümlenemedi: {error}"),
+            )
+        })?;
+        self.reject_private_path(&canonical)?;
+
+        let session_id = Uuid::new_v4().to_string();
+        let session_dir = self
+            .instance_dir
+            .join("sessions")
+            .join(format!("session-{session_id}"));
+        create_secure_dir(&session_dir)?;
+        let working_path = session_dir.join("working.pdf");
+
+        let copy_result = {
+            let canonical = canonical.clone();
+            let working_path = working_path.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                copy_source_consistent(&canonical, &working_path)
+            })
+            .await
+            .map_err(|error| {
+                DocumentSessionError::new(
+                    "DOCUMENT_SESSION_THREAD_ERROR",
+                    format!("Open copy worker tamamlanamadı: {error}"),
+                )
+            })?
+        };
+        let digest = match copy_result {
+            Ok(digest) => digest,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&session_dir);
+                return Err(error);
+            }
+        };
+
+        Ok(self
+            .finalize_candidate_open(canonical, working_path, session_dir, digest, encryption)
+            .await)
     }
 
     #[cfg(test)]
@@ -5270,7 +5396,7 @@ impl DocumentSessionStore {
             } else {
                 state.save_target_path.clone()
             };
-            reject_private_target(&target, &self.temp_root)?;
+            self.reject_private_path(&target)?;
             let publication_revision = checked_next_revision(state.state_revision)?;
             (
                 state.id.clone(),
@@ -5418,52 +5544,116 @@ impl DocumentSessionStore {
         };
         match report.state {
             CommitState::NewCommitted | CommitState::NewCommittedDurabilityUnconfirmed => {
-                let mut state = entry.state.lock();
-                let publication_valid = state.id == session_id
-                    && state.content_generation == content_generation
-                    && state.state_revision == expected_state_revision
-                    && matches!(
-                        state.lifecycle,
-                        SessionLifecycle::Open | SessionLifecycle::DecisionPending
-                    );
-                #[cfg(test)]
-                let publication_valid = publication_valid
-                    && !self
-                        .fail_next_save_publication
-                        .swap(false, Ordering::AcqRel);
-                if !publication_valid {
-                    state.lifecycle = SessionLifecycle::RecoveryRequired;
-                    state.state_revision = publication_revision;
+                let (saved_snapshot, persist_plan) = {
+                    let mut state = entry.state.lock();
+                    let publication_valid = state.id == session_id
+                        && state.content_generation == content_generation
+                        && state.state_revision == expected_state_revision
+                        && matches!(
+                            state.lifecycle,
+                            SessionLifecycle::Open | SessionLifecycle::DecisionPending
+                        );
+                    #[cfg(test)]
+                    let publication_valid = publication_valid
+                        && !self
+                            .fail_next_save_publication
+                            .swap(false, Ordering::AcqRel);
+                    if !publication_valid {
+                        state.lifecycle = SessionLifecycle::RecoveryRequired;
+                        state.state_revision = publication_revision;
+                        state.last_save_commit = Some(SaveCommitDiagnostic {
+                            target_path: target.clone(),
+                            committed_digest: Some(report.committed_digest.clone()),
+                            commit_state: report.state,
+                            recovery_path: None,
+                        });
+                        return Err(SaveCoreFailure {
+                            error: DocumentSessionError::committed_refresh_failed(
+                                &target,
+                                &report,
+                                snapshot(&state),
+                            ),
+                            classification:
+                                SaveCommitClassification::CommittedButSessionRefreshFailed,
+                        });
+                    }
+                    state.save_target_path = target;
+                    state.baseline.digest = report.committed_digest.clone();
+                    refresh_dirty(&mut state);
+                    state.health_warning = (report.state
+                        == CommitState::NewCommittedDurabilityUnconfirmed)
+                        .then(|| "SAVE_DURABILITY_UNCONFIRMED".to_string());
                     state.last_save_commit = Some(SaveCommitDiagnostic {
-                        target_path: target.clone(),
+                        target_path: state.save_target_path.clone(),
                         committed_digest: Some(report.committed_digest.clone()),
                         commit_state: report.state,
                         recovery_path: None,
                     });
-                    return Err(SaveCoreFailure {
-                        error: DocumentSessionError::committed_refresh_failed(
-                            &target,
-                            &report,
-                            snapshot(&state),
-                        ),
-                        classification: SaveCommitClassification::CommittedButSessionRefreshFailed,
+                    state.state_revision = publication_revision;
+                    let saved_snapshot = snapshot(&state);
+                    let persist_plan = self.persistent_history_root().map(|history_root| {
+                        (
+                            history_root,
+                            Arc::clone(&self.persistent_history_io_lock),
+                            state.save_target_path.clone(),
+                            state.working_path.clone(),
+                            report.committed_digest,
+                            state.encrypted,
+                            state.history.snapshot_for_persistence(),
+                        )
                     });
+                    (saved_snapshot, persist_plan)
+                };
+
+                if let Some((
+                    history_root,
+                    io_lock,
+                    target_path,
+                    working_path,
+                    committed_digest,
+                    encrypted,
+                    history_snapshot,
+                )) = persist_plan
+                {
+                    let persist_res = tauri::async_runtime::spawn_blocking(move || {
+                        let canonical_target = target_path.canonicalize().map_err(|error| {
+                            format!("kaydedilen hedef yolu çözümlenemedi: {error}")
+                        })?;
+                        let working_len = fs::metadata(&working_path)
+                            .map(|metadata| metadata.len())
+                            .map_err(|error| format!("working PDF uzunluğu okunamadı: {error}"))?;
+                        persist_session_history(
+                            &history_root,
+                            &io_lock,
+                            &canonical_target,
+                            &committed_digest,
+                            working_len,
+                            encrypted,
+                            &history_snapshot,
+                        )
+                    })
+                    .await;
+                    match persist_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                code = "HISTORY_PERSIST_WRITE_FAILED",
+                                error = %error,
+                                "Kalıcı undo/redo geçmişi yazılamadı; belge kaydı başarılı"
+                            );
+                        }
+                        Err(join_err) => {
+                            tracing::warn!(
+                                code = "HISTORY_PERSIST_WRITE_FAILED",
+                                error = %join_err,
+                                "Kalıcı undo/redo geçmişi görevi tamamlanamadı; belge kaydı başarılı"
+                            );
+                        }
+                    }
                 }
-                state.save_target_path = target;
-                state.baseline.digest = report.committed_digest.clone();
-                refresh_dirty(&mut state);
-                state.health_warning = (report.state
-                    == CommitState::NewCommittedDurabilityUnconfirmed)
-                    .then(|| "SAVE_DURABILITY_UNCONFIRMED".to_string());
-                state.last_save_commit = Some(SaveCommitDiagnostic {
-                    target_path: state.save_target_path.clone(),
-                    committed_digest: Some(report.committed_digest),
-                    commit_state: report.state,
-                    recovery_path: None,
-                });
-                state.state_revision = publication_revision;
+
                 Ok(SaveCoreSuccess {
-                    snapshot: snapshot(&state),
+                    snapshot: saved_snapshot,
                     classification: SaveCommitClassification::Committed,
                 })
             }
@@ -6668,14 +6858,12 @@ fn snapshot(state: &DocumentSession) -> DocumentSessionSnapshot {
         health_warning: state.health_warning.clone(),
         undo_operation: state
             .history
-            .undo
-            .last()
-            .map(|entry| entry.operation.to_string()),
+            .top_operation(HistoryDirection::Undo)
+            .map(str::to_string),
         redo_operation: state
             .history
-            .redo
-            .last()
-            .map(|entry| entry.operation.to_string()),
+            .top_operation(HistoryDirection::Redo)
+            .map(str::to_string),
     }
 }
 
@@ -7324,6 +7512,7 @@ fn reconcile_post_commit_authority(
             let _ = bump_revision(&mut state);
         }
         state.working_digest = actual_digest;
+        state.history.clear();
         refresh_dirty(&mut state);
         let snap = snapshot(&state);
         MutationOwnerClassification::CommittedUnconfirmed {
@@ -7334,6 +7523,7 @@ fn reconcile_post_commit_authority(
         state.lifecycle = SessionLifecycle::CommitIndeterminate;
         state.dirty = true;
         state.working_digest = None;
+        state.history.clear();
         if let Some(pf_val) = pf {
             state.state_revision = pf_val.next_state_revision;
         } else {
@@ -7963,6 +8153,7 @@ fn apply_failed_mutation_reconciled(
                 .is_some_and(|candidate| candidate == actual)
             {
                 state.working_digest = Some(actual.to_string());
+                state.history.clear();
                 refresh_dirty(state);
                 if let Some(pf) = preflight {
                     state.content_generation = pf.next_content_generation;
@@ -7976,6 +8167,7 @@ fn apply_failed_mutation_reconciled(
             state.lifecycle = SessionLifecycle::CommitIndeterminate;
             state.dirty = true;
             state.working_digest = None;
+            state.history.clear();
             if let Some(pf) = preflight {
                 state.state_revision = pf.next_state_revision;
             } else {
@@ -7987,6 +8179,7 @@ fn apply_failed_mutation_reconciled(
             state.lifecycle = SessionLifecycle::RecoveryRequired;
             state.dirty = true;
             state.working_digest = None;
+            state.history.clear();
             if let Some(pf) = preflight {
                 state.state_revision = pf.next_state_revision;
             } else {
@@ -7998,6 +8191,7 @@ fn apply_failed_mutation_reconciled(
             state.lifecycle = SessionLifecycle::CommitIndeterminate;
             state.dirty = true;
             state.working_digest = None;
+            state.history.clear();
             if let Some(pf) = preflight {
                 state.state_revision = pf.next_state_revision;
             } else {
@@ -8139,64 +8333,9 @@ async fn execute_mutation_transaction(
         ctx.child_processes.clone(),
     );
 
-    // Snapshot, işlem öncesi working PDF'in kopyasıdır; commit'ten sonra geçmişe taşınır.
-    let working_for_copy = working_path.clone();
-    let snapshot_for_copy = tx_context.snapshot_path.clone();
-    let snapshot_digest = match tauri::async_runtime::spawn_blocking(move || {
-        copy_with_digest(&working_for_copy, &snapshot_for_copy)
-    })
-    .await
-    {
-        Ok(Ok(digest)) => Some(digest),
-        Ok(Err(err)) => {
-            let ds_err = DocumentSessionError::new(
-                "MUTATION_WORKER_FAILED",
-                format!("Snapshot PDF kopyalanamadı: {}", err.message),
-            );
-            return MutationOwnerResult {
-                transaction_id,
-                session_id,
-                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
-                child_owner: ctx.child_processes,
-                recovery_ctx: ctx.recovery_ctx,
-            };
-        }
-        Err(join_err) => {
-            let ds_err = DocumentSessionError::new(
-                "MUTATION_WORKER_FAILED",
-                format!("Snapshot kopyalama görevi tamamlanamadı: {join_err}"),
-            );
-            return MutationOwnerResult {
-                transaction_id,
-                session_id,
-                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
-                child_owner: ctx.child_processes,
-                recovery_ctx: ctx.recovery_ctx,
-            };
-        }
-    };
-
-    if let Err(err) = record.transition_to(MutationTransactionPhase::Mutating) {
-        return MutationOwnerResult {
-            transaction_id,
-            session_id,
-            classification: MutationOwnerClassification::FailedPreCommit { error: err },
-            child_owner: ctx.child_processes,
-            recovery_ctx: ctx.recovery_ctx,
-        };
-    }
-
-    #[cfg(test)]
-    _manager.trigger_test_hook(
-        MutationTestHookPhase::MutationWorkerStarted,
-        &transaction_id,
-    );
-
-    let job_ctx = tx_context.to_session_job_context();
-    let operation = kind.operation_name();
-
-    // Geri yüklemede geri dönülecek giriş; exclusive lease altında seçilir ve değişmez.
-    let restore_entry = match &kind {
+    // Geri yüklemede geri dönülecek adım; exclusive lease altında seçilir ve değişmez.
+    // AppendDelta geri yüklemelerinde tx_context.snapshot_path tam kopyası gereksizdir (I/O %50 azalır).
+    let restore_step = match &kind {
         MutationTransactionKind::Restore(direction) => {
             let top = entry.state.lock().history.top(*direction).cloned();
             match top {
@@ -8224,14 +8363,141 @@ async fn execute_mutation_transaction(
         MutationTransactionKind::Recipe(_) => None,
     };
 
-    let output_path = match (&kind, &restore_entry) {
-        // Geri yüklenen baytlar daha önce doğrulanıp commit edilmiş bir durumdur; worker
-        // çalışmaz, aşağıda digest'leri kayıtlı digest'le karşılaştırılır.
-        (_, Some(restored)) => restored.blob.clone(),
-        (MutationTransactionKind::Restore(_), None) => {
-            unreachable!("restore_entry yukarıda seçildi")
+    let needs_snapshot_copy = !restore_step
+        .as_ref()
+        .is_some_and(HistoryStep::is_append_delta);
+
+    let snapshot_info = if needs_snapshot_copy {
+        // Snapshot, işlem öncesi working PDF'in kopyasıdır; non-append mutasyon veya FullSnapshot
+        // geri yüklemesinde commit'ten sonra geçmişe taşınır.
+        let working_for_copy = working_path.clone();
+        let snapshot_for_copy = tx_context.snapshot_path.clone();
+        match tauri::async_runtime::spawn_blocking(move || {
+            copy_with_digest_and_len(&working_for_copy, &snapshot_for_copy)
+        })
+        .await
+        {
+            Ok(Ok((digest, len))) => Some((digest, len)),
+            Ok(Err(err)) => {
+                let ds_err = DocumentSessionError::new(
+                    "MUTATION_WORKER_FAILED",
+                    format!("Snapshot PDF kopyalanamadı: {}", err.message),
+                );
+                return MutationOwnerResult {
+                    transaction_id,
+                    session_id,
+                    classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                    child_owner: ctx.child_processes,
+                    recovery_ctx: ctx.recovery_ctx,
+                };
+            }
+            Err(join_err) => {
+                let ds_err = DocumentSessionError::new(
+                    "MUTATION_WORKER_FAILED",
+                    format!("Snapshot kopyalama görevi tamamlanamadı: {join_err}"),
+                );
+                return MutationOwnerResult {
+                    transaction_id,
+                    session_id,
+                    classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
+                    child_owner: ctx.child_processes,
+                    recovery_ctx: ctx.recovery_ctx,
+                };
+            }
         }
-        (MutationTransactionKind::Recipe(recipe), None) => {
+    } else {
+        None
+    };
+
+    if let Err(err) = record.transition_to(MutationTransactionPhase::Mutating) {
+        return MutationOwnerResult {
+            transaction_id,
+            session_id,
+            classification: MutationOwnerClassification::FailedPreCommit { error: err },
+            child_owner: ctx.child_processes,
+            recovery_ctx: ctx.recovery_ctx,
+        };
+    }
+
+    #[cfg(test)]
+    _manager.trigger_test_hook(
+        MutationTestHookPhase::MutationWorkerStarted,
+        &transaction_id,
+    );
+
+    let job_ctx = tx_context.to_session_job_context();
+    let operation = kind.operation_name();
+
+    let (output_path, preverified_restore_digest) = match (&kind, &restore_step) {
+        // Geri yüklenen baytlar daha önce doğrulanıp commit edilmiş bir durumdur; worker
+        // çalışmaz, streaming olarak rekonstrüksiyon + SHA-256 doğrulaması yapılır.
+        (MutationTransactionKind::Restore(direction), Some(restored)) => {
+            let working_for_restore = working_path.clone();
+            let before_digest_for_restore = before_digest.clone();
+            let direction = *direction;
+            let step_for_restore = restored.clone();
+            let exchange_dir_for_restore = tx_context.exchange_dir.clone();
+            let prepared = tauri::async_runtime::spawn_blocking(move || {
+                prepare_restore_output(
+                    &working_for_restore,
+                    before_digest_for_restore.as_deref(),
+                    direction,
+                    &step_for_restore,
+                    &exchange_dir_for_restore,
+                )
+            })
+            .await;
+
+            match prepared {
+                Ok(Ok(prepared)) => (prepared.output_path, Some(prepared.expected_digest)),
+                Ok(Err(reason)) => {
+                    tracing::warn!(
+                        code = "HISTORY_ENTRY_CORRUPTED",
+                        reason = %reason,
+                        "Geçmiş adımı doğrulanamadı; geçmiş temizlendi ve belge değiştirilmedi"
+                    );
+                    entry.state.lock().history.clear();
+                    let ds_err = DocumentSessionError::new(
+                        "HISTORY_ENTRY_CORRUPTED",
+                        "Geçmiş dosyası kayıtlı içerikle eşleşmiyor; geçmiş temizlendi ve belge değiştirilmedi",
+                    );
+                    return MutationOwnerResult {
+                        transaction_id,
+                        session_id,
+                        classification: MutationOwnerClassification::FailedPreCommit {
+                            error: ds_err,
+                        },
+                        child_owner: ctx.child_processes,
+                        recovery_ctx: ctx.recovery_ctx,
+                    };
+                }
+                Err(join_err) => {
+                    tracing::warn!(
+                        code = "HISTORY_ENTRY_CORRUPTED",
+                        error = %join_err,
+                        "Geçmiş rekonstrüksiyon görevi tamamlanamadı; geçmiş temizlendi"
+                    );
+                    entry.state.lock().history.clear();
+                    let ds_err = DocumentSessionError::new(
+                        "HISTORY_ENTRY_CORRUPTED",
+                        "Geçmiş dosyası doğrulanamadı; geçmiş temizlendi ve belge değiştirilmedi",
+                    );
+                    return MutationOwnerResult {
+                        transaction_id,
+                        session_id,
+                        classification: MutationOwnerClassification::FailedPreCommit {
+                            error: ds_err,
+                        },
+                        child_owner: ctx.child_processes,
+                        recovery_ctx: ctx.recovery_ctx,
+                    };
+                }
+            }
+        }
+        (MutationTransactionKind::Restore(_), None) => {
+            unreachable!("restore_step yukarıda seçildi")
+        }
+        (MutationTransactionKind::Recipe(recipe), _) => {
             let engine_clone = Arc::clone(&engine);
             let job_ctx_clone = job_ctx.clone();
             let recipe_clone = recipe.clone();
@@ -8261,7 +8527,7 @@ async fn execute_mutation_transaction(
             }
 
             match mutation_res {
-                Ok(Ok(JobResult::File(path))) => path,
+                Ok(Ok(JobResult::File(path))) => (path, None),
                 Ok(Ok(_)) => {
                     let ds_err = DocumentSessionError::new(
                         "MUTATION_WORKER_FAILED",
@@ -8336,7 +8602,7 @@ async fn execute_mutation_transaction(
         };
     }
 
-    if restore_entry.is_none() {
+    if restore_step.is_none() {
         let engine_clone = Arc::clone(&engine);
         let job_ctx_clone = job_ctx.clone();
 
@@ -8372,8 +8638,10 @@ async fn execute_mutation_transaction(
         }
     }
 
-    let output_for_hash = output_path.clone();
-    let validated_digest =
+    let validated_digest = if let Some(expected_digest) = preverified_restore_digest {
+        expected_digest
+    } else {
+        let output_for_hash = output_path.clone();
         match tauri::async_runtime::spawn_blocking(move || sha256_file(&output_for_hash)).await {
             Ok(Ok(digest)) => digest,
             Ok(Err(err)) => {
@@ -8402,24 +8670,8 @@ async fn execute_mutation_transaction(
                     recovery_ctx: ctx.recovery_ctx,
                 };
             }
-        };
-
-    if let Some(restored) = &restore_entry {
-        if restored.digest != validated_digest {
-            entry.state.lock().history.clear();
-            let ds_err = DocumentSessionError::new(
-                "HISTORY_ENTRY_CORRUPTED",
-                "Geçmiş dosyası kayıtlı içerikle eşleşmiyor; geçmiş temizlendi ve belge değiştirilmedi",
-            );
-            return MutationOwnerResult {
-                transaction_id,
-                session_id,
-                classification: MutationOwnerClassification::FailedPreCommit { error: ds_err },
-                child_owner: ctx.child_processes,
-                recovery_ctx: ctx.recovery_ctx,
-            };
         }
-    }
+    };
 
     *ctx.recovery_ctx.replacement_digest.lock() = Some(validated_digest.clone());
 
@@ -8653,6 +8905,7 @@ async fn execute_mutation_transaction(
                     state.state_revision = next_state_revision;
                     state.dirty = true;
                     state.working_digest = actual_digest;
+                    state.history.clear();
                     let snap = snapshot(&state);
                     MutationOwnerClassification::CommittedUnconfirmed {
                         snapshot: snap,
@@ -8662,6 +8915,7 @@ async fn execute_mutation_transaction(
                     state.lifecycle = SessionLifecycle::CommitIndeterminate;
                     state.dirty = true;
                     state.working_digest = None;
+                    state.history.clear();
                     state.state_revision = next_state_revision;
                     let snap = snapshot(&state);
                     let err = DocumentSessionError::new(
@@ -8722,13 +8976,81 @@ async fn execute_mutation_transaction(
     _manager.trigger_test_hook(MutationTestHookPhase::BeforeStateApply, &transaction_id);
 
     let is_unconfirmed = commit_report.state == CommitState::NewCommittedDurabilityUnconfirmed;
-    // İşlem öncesi durum geçmişe girer: snapshot'ı rename ile taşınır (kilit dışında).
-    let retained = retain_transaction_snapshot(
-        &tx_context.snapshot_path,
-        snapshot_digest.as_deref(),
-        before_digest.as_deref(),
-        &session_dir,
-    );
+    enum PostCommitHistoryUpdate {
+        MutationStep(HistoryStep),
+        RestoreAppendDelta(HistoryDirection),
+        RestoreFullSnapshot(HistoryDirection, HistoryStep),
+    }
+
+    // İşlem sonrası geçmiş kaydı (kilit dışında; AppendDelta geri yüklemesinde sıfır disk G/Ç).
+    let history_update: Result<PostCommitHistoryUpdate, String> = match (&kind, &restore_step) {
+        (MutationTransactionKind::Recipe(_), _) => {
+            let working_for_capture = working_path.clone();
+            let snapshot_for_capture = tx_context.snapshot_path.clone();
+            let snapshot_info_for_capture = snapshot_info.clone();
+            let before_digest_for_capture = before_digest.clone();
+            let after_digest_for_capture = commit_report.committed_digest.clone();
+            let session_dir_for_capture = session_dir.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                let snap_ref = snapshot_info_for_capture
+                    .as_ref()
+                    .map(|(digest, len)| (digest.as_str(), *len));
+                capture_mutation_step(
+                    operation,
+                    &working_for_capture,
+                    &snapshot_for_capture,
+                    snap_ref,
+                    before_digest_for_capture.as_deref(),
+                    &after_digest_for_capture,
+                    &session_dir_for_capture,
+                )
+            })
+            .await
+            {
+                Ok(Ok(step)) => Ok(PostCommitHistoryUpdate::MutationStep(step)),
+                Ok(Err(error)) => Err(error),
+                Err(join_err) => Err(format!("geçmiş yakalama görevi tamamlanamadı: {join_err}")),
+            }
+        }
+        (MutationTransactionKind::Restore(direction), Some(restored))
+            if restored.is_append_delta() =>
+        {
+            Ok(PostCommitHistoryUpdate::RestoreAppendDelta(*direction))
+        }
+        (MutationTransactionKind::Restore(direction), Some(restored)) => {
+            let direction = *direction;
+            let step_for_swap = restored.clone();
+            let snapshot_for_swap = tx_context.snapshot_path.clone();
+            let snapshot_info_for_swap = snapshot_info.clone();
+            let before_digest_for_swap = before_digest.clone();
+            let session_dir_for_swap = session_dir.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                let snap_ref = snapshot_info_for_swap
+                    .as_ref()
+                    .map(|(digest, len)| (digest.as_str(), *len));
+                retain_swapped_full_snapshot(
+                    &step_for_swap,
+                    direction,
+                    &snapshot_for_swap,
+                    snap_ref,
+                    before_digest_for_swap.as_deref(),
+                    &session_dir_for_swap,
+                )
+            })
+            .await
+            {
+                Ok(Ok(swapped)) => Ok(PostCommitHistoryUpdate::RestoreFullSnapshot(
+                    direction, swapped,
+                )),
+                Ok(Err(error)) => Err(error),
+                Err(join_err) => Err(format!("snapshot takas görevi tamamlanamadı: {join_err}")),
+            }
+        }
+        (MutationTransactionKind::Restore(_), None) => {
+            Err("geri yükleme adımı bulunamadı".to_string())
+        }
+    };
+
     let snap = {
         let mut state = entry.state.lock();
         state.working_digest = Some(commit_report.committed_digest.clone());
@@ -8737,33 +9059,24 @@ async fn execute_mutation_transaction(
             is_unconfirmed.then(|| "MUTATION_DURABILITY_UNCONFIRMED".to_string());
         state.content_generation = next_content_generation;
         state.state_revision = next_state_revision;
-        let history_operation = restore_entry
-            .as_ref()
-            .map_or(operation, |restored| restored.operation);
-        match (retained, before_digest.clone()) {
-            (Ok((blob, bytes)), Some(digest)) => {
-                let previous = HistoryEntry {
-                    operation: history_operation,
-                    digest,
-                    blob,
-                    bytes,
-                };
-                match &kind {
-                    MutationTransactionKind::Recipe(_) => state.history.record_mutation(previous),
-                    MutationTransactionKind::Restore(direction) => {
-                        state.history.record_restore(*direction, previous)
-                    }
-                }
+        match history_update {
+            Ok(PostCommitHistoryUpdate::MutationStep(step)) => {
+                state.history.record_mutation(step);
             }
-            (retained, _) => {
+            Ok(PostCommitHistoryUpdate::RestoreAppendDelta(direction)) => {
+                state.history.record_restore_append_delta(direction);
+            }
+            Ok(PostCommitHistoryUpdate::RestoreFullSnapshot(direction, swapped)) => {
+                state
+                    .history
+                    .record_restore_full_snapshot(direction, swapped);
+            }
+            Err(reason) => {
                 // Mutasyon commit edildi; yalnız geçmiş tutulamadı. Eski girdiler bu yeni durumla
                 // tutarlı bir zincir oluşturmadığından hepsi düşer.
-                if let Ok((blob, _)) = &retained {
-                    remove_history_blob(blob);
-                }
                 tracing::warn!(
                     code = "HISTORY_TRUNCATED",
-                    reason = %retained.err().unwrap_or_else(|| "işlem öncesi digest bilinmiyor".to_string()),
+                    reason = %reason,
                     "Undo geçmişi tutulamadı ve temizlendi"
                 );
                 state.history.clear();
@@ -8884,94 +9197,9 @@ pub async fn open_document_session(
     path: String,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<OpenDocumentSessionResult, DocumentSessionError> {
-    let source = PathBuf::from(path);
-    let canonical = source.canonicalize().map_err(|error| {
-        DocumentSessionError::new(
-            "DOCUMENT_SESSION_SOURCE_NOT_FOUND",
-            format!("Belge yolu çözümlenemedi: {error}"),
-        )
-    })?;
-    reject_private_target(&canonical, &store.temp_root)?;
-
-    let session_id = Uuid::new_v4().to_string();
-    let session_dir = store
-        .instance_dir
-        .join("sessions")
-        .join(format!("session-{session_id}"));
-    create_secure_dir(&session_dir)?;
-    let working_path = session_dir.join("working.pdf");
-
-    let copy_result = {
-        let canonical = canonical.clone();
-        let working_path = working_path.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            copy_source_consistent(&canonical, &working_path)
-        })
+    store
+        .open_session_candidate_with_broker(path, &store.worker_broker)
         .await
-        .map_err(|error| {
-            DocumentSessionError::new(
-                "DOCUMENT_SESSION_THREAD_ERROR",
-                format!("Open copy worker tamamlanamadı: {error}"),
-            )
-        })?
-    };
-    let digest = match copy_result {
-        Ok(digest) => digest,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&session_dir);
-            return Err(error);
-        }
-    };
-
-    let key = WorkerDocumentKey {
-        session_id: session_id.clone(),
-        content_generation: 1,
-    };
-    let admission = match store.worker_broker.admit_read(&key, None).await {
-        Ok(admission) => admission,
-        Err(error) => {
-            let _ = fs::remove_dir_all(&session_dir);
-            return Err(DocumentSessionError::from(error));
-        }
-    };
-    let open_result = store
-        .worker_broker
-        .reserve_document(
-            &admission,
-            key.clone(),
-            working_path.to_string_lossy().to_string(),
-            None,
-            None,
-        )
-        .await;
-    let mut pending_document = None;
-    let encryption = match open_result {
-        Ok(reservation) if !reservation.protected() => {
-            pending_document = Some(reservation);
-            CandidateEncryption::None
-        }
-        // The worker opened it without a password, so the user password is empty and only
-        // an owner password restricts the file. Every viewer opens such a file without a
-        // prompt; it stays open, read-only like any encrypted session.
-        Ok(reservation) => {
-            pending_document = Some(reservation);
-            CandidateEncryption::OwnerPasswordOnly
-        }
-        Err(error) if error.code == "DOCUMENT_SESSION_PASSWORD_REQUIRED" => {
-            CandidateEncryption::PasswordRequired
-        }
-        Err(error) => {
-            let _ = fs::remove_dir_all(&session_dir);
-            return Err(DocumentSessionError::from(error));
-        }
-    };
-
-    let candidate =
-        store.insert_candidate(canonical, working_path, session_dir, digest, encryption);
-    if let Some(reservation) = pending_document {
-        reservation.commit();
-    }
-    Ok(candidate)
 }
 
 #[tauri::command]
@@ -9283,7 +9511,7 @@ pub async fn export_session_page_to_image(
     format: String,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<()>, DocumentSessionError> {
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     store
         .run_snapshot_job(
             &job_id,
@@ -9332,7 +9560,7 @@ pub async fn export_session_pages_as_images(
     overwrite: bool,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<Vec<String>>, DocumentSessionError> {
-    reject_private_target(Path::new(&output_dir), &store.temp_root)?;
+    store.reject_private_path(Path::new(&output_dir))?;
     let stem = session_output_name_stem(&store, &session_id).await;
     store
         .run_snapshot_job(
@@ -9367,7 +9595,7 @@ pub async fn export_session_embedded_images(
     overwrite: bool,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<Vec<String>>, DocumentSessionError> {
-    reject_private_target(Path::new(&output_dir), &store.temp_root)?;
+    store.reject_private_path(Path::new(&output_dir))?;
     let stem = session_output_name_stem(&store, &session_id).await;
     store
         .run_snapshot_job(
@@ -9444,7 +9672,7 @@ pub async fn split_session_pdf(
     overwrite: bool,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<SplitOutcome>, DocumentSessionError> {
-    reject_private_target(Path::new(&output_dir), &store.temp_root)?;
+    store.reject_private_path(Path::new(&output_dir))?;
     let stem = session_output_name_stem(&store, &session_id).await;
     store
         .run_snapshot_job(
@@ -9606,7 +9834,7 @@ pub async fn merge_session_pdfs(
     target_path: String,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<crate::copy_jobs::CopySignatureReport>, DocumentSessionError> {
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     validate_merge_additional_paths(&additional_paths)?;
     let session_display_path = store.session_snapshot(&session_id).await?.display_path;
     validate_merge_target(
@@ -9763,7 +9991,7 @@ pub async fn save_session_security_copy(
 ) -> Result<SessionJobOutcome<crate::copy_jobs::CopySignatureReport>, DocumentSessionError> {
     crate::document_security::validate_request(&op)
         .map_err(|message| DocumentSessionError::new("SESSION_SECURITY_INVALID", message))?;
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     store
         .run_snapshot_job(
             &job_id,
@@ -9791,7 +10019,7 @@ pub async fn save_session_optimized_copy(
 ) -> Result<SessionJobOutcome<crate::pdf_optimizer::OptimizeReport>, DocumentSessionError> {
     crate::pdf_optimizer::validate_request(&settings)
         .map_err(|message| DocumentSessionError::new("SESSION_OPTIMIZE_INVALID", message))?;
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     store
         .run_snapshot_job(
             &job_id,
@@ -9818,7 +10046,7 @@ pub async fn export_session_document(
     target_path: String,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<()>, DocumentSessionError> {
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     let title = session_output_name_stem(&store, &session_id).await;
     store
         .run_snapshot_job(
@@ -9847,7 +10075,7 @@ pub async fn export_session_notes_markdown(
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<()>, DocumentSessionError> {
     let target = PathBuf::from(target_path);
-    reject_private_target(&target, &store.temp_root)?;
+    store.reject_private_path(&target)?;
     validate_text_export_target(&target)?;
     options.validate().map_err(|message| {
         DocumentSessionError::new(crate::notes_export::NOTES_EXPORT_INVALID, message)
@@ -9933,7 +10161,7 @@ pub async fn export_session_text_to_file(
 ) -> Result<SessionJobOutcome<()>, DocumentSessionError> {
     let target = PathBuf::from(target_path);
     validate_text_export_target(&target)?;
-    reject_private_target(&target, &store.temp_root)?;
+    store.reject_private_path(&target)?;
     store
         .run_snapshot_job(
             &job_id,
@@ -10178,7 +10406,7 @@ pub async fn extract_session_pages(
             "Dışa aktarılacak sayfa seçilmedi",
         ));
     }
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     store
         .run_snapshot_job(
             &job_id,
@@ -11550,7 +11778,7 @@ pub async fn export_session_xfdf(
     target_path: String,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<()>, DocumentSessionError> {
-    reject_private_target(Path::new(&target_path), &store.temp_root)?;
+    store.reject_private_path(Path::new(&target_path))?;
     let file_name = format!(
         "{}.pdf",
         session_output_name_stem(&store, &session_id).await
@@ -14013,6 +14241,13 @@ fn source_stamp(path: &Path) -> Result<SourceStamp, DocumentSessionError> {
 }
 
 fn copy_with_digest(source: &Path, target: &Path) -> Result<String, DocumentSessionError> {
+    copy_with_digest_and_len(source, target).map(|(digest, _)| digest)
+}
+
+fn copy_with_digest_and_len(
+    source: &Path,
+    target: &Path,
+) -> Result<(String, u64), DocumentSessionError> {
     let mut source_file = File::open(source).map_err(|error| {
         DocumentSessionError::new(
             "DOCUMENT_SESSION_SOURCE_OPEN_FAILED",
@@ -14022,6 +14257,7 @@ fn copy_with_digest(source: &Path, target: &Path) -> Result<String, DocumentSess
     let mut target_file = create_secure_file(target)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 128 * 1024];
+    let mut total_bytes: u64 = 0;
     loop {
         let read = source_file.read(&mut buffer).map_err(|error| {
             DocumentSessionError::new(
@@ -14039,6 +14275,7 @@ fn copy_with_digest(source: &Path, target: &Path) -> Result<String, DocumentSess
             )
         })?;
         hasher.update(&buffer[..read]);
+        total_bytes = total_bytes.saturating_add(read as u64);
     }
     target_file.sync_all().map_err(|error| {
         DocumentSessionError::new(
@@ -14048,7 +14285,7 @@ fn copy_with_digest(source: &Path, target: &Path) -> Result<String, DocumentSess
     })?;
     drop(target_file);
     drop(source_file);
-    Ok(crate::hex_lower(hasher.finalize()))
+    Ok((crate::hex_lower(hasher.finalize()), total_bytes))
 }
 
 fn copy_with_digest_cancellable(
@@ -14554,7 +14791,7 @@ pub(crate) fn create_secure_dir(path: &Path) -> Result<(), DocumentSessionError>
     Ok(())
 }
 
-fn create_secure_file(path: &Path) -> Result<File, DocumentSessionError> {
+pub(crate) fn create_secure_file(path: &Path) -> Result<File, DocumentSessionError> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -14839,7 +15076,7 @@ fn windows_file_identity(path: &Path) -> Result<String, DocumentSessionError> {
 }
 
 #[cfg(windows)]
-fn ensure_windows_current_user_acl(
+pub(crate) fn ensure_windows_current_user_acl(
     path: &Path,
     is_directory: bool,
 ) -> Result<(), DocumentSessionError> {
@@ -15253,6 +15490,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -15802,6 +16040,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -15841,6 +16080,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -15974,6 +16214,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -17986,8 +18227,8 @@ mod tests {
         let rotated = working_bytes(&store, &session_id);
 
         let blob = store.entry(&session_id).unwrap().state.lock().history.undo[0]
-            .blob
-            .clone();
+            .blob_path()
+            .to_path_buf();
         let mut tampered = fs::read(&blob).unwrap();
         tampered.push(b'\n');
         fs::write(&blob, tampered).unwrap();
@@ -18036,14 +18277,22 @@ mod tests {
         assert!(!redone.dirty, "byte-identical to the saved file again");
     }
 
-    fn history_entry(directory: &Path, index: usize, bytes: u64) -> HistoryEntry {
-        let blob = directory.join(format!("{index}.pdf"));
+    fn history_step(directory: &Path, index: usize, bytes: u64) -> HistoryStep {
+        let blob = directory.join(format!("snap-{index}.pdf"));
         fs::write(&blob, b"x").unwrap();
-        HistoryEntry {
+        let prev_digest = format!("d{index:063}");
+        let next_digest = format!("d{:063}", index + 1);
+        HistoryStep {
             operation: "rotate_page",
-            digest: format!("d{index}"),
-            blob,
-            bytes,
+            prev_digest: prev_digest.clone(),
+            prev_len: bytes,
+            next_digest,
+            next_len: bytes,
+            payload: HistoryStepPayload::FullSnapshot {
+                blob,
+                blob_len: bytes,
+                blob_digest: prev_digest,
+            },
         }
     }
 
@@ -18052,32 +18301,36 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut history = SessionHistory::default();
         for index in 0..MAX_HISTORY_ENTRIES + 2 {
-            history.record_mutation(history_entry(directory.path(), index, 1));
+            history.record_mutation(history_step(directory.path(), index, 1));
         }
         assert_eq!(history.undo.len(), MAX_HISTORY_ENTRIES);
-        assert_eq!(history.undo[0].digest, "d2");
-        assert!(!directory.path().join("0.pdf").exists());
-        assert!(!directory.path().join("1.pdf").exists());
-        assert!(directory.path().join("2.pdf").exists());
+        assert_eq!(history.undo[0].prev_digest, format!("d{:063}", 2));
+        assert!(!directory.path().join("snap-0.pdf").exists());
+        assert!(!directory.path().join("snap-1.pdf").exists());
+        assert!(directory.path().join("snap-2.pdf").exists());
     }
 
     #[test]
     fn history_stays_within_the_byte_budget() {
         let directory = tempfile::tempdir().unwrap();
         let mut history = SessionHistory::default();
-        let half = MAX_HISTORY_BYTES / 2;
-        history.record_mutation(history_entry(directory.path(), 0, half));
-        history.record_mutation(history_entry(directory.path(), 1, half));
+        let half = MAX_SESSION_HISTORY_BYTES / 2;
+        history.record_mutation(history_step(directory.path(), 0, half));
+        history.record_mutation(history_step(directory.path(), 1, half));
         assert_eq!(history.undo.len(), 2);
-        history.record_mutation(history_entry(directory.path(), 2, half));
+        history.record_mutation(history_step(directory.path(), 2, half));
         assert_eq!(history.undo.len(), 2);
-        assert_eq!(history.undo[0].digest, "d1");
-        assert!(!directory.path().join("0.pdf").exists());
+        assert_eq!(history.undo[0].prev_digest, format!("d{:063}", 1));
+        assert!(!directory.path().join("snap-0.pdf").exists());
 
         // Tek başına bütçeyi aşan giriş tutulamaz.
-        history.record_mutation(history_entry(directory.path(), 3, MAX_HISTORY_BYTES + 1));
+        history.record_mutation(history_step(
+            directory.path(),
+            3,
+            MAX_SESSION_HISTORY_BYTES + 1,
+        ));
         assert!(history.undo.is_empty());
-        assert!(!directory.path().join("3.pdf").exists());
+        assert!(!directory.path().join("snap-3.pdf").exists());
     }
 
     #[tokio::test]
@@ -21602,6 +21855,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 100,
             baseline: BaselineFingerprint {
@@ -21647,6 +21901,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 100,
             baseline: BaselineFingerprint {
@@ -21690,6 +21945,7 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
             read_only_reason: None,
             opened_at_ms: 100,
             baseline: BaselineFingerprint {
@@ -23631,5 +23887,757 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(file_mode, 0o600);
+    }
+
+    // -------------------------------------------------------------------------
+    // Madde 19: Delta-Based & Persistent Undo/Redo History Integration Tests
+    // -------------------------------------------------------------------------
+
+    fn history_dir_total_bytes(store: &DocumentSessionStore, session_id: &str) -> u64 {
+        let dir = store
+            .entry(session_id)
+            .unwrap()
+            .state
+            .lock()
+            .session_dir
+            .join("history");
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| fs::metadata(entry.path()).ok())
+                    .map(|meta| meta.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    fn build_large_image_heavy_pdf(target: &Path, payload_bytes: usize) {
+        use lopdf::dictionary;
+        let mut doc = lopdf::Document::load(fixture_path("minimal.pdf")).unwrap();
+        // Deterministic incompressible pseudo-random bytes so the PDF stays >= payload_bytes.
+        let mut raw = vec![0_u8; payload_bytes];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in raw.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        let img_id = doc.add_object(lopdf::Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1024,
+                "Height" => 768,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            raw,
+        ));
+        let page_id = *doc.get_pages().values().next().unwrap();
+        if let Ok(lopdf::Object::Dictionary(page_dict)) = doc.get_object_mut(page_id) {
+            page_dict.set(
+                "Resources",
+                dictionary! {
+                    "XObject" => dictionary! {
+                        "ImBig" => img_id,
+                    }
+                },
+            );
+        }
+        doc.save(target).unwrap();
+    }
+
+    async fn reopen_active_session_with_history(
+        store: &DocumentSessionStore,
+        path: &Path,
+        encryption: CandidateEncryption,
+    ) -> (String, DocumentSessionSnapshot) {
+        let opened = store
+            .open_test_candidate_with_encryption(path, encryption)
+            .await
+            .unwrap();
+        let snap = opened.snapshot.clone().expect("candidate snapshot");
+        let entry = store.entry(&opened.session_id).unwrap();
+        entry.state.lock().lifecycle = SessionLifecycle::Open;
+        (opened.session_id, snap)
+    }
+
+    #[tokio::test]
+    async fn delta_history_reduces_storage_over_90_percent_on_multi_mb_pdf_with_12_append_edits() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("image-heavy.pdf");
+        build_large_image_heavy_pdf(&original, 2 * 1024 * 1024);
+        let original_size = fs::metadata(&original).unwrap().len();
+        assert!(
+            original_size >= 2 * 1024 * 1024,
+            "fixture must be >= 2 MiB, got {original_size}"
+        );
+
+        let store = DocumentSessionStore::initialize().unwrap();
+        let session_id = open_test_session(&store, &original);
+        let original_bytes = working_bytes(&store, &session_id);
+        let mut expected_states = vec![original_bytes.clone()];
+        let mut generation = 1_u64;
+
+        // 12 real append mutations (mix of RotatePage and AddAnnotation).
+        for step in 0..12_u32 {
+            let recipe = if step % 3 == 0 {
+                MutationRecipe::AddAnnotation {
+                    page_index: 0,
+                    annot_type: "Text".to_string(),
+                    normalized_rect: NormalizedPageRect {
+                        x: 0.1 + (step as f32) * 0.02,
+                        y: 0.1 + (step as f32) * 0.02,
+                        width: 0.05,
+                        height: 0.05,
+                    },
+                    ink_strokes: None,
+                    color: "#ffdc00".to_string(),
+                    contents: Some(format!("Not #{step}")),
+                    options: None,
+                }
+            } else {
+                rotate(0)
+            };
+            let snap = store
+                .mutate_isolated(session_id.clone(), generation, recipe)
+                .await
+                .unwrap();
+            generation = snap.content_generation;
+            expected_states.push(working_bytes(&store, &session_id));
+        }
+
+        let history_bytes = history_dir_total_bytes(&store, &session_id);
+        let step_count = {
+            let entry = store.entry(&session_id).unwrap();
+            let state = entry.state.lock();
+            assert_eq!(state.history.undo.len(), 12);
+            assert!(
+                state.history.undo.iter().all(HistoryStep::is_append_delta),
+                "every append edit must be stored as AppendDelta"
+            );
+            state.history.undo.len()
+        };
+        let naive_full_copies_bytes = original_size * step_count as u64;
+        assert!(
+            history_bytes < original_size / 10,
+            "expected history ({history_bytes} B) < 10% of single PDF ({original_size} B); naive 12 copies = {naive_full_copies_bytes} B"
+        );
+        eprintln!(
+            "MADDE19_METRIC pdf_bytes={original_size} steps={step_count} history_bytes={history_bytes} naive_full_copy_bytes={naive_full_copies_bytes} reduction_vs_1_copy_pct={:.2} reduction_vs_12_copies_pct={:.4}",
+            (1.0 - (history_bytes as f64 / original_size as f64)) * 100.0,
+            (1.0 - (history_bytes as f64 / naive_full_copies_bytes as f64)) * 100.0
+        );
+
+        // Undo all 12 steps back to original bytes.
+        for idx in (0..12).rev() {
+            let snap = store
+                .mutate_isolated_restore(session_id.clone(), generation, HistoryDirection::Undo)
+                .await
+                .unwrap();
+            generation = snap.content_generation;
+            assert_eq!(working_bytes(&store, &session_id), expected_states[idx]);
+            if idx == 0 {
+                assert!(!snap.dirty);
+                assert_eq!(snap.undo_operation, None);
+            }
+        }
+
+        // Redo all 12 steps forward.
+        for expected in expected_states.iter().skip(1) {
+            let snap = store
+                .mutate_isolated_restore(session_id.clone(), generation, HistoryDirection::Redo)
+                .await
+                .unwrap();
+            generation = snap.content_generation;
+            assert_eq!(&working_bytes(&store, &session_id), expected);
+        }
+        assert_eq!(
+            history_dir_total_bytes(&store, &session_id),
+            history_bytes,
+            "AppendDelta undo/redo must not grow disk usage"
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_append_and_full_snapshot_chain_roundtrips_and_persists_across_restart() {
+        let documents = tempfile::tempdir().unwrap();
+        let history_root = tempfile::tempdir().unwrap();
+        let original = documents.path().join("hybrid-chain.pdf");
+        crate::forms::test_support::standard_fixture(&original);
+
+        let store_a = DocumentSessionStore::initialize().unwrap();
+        store_a.configure_persistent_history_dir(history_root.path().join("undo-history"));
+        let (session_a, _) =
+            reopen_active_session_with_history(&store_a, &original, CandidateEncryption::None)
+                .await;
+        let s0 = working_bytes(&store_a, &session_a);
+
+        // Step 1: RotatePage -> AppendDelta
+        let snap1 = store_a
+            .mutate_isolated(session_a.clone(), 1, rotate(0))
+            .await
+            .unwrap();
+        let s1 = working_bytes(&store_a, &session_a);
+
+        // Step 2: FlattenFormFields -> FullSnapshot (non-append full rewrite)
+        let flatten_slot = Arc::new(Mutex::new(None));
+        let snap2 = store_a
+            .mutate_isolated_with_engine(
+                session_a.clone(),
+                snap1.content_generation,
+                MutationRecipe::FlattenFormFields { pages: vec![] },
+                Arc::new(FormFlattenMutationEngine {
+                    summary: Arc::clone(&flatten_slot),
+                }),
+            )
+            .await
+            .unwrap();
+        let s2 = working_bytes(&store_a, &session_a);
+
+        // Step 3: RotatePage -> AppendDelta
+        let snap3 = store_a
+            .mutate_isolated(session_a.clone(), snap2.content_generation, rotate(0))
+            .await
+            .unwrap();
+        let s3 = working_bytes(&store_a, &session_a);
+
+        {
+            let entry = store_a.entry(&session_a).unwrap();
+            let state = entry.state.lock();
+            assert_eq!(state.history.undo.len(), 3);
+            assert!(state.history.undo[0].is_append_delta());
+            assert!(
+                !state.history.undo[1].is_append_delta(),
+                "flatten_form_fields must fall back to FullSnapshot"
+            );
+            assert!(state.history.undo[2].is_append_delta());
+        }
+
+        // Undo x3 -> Redo x3 inside Store A.
+        let u1 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                snap3.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s2);
+        let u2 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                u1.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s1);
+        let u3 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                u2.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s0);
+        assert!(!u3.dirty);
+
+        let r1 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                u3.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s1);
+        let r2 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                r1.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s2);
+        let r3 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                r2.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s3);
+
+        // Save in Store A and simulate app restart with Store B.
+        let saved = store_a
+            .save(&session_a, r3.state_revision, None)
+            .await
+            .unwrap();
+        assert!(!saved.dirty);
+        store_a.close_entry(&session_a).await.unwrap();
+
+        let store_b = DocumentSessionStore::initialize().unwrap();
+        store_b.configure_persistent_history_dir(history_root.path().join("undo-history"));
+        let (session_b, opened_snap) =
+            reopen_active_session_with_history(&store_b, &original, CandidateEncryption::None)
+                .await;
+        assert_eq!(opened_snap.content_generation, 1);
+        assert!(!opened_snap.dirty);
+        assert_eq!(opened_snap.undo_operation.as_deref(), Some("rotate_page"));
+        assert_eq!(opened_snap.redo_operation, None);
+
+        // Undo x3 across hybrid chain in Store B -> Redo x3.
+        let b_u1 = store_b
+            .mutate_isolated_restore(session_b.clone(), 1, HistoryDirection::Undo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s2);
+        assert_eq!(b_u1.undo_operation.as_deref(), Some("flatten_form_fields"));
+        let b_u2 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_u1.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s1);
+        let b_u3 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_u2.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s0);
+        assert_eq!(b_u3.undo_operation, None);
+
+        let b_r1 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_u3.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s1);
+        let b_r2 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_r1.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s2);
+        let b_r3 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_r2.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s3);
+        assert!(!b_r3.dirty);
+    }
+
+    #[tokio::test]
+    async fn persistent_history_save_with_redo_save_as_external_edit_and_discard_isolation() {
+        let documents = tempfile::tempdir().unwrap();
+        let history_root_dir = tempfile::tempdir().unwrap();
+        let history_root = history_root_dir.path().join("undo-history");
+        let doc_a = documents.path().join("doc-a.pdf");
+        let doc_b = documents.path().join("doc-b.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &doc_a).unwrap();
+
+        let store_a = DocumentSessionStore::initialize().unwrap();
+        store_a.configure_persistent_history_dir(history_root.clone());
+        let (session_a, _) =
+            reopen_active_session_with_history(&store_a, &doc_a, CandidateEncryption::None).await;
+        let s0 = working_bytes(&store_a, &session_a);
+
+        // Edit S0 -> S1 -> S2, Undo to S1, Save at S1 (non-empty undo AND redo persisted!).
+        let m1 = store_a
+            .mutate_isolated(session_a.clone(), 1, rotate(0))
+            .await
+            .unwrap();
+        let s1 = working_bytes(&store_a, &session_a);
+        let m2 = store_a
+            .mutate_isolated(
+                session_a.clone(),
+                m1.content_generation,
+                MutationRecipe::InsertBlankPage {
+                    at_index: 1,
+                    width: 612.0,
+                    height: 792.0,
+                },
+            )
+            .await
+            .unwrap();
+        let s2 = working_bytes(&store_a, &session_a);
+        let u1 = store_a
+            .mutate_isolated_restore(
+                session_a.clone(),
+                m2.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_a, &session_a), s1);
+        let saved_s1 = store_a
+            .save(&session_a, u1.state_revision, None)
+            .await
+            .unwrap();
+        assert!(!saved_s1.dirty);
+
+        // Unsaved edit S1 -> S3, then close/discard without saving!
+        let _unsaved = store_a
+            .mutate_isolated(session_a.clone(), u1.content_generation, rotate(0))
+            .await
+            .unwrap();
+        store_a.close_entry(&session_a).await.unwrap();
+
+        // Store B reopens doc_a: history must still be anchored at S1 (no S3 leaked),
+        // with BOTH undo (S0) and redo (S2) intact!
+        let store_b = DocumentSessionStore::initialize().unwrap();
+        store_b.configure_persistent_history_dir(history_root.clone());
+        let (session_b, reopen_snap) =
+            reopen_active_session_with_history(&store_b, &doc_a, CandidateEncryption::None).await;
+        assert_eq!(reopen_snap.content_generation, 1);
+        assert!(!reopen_snap.dirty);
+        assert_eq!(reopen_snap.undo_operation.as_deref(), Some("rotate_page"));
+        assert_eq!(
+            reopen_snap.redo_operation.as_deref(),
+            Some("insert_blank_page")
+        );
+        assert_eq!(working_bytes(&store_b, &session_b), s1);
+
+        let b_undo = store_b
+            .mutate_isolated_restore(session_b.clone(), 1, HistoryDirection::Undo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s0);
+        assert!(b_undo.dirty);
+        let b_redo1 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_undo.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s1);
+        assert!(!b_redo1.dirty);
+        let b_redo2 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_redo1.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_b, &session_b), s2);
+        assert!(b_redo2.dirty);
+
+        // Save As to doc_b: persists under <new-doc-key>, leaves <old-doc-key> untouched.
+        let key_a =
+            crate::session_history::doc_key_for_canonical_path(&doc_a.canonicalize().unwrap());
+        let manifest_a_before = fs::read(history_root.join(&key_a).join("manifest.json")).unwrap();
+        let save_as_snap = store_b
+            .save(&session_b, b_redo2.state_revision, Some(doc_b.clone()))
+            .await
+            .unwrap();
+        assert!(!save_as_snap.dirty);
+        let key_b =
+            crate::session_history::doc_key_for_canonical_path(&doc_b.canonicalize().unwrap());
+        assert_ne!(key_a, key_b);
+        assert!(history_root.join(&key_b).join("manifest.json").is_file());
+        assert_eq!(
+            fs::read(history_root.join(&key_a).join("manifest.json")).unwrap(),
+            manifest_a_before,
+            "Save As must not touch old doc-key"
+        );
+        store_b.close_entry(&session_b).await.unwrap();
+
+        // Store C opens doc_b -> persisted history anchored at S2 works.
+        let store_c = DocumentSessionStore::initialize().unwrap();
+        store_c.configure_persistent_history_dir(history_root.clone());
+        let (session_c_b, snap_b) =
+            reopen_active_session_with_history(&store_c, &doc_b, CandidateEncryption::None).await;
+        assert_eq!(snap_b.undo_operation.as_deref(), Some("insert_blank_page"));
+        let c_undo = store_c
+            .mutate_isolated_restore(session_c_b.clone(), 1, HistoryDirection::Undo)
+            .await
+            .unwrap();
+        assert_eq!(working_bytes(&store_c, &session_c_b), s1);
+        assert!(c_undo.dirty);
+
+        // External file edit on doc_a -> stale <doc-key> rejected & cleaned up, opens cleanly!
+        let mut externally_modified = fs::read(&doc_a).unwrap();
+        externally_modified.extend_from_slice(b"\n% external-tool-comment\n");
+        fs::write(&doc_a, &externally_modified).unwrap();
+
+        let (session_c_a, snap_a_stale) =
+            reopen_active_session_with_history(&store_c, &doc_a, CandidateEncryption::None).await;
+        assert_eq!(snap_a_stale.undo_operation, None);
+        assert_eq!(snap_a_stale.redo_operation, None);
+        assert!(!snap_a_stale.dirty);
+        assert!(!history_root.join(&key_a).exists(), "stale doc-key cleaned");
+        assert_eq!(fs::read(&doc_a).unwrap(), externally_modified);
+        assert_eq!(working_bytes(&store_c, &session_c_a), externally_modified);
+    }
+
+    #[tokio::test]
+    async fn encrypted_pdfs_never_persist_or_load_persistent_history() {
+        let documents = tempfile::tempdir().unwrap();
+        let history_root_dir = tempfile::tempdir().unwrap();
+        let history_root = history_root_dir.path().join("undo-history");
+        let owner_only = documents.path().join("owner-only.pdf");
+        let user_pass = documents.path().join("user-pass.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &owner_only).unwrap();
+        fs::copy(fixture_path("minimal.pdf"), &user_pass).unwrap();
+
+        // Pre-seed stale persisted history dirs for both paths.
+        let key_owner =
+            crate::session_history::doc_key_for_canonical_path(&owner_only.canonicalize().unwrap());
+        let key_user =
+            crate::session_history::doc_key_for_canonical_path(&user_pass.canonicalize().unwrap());
+        create_secure_dir(&history_root).unwrap();
+        create_secure_dir(&history_root.join(&key_owner)).unwrap();
+        fs::write(history_root.join(&key_owner).join("manifest.json"), b"{}").unwrap();
+        create_secure_dir(&history_root.join(&key_user)).unwrap();
+        fs::write(history_root.join(&key_user).join("manifest.json"), b"{}").unwrap();
+
+        let store = DocumentSessionStore::initialize().unwrap();
+        store.configure_persistent_history_dir(history_root.clone());
+
+        let opened_owner = store
+            .open_test_candidate_with_encryption(
+                &owner_only,
+                CandidateEncryption::OwnerPasswordOnly,
+            )
+            .await
+            .unwrap();
+        let owner_snap = opened_owner.snapshot.unwrap();
+        assert!(!owner_snap.editable);
+        assert_eq!(owner_snap.undo_operation, None);
+        assert!(
+            store
+                .entry(&opened_owner.session_id)
+                .unwrap()
+                .state
+                .lock()
+                .encrypted,
+            "OwnerPasswordOnly must mark session.encrypted = true"
+        );
+        assert!(
+            !history_root.join(&key_owner).exists(),
+            "stale persisted dir for owner-only encrypted PDF must be removed"
+        );
+
+        let opened_user = store
+            .open_test_candidate_with_encryption(&user_pass, CandidateEncryption::PasswordRequired)
+            .await
+            .unwrap();
+        assert_eq!(opened_user.status, "password_required");
+        assert!(
+            store
+                .entry(&opened_user.session_id)
+                .unwrap()
+                .state
+                .lock()
+                .encrypted,
+            "PasswordRequired must mark session.encrypted = true"
+        );
+        assert!(
+            !history_root.join(&key_user).exists(),
+            "stale persisted dir for user-password encrypted PDF must be removed"
+        );
+
+        // Directly calling persist_session_history with encrypted=true must write nothing.
+        let io_lock = std::sync::Mutex::new(());
+        let dummy_digest = sha256_file(&owner_only).unwrap();
+        let dummy_len = fs::metadata(&owner_only).unwrap().len();
+        persist_session_history(
+            &history_root,
+            &io_lock,
+            &owner_only.canonicalize().unwrap(),
+            &dummy_digest,
+            dummy_len,
+            true,
+            &crate::session_history::PersistableHistorySnapshot::default(),
+        )
+        .unwrap();
+        assert!(!history_root.join(&key_owner).exists());
+    }
+
+    #[tokio::test]
+    async fn persistent_corruption_and_in_session_corruption_fail_closed_without_touching_pdf() {
+        let documents = tempfile::tempdir().unwrap();
+        let history_root_dir = tempfile::tempdir().unwrap();
+        let history_root = history_root_dir.path().join("undo-history");
+        let original = documents.path().join("corrupt-cases.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+
+        let store_a = DocumentSessionStore::initialize().unwrap();
+        store_a.configure_persistent_history_dir(history_root.clone());
+        let (session_a, _) =
+            reopen_active_session_with_history(&store_a, &original, CandidateEncryption::None)
+                .await;
+        let m1 = store_a
+            .mutate_isolated(session_a.clone(), 1, rotate(0))
+            .await
+            .unwrap();
+        let saved = store_a
+            .save(&session_a, m1.state_revision, None)
+            .await
+            .unwrap();
+        let saved_bytes = fs::read(&original).unwrap();
+        assert!(!saved.dirty);
+        store_a.close_entry(&session_a).await.unwrap();
+
+        let doc_key =
+            crate::session_history::doc_key_for_canonical_path(&original.canonicalize().unwrap());
+        let doc_dir = history_root.join(&doc_key);
+
+        // 1. Corrupt persisted delta blob -> Open cleans <doc-key> and opens cleanly with empty history.
+        let delta_file = fs::read_dir(&doc_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("delta-"))
+            })
+            .expect("delta blob must exist");
+        let mut bytes = fs::read(&delta_file).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&delta_file, bytes).unwrap();
+
+        let store_b = DocumentSessionStore::initialize().unwrap();
+        store_b.configure_persistent_history_dir(history_root.clone());
+        let (session_b, snap_b) =
+            reopen_active_session_with_history(&store_b, &original, CandidateEncryption::None)
+                .await;
+        assert_eq!(snap_b.undo_operation, None);
+        assert!(!doc_dir.exists(), "corrupt persisted doc dir cleared");
+        assert_eq!(
+            history_files(&store_b, &session_b),
+            0,
+            "no partial blobs left"
+        );
+        assert_eq!(working_bytes(&store_b, &session_b), saved_bytes);
+
+        // 2. Missing delta blob on Redo -> HISTORY_ENTRY_CORRUPTED, working.pdf intact, history cleared.
+        let b_m1 = store_b
+            .mutate_isolated(session_b.clone(), 1, rotate(0))
+            .await
+            .unwrap();
+        let b_u1 = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_m1.content_generation,
+                HistoryDirection::Undo,
+            )
+            .await
+            .unwrap();
+        let working_before_corrupt_redo = working_bytes(&store_b, &session_b);
+        let redo_blob = store_b.entry(&session_b).unwrap().state.lock().history.redo[0]
+            .blob_path()
+            .to_path_buf();
+        fs::remove_file(&redo_blob).unwrap();
+
+        let err = store_b
+            .mutate_isolated_restore(
+                session_b.clone(),
+                b_u1.content_generation,
+                HistoryDirection::Redo,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "HISTORY_ENTRY_CORRUPTED");
+        assert_eq!(
+            working_bytes(&store_b, &session_b),
+            working_before_corrupt_redo
+        );
+        let state = store_b.entry(&session_b).unwrap();
+        let state = state.state.lock();
+        assert!(state.history.undo.is_empty() && state.history.redo.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reject_private_path_blocks_opening_and_saving_inside_persistent_history_root() {
+        let documents = tempfile::tempdir().unwrap();
+        let history_root_dir = tempfile::tempdir().unwrap();
+        let history_root = history_root_dir.path().join("undo-history");
+        create_secure_dir(&history_root).unwrap();
+        let fake_inside = history_root.join("inside.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &fake_inside).unwrap();
+
+        let original = documents.path().join("normal.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+
+        let store = DocumentSessionStore::initialize().unwrap();
+        store.configure_persistent_history_dir(history_root.clone());
+
+        // Opening a PDF inside persistent_history_root must be rejected.
+        let open_err = store
+            .open_test_candidate_with_encryption(&fake_inside, CandidateEncryption::None)
+            .await
+            .unwrap_err();
+        assert_eq!(open_err.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
+
+        // Save As into persistent_history_root must be rejected.
+        let session_id = open_test_session(&store, &original);
+        let save_as_target = history_root.join("escape-save-as.pdf");
+        let save_err = store
+            .save(&session_id, 1, Some(save_as_target.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(save_err.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
+        assert!(!save_as_target.exists());
+    }
+
+    #[test]
+    fn reconciliation_replacement_committed_clears_session_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_dir = dir.path().join("history");
+        create_secure_dir(&hist_dir).unwrap();
+        let step = history_step(&hist_dir, 0, 10);
+        let blob_path = step.blob_path().to_path_buf();
+
+        let mut session = test_state(&dir, b"%PDF-1.7\norig");
+        session.working_digest = Some("d1".to_string());
+        session.history.record_mutation(step);
+        assert_eq!(session.history.undo.len(), 1);
+        assert!(blob_path.exists());
+
+        let err = DocumentIoError {
+            operation: "test".to_string(),
+            stage: DocumentIoStage::Replace,
+            state: CommitState::OriginalRecovered,
+            detail: "Recovered replacement".to_string(),
+            cleanup_error: None,
+            recovery_path: None,
+            replacement_digest: Some("d2".to_string()),
+        };
+        let class =
+            apply_failed_mutation_reconciled(&mut session, Some("d1"), &err, Some("d2"), None)
+                .unwrap();
+        assert_eq!(class, CommitStateClassification::ReplacementCommitted);
+        assert!(
+            session.history.undo.is_empty() && session.history.redo.is_empty(),
+            "ReplacementCommitted must clear history"
+        );
+        assert!(!blob_path.exists());
     }
 }
