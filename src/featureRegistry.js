@@ -76,7 +76,7 @@ const RAW_FEATURES = [
     label: "Undo / redo",
     status: "experimental",
     enabled: true,
-    warning: "Geri alma geçmişi oturum boyunca tutulur; en fazla 50 adım ve 1 GiB, uygulama kapanınca silinir.",
+    warning: "Artımlı adımlar yalnız fark (delta) olarak, tam yeniden yazım adımları ise tam kopya olarak saklanır (yön başına en fazla 50 adım; oturumda 1 GiB). Şifresiz belgelerde kaydedilmiş durumun geçmişi yeniden başlatmalar arasında saklanır (belge başına 64 MiB, genel 256 MiB / 64 belge); dosya dışarıdan değiştirilirse eski geçmiş reddedilir ve şifreli PDF'ler kalıcı olarak saklanmaz.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/undo-redo-and-incremental-save-design.md",
   },
