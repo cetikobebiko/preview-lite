@@ -2229,7 +2229,7 @@ mod tests {
 
     #[test]
     fn doc_key_is_64_hex_and_contains_no_plaintext_path() {
-        let path = Path::new("/Users/alice/Confidential-Contract-2026/secret-salary.pdf");
+        let path = Path::new("/documents/alice/Confidential-Contract-2026/secret-salary.pdf");
         let key = doc_key_for_canonical_path(path);
         assert!(is_valid_hex_64(&key));
         assert!(!key.contains("alice"));
@@ -2239,7 +2239,7 @@ mod tests {
         assert_ne!(
             key,
             doc_key_for_canonical_path(Path::new(
-                "/Users/alice/Confidential-Contract-2026/other.pdf"
+                "/documents/alice/Confidential-Contract-2026/other.pdf"
             ))
         );
     }
