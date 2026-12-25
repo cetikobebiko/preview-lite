@@ -1676,6 +1676,9 @@ fn stage_and_commit_persisted_blob(
                 if meta.file_attributes() & 0x0000_0400 != 0 {
                     return Err("hedef blob dosyası reparse-point".to_string());
                 }
+                let existing = File::open(dest_path)
+                    .map_err(|error| format!("hedef blob dosyası açılamadı: {error}"))?;
+                verify_windows_single_link(&existing)?;
             }
             #[cfg(unix)]
             {
@@ -1748,10 +1751,46 @@ fn stage_and_commit_persisted_blob(
         return Err("kaynak blob SHA-256 doğrulaması başarısız".to_string());
     }
 
-    fs::rename(&stage_path, dest_path).map_err(|error| {
+    replace_file_atomically(&stage_path, dest_path).map_err(|error| {
         remove_history_blob(&stage_path);
         format!("kalıcı blob aktive edilemedi: {error}")
     })
+}
+
+fn replace_file_atomically(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_wide: Vec<u16> = source
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_wide: Vec<u16> = destination
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, destination)
+    }
 }
 
 fn precheck_existing_manifest_target(manifest_path: &Path) -> Result<(), String> {
@@ -2625,5 +2664,43 @@ mod tests {
         assert!(loaded.undo.is_empty());
         assert!(!doc_dir.exists());
         assert!(decoy.exists(), "symlink target must remain intact");
+
+        // Existing corrupt regular blob at dest_path must be self-healed on re-persist,
+        // while an existing hardlinked blob at dest_path must be refused.
+        persist_session_history(
+            &history_root,
+            &io_lock,
+            &canonical,
+            &s1_digest,
+            s1.len() as u64,
+            false,
+            &history.snapshot_for_persistence(),
+        )
+        .unwrap();
+        fs::write(&blob_path, b"corrupt-existing-bytes").unwrap();
+        persist_session_history(
+            &history_root,
+            &io_lock,
+            &canonical,
+            &s1_digest,
+            s1.len() as u64,
+            false,
+            &history.snapshot_for_persistence(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&blob_path).unwrap(), delta);
+
+        let extra_link = dir.path().join("dest-hardlink.bin");
+        fs::hard_link(&blob_path, &extra_link).unwrap();
+        assert!(persist_session_history(
+            &history_root,
+            &io_lock,
+            &canonical,
+            &s1_digest,
+            s1.len() as u64,
+            false,
+            &history.snapshot_for_persistence(),
+        )
+        .is_err());
     }
 }

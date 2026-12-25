@@ -731,7 +731,7 @@ pub async fn export_as_searchable_pdf(
     store: tauri::State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<SearchablePdfReport>, DocumentSessionError> {
     let target = PathBuf::from(output_path);
-    crate::document_session::reject_private_target(&target, &store.temp_root)?;
+    store.reject_private_path(&target)?;
     let source = store.session_snapshot(&session_id).await?.display_path;
     reject_source_target(Path::new(&source), &target)?;
     let installed = OCR_LANGUAGE_CACHE

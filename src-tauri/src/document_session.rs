@@ -5344,6 +5344,9 @@ impl DocumentSessionStore {
             }
             state.save_target_path.clone()
         };
+        if let Some(target) = target_override.as_ref() {
+            self.reject_private_path(target)?;
+        }
         let same_target = target_override
             .as_ref()
             .map(|target| {
@@ -14403,14 +14406,14 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
 }
 
 /// `private_root` may be stored unresolved (`std::env::temp_dir()` is under the
-/// `/var` symlink on macOS) while the target is resolved, so both forms of the
-/// root are checked.
+/// `/var` symlink on macOS) or may not exist yet on disk (e.g. `undo-history` before
+/// the first Save), while `path` may use either resolved or unresolved ancestors.
+/// Compare `normalized` against both the raw `private_root` and its existing-prefix
+/// resolution so symlinked parents are caught even before `private_root` is created.
 pub fn reject_private_target(path: &Path, private_root: &Path) -> Result<(), DocumentSessionError> {
     let normalized = resolve_existing_prefix(path);
-    let resolved_root = private_root.canonicalize().ok();
-    if normalized.starts_with(private_root)
-        || resolved_root.is_some_and(|root| normalized.starts_with(root))
-    {
+    let resolved_root = resolve_existing_prefix(private_root);
+    if normalized.starts_with(private_root) || normalized.starts_with(&resolved_root) {
         Err(DocumentSessionError::new(
             "DOCUMENT_SESSION_PRIVATE_TARGET",
             "Session/job temp root'u Save veya Save As hedefi olamaz",
@@ -24579,15 +24582,46 @@ mod tests {
         let documents = tempfile::tempdir().unwrap();
         let history_root_dir = tempfile::tempdir().unwrap();
         let history_root = history_root_dir.path().join("undo-history");
-        create_secure_dir(&history_root).unwrap();
-        let fake_inside = history_root.join("inside.pdf");
-        fs::copy(fixture_path("minimal.pdf"), &fake_inside).unwrap();
-
+        // Note: `history_root` does NOT exist on disk yet — Save As must still be rejected
+        // even when `history_root` has symlinked ancestors (e.g. `/var` -> `/private/var`).
         let original = documents.path().join("normal.pdf");
         fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
 
         let store = DocumentSessionStore::initialize().unwrap();
         store.configure_persistent_history_dir(history_root.clone());
+
+        let session_id = open_test_session(&store, &original);
+        let non_existent_save_as_target = history_root.join("before-first-save.pdf");
+        assert!(!history_root.exists());
+        let pre_create_err = store
+            .save(&session_id, 1, Some(non_existent_save_as_target.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(pre_create_err.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
+        assert!(!non_existent_save_as_target.exists());
+
+        #[cfg(unix)]
+        {
+            // Also verify when `history_root` is configured through a symlinked parent that
+            // does not yet contain `undo-history`, while the Save As target uses the canonical path.
+            let symlink_dir = tempfile::tempdir().unwrap();
+            let alias = symlink_dir.path().join("alias-parent");
+            std::os::unix::fs::symlink(history_root_dir.path(), &alias).unwrap();
+            let unresolved_history_root = alias.join("undo-history-uncreated");
+            let canonical_target = history_root_dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("undo-history-uncreated")
+                .join("escape.pdf");
+            let err =
+                reject_private_target(&canonical_target, &unresolved_history_root).unwrap_err();
+            assert_eq!(err.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
+        }
+
+        create_secure_dir(&history_root).unwrap();
+        let fake_inside = history_root.join("inside.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &fake_inside).unwrap();
 
         // Opening a PDF inside persistent_history_root must be rejected.
         let open_err = store
@@ -24596,8 +24630,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(open_err.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
 
-        // Save As into persistent_history_root must be rejected.
-        let session_id = open_test_session(&store, &original);
+        // Save As into an existing persistent_history_root must also be rejected.
         let save_as_target = history_root.join("escape-save-as.pdf");
         let save_err = store
             .save(&session_id, 1, Some(save_as_target.clone()))
