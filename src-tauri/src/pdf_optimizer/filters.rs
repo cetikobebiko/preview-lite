@@ -90,36 +90,76 @@ pub(crate) fn resolve_strict<'a>(document: &'a Document, object: &'a Object) -> 
     None
 }
 
+/// Materializes a single `DecodeParms` value with a strict recursion bound (`MAX_REF_DEPTH`)
+/// so cyclic indirect dictionaries/arrays fail closed instead of overflowing the stack.
+fn materialize_parms_value(document: &Document, value: &Object, depth: usize) -> Option<Object> {
+    if depth >= MAX_REF_DEPTH {
+        return None;
+    }
+    match value {
+        Object::Reference(id) => {
+            let resolved = resolve_strict(document, value)?;
+            match resolved {
+                Object::Stream(_) => Some(Object::Reference(*id)),
+                Object::Dictionary(sub) => Some(Object::Dictionary(materialize_parms_dict(
+                    document,
+                    sub,
+                    depth + 1,
+                )?)),
+                Object::Array(arr) => Some(Object::Array(materialize_parms_array(
+                    document,
+                    arr,
+                    depth + 1,
+                )?)),
+                scalar => Some(scalar.clone()),
+            }
+        }
+        Object::Dictionary(sub) => Some(Object::Dictionary(materialize_parms_dict(
+            document,
+            sub,
+            depth + 1,
+        )?)),
+        Object::Array(arr) => Some(Object::Array(materialize_parms_array(
+            document,
+            arr,
+            depth + 1,
+        )?)),
+        other => Some(other.clone()),
+    }
+}
+
+fn materialize_parms_array(
+    document: &Document,
+    arr: &[Object],
+    depth: usize,
+) -> Option<Vec<Object>> {
+    if depth >= MAX_REF_DEPTH {
+        return None;
+    }
+    let mut items = Vec::with_capacity(arr.len());
+    for item in arr {
+        items.push(materialize_parms_value(document, item, depth + 1)?);
+    }
+    Some(items)
+}
+
 /// Materializes a `DecodeParms` dictionary by resolving indirect scalar entries inline while
 /// verifying any referenced stream (such as `/JBIG2Globals`) exists in `document`.
-fn materialize_parms_dict(document: &Document, dict: &Dictionary) -> Option<Dictionary> {
+/// Fails closed on cyclic or overly deep nested dictionaries/arrays.
+fn materialize_parms_dict(
+    document: &Document,
+    dict: &Dictionary,
+    depth: usize,
+) -> Option<Dictionary> {
+    if depth >= MAX_REF_DEPTH {
+        return None;
+    }
     let mut out = Dictionary::new();
     for (key, value) in dict.iter() {
-        let materialized = match value {
-            Object::Reference(id) => {
-                let resolved = resolve_strict(document, value)?;
-                match resolved {
-                    Object::Stream(_) => Object::Reference(*id),
-                    Object::Dictionary(sub) => {
-                        Object::Dictionary(materialize_parms_dict(document, sub)?)
-                    }
-                    Object::Array(arr) => {
-                        let mut items = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            let r = resolve_strict(document, item)?;
-                            match r {
-                                Object::Stream(_) => items.push(item.clone()),
-                                _ => items.push(r.clone()),
-                            }
-                        }
-                        Object::Array(items)
-                    }
-                    scalar => scalar.clone(),
-                }
-            }
-            other => other.clone(),
-        };
-        out.set(key.clone(), materialized);
+        out.set(
+            key.clone(),
+            materialize_parms_value(document, value, depth + 1)?,
+        );
     }
     Some(out)
 }
@@ -164,7 +204,7 @@ pub(crate) fn resolve_filters_and_parms(
                 if filters.len() != 1 {
                     return None;
                 }
-                vec![Some(materialize_parms_dict(document, d)?)]
+                vec![Some(materialize_parms_dict(document, d, 0)?)]
             }
             Object::Array(values) => {
                 if values.len() != filters.len() {
@@ -175,7 +215,7 @@ pub(crate) fn resolve_filters_and_parms(
                     match resolve_strict(document, item)? {
                         Object::Null => resolved.push(None),
                         Object::Dictionary(d) => {
-                            resolved.push(Some(materialize_parms_dict(document, d)?));
+                            resolved.push(Some(materialize_parms_dict(document, d, 0)?));
                         }
                         _ => return None,
                     }

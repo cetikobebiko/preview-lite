@@ -1125,6 +1125,35 @@ fn indirect_filter_and_decode_parms_work_across_images_walk_and_cleanup() {
     assert_eq!(size(&doc, img), (300, 300, b"DCTDecode".to_vec()));
     assert_eq!(report.images_resampled, 1);
     assert_eq!(report.unused_xobjects, 1);
+
+    // Cyclic DecodeParms dictionary (10 0 obj << /A 10 0 R >>) MUST fail closed without stack overflow!
+    let mut cyc_doc = Document::with_version("1.7");
+    let cyc_id = cyc_doc.new_object_id();
+    cyc_doc
+        .objects
+        .insert(cyc_id, Object::Dictionary(dictionary! { "A" => cyc_id }));
+    let cyc_stream_dict = dictionary! {
+        "Filter" => "FlateDecode",
+        "DecodeParms" => cyc_id,
+    };
+    assert!(filters::resolve_filters_and_parms(&cyc_doc, &cyc_stream_dict).is_none());
+
+    // Direct nested dictionary with indirect scalar inside DecodeParms is also materialized safely.
+    let inner_val = cyc_doc.add_object(Object::Integer(42));
+    let nested_dict = dictionary! {
+        "Filter" => "FlateDecode",
+        "DecodeParms" => dictionary! { "Nested" => dictionary! { "X" => inner_val } },
+    };
+    let resolved = filters::resolve_filters_and_parms(&cyc_doc, &nested_dict).unwrap();
+    let nested = resolved[0]
+        .1
+        .as_ref()
+        .unwrap()
+        .get(b"Nested")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    assert_eq!(int(nested, b"X"), Some(42));
 }
 
 #[test]
@@ -2067,6 +2096,8 @@ fn contiguous_horizontal_and_vertical_strips_merge_and_pass_verify_copy() {
         }
         .unwrap_or_else(|err| panic!("{mode}: {err}"));
         assert_eq!(report.image_strips_merged, 4, "{mode}");
+        assert_eq!(report.images_recompressed, 1, "{mode}");
+        assert_eq!(report.images_resampled, 0, "{mode}");
         assert!(
             report.output_bytes < report.input_bytes,
             "{mode}: {report:?}"
@@ -2308,6 +2339,54 @@ fn strip_merge_negative_guards() {
         lossless_cfg.color = image_settings(false, ImageCompression::Retain);
         lossless_cfg.gray = image_settings(false, ImageCompression::Retain);
         let report = run_optimize(&mut doc, &lossless_cfg);
+        assert_eq!(report.image_strips_merged, 0);
+    }
+
+    // 6. Multi-stream `/Contents` carrying a rotated CTM from stream 0 into stream 1 NOT merged.
+    {
+        let mut builder = Builder::new();
+        let s0 = builder.add(solid_rgb_flate(400, 100, [200, 20, 20]));
+        let s1 = builder.add(solid_rgb_flate(400, 100, [20, 200, 20]));
+        builder.xobjects.set("S0", s0);
+        builder.xobjects.set("S1", s1);
+        let (mut doc, page) = builder.finish(Dictionary::new());
+        let stream0 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 0 1 -1 0 300 0 cm\n".to_vec(),
+        ));
+        let stream1 = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"q 100 0 0 25 50 375 cm /S0 Do Q\nq 100 0 0 25 50 350 cm /S1 Do Q\nQ\n".to_vec(),
+        ));
+        if let Object::Dictionary(page_dict) = doc.objects.get_mut(&page).unwrap() {
+            page_dict.set("Contents", vec![stream0.into(), stream1.into()]);
+        }
+        let report = run_optimize(&mut doc, &settings());
+        assert_eq!(report.image_strips_merged, 0);
+    }
+
+    // 7. Page `/XObject` containing a Form XObject without its own `/Resources` (inheriting page
+    //    resources, so it may draw `/S0` or `/S1`) skips strip merging conservatively.
+    {
+        let mut builder = Builder::new();
+        let s0 = builder.add(solid_rgb_flate(400, 100, [200, 20, 20]));
+        let s1 = builder.add(solid_rgb_flate(400, 100, [20, 200, 20]));
+        let inheriting_form = builder.add(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 25.into()],
+            },
+            b"q 100 0 0 25 0 0 cm /S0 Do Q".to_vec(),
+        ));
+        builder.xobjects.set("S0", s0);
+        builder.xobjects.set("S1", s1);
+        builder.xobjects.set("FmInherit", inheriting_form);
+        builder.content.push_str(
+            "q 100 0 0 25 50 375 cm /S0 Do Q\nq 100 0 0 25 50 350 cm /S1 Do Q\n/FmInherit Do\n",
+        );
+        let (mut doc, _) = builder.finish(Dictionary::new());
+        let report = run_optimize(&mut doc, &settings());
         assert_eq!(report.image_strips_merged, 0);
     }
 }

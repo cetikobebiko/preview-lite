@@ -850,6 +850,60 @@ fn pdf_num(v: f64) -> Object {
     }
 }
 
+/// Returns `true` if `xobjects` (or any nested Form XObject reachable from it) contains a
+/// Form XObject without its own `/Resources` dictionary (which inherits the page's `/Resources`
+/// per ISO 32000-1 and could draw strips that are about to be overwritten/removed).
+fn has_inherited_resource_form(document: &Document, xobjects: &Dictionary, depth: usize) -> bool {
+    if depth >= 8 {
+        return true;
+    }
+    for (_, val) in xobjects.iter() {
+        let Some(Object::Stream(st)) = filters::resolve_strict(document, val) else {
+            continue;
+        };
+        if name(&st.dict, b"Subtype") == Some(b"Form") {
+            match st.dict.get(b"Resources") {
+                Err(_) => return true,
+                Ok(res_obj) => {
+                    let Some(res_dict) = super::walk::dict_of(document, res_obj) else {
+                        return true;
+                    };
+                    if let Ok(sub_xobj) = res_dict.get(b"XObject") {
+                        if let Some(sub_dict) = super::walk::dict_of(document, sub_xobj) {
+                            if has_inherited_resource_form(document, sub_dict, depth + 1) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Advances `ctm_stack` across `q`/`Q`/`cm` operators of a skipped content stream so subsequent
+/// streams in a multi-stream `/Contents` array see the exact accumulated CTM.
+fn advance_ctm_stack(ctm_stack: &mut Vec<Matrix>, ops: &[Operation]) {
+    for op in ops {
+        let outer = *ctm_stack.last().unwrap_or(&Matrix::IDENTITY);
+        match op.operator.as_str() {
+            "q" => ctm_stack.push(outer),
+            "Q" if ctm_stack.len() > 1 => {
+                ctm_stack.pop();
+            }
+            "cm" => {
+                if let Some(m) = Matrix::from_operands(&op.operands) {
+                    if let Some(top) = ctm_stack.last_mut() {
+                        *top = m.then(&outer);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Detects and merges contiguous horizontal/vertical image strips on every page before
 /// `images::run`.
 pub(super) fn run(
@@ -867,6 +921,9 @@ pub(super) fn run(
         let Some((xobj_place, xobjects_dict)) = own_xobjects(document, page_id, &graph_refs) else {
             continue;
         };
+        if has_inherited_resource_form(document, &xobjects_dict, 0) {
+            continue;
+        }
         let page_has_default_cs = held_page_resources(document, page_id)
             .is_some_and(|(res, _)| resources_has_default_cs(document, &res));
         let unit = user_unit(document, page_id);
@@ -912,21 +969,22 @@ pub(super) fn run(
             continue;
         }
 
+        // Maintain one CTM stack across all logically concatenated `/Contents` streams of the page.
+        let mut ctm_stack = vec![Matrix::IDENTITY];
         for (cid, parsed, was_flate) in decoded_streams {
-            // Never rewrite a shared content stream or one containing inline images (BI/ID/EI).
-            if graph_refs.get(&cid).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            if parsed
-                .operations
-                .iter()
-                .any(|op| matches!(op.operator.as_str(), "BI" | "ID" | "EI"))
+            // Never rewrite a shared content stream or one containing inline images (BI/ID/EI),
+            // but still advance the CTM stack across its `q`/`Q`/`cm` ops for subsequent streams.
+            if graph_refs.get(&cid).copied().unwrap_or(0) != 1
+                || parsed
+                    .operations
+                    .iter()
+                    .any(|op| matches!(op.operator.as_str(), "BI" | "ID" | "EI"))
             {
+                advance_ctm_stack(&mut ctm_stack, &parsed.operations);
                 continue;
             }
 
             let ops = &parsed.operations;
-            let mut ctm_stack = vec![Matrix::IDENTITY];
             let mut current_group: Vec<StripCandidate> = Vec::new();
             let mut accepted: Vec<MergedRun> = Vec::new();
             let mut idx = 0usize;
@@ -1082,6 +1140,8 @@ pub(super) fn run(
                 report.image_bytes_after += merged.bytes_after as u64;
                 if merged.resized {
                     report.images_resampled += 1;
+                } else {
+                    report.images_recompressed += 1;
                 }
                 page_deltas[page_idx].object_delta += (k - 1) as i32;
                 if merged.lossy {
