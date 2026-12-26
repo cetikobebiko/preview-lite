@@ -154,6 +154,18 @@ describe("feature policy", () => {
     expect(getFeature("batch_processing").warning).toMatch(/Parola isteyen dosyalar atlanır/);
   });
 
+  it("describes text + visual comparison limits accurately for document_compare", () => {
+    const compare = getFeaturePresentation("document_compare", productionMac);
+    expect(compare.status).toBe("experimental");
+    expect(compare.runnable).toBe(true);
+    expect(compare.visible).toBe(true);
+    expect(compare.badge).toBe("EXPERIMENTAL");
+    expect(compare.warning).toContain("Metin ve görsel");
+    expect(compare.warning).toContain("200");
+    expect(compare.warning).toContain("Parola korumalı");
+    expect(compare.warning).not.toContain("Yalnız metin");
+  });
+
   it("describes delta storage and saved-document persistence accurately for undo_redo", () => {
     const undoRedo = getFeaturePresentation("undo_redo", productionMac);
     expect(undoRedo.status).toBe("experimental");

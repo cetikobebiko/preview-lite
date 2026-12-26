@@ -5,12 +5,13 @@ import ViewerShell from "./ViewerShell.svelte";
 import { probeLog, probeValues } from "./ViewerShell.pdfPageProbe.svelte";
 import { createViewerState } from "../stores/viewerState.svelte.js";
 import { createSearchState } from "../stores/searchState.svelte.js";
+import { createDocumentCompareState } from "../stores/documentCompareState.svelte.js";
 
 vi.mock("./PdfPage.svelte", async () => import("./ViewerShell.pdfPageProbe.svelte"));
 
 const PAGE_COUNT = 4;
 
-function setup({ isPdf = true } = {}) {
+function setup({ isPdf = true, documentCompareState = null, showCompareHighlights = false } = {}) {
   const viewer = createViewerState();
   viewer.pageOrder = Array.from({ length: PAGE_COUNT }, (_, index) => index);
   const searchState = createSearchState();
@@ -37,6 +38,8 @@ function setup({ isPdf = true } = {}) {
       errorMsg: "",
       getActivePrepressPayload,
       getSensitiveDataHighlights: (pageIndex) => sensitive.byPage[pageIndex] ?? [],
+      documentCompareState,
+      showCompareHighlights,
       secureRedactionState: redaction,
       onSelectFile: vi.fn(), onPageIntersect: vi.fn(), onSearchHighlightReady: vi.fn(),
       onSessionSnapshot: vi.fn(), onCanvasMouseDown: vi.fn(), onCanvasMouseMove: vi.fn(), onCanvasMouseUp: vi.fn(),
@@ -145,6 +148,63 @@ describe("ViewerShell per-page props", () => {
     for (let page = 0; page < PAGE_COUNT; page += 1) {
       expect(latest(page, "approximateCoveragePreview")).toBeNull();
     }
+  });
+
+  it("forwards compare filter and activeItemId while preserving EMPTY identity on unaffected pages", async () => {
+    const compareState = createDocumentCompareState();
+    compareState.otherPath = "/other.pdf";
+    await compareState.run(
+      () => ({
+        jobId: "job",
+        cancel: vi.fn(),
+        promise: Promise.resolve({
+          mode: "both",
+          currentIsOld: false,
+          totalChanges: 1,
+          oldWords: 2,
+          newWords: 2,
+          changes: [{
+            kind: "replaced",
+            old: { text: "a", textTruncated: false, pageIndex: 1, intrinsicRotation: 0, rects: [], near: null },
+            new: { text: "b", textTruncated: false, pageIndex: 1, intrinsicRotation: 0, rects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }], near: null },
+          }],
+          visual: {
+            pages: [{
+              pageIndex: 1,
+              regions: [{ x: 0.4, y: 0.5, width: 0.2, height: 0.1 }],
+              totalRegions: 1,
+              sizeMismatch: false,
+              currentPageSizePt: [595, 842],
+              otherPageSizePt: [595, 842],
+            }],
+          },
+        }),
+      }),
+      "session-1",
+      1,
+    );
+
+    setup({ documentCompareState: compareState, showCompareHighlights: true });
+
+    const empty = latest(0, "compareHighlights");
+    expect(empty).toEqual([]);
+    expect(latest(2, "compareHighlights")).toBe(empty);
+    expect(latest(3, "compareHighlights")).toBe(empty);
+    expect(latest(1, "compareHighlights")).toHaveLength(2);
+
+    // Selecting an active item updates only page 1; empty pages keep EMPTY identity.
+    expect(updatesAfter(() => { compareState.selectItem("visual:1:0"); }))
+      .toEqual(["1:compareHighlights"]);
+    expect(latest(1, "compareHighlights").find((h) => h.id === "visual:1:0")?.active).toBe(true);
+    expect(latest(1, "compareHighlights").find((h) => h.id === "text:0")?.active).toBe(false);
+    expect(latest(0, "compareHighlights")).toBe(empty);
+
+    // Filtering to "visual" leaves only visual highlights on page 1 and keeps page 0 untouched.
+    expect(updatesAfter(() => { compareState.filter = "visual"; }))
+      .toEqual(["1:compareHighlights"]);
+    expect(latest(1, "compareHighlights")).toHaveLength(1);
+    expect(latest(1, "compareHighlights")[0]).toMatchObject({ id: "visual:1:0", source: "visual", active: true });
+    expect(latest(0, "compareHighlights")).toBe(empty);
   });
 });
 

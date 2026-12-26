@@ -102,7 +102,7 @@
     approximateProcessPreview = null,
     approximateProcessChannels = { c: true, m: true, y: true, k: true },
     sensitiveDataHighlights = [],
-    // Document compare: { x, y, width, height, kind, marker } in viewport-normalized space.
+    // Document compare: { id, source, x, y, width, height, kind, marker, active } in viewport-normalized space.
     compareHighlights = [],
     secureRedactionEnabled = false,
     secureRedactionSelectionMode = false,
@@ -941,11 +941,14 @@
             aria-hidden="true"
             style="position: absolute; inset: 0; pointer-events: none; z-index: 15;"
           >
-            {#each compareHighlights as highlight, highlightIdx (`${paintedRenderKey}:${highlightIdx}`)}
+            {#each compareHighlights as highlight, highlightIdx (`${paintedRenderKey}:${highlight.id ?? highlightIdx}:${highlightIdx}`)}
               <div
                 class="compare-highlight-rect"
+                class:is-active={Boolean(highlight.active)}
+                data-source={highlight.source ?? "text"}
                 data-kind={highlight.kind}
                 data-marker={highlight.marker ? "true" : "false"}
+                data-compare-id={highlight.id ?? undefined}
                 style="left: {highlight.x * 100}%; top: {highlight.y * 100}%; width: {highlight.width * 100}%; height: {highlight.height * 100}%;"
               ></div>
             {/each}
@@ -1184,6 +1187,22 @@
   }
   .compare-highlight-rect[data-marker="true"][data-kind="inserted"] {
     color: rgb(22 163 74);
+  }
+  .compare-highlight-rect[data-source="visual"] {
+    background: rgb(147 51 234 / 0.14);
+    border: 2px dashed rgb(147 51 234);
+  }
+  .compare-highlight-rect.is-active {
+    outline: 2px solid var(--primary, rgb(37 99 235));
+    outline-offset: 1px;
+    box-shadow: 0 0 0 3px rgb(37 99 235 / 0.25);
+    z-index: 1;
+  }
+  .compare-highlight-rect[data-source="visual"].is-active {
+    background: rgb(147 51 234 / 0.24);
+    outline: 2px solid rgb(126 34 206);
+    outline-offset: 1px;
+    box-shadow: 0 0 0 3px rgb(147 51 234 / 0.3);
   }
 
   .search-highlight-layer {

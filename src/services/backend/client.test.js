@@ -934,3 +934,50 @@ describe("exportSessionPagesAsImages format contract", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 });
+
+describe("compareSessionPdf mode contract", () => {
+  const basePayload = {
+    jobId: JOB_ID,
+    sessionId: "sid",
+    expectedContentGeneration: 1,
+    otherPath: "/tmp/other.pdf",
+    currentIsOld: true,
+  };
+
+  it("allows omitting optional mode for backward compatibility", async () => {
+    invokeMock.mockResolvedValueOnce({ status: "completed" });
+    await callBackend("compareSessionPdf", basePayload);
+    expect(invokeMock).toHaveBeenLastCalledWith("compare_session_pdf", basePayload);
+  });
+
+  it.each(["both", "text", "visual"])("accepts supported compare mode %j", async (mode) => {
+    invokeMock.mockResolvedValueOnce({ status: "completed" });
+    await callBackend("compareSessionPdf", { ...basePayload, mode });
+    expect(invokeMock).toHaveBeenLastCalledWith("compare_session_pdf", {
+      ...basePayload,
+      mode,
+    });
+  });
+
+  it.each(["pixel", "BOTH", "", null, 42])("rejects invalid compare mode %j before invoke", async (mode) => {
+    await expect(
+      callBackend("compareSessionPdf", { ...basePayload, mode }),
+    ).rejects.toMatchObject({
+      command: "compare_session_pdf",
+      message: expect.stringContaining("mode"),
+      cause: expect.any(TypeError),
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects unknown keys on compareSessionPdf before invoke", async () => {
+    await expect(
+      callBackend("compareSessionPdf", { ...basePayload, mode: "visual", tolerance: 16 }),
+    ).rejects.toMatchObject({
+      command: "compare_session_pdf",
+      message: expect.stringContaining("tolerance"),
+      cause: expect.any(TypeError),
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});

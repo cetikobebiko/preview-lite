@@ -27,6 +27,18 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-26, Item 20 (Document Compare — Visual Diff Regions):
+> `compare_session_pdf` (`compareSessionPdf`, `PROTECTED_CONTRACT_IDS`) accepts an optional validated
+> `mode` parameter (`"both" | "text" | "visual"`, defaulting to `"both"`; invalid values are rejected
+> pre-invoke by `contracts.js`). It runs read-only in the ephemeral isolated job worker
+> (`JobCommand::CompareDocuments { other_input_name, current_is_old, mode }`, preserving
+> `JOB_WORKER_PROTOCOL_VERSION = 12` via `#[serde(default)]` and adding per-page cooperative
+> cancellation via `PREPRESS_CANCELLATION_MARKER`). The response `SessionJobOutcome<DocumentComparison>`
+> includes `mode`, `oldPageCount`, `newPageCount`, text `changes`, and optional `visual: VisualComparison`
+> (`pages` with PDFium display-space `NormalizedPageRect` regions, `changedPages`, `totalRegions`,
+> `comparedPages`, `totalPairedPages`, `truncatedPages` [cap 200 paired pages], `truncatedRegions`,
+> `sizeMismatchPages`, `extraPagesInCurrent`, `extraPagesInOther`).
+
 > Current-state note — 2026-12-24, Item 17 (Annotations: Line, Arrow, Polygon, FreeText, Stamp, and IRT Replies):
 > `add_session_annotation` (`addSessionAnnotation`, `PROTECTED_CONTRACT_IDS`) is extended to support 13
 > `annotType` values (`Highlight`, `Underline`, `StrikeOut`, `Squiggly`, `Square`, `Circle`, `Ink`,

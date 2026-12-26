@@ -77,10 +77,22 @@ export async function splitSessionPdf(sessionId, expectedContentGeneration, rang
   return await manipulationBackend.splitSessionPdf(sessionId, expectedContentGeneration, ranges, outputDir, overwrite);
 }
 
-// Read-only text comparison with another PDF; returns { jobId, promise, cancel }.
-export function startDocumentCompare(sessionId, expectedContentGeneration, otherPath, currentIsOld) {
+// Read-only text and/or visual comparison with another PDF; returns { jobId, promise, cancel }.
+export function startDocumentCompare(
+  sessionId,
+  expectedContentGeneration,
+  otherPath,
+  currentIsOld,
+  mode = "both",
+) {
   assertFeatureRunnable("document_compare", getRuntimeFeatureContext());
-  return manipulationBackend.startDocumentCompare(sessionId, expectedContentGeneration, otherPath, currentIsOld);
+  return manipulationBackend.startDocumentCompare(
+    sessionId,
+    expectedContentGeneration,
+    otherPath,
+    currentIsOld,
+    mode,
+  );
 }
 
 // ==========================================

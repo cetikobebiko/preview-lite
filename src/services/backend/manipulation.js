@@ -12,7 +12,20 @@ export const splitSessionPdf = (sessionId, expectedContentGeneration, ranges, ou
   ).promise;
 
 // Returns { jobId, promise, cancel }; the promise resolves to the comparison.
-export const startDocumentCompare = (sessionId, expectedContentGeneration, otherPath, currentIsOld) =>
+export const startDocumentCompare = (
+  sessionId,
+  expectedContentGeneration,
+  otherPath,
+  currentIsOld,
+  mode = "both",
+) =>
   runSessionJob(sessionId, (jobId) =>
-    callBackend("compareSessionPdf", { jobId, sessionId, expectedContentGeneration, otherPath, currentIsOld }),
+    callBackend("compareSessionPdf", {
+      jobId,
+      sessionId,
+      expectedContentGeneration,
+      otherPath,
+      currentIsOld,
+      mode,
+    }),
   );
