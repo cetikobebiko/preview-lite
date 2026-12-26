@@ -3,13 +3,14 @@
 //
 // Ported from PdfCraft 0.16.1, crates/optimize/src/images.rs (the effective-resolution walk and
 // `used_elsewhere`; MIT OR Apache-2.0, used under MIT). Changes from the original: rewritten on
-// lopdf 0.46 (object ids instead of object numbers, lopdf's content parser); default colour
-// spaces are not tracked (they only matter to black-and-white packing, which is not ported); an
-// image drawn beyond what the walk read is never resampled here, where PdfCraft only kept it from
-// being packed to one bit.
+// lopdf 0.46 (object ids instead of object numbers, lopdf's content parser); uses strict
+// indirect Filter/DecodeParms & LZW decoding (`filters::decompress_stream_strict`); tracks
+// `/DefaultGray`, `/DefaultRGB`, and `/DefaultCMYK` scope per image usage; an image drawn
+// beyond what the walk read is never resampled here.
 
 //! Where the pages draw each image, and at what resolution.
 
+use super::filters;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +20,7 @@ const MAX_FORM_DEPTH: usize = 12;
 /// Walks of a form already walked once (other scale or caller) before the measurement gives up.
 const MAX_REWALKS: usize = 100_000;
 /// Decoded content bytes read for one page, its forms included.
-const PAGE_DECODE_BUDGET: usize = 256 * 1024 * 1024;
+pub(crate) const PAGE_DECODE_BUDGET: usize = 256 * 1024 * 1024;
 /// Page-tree levels followed upwards.
 const MAX_TREE_DEPTH: usize = 64;
 
@@ -30,7 +31,7 @@ pub(crate) struct Matrix(pub(crate) [f64; 6]);
 impl Matrix {
     pub(crate) const IDENTITY: Matrix = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 
-    fn from_operands(operands: &[Object]) -> Option<Matrix> {
+    pub(crate) fn from_operands(operands: &[Object]) -> Option<Matrix> {
         if operands.len() != 6 {
             return None;
         }
@@ -101,6 +102,19 @@ pub(crate) fn int(dict: &Dictionary, key: &[u8]) -> Option<i64> {
     }
 }
 
+/// Whether `resources`'s `/ColorSpace` dictionary defines any ISO 32000-1 §8.6.5.6 default
+/// device color space (`/DefaultGray`, `/DefaultRGB`, or `/DefaultCMYK`).
+pub(crate) fn resources_has_default_cs(document: &Document, resources: &Dictionary) -> bool {
+    let Some(cs_dict) = resources
+        .get(b"ColorSpace")
+        .ok()
+        .and_then(|cs| dict_of(document, cs))
+    else {
+        return false;
+    };
+    cs_dict.has(b"DefaultGray") || cs_dict.has(b"DefaultRGB") || cs_dict.has(b"DefaultCMYK")
+}
+
 /// Where a walk read a reference: under a name in an `/XObject` dictionary (an image or a form),
 /// as resources' `/XObject` dictionary, or as the `/Resources` of a page, node or form.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -123,6 +137,9 @@ pub(crate) struct Resolutions {
     /// The effective resolution (ppi) of every image the pages draw: the smallest over its uses,
     /// `INFINITY` when a use may have been missed.
     pub(crate) ppi: HashMap<ObjectId, f64>,
+    /// Images drawn at least once under resources defining `/DefaultGray`, `/DefaultRGB`, or
+    /// `/DefaultCMYK`. PDFium color-converting paths skip these images.
+    pub(crate) default_cs_images: HashSet<ObjectId>,
     pub(crate) read: Read,
 }
 
@@ -139,13 +156,14 @@ struct Walk<'a> {
     /// False once a use may have been missed.
     complete: bool,
     out: HashMap<ObjectId, f64>,
+    default_cs_images: HashSet<ObjectId>,
     read: Read,
 }
 
 impl Walk<'_> {
-    /// Decodes a stream within what is left of the page's budget.
+    /// Decodes a stream within what is left of the page's budget using strict filter resolution.
     fn decode(&mut self, stream: &lopdf::Stream) -> Option<Vec<u8>> {
-        let data = stream.decompressed_content_with_limit(self.budget).ok()?;
+        let data = filters::decompress_stream_strict(self.document, stream, self.budget).ok()?;
         self.budget = self.budget.saturating_sub(data.len());
         Some(data)
     }
@@ -155,6 +173,7 @@ impl Walk<'_> {
     /// holding `resources`.
     fn content(&mut self, data: &[u8], resources: &Dictionary, holder: ObjectId, ctm: Matrix) {
         let document = self.document;
+        let has_default_cs = resources_has_default_cs(document, resources);
         let xobjects = resources
             .get(b"XObject")
             .ok()
@@ -213,6 +232,9 @@ impl Walk<'_> {
                     };
                     match name(&stream.dict, b"Subtype") {
                         Some(b"Image") => {
+                            if has_default_cs {
+                                self.default_cs_images.insert(*id);
+                            }
                             let width = int(&stream.dict, b"Width").unwrap_or(0) as f64;
                             let height = int(&stream.dict, b"Height").unwrap_or(0) as f64;
                             let [a, b, c, d, ..] = top.0;
@@ -340,7 +362,10 @@ impl Walk<'_> {
 /// The resources of a page, inherited from the page tree if the page has none, and the object
 /// holding them: the page or node they are written in, or the resources dictionary when it is an
 /// object of its own.
-fn held_page_resources(document: &Document, page: ObjectId) -> Option<(Dictionary, ObjectId)> {
+pub(crate) fn held_page_resources(
+    document: &Document,
+    page: ObjectId,
+) -> Option<(Dictionary, ObjectId)> {
     let mut node = Some(page);
     for _ in 0..MAX_TREE_DEPTH {
         let id = node?;
@@ -363,7 +388,7 @@ fn held_page_resources(document: &Document, page: ObjectId) -> Option<(Dictionar
 }
 
 /// Inherited `/UserUnit`, 1 by default: content is in page units, resolution in physical inches.
-fn user_unit(document: &Document, page: ObjectId) -> f64 {
+pub(crate) fn user_unit(document: &Document, page: ObjectId) -> f64 {
     let Some(Object::Dictionary(dict)) = document.objects.get(&page) else {
         return 1.0;
     };
@@ -385,6 +410,7 @@ pub(crate) fn effective_resolutions(document: &Document, pages: &[ObjectId]) -> 
         budget: PAGE_DECODE_BUDGET,
         complete: true,
         out: HashMap::new(),
+        default_cs_images: HashSet::new(),
         read: Read::default(),
     };
     for page in pages {
@@ -419,6 +445,7 @@ pub(crate) fn effective_resolutions(document: &Document, pages: &[ObjectId]) -> 
     }
     Resolutions {
         ppi: walk.out,
+        default_cs_images: walk.default_cs_images,
         read: walk.read,
     }
 }

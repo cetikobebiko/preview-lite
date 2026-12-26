@@ -4,9 +4,10 @@
 // Ported from PdfCraft 0.16.1, crates/optimize/src/unused.rs and the clean-up passes of
 // crates/optimize/src/lib.rs (MIT OR Apache-2.0, used under MIT). Changes from the original:
 // rewritten on lopdf 0.46; encrypted documents never get here (the job refuses them), so the
-// encryption cases are gone; no cancellation callback (the job worker is stopped instead).
+// encryption cases are gone; no cancellation callback (the job worker is stopped instead);
+// indirect Filter/DecodeParms & strict LZW -> Flate conversion added.
 
-//! Clean up: unused XObjects, thumbnails, alternate images, streams stored without a filter.
+//! Clean up: unused XObjects, thumbnails, alternate images, unencoded and LZW streams.
 //!
 //! Removing an XObject something still draws would make content disappear, so the rule is
 //! simple and errs on the side of keeping:
@@ -18,27 +19,22 @@
 //! - if any such stream can't be read, nothing is removed. Only pictures (images in an image
 //!   codec, used only as images) are skipped.
 
+use super::filters::{self, CanonicalFilter};
+use super::lzw;
 use super::walk::name;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use std::collections::{HashMap, HashSet};
 
-/// Image codecs: a stream encoded with one holds picture data.
-const IMAGE_CODECS: [&[u8]; 6] = [
-    b"DCTDecode",
-    b"DCT",
-    b"JPXDecode",
-    b"JBIG2Decode",
-    b"CCITTFaxDecode",
-    b"CCF",
-];
 /// Most data decoded while looking for names, in all; past it nothing is removed.
 const DECODE_BUDGET: usize = 1 << 30;
 /// Streams shorter than this don't gain from compression.
 const MIN_COMPRESSED_STREAM: usize = 64;
+/// Maximum raw decoded bytes accepted from a single LZW stream during LZW → Flate conversion.
+const MAX_LZW_DECODE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Where a page's own `/XObject` dictionary is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Place {
+pub(crate) enum Place {
     /// An object of its own (`/XObject n 0 R`).
     Own(ObjectId),
     /// Directly in the page's resources object (`/Resources n 0 R`).
@@ -109,8 +105,13 @@ fn graph<'a>(document: &'a Document) -> Graph {
     graph
 }
 
+/// Reference counts of every object reachable from `document.trailer`.
+pub(crate) fn reachable_ref_counts(document: &Document) -> HashMap<ObjectId, usize> {
+    graph(document).refs
+}
+
 /// `page`'s own `/XObject` dictionary, if nothing else refers to it.
-fn own_xobjects(
+pub(crate) fn own_xobjects(
     document: &Document,
     page: ObjectId,
     refs: &HashMap<ObjectId, usize>,
@@ -138,6 +139,33 @@ fn own_xobjects(
         },
         Object::Dictionary(xobjects) => Some((place, xobjects.clone())),
         _ => None,
+    }
+}
+
+/// Mutable access to the `/XObject` dictionary located at `place`.
+pub(crate) fn xobjects_dict_mut(document: &mut Document, place: Place) -> Option<&mut Dictionary> {
+    match place {
+        Place::Own(id) => match document.objects.get_mut(&id) {
+            Some(Object::Dictionary(xobjects)) => Some(xobjects),
+            _ => None,
+        },
+        Place::InResources(id) => match document.objects.get_mut(&id) {
+            Some(Object::Dictionary(resources)) => match resources.get_mut(b"XObject") {
+                Ok(Object::Dictionary(xobjects)) => Some(xobjects),
+                _ => None,
+            },
+            _ => None,
+        },
+        Place::InPage(id) => match document.objects.get_mut(&id) {
+            Some(Object::Dictionary(page)) => match page.get_mut(b"Resources") {
+                Ok(Object::Dictionary(resources)) => match resources.get_mut(b"XObject") {
+                    Ok(Object::Dictionary(xobjects)) => Some(xobjects),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
     }
 }
 
@@ -218,39 +246,15 @@ enum Data {
     Unknown,
 }
 
-fn data(stream: &Stream, id: ObjectId, graph: &Graph, limit: usize) -> Data {
+fn data(document: &Document, stream: &Stream, id: ObjectId, graph: &Graph, limit: usize) -> Data {
     let dict = &stream.dict;
-    // External data, or a filter description that is abbreviated or indirect: a viewer might
-    // decode it differently from this check.
-    if dict.has(b"F")
-        || dict.has(b"DP")
-        || matches!(dict.get(b"Filter"), Ok(Object::Reference(_)))
-        || matches!(dict.get(b"DecodeParms"), Ok(Object::Reference(_)))
-    {
+    let Some(layers) = filters::resolve_filters_and_parms(document, dict) else {
         return Data::Unknown;
-    }
-    let filters: Vec<&[u8]> = match dict.get(b"Filter") {
-        Err(_) => Vec::new(),
-        Ok(Object::Name(n)) => vec![n.as_slice()],
-        Ok(Object::Array(values)) => {
-            let names: Vec<&[u8]> = values
-                .iter()
-                .filter_map(|value| match value {
-                    Object::Name(n) => Some(n.as_slice()),
-                    _ => None,
-                })
-                .collect();
-            if names.len() != values.len() {
-                return Data::Unknown;
-            }
-            names
-        }
-        Ok(_) => return Data::Unknown,
     };
-    if filters.contains(&&b"Crypt"[..]) {
+    if layers.iter().any(|(f, _)| *f == CanonicalFilter::Crypt) {
         return Data::Unknown;
     }
-    if filters.iter().any(|filter| IMAGE_CODECS.contains(filter)) {
+    if layers.iter().any(|(f, _)| f.is_image_codec()) {
         // Viewers decode any stream's codec, so picture data skipped here must be a picture.
         let picture = name(dict, b"Subtype") == Some(b"Image") && !graph.not_picture.contains(&id);
         return if picture {
@@ -259,25 +263,7 @@ fn data(stream: &Stream, id: ObjectId, graph: &Graph, limit: usize) -> Data {
             Data::Unknown
         };
     }
-    // Parameters only as direct integers, which this check and viewers read alike.
-    let direct = |parms: &Object| match parms {
-        Object::Dictionary(parms) => parms
-            .iter()
-            .all(|(_, value)| matches!(value, Object::Integer(_))),
-        Object::Null => true,
-        _ => false,
-    };
-    let parms_line_up = match dict.get(b"DecodeParms") {
-        Err(_) => true,
-        Ok(parms @ (Object::Dictionary(_) | Object::Null)) => filters.len() == 1 && direct(parms),
-        Ok(Object::Array(values)) => values.len() == filters.len() && values.iter().all(direct),
-        Ok(_) => false,
-    };
-    if !parms_line_up {
-        return Data::Unknown;
-    }
-    stream
-        .decompressed_content_with_limit(limit)
+    filters::decompress_layers_strict(&stream.content, &layers, limit)
         .map_or(Data::Unknown, Data::Decoded)
 }
 
@@ -324,7 +310,13 @@ pub(super) fn remove_unused(document: &mut Document, pages: &[ObjectId]) -> usiz
         let Some(Object::Stream(stream)) = document.objects.get(id) else {
             continue;
         };
-        match data(stream, *id, &graph, DECODE_BUDGET.saturating_sub(decoded)) {
+        match data(
+            document,
+            stream,
+            *id,
+            &graph,
+            DECODE_BUDGET.saturating_sub(decoded),
+        ) {
             Data::Picture => {}
             Data::Decoded(bytes) => {
                 decoded = decoded.saturating_add(bytes.len());
@@ -342,30 +334,7 @@ pub(super) fn remove_unused(document: &mut Document, pages: &[ObjectId]) -> usiz
         if gone.is_empty() {
             continue;
         }
-        let xobjects = match place {
-            Place::Own(id) => match document.objects.get_mut(&id) {
-                Some(Object::Dictionary(xobjects)) => Some(xobjects),
-                _ => None,
-            },
-            Place::InResources(id) => match document.objects.get_mut(&id) {
-                Some(Object::Dictionary(resources)) => match resources.get_mut(b"XObject") {
-                    Ok(Object::Dictionary(xobjects)) => Some(xobjects),
-                    _ => None,
-                },
-                _ => None,
-            },
-            Place::InPage(id) => match document.objects.get_mut(&id) {
-                Some(Object::Dictionary(page)) => match page.get_mut(b"Resources") {
-                    Ok(Object::Dictionary(resources)) => match resources.get_mut(b"XObject") {
-                        Ok(Object::Dictionary(xobjects)) => Some(xobjects),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            },
-        };
-        if let Some(xobjects) = xobjects {
+        if let Some(xobjects) = xobjects_dict_mut(document, place) {
             for name in &gone {
                 if xobjects.remove(name).is_some() {
                     removed += 1;
@@ -431,4 +400,102 @@ pub(super) fn flate_unencoded(document: &mut Document) -> usize {
         }
     }
     compressed
+}
+
+/// Strictly converts `LZWDecode` streams (single filter or outermost filter of an array) to
+/// `FlateDecode`, preserving `/Predictor`, `/Colors`, `/BitsPerComponent`, and `/Columns`
+/// mathematically without undo/redo (ISO 32000-1 §7.4.4.4).
+///
+/// Strips `/EarlyChange`, inlines resolved `DecodeParms` (or removes `/DecodeParms` if empty),
+/// and commits strictly iff `packed.len() < original.len()`.
+pub(super) fn convert_lzw_to_flate(document: &mut Document) -> usize {
+    let mut ids: Vec<ObjectId> = document
+        .objects
+        .iter()
+        .filter_map(|(&id, obj)| matches!(obj, Object::Stream(_)).then_some(id))
+        .collect();
+    ids.sort();
+
+    let mut converted = 0;
+    for id in ids {
+        let Some(Object::Stream(stream)) = document.objects.get(&id) else {
+            continue;
+        };
+        if stream.dict.has(b"F")
+            || stream.dict.has(b"DP")
+            || matches!(
+                name(&stream.dict, b"Type"),
+                Some(b"Metadata" | b"XRef" | b"ObjStm")
+            )
+        {
+            continue;
+        }
+        let Some(mut layers) = filters::resolve_filters_and_parms(document, &stream.dict) else {
+            continue;
+        };
+        if layers.is_empty()
+            || layers[0].0 != CanonicalFilter::LzwDecode
+            || layers.iter().any(|(f, _)| *f == CanonicalFilter::Crypt)
+        {
+            continue;
+        }
+        let Some(early_change) = filters::resolve_lzw_early_change(layers[0].1.as_ref()) else {
+            continue;
+        };
+        let Ok(decoded) =
+            lzw::decompress_pdf_lzw(&stream.content, early_change, MAX_LZW_DECODE_BYTES)
+        else {
+            continue;
+        };
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&decoded, 9);
+        if packed.len() >= stream.content.len() {
+            continue;
+        }
+
+        // Replace LZWDecode with FlateDecode and strip /EarlyChange while keeping predictor parms.
+        layers[0].0 = CanonicalFilter::FlateDecode;
+        if let Some(ref mut parms) = layers[0].1 {
+            parms.remove(b"EarlyChange");
+            if parms.is_empty() {
+                layers[0].1 = None;
+            }
+        }
+
+        let new_filter = if layers.len() == 1 {
+            Object::Name(b"FlateDecode".to_vec())
+        } else {
+            Object::Array(
+                layers
+                    .iter()
+                    .map(|(f, _)| Object::Name(f.pdf_name().to_vec()))
+                    .collect(),
+            )
+        };
+        let has_any_parms = layers.iter().any(|(_, p)| p.is_some());
+        let new_parms = if !has_any_parms {
+            None
+        } else if layers.len() == 1 {
+            layers[0].1.clone().map(Object::Dictionary)
+        } else {
+            Some(Object::Array(
+                layers
+                    .iter()
+                    .map(|(_, p)| p.clone().map_or(Object::Null, Object::Dictionary))
+                    .collect(),
+            ))
+        };
+
+        if let Some(Object::Stream(stream_mut)) = document.objects.get_mut(&id) {
+            stream_mut.dict.set("Filter", new_filter);
+            match new_parms {
+                Some(parms_obj) => stream_mut.dict.set("DecodeParms", parms_obj),
+                None => {
+                    stream_mut.dict.remove(b"DecodeParms");
+                }
+            }
+            stream_mut.set_content(packed);
+            converted += 1;
+        }
+    }
+    converted
 }
