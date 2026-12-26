@@ -54,7 +54,7 @@
   <div class="grid gap-3">
     <OptimizeSettingsFields bind:settings bind:presetId disabled={saving} />
 
-    <p class="text-[11px] text-muted-foreground">Görüntü yalnız daha küçük olacaksa değiştirilir. Kopya yeniden yazılır; belgede dijital imza varsa kopyada geçersiz olur. Parola korumalı belgeler optimize edilemez. Siyah-beyaz (1 bit) görüntülere dokunulmaz.</p>
+    <p class="text-[11px] text-muted-foreground">Görüntü yalnız daha küçük olacaksa değiştirilir. Kopya yeniden yazılır; belgede dijital imza varsa kopyada geçersiz olur. Parola korumalı belgeler optimize edilemez. Siyah-beyaz (1 bit) görüntüler kayıpsız (CCITT G4/Flate) sıkıştırılır. CMYK, Lab veya indeksli görüntüler JPEG olarak yeniden sıkıştırıldığında sRGB'ye dönüştürülür.</p>
 
     {#if validationError}
       <p class="text-xs text-destructive">{validationError}</p>

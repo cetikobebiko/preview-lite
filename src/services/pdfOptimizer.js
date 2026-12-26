@@ -109,6 +109,8 @@ export function optimizeDetails(report) {
   if (report.thumbnails > 0) lines.push(`${report.thumbnails} sayfa küçük resmi atıldı.`);
   if (report.alternateImages > 0) lines.push(`${report.alternateImages} görüntünün alternatifleri atıldı.`);
   if (report.streamsCompressed > 0) lines.push(`${report.streamsCompressed} sıkıştırılmamış akış sıkıştırıldı.`);
+  if ((report.lzwStreamsConverted ?? 0) > 0) lines.push(`${report.lzwStreamsConverted} LZW akışı Flate'e dönüştürüldü.`);
+  if ((report.imageStripsMerged ?? 0) > 0) lines.push(`${report.imageStripsMerged} bitişik görüntü parçası birleştirildi.`);
   if (report.signaturesInvalidated) lines.push("Belgedeki dijital imzalar kopyada geçersizdir.");
   return lines;
 }
