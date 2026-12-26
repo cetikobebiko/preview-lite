@@ -266,10 +266,13 @@ pub enum JobCommand {
         settings: crate::pdf_optimizer::OptimizeSettings,
         output_name: String,
     },
-    /// Read-only: compares the snapshot's text with a PDF copied into the job directory.
+    /// Read-only: compares the snapshot with a PDF copied into the job directory.
+    /// Cancelled cooperatively, checked before every page.
     CompareDocuments {
         other_input_name: String,
         current_is_old: bool,
+        #[serde(default)]
+        mode: crate::compare::CompareMode,
     },
     /// Writes the snapshot as Word, PowerPoint, HTML or RTF into the job directory.
     ExportDocument {
@@ -694,6 +697,7 @@ pub fn run_job(
                 | JobCommand::GenerateRgbDerivedCoveragePreview { .. }
                 | JobCommand::GenerateRgbDerivedProcessPreview { .. }
                 | JobCommand::ExportNotesMarkdown { .. }
+                | JobCommand::CompareDocuments { .. }
         );
         let exchange_id = NEXT_JOB_WORKER_EXCHANGE_ID.fetch_add(1, Ordering::Relaxed);
         let response_path = job_dir.join(format!("worker-response-{exchange_id}.json"));
@@ -1285,6 +1289,7 @@ fn execute_command(
         JobCommand::CompareDocuments {
             other_input_name,
             current_is_old,
+            mode,
         } => {
             let other_path = checked_existing_output_path(job_dir, &other_input_name)?;
             let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
@@ -1308,8 +1313,24 @@ fn execute_command(
                         format!("Seçilen PDF açılamadı: {error}"),
                     ),
                 })?;
-            let comparison =
-                crate::compare::compare_documents(&pdfium, &current, &other, current_is_old)?;
+            let marker = job_dir.join(PREPRESS_CANCELLATION_MARKER);
+            let comparison = crate::compare::compare_documents(
+                &pdfium,
+                &current,
+                &other,
+                current_is_old,
+                mode,
+                || {
+                    if marker.exists() {
+                        Err(job_failed(
+                            "SESSION_JOB_WORKER_CANCELLED",
+                            "Belge karşılaştırma iptal edildi",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
             Ok(JobResult::Comparison(comparison))
         }
         JobCommand::ExportDocument {
@@ -4243,7 +4264,7 @@ mod tests {
 
     #[test]
     fn compare_job_reads_only_its_own_input_and_names_password_protected_files() {
-        use crate::compare::{text_pdf, ChangeKind, TestPage};
+        use crate::compare::{text_pdf, ChangeKind, CompareMode, TestPage};
         let page = |lines| TestPage {
             lines,
             crop_box: None,
@@ -4257,10 +4278,11 @@ mod tests {
             text_pdf(&[page(&["version one text"])]),
         )
         .unwrap();
-        let compare = |other_input_name: &str| {
+        let compare = |other_input_name: &str, mode: CompareMode| {
             let command = JobCommand::CompareDocuments {
                 other_input_name: other_input_name.to_string(),
                 current_is_old: false,
+                mode,
             };
             // The job IPC carries commands and results as JSON.
             let command = serde_json::from_str(&serde_json::to_string(&command).unwrap()).unwrap();
@@ -4277,9 +4299,12 @@ mod tests {
             })
         };
 
-        let JobResult::Comparison(comparison) = compare("compare-input.pdf").unwrap() else {
+        let JobResult::Comparison(comparison) =
+            compare("compare-input.pdf", CompareMode::Both).unwrap()
+        else {
             panic!("compare job returned another result");
         };
+        assert_eq!(comparison.mode, CompareMode::Both);
         assert!(!comparison.current_is_old);
         assert_eq!(comparison.changes.len(), 1);
         let change = &comparison.changes[0];
@@ -4288,27 +4313,139 @@ mod tests {
             (change.old.text.as_str(), change.new.text.as_str()),
             ("one", "two")
         );
+        assert!(comparison.visual.as_ref().unwrap().total_regions >= 1);
 
         assert_eq!(
-            compare("../compare-input.pdf").unwrap_err().code,
+            compare("../compare-input.pdf", CompareMode::Both)
+                .unwrap_err()
+                .code,
             "SESSION_JOB_WORKER_PATH_REJECTED"
         );
         assert_eq!(
-            compare("missing.pdf").unwrap_err().code,
+            compare("missing.pdf", CompareMode::Both).unwrap_err().code,
             "SESSION_JOB_OUTPUT_READ_FAILED"
         );
         fs::write(directory.path().join("not-a-pdf.pdf"), b"not a pdf").unwrap();
         assert_eq!(
-            compare("not-a-pdf.pdf").unwrap_err().code,
+            compare("not-a-pdf.pdf", CompareMode::Both)
+                .unwrap_err()
+                .code,
             "SESSION_JOB_COMPARE_INPUT_OPEN_FAILED"
         );
         let encrypted =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/encrypted.pdf");
         fs::copy(encrypted, directory.path().join("encrypted.pdf")).unwrap();
         assert_eq!(
-            compare("encrypted.pdf").unwrap_err().code,
+            compare("encrypted.pdf", CompareMode::Both)
+                .unwrap_err()
+                .code,
             "SESSION_JOB_COMPARE_INPUT_PASSWORD_REQUIRED"
         );
+    }
+
+    #[test]
+    fn compare_job_supports_modes_defaults_missing_mode_to_both_and_honors_cancellation() {
+        use crate::compare::{text_pdf, CompareMode, TestPage};
+        assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 12);
+
+        let page = |lines| TestPage {
+            lines,
+            crop_box: None,
+            rotate: 0,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot.pdf");
+        fs::write(&snapshot, text_pdf(&[page(&["alpha beta"])])).unwrap();
+        fs::write(
+            directory.path().join("other.pdf"),
+            text_pdf(&[page(&["alpha gamma"])]),
+        )
+        .unwrap();
+
+        // Missing `mode` field in v12 JSON deserializes to CompareMode::Both.
+        let legacy_cmd: JobCommand = serde_json::from_value(serde_json::json!({
+            "CompareDocuments": {
+                "other_input_name": "other.pdf",
+                "current_is_old": true
+            }
+        }))
+        .unwrap();
+        let JobResult::Comparison(legacy_cmp) = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "compare-job-legacy",
+            "compare-session",
+            legacy_cmd,
+        )
+        .unwrap() else {
+            panic!("expected comparison result");
+        };
+        assert_eq!(legacy_cmp.mode, CompareMode::Both);
+        assert_eq!(legacy_cmp.total_changes, 1);
+        assert!(legacy_cmp.visual.as_ref().unwrap().total_regions >= 1);
+
+        // Text-only mode omits visual comparison.
+        let text_cmd = JobCommand::CompareDocuments {
+            other_input_name: "other.pdf".to_string(),
+            current_is_old: true,
+            mode: CompareMode::Text,
+        };
+        let JobResult::Comparison(text_cmp) = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "compare-job-text",
+            "compare-session",
+            text_cmd,
+        )
+        .unwrap() else {
+            panic!("expected comparison result");
+        };
+        assert_eq!(text_cmp.mode, CompareMode::Text);
+        assert_eq!(text_cmp.total_changes, 1);
+        assert!(text_cmp.visual.is_none());
+
+        // Visual-only mode skips text extraction.
+        let visual_cmd = JobCommand::CompareDocuments {
+            other_input_name: "other.pdf".to_string(),
+            current_is_old: true,
+            mode: CompareMode::Visual,
+        };
+        let JobResult::Comparison(visual_cmp) = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "compare-job-visual",
+            "compare-session",
+            visual_cmd,
+        )
+        .unwrap() else {
+            panic!("expected comparison result");
+        };
+        assert_eq!(visual_cmp.mode, CompareMode::Visual);
+        assert!(visual_cmp.changes.is_empty());
+        assert_eq!((visual_cmp.old_words, visual_cmp.new_words), (0, 0));
+        assert!(visual_cmp.visual.as_ref().unwrap().total_regions >= 1);
+
+        // Cooperative cancellation marker aborts before processing.
+        fs::write(directory.path().join(PREPRESS_CANCELLATION_MARKER), b"").unwrap();
+        for mode in [CompareMode::Both, CompareMode::Text, CompareMode::Visual] {
+            let err = execute_command(
+                directory.path(),
+                &snapshot,
+                None,
+                "compare-job-cancel",
+                "compare-session",
+                JobCommand::CompareDocuments {
+                    other_input_name: "other.pdf".to_string(),
+                    current_is_old: true,
+                    mode,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "SESSION_JOB_WORKER_CANCELLED");
+        }
     }
 
     #[test]

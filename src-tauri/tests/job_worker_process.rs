@@ -3418,3 +3418,188 @@ fn job_worker_executes_structured_annotations_replies_and_cascade_delete() {
         .unwrap();
     assert_eq!(final_annots.len(), 1, "only the Stamp should remain");
 }
+
+#[test]
+fn ephemeral_job_worker_compares_documents_across_modes_and_v12_backward_compat() {
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream, StringFormat};
+
+    assert_eq!(JOB_WORKER_PROTOCOL_VERSION, 12);
+
+    let make_pdf = |text: &str, rgb: [f32; 3]| {
+        let mut document = Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let operations = vec![
+            Operation::new("rg", vec![rgb[0].into(), rgb[1].into(), rgb[2].into()]),
+            Operation::new("re", vec![300.into(), 250.into(), 120.into(), 90.into()]),
+            Operation::new("f", vec![]),
+            Operation::new("rg", vec![0.0_f32.into(), 0.0_f32.into(), 0.0_f32.into()]),
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.into()]),
+            Operation::new("Td", vec![72.into(), 720.into()]),
+            Operation::new(
+                "Tj",
+                vec![Object::String(
+                    text.as_bytes().to_vec(),
+                    StringFormat::Literal,
+                )],
+            ),
+            Operation::new("ET", vec![]),
+        ];
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            Content { operations }.encode().unwrap(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            document.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = directory.path().join("snapshot.pdf");
+    let other = directory.path().join("compare-input.pdf");
+    fs::write(&snapshot, make_pdf("version one draft", [0.1, 0.2, 0.9])).unwrap();
+    fs::write(&other, make_pdf("version two final", [0.9, 0.1, 0.1])).unwrap();
+
+    // 1. mode = "both"
+    let both = run_worker(
+        directory.path(),
+        301,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "CompareDocuments": {
+                    "other_input_name": "compare-input.pdf",
+                    "current_is_old": true,
+                    "mode": "both"
+                }
+            }
+        }),
+    );
+    assert_eq!(both["protocol_version"], 12);
+    let both_cmp = &both["result"]["Ok"]["Comparison"];
+    assert_eq!(both_cmp["mode"], "both");
+    assert_eq!(both_cmp["currentIsOld"], true);
+    assert_eq!(both_cmp["oldPageCount"], 1);
+    assert_eq!(both_cmp["newPageCount"], 1);
+    assert_eq!(both_cmp["totalChanges"], 1);
+    assert_eq!(both_cmp["visual"]["changedPages"], 1);
+    assert!(both_cmp["visual"]["totalRegions"].as_u64().unwrap() >= 1);
+
+    // 2. mode = "visual"
+    let visual = run_worker(
+        directory.path(),
+        302,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "CompareDocuments": {
+                    "other_input_name": "compare-input.pdf",
+                    "current_is_old": true,
+                    "mode": "visual"
+                }
+            }
+        }),
+    );
+    let visual_cmp = &visual["result"]["Ok"]["Comparison"];
+    assert_eq!(visual_cmp["mode"], "visual");
+    assert_eq!(visual_cmp["changes"].as_array().unwrap().len(), 0);
+    assert_eq!(visual_cmp["oldWords"], 0);
+    assert_eq!(visual_cmp["newWords"], 0);
+    assert_eq!(visual_cmp["visual"]["changedPages"], 1);
+    assert!(visual_cmp["visual"]["totalRegions"].as_u64().unwrap() >= 1);
+
+    // 3. mode = "text"
+    let text = run_worker(
+        directory.path(),
+        303,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "CompareDocuments": {
+                    "other_input_name": "compare-input.pdf",
+                    "current_is_old": true,
+                    "mode": "text"
+                }
+            }
+        }),
+    );
+    let text_cmp = &text["result"]["Ok"]["Comparison"];
+    assert_eq!(text_cmp["mode"], "text");
+    assert_eq!(text_cmp["totalChanges"], 1);
+    assert!(text_cmp["visual"].is_null());
+
+    // 4. Backward-compatible JSON without `mode` defaults to "both"
+    let compat = run_worker(
+        directory.path(),
+        304,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "CompareDocuments": {
+                    "other_input_name": "compare-input.pdf",
+                    "current_is_old": false
+                }
+            }
+        }),
+    );
+    let compat_cmp = &compat["result"]["Ok"]["Comparison"];
+    assert_eq!(compat_cmp["mode"], "both");
+    assert_eq!(compat_cmp["currentIsOld"], false);
+    assert_eq!(compat_cmp["totalChanges"], 1);
+    assert!(compat_cmp["visual"]["totalRegions"].as_u64().unwrap() >= 1);
+
+    // 5. Cooperative cancellation via PREPRESS_CANCELLATION_MARKER
+    fs::write(directory.path().join("prepress-cancel.requested"), b"").unwrap();
+    let cancelled = run_worker(
+        directory.path(),
+        305,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "CompareDocuments": {
+                    "other_input_name": "compare-input.pdf",
+                    "current_is_old": true,
+                    "mode": "both"
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        cancelled["result"]["Err"]["code"],
+        "SESSION_JOB_WORKER_CANCELLED"
+    );
+}
