@@ -596,6 +596,32 @@ pub(crate) fn tables_with_sources(blocks: &[Block]) -> (Vec<Table>, Vec<bool>, V
     (out, consumed, sources_out)
 }
 
+fn page_items<'a>(p: &'a Page, body: f64) -> Vec<Item<'a>> {
+    let (tables, consumed) = tables(&p.blocks);
+    // Blocks and images by their top edge, top to bottom.
+    // A paragraph sits where its first run does: its other runs follow along the same line.
+    let mut parts: Vec<(f64, f64, Item)> = paragraphs(&p.blocks, &consumed)
+        .into_iter()
+        .filter_map(|runs| {
+            let first = runs.first()?.block;
+            let lvl = para_level(&runs, body);
+            Some((first.rect[3], first.rect[0], Item::Para(runs, lvl)))
+        })
+        .collect();
+    parts.extend(
+        tables
+            .into_iter()
+            .map(|t| (t.rect[3], t.rect[0], Item::Table(t))),
+    );
+    parts.extend(
+        p.images
+            .iter()
+            .map(|im| (im.rect[3], im.rect[0], Item::Img(im))),
+    );
+    parts.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
+    parts.into_iter().map(|x| x.2).collect()
+}
+
 pub(crate) fn items(pages: &[Page]) -> Vec<Item<'_>> {
     let body = body_size(pages);
     let mut out = Vec::new();
@@ -603,29 +629,7 @@ pub(crate) fn items(pages: &[Page]) -> Vec<Item<'_>> {
         if i > 0 {
             out.push(Item::PageBreak);
         }
-        let (tables, consumed) = tables(&p.blocks);
-        // Blocks and images by their top edge, top to bottom.
-        // A paragraph sits where its first run does: its other runs follow along the same line.
-        let mut parts: Vec<(f64, f64, Item)> = paragraphs(&p.blocks, &consumed)
-            .into_iter()
-            .filter_map(|runs| {
-                let first = runs.first()?.block;
-                let lvl = para_level(&runs, body);
-                Some((first.rect[3], first.rect[0], Item::Para(runs, lvl)))
-            })
-            .collect();
-        parts.extend(
-            tables
-                .into_iter()
-                .map(|t| (t.rect[3], t.rect[0], Item::Table(t))),
-        );
-        parts.extend(
-            p.images
-                .iter()
-                .map(|im| (im.rect[3], im.rect[0], Item::Img(im))),
-        );
-        parts.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
-        out.extend(parts.into_iter().map(|x| x.2));
+        out.extend(page_items(p, body));
     }
     out
 }
@@ -674,84 +678,126 @@ pub(crate) fn base64(data: &[u8]) -> String {
     s
 }
 
+fn push_html_item(s: &mut String, it: Item<'_>) {
+    match it {
+        Item::Para(runs, lvl) => {
+            let Some(first) = runs.first().map(|r| r.block) else {
+                return;
+            };
+            let mut t = String::new();
+            for r in &runs {
+                let mut run = esc(&r.text);
+                if r.block.italic {
+                    run = format!("<em>{run}</em>");
+                }
+                if r.block.bold && lvl == 0 {
+                    run = format!("<strong>{run}</strong>");
+                }
+                // The paragraph has its first run's colour; a run in another colour says so.
+                let colour = rgb8(r.block.color);
+                if colour != rgb8(first.color) {
+                    let [red, green, blue] = colour;
+                    run = format!(
+                        "<span style=\"color:#{red:02X}{green:02X}{blue:02X}\">{run}</span>"
+                    );
+                }
+                t.push_str(&run);
+            }
+            let style =
+                hex(first.color).map_or(String::new(), |h| format!(" style=\"color:#{h}\""));
+            match lvl {
+                0 => s.push_str(&format!("<p{style}>{t}</p>\n")),
+                l => s.push_str(&format!("<h{l}{style}>{t}</h{l}>\n")),
+            }
+        }
+        Item::Table(t) => {
+            s.push_str("<table>\n");
+            for row in &t.rows {
+                s.push_str("<tr>");
+                for c in row {
+                    let mut body = esc(&c.text);
+                    if c.italic {
+                        body = format!("<em>{body}</em>");
+                    }
+                    if c.bold {
+                        body = format!("<strong>{body}</strong>");
+                    }
+                    let span = if c.span > 1 {
+                        format!(" colspan=\"{}\"", c.span)
+                    } else {
+                        String::new()
+                    };
+                    let style =
+                        hex(c.color).map_or(String::new(), |h| format!(" style=\"color:#{h}\""));
+                    s.push_str(&format!("<td{span}{style}>{body}</td>"));
+                }
+                s.push_str("</tr>\n");
+            }
+            s.push_str("</table>\n");
+        }
+        Item::Img(im) => {
+            let mime = if im.ext == "jpg" {
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
+            s.push_str(&format!(
+                "<p><img alt=\"\" src=\"data:{mime};base64,{}\"></p>\n",
+                base64(&im.bytes)
+            ));
+        }
+        Item::PageBreak => s.push_str("<hr>\n"),
+    }
+}
+
 /// One HTML file: headings and paragraphs, tables as real `<table>` elements, images inline, a
 /// rule between pages.
 pub fn html(pages: &[Page], title: &str) -> String {
+    let page_bgs: Vec<Option<String>> = pages
+        .iter()
+        .map(|p| p.background.and_then(bg_hex))
+        .collect();
+    let any_bg = page_bgs.iter().any(Option::is_some);
+    let uniform_bg = page_bgs
+        .first()
+        .and_then(|first| {
+            first
+                .as_ref()
+                .filter(|c| page_bgs.iter().all(|b| b.as_ref() == Some(*c)))
+        })
+        .map(String::as_str);
+    let body_tag = match uniform_bg {
+        Some(bg) => format!("<body style=\"background-color:#{bg}\">"),
+        None => String::from("<body>"),
+    };
     let mut s = format!(
         "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>body{{max-width:46em;margin:2em auto;font-family:sans-serif;line-height:1.45}}\
 img{{max-width:100%}}hr{{border:0;border-top:1px solid #ccc;margin:2em 0}}\
-table{{border-collapse:collapse;margin:1em 0}}td,th{{border:1px solid #999;padding:2px 6px;vertical-align:top}}</style>\n</head>\n<body>\n",
+table{{border-collapse:collapse;margin:1em 0}}td,th{{border:1px solid #999;padding:2px 6px;vertical-align:top}}</style>\n</head>\n{body_tag}\n",
         esc(title)
     );
-    for it in items(pages) {
-        match it {
-            Item::Para(runs, lvl) => {
-                let Some(first) = runs.first().map(|r| r.block) else {
-                    continue;
-                };
-                let mut t = String::new();
-                for r in &runs {
-                    let mut run = esc(&r.text);
-                    if r.block.italic {
-                        run = format!("<em>{run}</em>");
-                    }
-                    if r.block.bold && lvl == 0 {
-                        run = format!("<strong>{run}</strong>");
-                    }
-                    // The paragraph has its first run's colour; a run in another colour says so.
-                    let colour = rgb8(r.block.color);
-                    if colour != rgb8(first.color) {
-                        let [red, green, blue] = colour;
-                        run = format!(
-                            "<span style=\"color:#{red:02X}{green:02X}{blue:02X}\">{run}</span>"
-                        );
-                    }
-                    t.push_str(&run);
-                }
-                let style =
-                    hex(first.color).map_or(String::new(), |h| format!(" style=\"color:#{h}\""));
-                match lvl {
-                    0 => s.push_str(&format!("<p{style}>{t}</p>\n")),
-                    l => s.push_str(&format!("<h{l}{style}>{t}</h{l}>\n")),
-                }
+    if any_bg && uniform_bg.is_none() {
+        let body = body_size(pages);
+        for (i, p) in pages.iter().enumerate() {
+            if i > 0 {
+                s.push_str("<hr>\n");
             }
-            Item::Table(t) => {
-                s.push_str("<table>\n");
-                for row in &t.rows {
-                    s.push_str("<tr>");
-                    for c in row {
-                        let mut body = esc(&c.text);
-                        if c.italic {
-                            body = format!("<em>{body}</em>");
-                        }
-                        if c.bold {
-                            body = format!("<strong>{body}</strong>");
-                        }
-                        let span = if c.span > 1 {
-                            format!(" colspan=\"{}\"", c.span)
-                        } else {
-                            String::new()
-                        };
-                        let style = hex(c.color)
-                            .map_or(String::new(), |h| format!(" style=\"color:#{h}\""));
-                        s.push_str(&format!("<td{span}{style}>{body}</td>"));
-                    }
-                    s.push_str("</tr>\n");
+            match page_bgs.get(i).and_then(|bg| bg.as_deref()) {
+                Some(bg) => {
+                    s.push_str(&format!(
+                        "<section style=\"background-color:#{bg};padding:1em 1.5em\">\n"
+                    ));
                 }
-                s.push_str("</table>\n");
+                None => s.push_str("<section>\n"),
             }
-            Item::Img(im) => {
-                let mime = if im.ext == "jpg" {
-                    "image/jpeg"
-                } else {
-                    "image/png"
-                };
-                s.push_str(&format!(
-                    "<p><img alt=\"\" src=\"data:{mime};base64,{}\"></p>\n",
-                    base64(&im.bytes)
-                ));
+            for it in page_items(p, body) {
+                push_html_item(&mut s, it);
             }
-            Item::PageBreak => s.push_str("<hr>\n"),
+            s.push_str("</section>\n");
+        }
+    } else {
+        for it in items(pages) {
+            push_html_item(&mut s, it);
         }
     }
     s.push_str("</body>\n</html>\n");
@@ -774,6 +820,13 @@ pub(crate) fn rgb8(c: [f64; 3]) -> [u8; 3] {
 pub(crate) fn hex(c: [f64; 3]) -> Option<String> {
     let [r, g, b] = rgb8(c);
     (r | g | b != 0).then(|| format!("{r:02X}{g:02X}{b:02X}"))
+}
+
+/// The page background colour as `RRGGBB`, or `None` for white (the default paper colour).
+/// Unlike [`hex`], black (`[0.0, 0.0, 0.0]`) returns `Some("000000")`.
+pub(crate) fn bg_hex(c: [f64; 3]) -> Option<String> {
+    let [r, g, b] = rgb8(c);
+    (r != 255 || g != 255 || b != 255).then(|| format!("{r:02X}{g:02X}{b:02X}"))
 }
 
 /// A formatted text run (shared by paragraphs and table cells).
@@ -1045,10 +1098,12 @@ fn section(page: &Page) -> String {
 /// The page colour of a Word document: Word has one background for the whole document, so it
 /// is written only when every page has the same, non-white background (#2992).
 fn word_background(pages: &[Page]) -> Option<String> {
-    let first = rgb8(pages.first()?.background?);
-    let same = pages.iter().all(|p| p.background.map(rgb8) == Some(first));
-    (same && first != [255, 255, 255])
-        .then(|| format!("{:02X}{:02X}{:02X}", first[0], first[1], first[2]))
+    let first = pages.first()?.background.and_then(bg_hex)?;
+    pages
+        .iter()
+        .skip(1)
+        .all(|p| p.background.and_then(bg_hex).as_deref() == Some(first.as_str()))
+        .then_some(first)
 }
 
 /// A Word document (.docx, Office Open XML). Ordinary pages flow as paragraphs and tables;
@@ -1649,6 +1704,18 @@ pub(super) mod tests {
         assert!(part(&zip, "word/settings.xml").contains("<w:displayBackgroundShape/>"));
         assert!(part(&zip, "[Content_Types].xml").contains("/word/settings.xml"));
         assert!(part(&zip, "word/_rels/document.xml.rels").contains("Target=\"settings.xml\""));
+        // Black background must be preserved as "000000" (unlike text colour `hex`).
+        let black = Page {
+            background: Some([0.0, 0.0, 0.0]),
+            ..page()
+        };
+        let black_zip = docx(&[black], "Dark");
+        assert!(
+            part(&black_zip, "word/document.xml")
+                .contains("<w:background w:color=\"000000\"/><w:body>"),
+            "black page background must not be dropped"
+        );
+        assert!(part(&black_zip, "word/settings.xml").contains("<w:displayBackgroundShape/>"));
         let other = Page {
             background: Some([1.0, 0.0, 0.0]),
             ..page()
@@ -1678,8 +1745,67 @@ pub(super) mod tests {
         }
     }
 
-    /// One part of a package written by [`Zip`], inflated.
+    #[test]
+    fn html_emits_uniform_and_per_page_backgrounds_and_preserves_black() {
+        assert_eq!(bg_hex([0.0, 0.0, 0.0]).as_deref(), Some("000000"));
+        assert_eq!(bg_hex([1.0, 1.0, 1.0]), None);
+        assert_eq!(bg_hex([0.0, 0.5, 0.5]).as_deref(), Some("008080"));
+
+        // Plain / white pages keep the exact original HTML structure without background-color or <section>.
+        let plain = html(&[page()], "Plain");
+        assert!(plain.contains("\n<body>\n"), "{plain}");
+        assert!(!plain.contains("background-color"), "{plain}");
+        assert!(!plain.contains("<section"), "{plain}");
+        let white = Page {
+            background: Some([1.0, 1.0, 1.0]),
+            ..page()
+        };
+        assert_eq!(html(&[white], "Plain"), plain);
+
+        // Uniform non-white (single and multi-page) sets background on <body>.
+        let teal = Page {
+            background: Some([0.0, 0.5, 0.5]),
+            ..page()
+        };
+        let uniform = html(&[teal.clone(), teal.clone()], "Uniform");
+        assert!(
+            uniform.contains("<body style=\"background-color:#008080\">\n"),
+            "{uniform}"
+        );
+        assert!(!uniform.contains("<section"), "{uniform}");
+        assert_eq!(uniform.matches("<hr>").count(), 1);
+
+        // Black uniform background is preserved as #000000.
+        let black = Page {
+            background: Some([0.0, 0.0, 0.0]),
+            ..page()
+        };
+        let dark = html(std::slice::from_ref(&black), "Dark");
+        assert!(
+            dark.contains("<body style=\"background-color:#000000\">\n"),
+            "{dark}"
+        );
+
+        // Differing multi-page backgrounds keep plain <body> and wrap each page in <section>.
+        let mixed = html(&[teal, page(), black], "Mixed");
+        assert!(mixed.contains("\n<body>\n"), "{mixed}");
+        assert!(
+            mixed.contains("<section style=\"background-color:#008080;padding:1em 1.5em\">\n"),
+            "{mixed}"
+        );
+        assert!(mixed.contains("<section>\n"), "{mixed}");
+        assert!(
+            mixed.contains("<section style=\"background-color:#000000;padding:1em 1.5em\">\n"),
+            "{mixed}"
+        );
+        assert_eq!(mixed.matches("</section>").count(), 3, "{mixed}");
+        assert_eq!(mixed.matches("<hr>").count(), 2, "{mixed}");
+    }
+
+    /// One part of a package written by [`Zip`], inflated with bounded output and checked against
+    /// its header CRC-32 and uncompressed length.
     pub(crate) fn part(zip: &[u8], name: &str) -> String {
+        const MAX_INFLATE: usize = 64 << 20;
         let at = |i: usize, n: usize| {
             zip[i..i + n]
                 .iter()
@@ -1688,15 +1814,26 @@ pub(super) mod tests {
         };
         let mut i = 0;
         while zip[i..].starts_with(b"PK\x03\x04") {
-            let (size, name_len) = (at(i + 18, 4), at(i + 26, 2));
-            let data = i + 30 + name_len;
-            if &zip[i + 30..data] == name.as_bytes() {
+            let (method, crc, size, raw, name_len, extra) = (
+                at(i + 8, 2),
+                at(i + 14, 4) as u32,
+                at(i + 18, 4),
+                at(i + 22, 4),
+                at(i + 26, 2),
+                at(i + 28, 2),
+            );
+            let name_end = i + 30 + name_len;
+            let data = name_end + extra;
+            if &zip[i + 30..name_end] == name.as_bytes() {
                 let body = &zip[data..data + size];
-                let bytes = match at(i + 8, 2) {
+                let bytes = match method {
                     0 => body.to_vec(),
-                    8 => miniz_oxide::inflate::decompress_to_vec(body).unwrap(),
+                    8 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INFLATE)
+                        .expect("valid deflate within limit"),
                     method => panic!("{name}: unexpected zip method {method}"),
                 };
+                assert_eq!(bytes.len(), raw, "{name}: uncompressed size");
+                assert_eq!(super::super::zip::crc32(&bytes), crc, "{name}: CRC-32");
                 return String::from_utf8(bytes).unwrap();
             }
             i = data + size;

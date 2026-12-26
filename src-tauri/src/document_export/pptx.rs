@@ -7,7 +7,7 @@
 //! PowerPoint presentation (.pptx, Office Open XML PresentationML): slides per page,
 //! largest text as slide title, remaining paragraphs as body text, images and tables between them.
 
-use super::writers::{esc, hex, paragraphs, tables, Image, Page, Run, Table};
+use super::writers::{bg_hex, esc, hex, paragraphs, tables, Image, Page, Run, Table};
 use super::zip::Zip;
 
 /// Items on a slide in reading order.
@@ -296,10 +296,19 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
             }
         }
 
+        let bg = p
+            .background
+            .and_then(bg_hex)
+            .map(|hex| {
+                format!(
+                    "<p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"{hex}\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>"
+                )
+            })
+            .unwrap_or_default();
         let slide_xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
-xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld>{bg}<p:spTree>\
 <p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>\
 <p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>\
 {shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
@@ -551,8 +560,10 @@ mod tests {
     }
 
     /// Every entry of the package in order: (name, uncompressed bytes), read from the local
-    /// headers the way an unzipper walks them, so a broken structure fails here.
+    /// headers the way an unzipper walks them, cross-checked against CRC-32, central directory
+    /// headers, and EOCD, so a broken structure fails here.
     fn entries(zip: &[u8]) -> Vec<(String, Vec<u8>)> {
+        const MAX_INFLATE: usize = 64 << 20;
         let at = |i: usize, n: usize| {
             zip[i..i + n]
                 .iter()
@@ -560,10 +571,12 @@ mod tests {
                 .fold(0usize, |v, b| v << 8 | *b as usize)
         };
         let mut out = Vec::new();
+        let mut meta = Vec::new();
         let mut i = 0;
         while zip[i..].starts_with(b"PK\x03\x04") {
-            let (method, size, raw, name_len, extra) = (
+            let (method, crc, size, raw, name_len, extra) = (
                 at(i + 8, 2),
+                at(i + 14, 4) as u32,
                 at(i + 18, 4),
                 at(i + 22, 4),
                 at(i + 26, 2),
@@ -575,17 +588,51 @@ mod tests {
             let body = &zip[data..data + size];
             let bytes = match method {
                 0 => body.to_vec(),
-                8 => miniz_oxide::inflate::decompress_to_vec(body).expect("valid deflate"),
+                8 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, MAX_INFLATE)
+                    .expect("valid deflate within limit"),
                 m => panic!("{name}: unexpected method {m}"),
             };
             assert_eq!(bytes.len(), raw, "{name}: uncompressed size");
+            assert_eq!(super::super::zip::crc32(&bytes), crc, "{name}: CRC-32");
+            meta.push((i, method, crc, size, raw));
             out.push((name, bytes));
             i = data + size;
         }
+        let cd_start = i;
         assert!(
             zip[i..].starts_with(b"PK\x01\x02"),
             "the central directory follows the entries"
         );
+        let mut cd_count = 0usize;
+        while zip[i..].starts_with(b"PK\x01\x02") {
+            let (method, crc, size, raw, name_len, extra, comment, offset) = (
+                at(i + 10, 2),
+                at(i + 16, 4) as u32,
+                at(i + 20, 4),
+                at(i + 24, 4),
+                at(i + 28, 2),
+                at(i + 30, 2),
+                at(i + 32, 2),
+                at(i + 42, 4),
+            );
+            let name =
+                String::from_utf8(zip[i + 46..i + 46 + name_len].to_vec()).expect("UTF-8 name");
+            let (exp_off, exp_method, exp_crc, exp_size, exp_raw) = meta[cd_count];
+            assert_eq!(name, out[cd_count].0);
+            assert_eq!(offset, exp_off);
+            assert_eq!(method, exp_method);
+            assert_eq!(crc, exp_crc);
+            assert_eq!(size, exp_size);
+            assert_eq!(raw, exp_raw);
+            cd_count += 1;
+            i += 46 + name_len + extra + comment;
+        }
+        assert_eq!(cd_count, out.len(), "central directory count");
+        assert!(zip[i..].starts_with(b"PK\x05\x06"), "EOCD follows CD");
+        assert_eq!(at(i + 8, 2), out.len());
+        assert_eq!(at(i + 10, 2), out.len());
+        assert_eq!(at(i + 12, 4), i - cd_start);
+        assert_eq!(at(i + 16, 4), cd_start);
         out
     }
 
@@ -912,6 +959,44 @@ mod tests {
         assert!(slide_xml.contains("<a:tbl>"));
         assert!(slide_xml.contains("+99%"));
         assert!(slide_xml.contains("<a:tcPr><a:lnL w=\"12700\" cmpd=\"s\">"));
+    }
+
+    #[test]
+    fn pptx_emits_per_slide_background_including_black_and_skips_white() {
+        let teal = Page {
+            background: Some([0.0, 0.5, 0.5]),
+            ..sample_page()
+        };
+        let black = Page {
+            background: Some([0.0, 0.0, 0.0]),
+            ..sample_page()
+        };
+        let white = Page {
+            background: Some([1.0, 1.0, 1.0]),
+            ..sample_page()
+        };
+        let none = sample_page();
+        let bytes = pptx(&[teal, black, white, none], "Backgrounds");
+        let parts = entries(&bytes);
+        for (name, body) in &parts {
+            if name.ends_with(".xml") || name.ends_with(".rels") {
+                assert_tags_balance(name, std::str::from_utf8(body).unwrap());
+            }
+        }
+        let s1 = part(&bytes, "ppt/slides/slide1.xml");
+        let s2 = part(&bytes, "ppt/slides/slide2.xml");
+        let s3 = part(&bytes, "ppt/slides/slide3.xml");
+        let s4 = part(&bytes, "ppt/slides/slide4.xml");
+        assert!(
+            s1.contains("<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"008080\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>"),
+            "{s1}"
+        );
+        assert!(
+            s2.contains("<p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val=\"000000\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>"),
+            "{s2}"
+        );
+        assert!(!s3.contains("<p:bg>"), "white must emit no <p:bg>: {s3}");
+        assert!(!s4.contains("<p:bg>"), "none must emit no <p:bg>: {s4}");
     }
 
     #[test]
