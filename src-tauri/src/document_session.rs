@@ -9898,8 +9898,8 @@ pub async fn merge_session_pdfs(
         .await
 }
 
-/// Açık belgenin metnini `other_path`'teki PDF'le karşılaştırır. Dosya iş dizinine kopyalanır
-/// ve yalnız job worker'da açılır; hiçbir şey yazılmaz.
+/// Açık belgeyi `other_path`'teki PDF'le (metin ve/veya görsel olarak) karşılaştırır.
+/// Dosya iş dizinine kopyalanır ve yalnız job worker'da açılır; hiçbir şey yazılmaz.
 #[tauri::command]
 pub async fn compare_session_pdf(
     job_id: String,
@@ -9907,8 +9907,10 @@ pub async fn compare_session_pdf(
     expected_content_generation: u64,
     other_path: String,
     current_is_old: bool,
+    mode: Option<crate::compare::CompareMode>,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<crate::compare::DocumentComparison>, DocumentSessionError> {
+    let mode = mode.unwrap_or_default();
     store
         .run_snapshot_job(
             &job_id,
@@ -9932,6 +9934,7 @@ pub async fn compare_session_pdf(
                     JobCommand::CompareDocuments {
                         other_input_name,
                         current_is_old,
+                        mode,
                     },
                     Duration::from_secs(300),
                 )? {
