@@ -767,6 +767,8 @@ const formAuthorOp = objectOf(
   },
 );
 
+const compareModeType = enumOf("text", "visual", "both");
+
 const padesSigningLevelType = enumOf("pades_b_b", "pades_b_t", "pades_b_l_t", "pades_b_l_t_a");
 
 // Mirrors `signature_trust::settings::CustomTrustAnchor` (G4). Public X.509 cert metadata + DER only.
@@ -1420,14 +1422,20 @@ export const CONTRACTS = Object.freeze({
     additionalPaths: arrayOf(stringType),
     targetPath: stringType,
   }),
-  // Read-only: Rust copies otherPath into the job directory and compares text in the job worker.
-  compareSessionPdf: command("compare_session_pdf", {
-    jobId: renderIdentifierType,
-    sessionId: renderIdentifierType,
-    expectedContentGeneration: safeIntegerType,
-    otherPath: stringType,
-    currentIsOld: booleanType,
-  }),
+  // Read-only: Rust copies otherPath into the job directory and compares text and/or visual regions in the job worker.
+  compareSessionPdf: command(
+    "compare_session_pdf",
+    {
+      jobId: renderIdentifierType,
+      sessionId: renderIdentifierType,
+      expectedContentGeneration: safeIntegerType,
+      otherPath: stringType,
+      currentIsOld: booleanType,
+    },
+    {
+      mode: compareModeType,
+    },
+  ),
   splitSessionPdf: command("split_session_pdf", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,

@@ -1243,4 +1243,32 @@ describe("PdfPage effect ordering", () => {
     expect(source).toMatch(/<AnnotationLayer[^>]*\{onsessionSnapshot\}/s);
     expect(source).not.toMatch(/export let|createEventDispatcher|\bon:[a-z]+=/);
   });
+
+  it("renders visual and active compare highlights with distinct attributes and active class", async () => {
+    const { container } = renderPdfPage({
+      props: {
+        ...props,
+        compareHighlights: [
+          { id: "text:0", source: "text", kind: "replaced", marker: false, active: false, x: 0.1, y: 0.2, width: 0.3, height: 0.05 },
+          { id: "visual:0:0", source: "visual", kind: "visual", marker: false, active: true, x: 0.5, y: 0.4, width: 0.25, height: 0.2 },
+        ],
+      },
+    });
+
+    await waitFor(() => {
+      expect(container.querySelectorAll(".compare-highlight-rect")).toHaveLength(2);
+    });
+
+    const rects = Array.from(container.querySelectorAll(".compare-highlight-rect"));
+    expect(rects[0].getAttribute("data-source")).toBe("text");
+    expect(rects[0].getAttribute("data-kind")).toBe("replaced");
+    expect(rects[0].classList.contains("is-active")).toBe(false);
+
+    expect(rects[1].getAttribute("data-source")).toBe("visual");
+    expect(rects[1].getAttribute("data-kind")).toBe("visual");
+    expect(rects[1].getAttribute("data-compare-id")).toBe("visual:0:0");
+    expect(rects[1].classList.contains("is-active")).toBe(true);
+    expect(rects[1].style.left).toBe("50%");
+    expect(rects[1].style.top).toBe("40%");
+  });
 });

@@ -130,7 +130,7 @@ const RAW_FEATURES = [
     label: "Belge karşılaştırma",
     status: "experimental",
     enabled: true,
-    warning: "Yalnız metin karşılaştırılır; görsel, biçim ve taranmış sayfalardaki farklar görünmez.",
+    warning: "Metin ve görsel piksel fark bölgeleri karşılaştırılır (görsel karşılaştırma ilk 200 eşleşen sayfa ile sınırlıdır; sayfa boyut ve sayfa sayısı farkları raporlanır). Parola korumalı seçilen PDF dosyaları desteklenmez.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#document-compare",
   },

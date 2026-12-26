@@ -1,5 +1,8 @@
 import { buildCompareHighlightsByPage } from "../utils/documentCompare.js";
 
+const VALID_MODES = new Set(["both", "text", "visual"]);
+const VALID_FILTERS = new Set(["all", "text", "visual"]);
+
 /**
  * The document compare panel's state. A result belongs to the session and content
  * generation it was computed for; `resultFor` hides it once the document changes.
@@ -9,6 +12,9 @@ export function createDocumentCompareState() {
     isComparing: false,
     otherPath: "",
     currentIsOld: true,
+    mode: "both",
+    filter: "all",
+    activeItemId: null,
     result: null,
     error: "",
     sessionId: null,
@@ -24,7 +30,21 @@ export function createDocumentCompareState() {
     set otherPath(value) { state.otherPath = value ?? ""; },
     get currentIsOld() { return state.currentIsOld; },
     set currentIsOld(value) { state.currentIsOld = !!value; },
+    get mode() { return state.mode; },
+    set mode(value) {
+      if (VALID_MODES.has(value)) state.mode = value;
+    },
+    get filter() { return state.filter; },
+    set filter(value) {
+      if (VALID_FILTERS.has(value)) state.filter = value;
+    },
+    get activeItemId() { return state.activeItemId; },
+    set activeItemId(value) { state.activeItemId = value ?? null; },
     get error() { return state.error; },
+
+    selectItem(id) {
+      state.activeItemId = id ?? null;
+    },
 
     /** The result, if it was computed for this session and content generation. */
     resultFor(sessionId, contentGeneration) {
@@ -45,8 +65,10 @@ export function createDocumentCompareState() {
       state.error = "";
       state.result = null;
       state.highlightsByPage = {};
+      state.filter = "all";
+      state.activeItemId = null;
       try {
-        activeJob = start(sessionId, contentGeneration, state.otherPath, state.currentIsOld);
+        activeJob = start(sessionId, contentGeneration, state.otherPath, state.currentIsOld, state.mode);
         const result = await activeJob.promise;
         if (mine !== sequence) return;
         state.result = result;
@@ -80,6 +102,8 @@ export function createDocumentCompareState() {
       state.sessionId = null;
       state.contentGeneration = null;
       state.highlightsByPage = {};
+      state.filter = "all";
+      state.activeItemId = null;
     },
   };
 }
