@@ -79,4 +79,38 @@ describe("optimizer report", () => {
       "Belgedeki dijital imzalar kopyada geçersizdir.",
     ]);
   });
+
+  it("reports LZW conversions and merged image strips while remaining backward-compatible when omitted or zero", () => {
+    expect(
+      optimizeDetails(
+        report({
+          images: 0,
+          imagesResampled: 0,
+          imagesRecompressed: 0,
+          streamsCompressed: 0,
+          lzwStreamsConverted: 0,
+          imageStripsMerged: 0,
+        }),
+      ),
+    ).toEqual([]);
+
+    expect(
+      optimizeDetails(
+        report({
+          images: 0,
+          imagesResampled: 0,
+          imagesRecompressed: 0,
+          streamsCompressed: 2,
+          lzwStreamsConverted: 4,
+          imageStripsMerged: 6,
+          signaturesInvalidated: true,
+        }),
+      ),
+    ).toEqual([
+      "2 sıkıştırılmamış akış sıkıştırıldı.",
+      "4 LZW akışı Flate'e dönüştürüldü.",
+      "6 bitişik görüntü parçası birleştirildi.",
+      "Belgedeki dijital imzalar kopyada geçersizdir.",
+    ]);
+  });
 });

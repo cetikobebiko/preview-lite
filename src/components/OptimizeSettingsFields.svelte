@@ -20,7 +20,7 @@
     removeUnusedXobjects: "Sayfada listelenip çizilmeyen görüntü ve formları at",
     discardThumbnails: "Sayfa küçük resimlerini at",
     discardAlternateImages: "Alternatif görüntüleri at",
-    flateUnencoded: "Sıkıştırılmamış akışları sıkıştır",
+    flateUnencoded: "Sıkıştırılmamış ve LZW akışlarını Flate ile sıkıştır",
     objectStreams: "Nesne akışları kullan (PDF 1.5)",
   });
 

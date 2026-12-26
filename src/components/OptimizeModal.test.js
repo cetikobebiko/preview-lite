@@ -87,4 +87,27 @@ describe("OptimizeModal", () => {
     expect((await screen.findByRole("alert")).textContent).toMatch(/Parola korumalı/);
     expect(onclose).not.toHaveBeenCalled();
   });
+
+  it("renders updated monochrome/sRGB hint and LZW/Flate cleanup label", () => {
+    render(OptimizeModal, { props: { sessionId: "s", contentGeneration: 1 } });
+
+    expect(screen.queryByText(/Siyah-beyaz \(1 bit\) görüntülere dokunulmaz\./)).toBeNull();
+    expect(screen.getByText(/Siyah-beyaz \(1 bit\) görüntüler kayıpsız/i)).toBeTruthy();
+    expect(screen.getByText(/CMYK, Lab veya indeksli görüntüler JPEG olarak yeniden sıkıştırıldığında sRGB'ye dönüştürülür\./)).toBeTruthy();
+    expect(screen.getByLabelText("Sıkıştırılmamış ve LZW akışlarını Flate ile sıkıştır")).toBeTruthy();
+  });
+
+  it("renders LZW conversion and merged image strip detail lines from the backend report", async () => {
+    dialogMocks.save.mockResolvedValue("/tmp/out.pdf");
+    sessionMocks.saveSessionOptimizedCopy.mockResolvedValue({
+      ...REPORT,
+      lzwStreamsConverted: 3,
+      imageStripsMerged: 5,
+    });
+    render(OptimizeModal, { props: { sessionId: "s", contentGeneration: 3, fileName: "rapor.pdf" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Kopyayı kaydet…" }));
+
+    expect(await screen.findByText("3 LZW akışı Flate'e dönüştürüldü.")).toBeTruthy();
+    expect(screen.getByText("5 bitişik görüntü parçası birleştirildi.")).toBeTruthy();
+  });
 });
