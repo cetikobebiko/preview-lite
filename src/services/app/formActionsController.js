@@ -102,7 +102,12 @@ export function createFormActionsController({
     void Promise.resolve()
       .then(() => getFormInfo(sessionId, contentGeneration))
       .then((info) => {
-        if (seq === formInfoSeq && readSnapshotContext().sessionId === sessionId) {
+        const latest = readSnapshotContext();
+        if (
+          seq === formInfoSeq &&
+          latest.sessionId === sessionId &&
+          latest.contentGeneration === contentGeneration
+        ) {
           formDrafts?.setFormInfo?.(info);
         }
       })

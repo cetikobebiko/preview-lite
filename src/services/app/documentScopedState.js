@@ -63,6 +63,11 @@ export function createDocumentScopedStateReconciler({
     if (!sessionId || keyFor(sessionId) !== documentKey) return false;
     if (typeof mapPageIndex === "function") {
       annotation.annotationsMap = remapPageKeyedDrawings(annotation.annotationsMap, mapPageIndex);
+      formDrafts?.remapPages?.(mapPageIndex);
+      formDesign?.remapPages?.(mapPageIndex);
+      if ((formDrafts?.count ?? 0) === 0) {
+        formCommits?.cancelPending?.();
+      }
     }
     return true;
   }

@@ -118,6 +118,27 @@ export function createFormDraftState() {
       drafts.clear();
     },
 
+    remapPages(mapPageIndex) {
+      if (typeof mapPageIndex !== "function" || drafts.size === 0) return false;
+      let changed = false;
+      for (const [fieldName, draft] of Array.from(drafts.entries())) {
+        const oldPageIndex = draft?.target?.pageIndex;
+        if (!Number.isInteger(oldPageIndex)) continue;
+        const nextPageIndex = mapPageIndex(oldPageIndex);
+        if (!Number.isInteger(nextPageIndex) || nextPageIndex < 0) {
+          drafts.delete(fieldName);
+          changed = true;
+        } else if (nextPageIndex !== oldPageIndex) {
+          drafts.set(fieldName, {
+            ...draft,
+            target: { ...draft.target, pageIndex: nextPageIndex },
+          });
+          changed = true;
+        }
+      }
+      return changed;
+    },
+
     applyAppearanceWarnings(generation, editedFieldNames = [], nextWarnings = []) {
       for (const fieldName of editedFieldNames) {
         if (typeof fieldName === "string" && fieldName) {

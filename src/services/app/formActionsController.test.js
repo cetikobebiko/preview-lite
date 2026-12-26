@@ -235,4 +235,21 @@ describe("formActionsController", () => {
     env.controller.handleAppearanceWarnings([{ undrawnChars: ["ğ", "ı"] }]);
     expect(env.onToast).toHaveBeenCalledWith(expect.stringContaining("ğ, ı"));
   });
+
+  it("ignores stale FormInfo response if contentGeneration advanced before next reconcile call", async () => {
+    let resolveStale;
+    const getFormInfo = vi.fn(() => new Promise((r) => { resolveStale = r; }));
+    const env = setup({ getFormInfo });
+
+    env.formDrafts.setFormInfo({ form_type: "AcroForm", signature_count: 0, signatures_forbid_changes: false });
+    env.controller.reconcileFormInfo();
+    await Promise.resolve();
+    // Generation advances (e.g., importPages applied) before the earlier getFormInfo resolves.
+    env.context.contentGeneration = 4;
+    resolveStale({ form_type: "None", signature_count: 0, signatures_forbid_changes: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(env.formDrafts.formType).toBe("AcroForm");
+  });
 });

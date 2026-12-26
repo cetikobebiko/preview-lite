@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { tick } from "svelte";
-import { insertBlankPage, rotatePage, deletePages, reorderPages } from "../pdfState.js";
-import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
+import { importPages, insertBlankPage, rotatePage, deletePages, reorderPages } from "../pdfState.js";
+import { confirm as confirmDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getPageSizes, renderThumbnail } from "../services/backend/viewer.js";
 import { getSessionPageCount } from "../services/backend/session.js";
 import { paintBufferToCanvas } from "../utils/canvasUtils.js";
@@ -619,5 +619,72 @@ describe("PageOrganizer lazy rendering & concurrent mutation guards (M23)", () =
 
     await fireEvent.click(getByLabelText("Hata bildirimini kapat"));
     expect(queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("PageOrganizer importPages (duplicate, insert, replace)", () => {
+  it("duplicates a page and emits exact shifted mapPageIndex while reloading thumbnails", async () => {
+    const onpageMutated = vi.fn();
+    importPages.mockResolvedValueOnce({ id: "dup-doc", contentGeneration: 2 });
+    getSessionPageCount.mockResolvedValueOnce(4);
+
+    const { getAllByTitle } = renderOrganizer({
+      props: { sessionId: "dup-doc", contentGeneration: 1, pageCount: 3, onpageMutated },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(3));
+
+    renderSessionMock.current = { sessionId: "dup-doc", contentGeneration: 2 };
+    await fireEvent.click(getAllByTitle("Sayfayı Çoğalt")[1]);
+    await waitFor(() => expect(onpageMutated).toHaveBeenCalledOnce());
+
+    expect(importPages).toHaveBeenCalledWith("dup-doc", 1, {
+      sourcePages: [1],
+      atIndex: 2,
+      replaceCount: 0,
+    });
+    const { snapshot, mapPageIndex } = onpageMutated.mock.calls[0][0];
+    expect(snapshot).toEqual({ id: "dup-doc", contentGeneration: 2 });
+    expect([0, 1, 2].map(mapPageIndex)).toEqual([0, 1, 3]);
+    await waitFor(() => expect(document.querySelectorAll(".page-card")).toHaveLength(4));
+  });
+
+  it("imports pages from another PDF to insert or replace and drops replaced indices in mapPageIndex", async () => {
+    const onpageMutated = vi.fn();
+    openDialog.mockResolvedValueOnce("/tmp/source-form.pdf");
+    confirmDialog.mockResolvedValueOnce(true);
+    // Replace pages 2-3 (indices 1..=2, replaceCount=2) with 1 page from source -> total 4 -> 3.
+    importPages.mockResolvedValueOnce({ id: "rep-doc", contentGeneration: 2 });
+    getSessionPageCount.mockResolvedValueOnce(3);
+
+    const { getByRole, getByLabelText, queryByText } = renderOrganizer({
+      props: { sessionId: "rep-doc", contentGeneration: 1, pageCount: 4, onpageMutated },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(4));
+
+    await fireEvent.click(getByRole("button", { name: "Dosyadan sayfa ekle / değiştir…" }));
+    await waitFor(() => expect(getByLabelText("Konum")).toBeTruthy());
+
+    await fireEvent.input(getByLabelText("Kaynak sayfalar"), { target: { value: "1" } });
+    await fireEvent.change(getByLabelText("Konum"), { target: { value: "replace" } });
+    await fireEvent.input(getByLabelText("Değiştirilecek sayfalar"), { target: { value: "2-3" } });
+
+    renderSessionMock.current = { sessionId: "rep-doc", contentGeneration: 2 };
+    await fireEvent.click(getByRole("button", { name: "Uygula" }));
+    await waitFor(() => expect(onpageMutated).toHaveBeenCalledOnce());
+
+    expect(confirmDialog).toHaveBeenCalledWith(
+      expect.stringContaining("2-3. sayfalar"),
+      expect.objectContaining({ title: "Sayfaları Değiştir" }),
+    );
+    expect(importPages).toHaveBeenCalledWith("rep-doc", 1, {
+      sourcePath: "/tmp/source-form.pdf",
+      sourcePages: [0],
+      atIndex: 1,
+      replaceCount: 2,
+    });
+    const { mapPageIndex } = onpageMutated.mock.calls[0][0];
+    expect([0, 1, 2, 3].map(mapPageIndex)).toEqual([0, -1, -1, 2]);
+    await waitFor(() => expect(queryByText("source-form.pdf")).toBeNull());
+    await waitFor(() => expect(document.querySelectorAll(".page-card")).toHaveLength(3));
   });
 });

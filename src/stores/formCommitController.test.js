@@ -299,4 +299,46 @@ describe("form commit controller", () => {
     expect(controller.error).toBe("");
     errorSpy.mockRestore();
   });
+
+  it("advances pending commit generation after external page mutation and cancels if drafts were dropped", async () => {
+    const { drafts, dependencies, controller, flush, timers } = setup();
+    dependencies.fill.mockResolvedValueOnce(fillResult(5));
+
+    // Pending draft on page 2 shifts to page 4 when 2 pages are inserted at start (gen 3 -> 4).
+    drafts.set("shifted", { kind: "text", value: "Updated", target: target(1, 2) });
+    controller.request({ sessionId: "session", contentGeneration: 3 });
+    expect(timers.size).toBe(1);
+
+    drafts.remapPages((idx) => idx + 2);
+    controller.reconcileContext({ sessionId: "session", contentGeneration: 4 });
+    await flush();
+
+    expect(dependencies.fill).toHaveBeenCalledTimes(1);
+    expect(dependencies.fill).toHaveBeenCalledWith("session", 4, [
+      { pageIndex: 4, annotIndex: 1, fieldName: "shifted", kind: "text", text: "Updated" },
+    ]);
+
+    // Pending draft on replaced page 0 is dropped -> reconcileContext cancels timer without calling fill.
+    drafts.set("gone", { kind: "text", value: "Old", target: target(0, 0) });
+    controller.request({ sessionId: "session", contentGeneration: 5 });
+    expect(timers.size).toBe(1);
+
+    drafts.remapPages((idx) => (idx === 0 ? -1 : idx));
+    controller.reconcileContext({ sessionId: "session", contentGeneration: 6 });
+    expect(timers.size).toBe(0);
+    await flush();
+    expect(dependencies.fill).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a pending debounced commit synchronously via cancelPending", async () => {
+    const { drafts, dependencies, controller, flush, timers } = setup();
+    drafts.set("x", { kind: "text", value: "1", target: target(0, 0) });
+    controller.request({ sessionId: "session", contentGeneration: 1 });
+    expect(timers.size).toBe(1);
+
+    controller.cancelPending();
+    expect(timers.size).toBe(0);
+    await flush();
+    expect(dependencies.fill).not.toHaveBeenCalled();
+  });
 });

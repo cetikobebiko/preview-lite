@@ -106,4 +106,23 @@ describe("form draft state", () => {
     expect(drafts.formInfo).toBeNull();
     expect(drafts.xfaBannerDismissed).toBe(false);
   });
+
+  it("remaps draft target page indices on page mutations and drops drafts on replaced/deleted pages", () => {
+    const drafts = createFormDraftState();
+    drafts.bindSession("session-a");
+    drafts.set("keepBefore", { kind: "text", value: "A", target: { pageIndex: 0, annotIndex: 1 } });
+    drafts.set("replaced", { kind: "checkbox", checked: true, target: { pageIndex: 1, annotIndex: 2 } });
+    drafts.set("shiftAfter", { kind: "radio", target: { pageIndex: 3, annotIndex: 4 } });
+
+    // Replace page 1 with 2 pages: 0 -> 0, 1 -> -1, 2 -> 3, 3 -> 4
+    const changed = drafts.remapPages((idx) => (idx === 0 ? 0 : idx === 1 ? -1 : idx + 1));
+    expect(changed).toBe(true);
+    expect(drafts.get("keepBefore")?.target).toEqual({ pageIndex: 0, annotIndex: 1 });
+    expect(drafts.has("replaced")).toBe(false);
+    expect(drafts.get("shiftAfter")?.target).toEqual({ pageIndex: 4, annotIndex: 4 });
+    expect(drafts.count).toBe(2);
+
+    // Identity mapping reports no change.
+    expect(drafts.remapPages((idx) => idx)).toBe(false);
+  });
 });

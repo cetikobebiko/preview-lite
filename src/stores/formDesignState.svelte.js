@@ -276,6 +276,17 @@ export function createFormDesignState(dependencies = defaultDependencies) {
       state.error = "";
     },
 
+    remapPages(mapPageIndex) {
+      state.selection = null;
+      state.pendingSelect = null;
+      state.pagesByIndex = {};
+      state.error = "";
+      if (typeof mapPageIndex === "function") {
+        const mapped = mapPageIndex(state.activePageIndex);
+        state.activePageIndex = Number.isInteger(mapped) && mapped >= 0 ? mapped : 0;
+      }
+    },
+
     reset() {
       trackedContext = null;
       state.selection = null;

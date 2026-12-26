@@ -238,7 +238,22 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
       }
     },
 
-    reconcileContext({ sessionId = "" } = {}) {
+    cancelPending() {
+      if (timer !== null) {
+        dependencies.cancelDelay(timer);
+        timer = null;
+      }
+      rerun = false;
+      if (!running) {
+        request = null;
+        if (state.status === "error") {
+          state.status = "idle";
+          state.error = "";
+        }
+      }
+    },
+
+    reconcileContext({ sessionId = "", contentGeneration = 0 } = {}) {
       const normalizedSession = sessionId || "";
       if (request?.sessionId && request.sessionId !== normalizedSession) {
         if (timer !== null) {
@@ -247,6 +262,22 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
         }
         request = null;
         rerun = false;
+      } else if (
+        request?.sessionId &&
+        request.sessionId === normalizedSession &&
+        Number.isSafeInteger(contentGeneration) &&
+        contentGeneration > request.contentGeneration
+      ) {
+        if (drafts.count === 0) {
+          if (timer !== null) {
+            dependencies.cancelDelay(timer);
+            timer = null;
+          }
+          request = null;
+          rerun = false;
+        } else {
+          request = { ...request, contentGeneration };
+        }
       }
       if (signaturesClearedFor && signaturesClearedFor !== normalizedSession) {
         signaturesClearedFor = "";
