@@ -200,4 +200,28 @@ describe("form design state", () => {
       { op: "reorder_page_widgets", pageIndex: 0, widgetAnnotIndices: [1, 0] },
     ]);
   });
+
+  it("clears stale selection, pendingSelect, and page cache on page mutation remapPages", async () => {
+    const { design, onsessionSnapshot } = setup();
+    const ctx = { sessionId: "s", contentGeneration: 7, onsessionSnapshot };
+    const w0 = { annot_index: 0, field_name: "A", kind: "Text" };
+    design.registerPageData({ ...ctx, pageIndex: 1, widgets: [w0], tabOrder: "R" });
+    await design.add(ctx, { op: "add", pageIndex: 1 });
+    design.select({ ...ctx, pageIndex: 1, widget: w0 });
+    expect(design.selection).not.toBeNull();
+    expect(design.pendingSelect).not.toBeNull();
+    expect(design.getPageData(1)).not.toBeNull();
+
+    // Shift page 1 -> 3 (e.g. 2 pages inserted at start)
+    design.remapPages((idx) => idx + 2);
+    expect(design.selection).toBeNull();
+    expect(design.pendingSelect).toBeNull();
+    expect(design.getPageData(1)).toBeNull();
+    expect(design.error).toBe("");
+
+    // Replace active page -> falls back cleanly without throwing
+    design.remapPages(() => -1);
+    expect(design.selection).toBeNull();
+    expect(design.activePage).toBeNull();
+  });
 });

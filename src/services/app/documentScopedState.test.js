@@ -131,4 +131,40 @@ describe("document-scoped state reconciler", () => {
     expect(formCommits.reconcileContext).toHaveBeenLastCalledWith({ sessionId: "", contentGeneration: 0 });
     expect(formDesign.reconcileContext).toHaveBeenLastCalledWith({ sessionId: "", contentGeneration: 0 });
   });
+
+  it("remaps form drafts and resets form design state on page mutations, cancelling pending commits when drafts empty", () => {
+    const viewer = { documentTextContext: "", documentTextPageIndex: -1, bionicText: "", bionicSource: null };
+    const annotation = { annotationsMap: { 0: [{ page_index: 0 }], 2: [{ page_index: 2 }] }, isDrawing: false, currentPoints: [], currentAnnoItem: null };
+    let draftCount = 1;
+    const formDrafts = {
+      bindSession: vi.fn(),
+      reconcileGeneration: vi.fn(),
+      get count() { return draftCount; },
+      remapPages: vi.fn((map) => {
+        if (map(0) < 0) draftCount = 0;
+        return true;
+      }),
+    };
+    const formCommits = { reconcileContext: vi.fn(), cancelPending: vi.fn() };
+    const formDesign = { reconcileContext: vi.fn(), remapPages: vi.fn() };
+    const reconciler = createDocumentScopedStateReconciler({
+      viewer, annotation, formDrafts, formCommits, formDesign,
+    });
+
+    reconciler.reconcile({ sessionId: "doc-a", contentGeneration: 1, imagePath: "" });
+
+    // Insert 2 pages after page 0 (0 stays 0, 2 shifts to 4): draft survives, pending commit not cancelled.
+    const insertMap = (idx) => (idx === 0 ? 0 : idx + 2);
+    expect(reconciler.applyPageMutation("doc-a", { mapPageIndex: insertMap })).toBe(true);
+    expect(formDrafts.remapPages).toHaveBeenCalledWith(insertMap);
+    expect(formDesign.remapPages).toHaveBeenCalledWith(insertMap);
+    expect(formCommits.cancelPending).not.toHaveBeenCalled();
+
+    // Replace page 0 (0 -> -1): draft is dropped (count becomes 0) -> pending commit cancelled.
+    const replaceMap = (idx) => (idx === 0 ? -1 : idx);
+    expect(reconciler.applyPageMutation("doc-a", { mapPageIndex: replaceMap })).toBe(true);
+    expect(formDrafts.remapPages).toHaveBeenCalledWith(replaceMap);
+    expect(formDesign.remapPages).toHaveBeenCalledWith(replaceMap);
+    expect(formCommits.cancelPending).toHaveBeenCalledTimes(1);
+  });
 });
