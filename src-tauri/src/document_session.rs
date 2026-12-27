@@ -11773,8 +11773,9 @@ pub async fn import_session_pages(
     Ok(snapshot)
 }
 
-/// Açıklamaları ve/veya form alanı değerlerini XFDF olarak `target_path`'e yazar.
+/// Açıklamaları ve/veya form alanı değerlerini XFDF ya da FDF olarak `target_path`'e yazar.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn export_session_xfdf(
     job_id: String,
     session_id: String,
@@ -11782,9 +11783,12 @@ pub async fn export_session_xfdf(
     include_comments: bool,
     include_fields: bool,
     target_path: String,
+    format: Option<String>,
     store: State<'_, DocumentSessionStore>,
 ) -> Result<SessionJobOutcome<()>, DocumentSessionError> {
     store.reject_private_path(Path::new(&target_path))?;
+    let exchange_format = crate::xfdf::ExchangeFormat::from_option(format.as_deref())
+        .map_err(|message| DocumentSessionError::new("SESSION_XFDF_INVALID", message))?;
     let file_name = format!(
         "{}.pdf",
         session_output_name_stem(&store, &session_id).await
@@ -11802,14 +11806,15 @@ pub async fn export_session_xfdf(
                         include_comments,
                         include_fields,
                         file_name,
-                        output_name: "export.xfdf".to_string(),
+                        output_name: exchange_format.default_output_name().to_string(),
+                        format: exchange_format,
                     },
                     Duration::from_secs(180),
                 )?;
                 let JobResult::File(source) = result else {
                     return Err(SessionJobOperationError::failed_with_code(
                         "SESSION_JOB_WORKER_PROTOCOL_ERROR",
-                        "XFDF worker'ı beklenmeyen sonuç döndürdü",
+                        "XFDF/FDF worker'ı beklenmeyen sonuç döndürdü",
                     ));
                 };
                 accept_job_output_file(&context, &source, Path::new(&target_path))
@@ -23532,7 +23537,59 @@ mod tests {
         .unwrap();
         assert_eq!(imported.summary.annotations, 1);
         assert_eq!(imported.summary.fields, 0);
+        assert_eq!(imported.summary.format, crate::xfdf::ExchangeFormat::Xfdf);
         assert_eq!(imported.snapshot.content_generation, 2);
+
+        // Export with unknown format string must fail with typed DocumentSessionError.
+        let bad_export_target = documents.path().join("bad-out.xfdf");
+        let bad_fmt_err = export_session_xfdf(
+            uuid::Uuid::new_v4().to_string(),
+            session_id.clone(),
+            2,
+            true,
+            false,
+            bad_export_target.to_string_lossy().into_owned(),
+            Some("csv".to_string()),
+            app.state(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_fmt_err.code, "SESSION_XFDF_INVALID");
+
+        // Export as FDF via format=Some("fdf") writes valid %FDF- bytes.
+        let fdf_target = documents.path().join("exported.fdf");
+        let export_outcome = export_session_xfdf(
+            uuid::Uuid::new_v4().to_string(),
+            session_id.clone(),
+            2,
+            true,
+            false,
+            fdf_target.to_string_lossy().into_owned(),
+            Some("fdf".to_string()),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(export_outcome, SessionJobOutcome::Completed { .. }));
+        let exported_fdf = fs::read(&fdf_target).unwrap();
+        assert!(exported_fdf.starts_with(b"%FDF-1.2\n"));
+
+        // Re-import that binary FDF under a misleading ".txt" extension via import_session_xfdf:
+        // worker auto-detects FDF strictly from file bytes!
+        let misleading_path = documents.path().join("actually-fdf.txt");
+        fs::write(&misleading_path, &exported_fdf).unwrap();
+        let fdf_imported = import_session_xfdf(
+            session_id.clone(),
+            2,
+            misleading_path.to_string_lossy().into_owned(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fdf_imported.summary.format, crate::xfdf::ExchangeFormat::Fdf);
+        assert_eq!(fdf_imported.summary.annotations, 1);
+        assert_eq!(fdf_imported.snapshot.content_generation, 3);
     }
 
     #[test]

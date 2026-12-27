@@ -2751,6 +2751,91 @@ fn xfdf_import_worker_parses_staged_file_and_rejects_hostile_payloads_isolated()
     assert_eq!(mutated["summary"]["fields"], 0);
 }
 
+#[test]
+fn fdf_export_and_import_worker_round_trips_binary_fdf_irt_and_richtext() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = copy_fixture_snapshot(directory.path(), "pdf/minimal.pdf");
+
+    // Binary FDF with %FDF-1.2 binary header comment, UTF-16BE Turkish chars, /IRT reply, /RC & /DS.
+    let fdf_bytes: Vec<u8> = b"%FDF-1.2\n%\xE2\xE3\xCF\xD3\n\
+1 0 obj\n<< /FDF << /F (doc.pdf) /Annots [ 2 0 R 3 0 R ] >> >>\nendobj\n\
+2 0 obj\n<< /Type /Annot /Subtype /Highlight /Page 0 /Rect [40 600 200 620] /C [1 0.8 0] \
+/NM (p-worker-1) /Contents <FEFF00D6006E0065006D006C0069> \
+/RC (<body xmlns=\"http://www.w3.org/1999/xhtml\"><p><b>Zengin</b> metin</p></body>) \
+/DS (font-size: 12pt) >>\nendobj\n\
+3 0 obj\n<< /Type /Annot /Subtype /Text /Page 0 /Rect [40 600 200 620] \
+/NM (r-worker-1) /IRT 2 0 R /RT /R /T (Reviewer) /Contents (Yanit) >>\nendobj\n\
+trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+        .to_vec();
+    // Staged under .xfdf name to prove worker auto-detects strictly from bytes, not extension!
+    fs::write(directory.path().join("import-input.xfdf"), &fdf_bytes).unwrap();
+
+    let import_resp = run_worker(
+        directory.path(),
+        98,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "MutatePdf": {
+                    "recipe": {
+                        "ImportXfdf": {
+                            "input_name": "import-input.xfdf"
+                        }
+                    },
+                    "output_name": "mutation-output.pdf"
+                }
+            }
+        }),
+    );
+    let mutated = &import_resp["result"]["Ok"]["MutatedXfdf"];
+    assert_eq!(mutated["summary"]["annotations"], 2, "{import_resp}");
+    assert_eq!(mutated["summary"]["replies"], 1, "{import_resp}");
+    assert_eq!(mutated["summary"]["format"], "fdf", "{import_resp}");
+
+    let export_dir = tempfile::tempdir().unwrap();
+    let export_snapshot = export_dir.path().join("snapshot.pdf");
+    fs::copy(directory.path().join("mutation-output.pdf"), &export_snapshot).unwrap();
+    // Export back as FDF via JobCommand::ExportXfdf with format="fdf".
+    let export_resp = run_worker(
+        export_dir.path(),
+        99,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": export_snapshot,
+            "credential": null,
+            "command": {
+                "ExportXfdf": {
+                    "include_comments": true,
+                    "include_fields": false,
+                    "file_name": "doc.pdf",
+                    "output_name": "export.fdf",
+                    "format": "fdf"
+                }
+            }
+        }),
+    );
+    assert!(
+        export_resp["result"]["Ok"]["File"].is_string(),
+        "{export_resp}"
+    );
+    let exported_bytes = fs::read(export_dir.path().join("export.fdf")).unwrap();
+    assert!(exported_bytes.starts_with(b"%FDF-1.2\n"));
+    let reparsed = preview_alternative_lib::xfdf::parse_bytes(&exported_bytes).unwrap();
+    assert_eq!(reparsed.annotations.len(), 2);
+    assert_eq!(reparsed.annotations[0].contents.as_deref(), Some("Önemli"));
+    assert!(reparsed.annotations[0]
+        .rich_text
+        .as_deref()
+        .unwrap()
+        .contains("<b>Zengin</b>"));
+    assert_eq!(
+        reparsed.annotations[1].in_reply_to.as_deref(),
+        Some("p-worker-1")
+    );
+}
+
 /// Prompt 13A: the real job worker tags an untagged snapshot in a `MutatePdf` job; a separate
 /// worker reopen-validates the output, which carries a structure tree, and every page renders
 /// exactly as before.

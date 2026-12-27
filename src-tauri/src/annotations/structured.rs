@@ -438,6 +438,15 @@ fn stamp_label(stamp_name: &str) -> &'static str {
         "Reviewed" => "REVIEWED",
         "Final" => "FINAL",
         "NotApproved" => "NOT APPROVED",
+        "Experimental" => "EXPERIMENTAL",
+        "AsIs" => "AS IS",
+        "Expired" => "EXPIRED",
+        "NotForPublicRelease" => "NOT FOR PUBLIC RELEASE",
+        "Sold" => "SOLD",
+        "Departmental" => "DEPARTMENTAL",
+        "ForComment" => "FOR COMMENT",
+        "TopSecret" => "TOP SECRET",
+        "ForPublicRelease" => "FOR PUBLIC RELEASE",
         _ => "STAMP",
     }
 }
@@ -2098,5 +2107,635 @@ fn verify_no_dangling_irt(
             }
         }
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// XFDF / FDF İçe Aktarma Yapısal Geçişi (IRT, Rich Text `/RC`/`/DS`, ve
+// `Line`/`Polygon`/`FreeText`/`Stamp`)
+// ---------------------------------------------------------------------------
+
+/// Step 1 (PDFium) tarafından oluşturulmuş bir açıklamaya Step 2'de (`StructureWriter`) eklenecek
+/// yapısal alanlar.
+pub(crate) struct Step1StructuralPatch {
+    pub(crate) page_index: u32,
+    /// Step 1 sonrası sayfanın `/Annots` dizisindeki 0-tabanlı indeks.
+    pub(crate) annot_index: usize,
+    pub(crate) rich_text: Option<String>,
+    pub(crate) default_style: Option<String>,
+    pub(crate) subject: Option<String>,
+    pub(crate) interior_color: Option<[u8; 3]>,
+    pub(crate) opacity: Option<f32>,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) reply_type: Option<crate::xfdf::ReplyType>,
+}
+
+const VALID_LINE_ENDINGS: &[&str] = &[
+    "None",
+    "Square",
+    "Circle",
+    "Diamond",
+    "OpenArrow",
+    "ClosedArrow",
+    "Butt",
+    "ROpenArrow",
+    "RClosedArrow",
+    "Slash",
+];
+
+fn sanitize_line_ending(name: &str) -> &'static str {
+    VALID_LINE_ENDINGS
+        .iter()
+        .copied()
+        .find(|&valid| valid == name)
+        .unwrap_or("None")
+}
+
+fn sanitize_import_stamp_name(name: Option<&str>) -> String {
+    match name {
+        Some(n)
+            if !n.is_empty()
+                && n.len() <= 64
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            n.to_string()
+        }
+        _ => "Draft".to_string(),
+    }
+}
+
+fn build_empty_box_ap(
+    writer: &mut StructureWriter,
+    rect_w: f32,
+    rect_h: f32,
+    fill_rgb: Option<[f32; 3]>,
+    opacity: f32,
+) -> ObjectId {
+    let w = rect_w.max(1.0);
+    let h = rect_h.max(1.0);
+    let mut content = String::from("q\n");
+    let mut resources = Dictionary::new();
+    if opacity < 1.0 - 1e-4 {
+        let gs_id = add_ext_gstate(writer, opacity);
+        resources.set(
+            "ExtGState",
+            dictionary! { "GS0" => Object::Reference(gs_id) },
+        );
+        content.push_str("/GS0 gs\n");
+    }
+    if let Some(frgb) = fill_rgb {
+        content.push_str(&format!(
+            "{} {} {} rg 0 0 {} {} re f\n",
+            fmt_num(frgb[0]),
+            fmt_num(frgb[1]),
+            fmt_num(frgb[2]),
+            fmt_num(w),
+            fmt_num(h),
+        ));
+    }
+    content.push_str("Q\n");
+    let stream_dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Form",
+        "FormType" => 1,
+        "BBox" => rect_object([0.0, 0.0, w, h]),
+        "Resources" => Object::Dictionary(resources),
+    };
+    writer.add(Stream::new(stream_dict, content.into_bytes()))
+}
+
+fn rgb_from_u8([r, g, b]: [u8; 3]) -> [f32; 3] {
+    [
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    ]
+}
+
+/// Sayfadaki bir annotation girişi inline sözlük ise `/IRT` hedefi olabilmesi için dolaylı
+/// nesneye yükseltir ve `ObjectId`'sini döndürür.
+fn ensure_indirect_annot(
+    writer: &mut StructureWriter,
+    page_id: ObjectId,
+    annots_arr_id: Option<ObjectId>,
+    annots: &mut [Object],
+    index: usize,
+) -> Result<ObjectId, DocumentIoFailure> {
+    if let Ok(id) = annots[index].as_reference() {
+        return Ok(id);
+    }
+    let dict = writer
+        .resolve(&annots[index])?
+        .as_dict()
+        .map_err(|_| DocumentIoFailure::preflight("Annotation sözlük değil"))?
+        .clone();
+    let promoted_id = writer.add(dict);
+    annots[index] = Object::Reference(promoted_id);
+    if let Some(arr_id) = annots_arr_id {
+        writer.set(arr_id, Object::Array(annots.to_vec()));
+    } else {
+        let updated = annots.to_vec();
+        writer.edit(page_id, |d| d.set("Annots", Object::Array(updated)))?;
+    }
+    Ok(promoted_id)
+}
+
+fn can_be_reply_parent(writer: &StructureWriter, obj_id: ObjectId) -> bool {
+    let Ok(dict) = writer.dict(obj_id) else {
+        return false;
+    };
+    let subtype = dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| writer.resolve(o).ok())
+        .and_then(|o| o.as_name().ok())
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .unwrap_or("");
+    !REFUSED_REPLY_PARENT_SUBTYPES.contains(&subtype)
+}
+
+/// Step 2 artımlı yapısal geçişi:
+/// - Step 1'de oluşturulan klasik açıklamaların `/RC`, `/DS`, `/Subj`, `/IC`, `/CA`, `/IRT`,
+///   `/RT` alanlarını ekler;
+/// - Yeni yapısal açıklamaları (`Line`, `Polygon`, `FreeText`, `Stamp`) ve `Text` yanıtlarını
+///   (`/IRT` + `/RT`) topolojik sırada artımlı olarak yazar;
+/// - Orijinal baytları koruyarak `temp`'e kaydeder.
+pub(crate) fn import_annotations_structured_pass(
+    pdfium: &Pdfium,
+    source: &Path,
+    temp: &Path,
+    password: Option<&str>,
+    step1_patches: &[Step1StructuralPatch],
+    step2_annotations: &[crate::xfdf::XfdfAnnotation],
+) -> Result<(), DocumentIoFailure> {
+    use crate::xfdf::{AnnotKind, ReplyType};
+
+    let mut writer = StructureWriter::load(source, "XFDF/FDF açıklama içe aktarma")?;
+    let page_rotations: HashMap<u32, u16> = {
+        let reader = open_pdfium_doc(pdfium, source.to_string_lossy().as_ref(), password)
+            .map_err(DocumentIoFailure::preflight)?;
+        let pdfium_pages = usize::from(reader.pages().len());
+        let lopdf_pages = writer.page_ids().len();
+        if pdfium_pages != lopdf_pages {
+            return Err(DocumentIoFailure::preflight(format!(
+                "Sayfa ağacında {lopdf_pages} sayfa var, PDFium {pdfium_pages} sayfa görüyor"
+            )));
+        }
+        let mut rots = HashMap::new();
+        for annot in step2_annotations {
+            if let std::collections::hash_map::Entry::Vacant(e) = rots.entry(annot.page) {
+                let rot = reader
+                    .pages()
+                    .get(annot.page as u16)
+                    .map(|p| page_rotation_degrees(&p))
+                    .unwrap_or(0);
+                e.insert(rot);
+            }
+        }
+        rots
+    };
+
+    // Etkilenen sayfalar için mevcut `/NM -> ObjectId` ve inline indeks haritasını hazırla.
+    let mut affected_pages: HashSet<u32> = HashSet::new();
+    for p in step1_patches {
+        affected_pages.insert(p.page_index);
+    }
+    for a in step2_annotations {
+        affected_pages.insert(a.page);
+    }
+
+    // Sayfa başına: (page_id, nm -> ObjectId veya inline indeks).
+    let mut page_nm_to_obj: HashMap<u32, HashMap<String, ObjectId>> = HashMap::new();
+    let mut page_nm_to_inline_idx: HashMap<u32, HashMap<String, usize>> = HashMap::new();
+
+    for &page_index in &affected_pages {
+        let page_id = *writer
+            .page_ids()
+            .get(page_index as usize)
+            .ok_or_else(|| DocumentIoFailure::preflight("Sayfa nesnesi bulunamadı"))?;
+        let (_, annots) = read_page_annots_array(&writer, page_id)?;
+        let mut nm_obj = HashMap::new();
+        let mut nm_inline = HashMap::new();
+        for (idx, entry) in annots.iter().enumerate() {
+            let Ok(dict) = writer.resolve(entry).and_then(|o| {
+                o.as_dict()
+                    .map_err(|_| DocumentIoFailure::preflight("Annotation sözlük değil"))
+            }) else {
+                continue;
+            };
+            let nm = dict
+                .get(b"NM")
+                .ok()
+                .and_then(|o| writer.resolve(o).ok())
+                .and_then(|o| o.as_str().ok())
+                .map(decode_pdf_text)
+                .filter(|s| !s.is_empty());
+            if let Some(nm) = nm {
+                if let Ok(obj_id) = entry.as_reference() {
+                    nm_obj.entry(nm).or_insert(obj_id);
+                } else {
+                    nm_inline.entry(nm).or_insert(idx);
+                }
+            }
+        }
+        page_nm_to_obj.insert(page_index, nm_obj);
+        page_nm_to_inline_idx.insert(page_index, nm_inline);
+    }
+
+    // Bir sayfadaki hedef /NM için ObjectId çözümle (inline ise dolaylıya yükselt).
+    let resolve_parent_obj = |writer: &mut StructureWriter,
+                              page_index: u32,
+                              parent_nm: &str,
+                              page_nm_to_obj: &mut HashMap<u32, HashMap<String, ObjectId>>,
+                              page_nm_to_inline_idx: &mut HashMap<u32, HashMap<String, usize>>|
+     -> Result<Option<ObjectId>, DocumentIoFailure> {
+        if let Some(&obj_id) = page_nm_to_obj
+            .get(&page_index)
+            .and_then(|m| m.get(parent_nm))
+        {
+            return Ok(can_be_reply_parent(writer, obj_id).then_some(obj_id));
+        }
+        let inline_idx = page_nm_to_inline_idx
+            .get(&page_index)
+            .and_then(|m| m.get(parent_nm).copied());
+        if let Some(idx) = inline_idx {
+            let page_id = *writer
+                .page_ids()
+                .get(page_index as usize)
+                .ok_or_else(|| DocumentIoFailure::preflight("Sayfa nesnesi bulunamadı"))?;
+            let (arr_id, mut annots) = read_page_annots_array(writer, page_id)?;
+            if idx < annots.len() {
+                let promoted = ensure_indirect_annot(writer, page_id, arr_id, &mut annots, idx)?;
+                page_nm_to_obj
+                    .entry(page_index)
+                    .or_default()
+                    .insert(parent_nm.to_string(), promoted);
+                if let Some(m) = page_nm_to_inline_idx.get_mut(&page_index) {
+                    m.remove(parent_nm);
+                }
+                return Ok(can_be_reply_parent(writer, promoted).then_some(promoted));
+            }
+        }
+        Ok(None)
+    };
+
+    // 1. Step 1 klasik açıklamalarının metadata/zengin-metin alanlarını uygula (IRT hariç).
+    let mut deferred_step1_irt: Vec<(u32, ObjectId, String, Option<ReplyType>)> = Vec::new();
+    for patch in step1_patches {
+        let page_id = *writer
+            .page_ids()
+            .get(patch.page_index as usize)
+            .ok_or_else(|| DocumentIoFailure::preflight("Sayfa nesnesi bulunamadı"))?;
+        let (arr_id, mut annots) = read_page_annots_array(&writer, page_id)?;
+        if patch.annot_index >= annots.len() {
+            continue;
+        }
+        let obj_id = ensure_indirect_annot(
+            &mut writer,
+            page_id,
+            arr_id,
+            &mut annots,
+            patch.annot_index,
+        )?;
+        writer.edit(obj_id, |dict| {
+            if let Some(rc) = patch.rich_text.as_deref() {
+                dict.set("RC", pdf_text_string(rc));
+            }
+            if let Some(ds) = patch.default_style.as_deref() {
+                dict.set("DS", pdf_text_string(ds));
+            }
+            if let Some(subj) = patch.subject.as_deref() {
+                dict.set("Subj", pdf_text_string(subj));
+            }
+            if let Some(ic) = patch.interior_color {
+                dict.set("IC", rgb_array(rgb_from_u8(ic)));
+            }
+            if let Some(ca) = patch.opacity {
+                dict.set("CA", Object::Real(ca.clamp(0.0, 1.0)));
+            }
+        })?;
+        if let Some(irt_nm) = patch.in_reply_to.as_ref() {
+            deferred_step1_irt.push((patch.page_index, obj_id, irt_nm.clone(), patch.reply_type));
+        }
+    }
+
+    // 2. Step 2 açıklamalarını (yapısal + Text yanıtları) topolojik sırada oluştur.
+    let now = pdf_date_utc(SystemTime::now());
+    for annot in step2_annotations {
+        let page_id = *writer
+            .page_ids()
+            .get(annot.page as usize)
+            .ok_or_else(|| DocumentIoFailure::preflight("Sayfa nesnesi bulunamadı"))?;
+        let page_rotation = page_rotations.get(&annot.page).copied().unwrap_or(0);
+
+        let resolved_parent_id = if let Some(parent_nm) = annot.in_reply_to.as_deref() {
+            resolve_parent_obj(
+                &mut writer,
+                annot.page,
+                parent_nm,
+                &mut page_nm_to_obj,
+                &mut page_nm_to_inline_idx,
+            )?
+        } else {
+            None
+        };
+
+        let nm = annot.name.clone().unwrap_or_else(new_annotation_nm);
+        let cdate = annot.creation_date.as_deref().unwrap_or(&now);
+        let mdate = annot.date.as_deref().unwrap_or(&now);
+
+        let mut annot_dict = dictionary! {
+            "Type" => "Annot",
+            "NM" => pdf_text_string(&nm),
+            "CreationDate" => pdf_text_string(cdate),
+            "M" => pdf_text_string(mdate),
+            "P" => Object::Reference(page_id),
+        };
+        if let Some(t) = annot.title.as_deref() {
+            annot_dict.set("T", pdf_text_string(t));
+        }
+        if let Some(subj) = annot.subject.as_deref() {
+            annot_dict.set("Subj", pdf_text_string(subj));
+        }
+        if let Some(contents) = annot.contents.as_deref() {
+            annot_dict.set("Contents", pdf_text_string(contents));
+        }
+        if let Some(rc) = annot.rich_text.as_deref() {
+            annot_dict.set("RC", pdf_text_string(rc));
+        }
+        if let Some(ds) = annot.default_style.as_deref() {
+            annot_dict.set("DS", pdf_text_string(ds));
+        }
+
+        if let Some(parent_id) = resolved_parent_id {
+            let rt = annot.reply_type.unwrap_or(ReplyType::Reply);
+            annot_dict.set("IRT", Object::Reference(parent_id));
+            annot_dict.set("RT", Object::Name(rt.pdf_name().as_bytes().to_vec()));
+        }
+
+        match annot.kind {
+            AnnotKind::Text => {
+                // Yanıt notu (veya sarkan /IRT'si düşürülen not).
+                let is_reply = resolved_parent_id.is_some()
+                    && annot.reply_type.unwrap_or(ReplyType::Reply) == ReplyType::Reply;
+                annot_dict.set("Subtype", "Text");
+                annot_dict.set(
+                    "F",
+                    Object::Integer(if is_reply {
+                        ANNOT_FLAG_HIDDEN
+                    } else {
+                        ANNOT_FLAG_PRINT
+                    }),
+                );
+                let mut rect = annot.rect;
+                if (rect[2] - rect[0]).abs() < 0.01 && (rect[3] - rect[1]).abs() < 0.01 {
+                    if let Some(parent_id) = resolved_parent_id {
+                        if let Ok(pdict) = writer.dict(parent_id) {
+                            if let Some(arr) = pdict
+                                .get(b"Rect")
+                                .ok()
+                                .and_then(|o| writer.resolve(o).ok())
+                                .and_then(|o| o.as_array().ok())
+                            {
+                                if arr.len() == 4 {
+                                    let vals: Vec<f32> = arr
+                                        .iter()
+                                        .filter_map(|o| match o {
+                                            Object::Real(v) => Some(*v),
+                                            Object::Integer(v) => Some(*v as f32),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    if vals.len() == 4 {
+                                        rect = [vals[0], vals[1], vals[2], vals[3]];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                annot_dict.set("Rect", rect_object(rect));
+                if let Some(color) = annot.color {
+                    annot_dict.set("C", rgb_array(rgb_from_u8(color)));
+                }
+            }
+            AnnotKind::Line => {
+                let rgb = rgb_from_u8(annot.color.unwrap_or([220, 38, 38]));
+                let stroke_width = annot
+                    .width
+                    .unwrap_or(DEFAULT_STROKE_WIDTH)
+                    .clamp(0.5, 24.0);
+                let opacity = annot.opacity.unwrap_or(DEFAULT_OPACITY).clamp(0.05, 1.0);
+                let [x1, y1, x2, y2] = annot.line.unwrap_or(annot.rect);
+                let p1 = [x1, y1];
+                let mut p2 = [x2, y2];
+                if (p2[0] - p1[0]).hypot(p2[1] - p1[1]) < MIN_LINE_LENGTH_PT {
+                    p2 = [p1[0] + MIN_LINE_LENGTH_PT, p1[1]];
+                }
+                let [head_le, tail_le] = annot
+                    .line_endings
+                    .as_ref()
+                    .map(|[h, t]| [sanitize_line_ending(h), sanitize_line_ending(t)])
+                    .unwrap_or(["None", "None"]);
+                let arrow_style = match tail_le {
+                    "ClosedArrow" => Some("ClosedArrow"),
+                    "OpenArrow" => Some("OpenArrow"),
+                    _ => None,
+                };
+                let (ap_rect, ap_id) = build_line_or_arrow_ap(
+                    &mut writer,
+                    p1,
+                    p2,
+                    rgb,
+                    stroke_width,
+                    opacity,
+                    arrow_style,
+                );
+                annot_dict.set("Subtype", "Line");
+                annot_dict.set("F", Object::Integer(ANNOT_FLAG_PRINT));
+                annot_dict.set("Rect", rect_object(ap_rect));
+                annot_dict.set(
+                    "L",
+                    Object::Array(vec![
+                        Object::Real(p1[0]),
+                        Object::Real(p1[1]),
+                        Object::Real(p2[0]),
+                        Object::Real(p2[1]),
+                    ]),
+                );
+                annot_dict.set(
+                    "LE",
+                    Object::Array(vec![
+                        Object::Name(head_le.as_bytes().to_vec()),
+                        Object::Name(tail_le.as_bytes().to_vec()),
+                    ]),
+                );
+                annot_dict.set("C", rgb_array(rgb));
+                if let Some(ic) = annot.interior_color {
+                    annot_dict.set("IC", rgb_array(rgb_from_u8(ic)));
+                } else if arrow_style == Some("ClosedArrow") {
+                    annot_dict.set("IC", rgb_array(rgb));
+                }
+                annot_dict.set(
+                    "BS",
+                    dictionary! { "W" => Object::Real(stroke_width), "S" => "S" },
+                );
+                annot_dict.set("CA", Object::Real(opacity));
+                annot_dict.set("AP", dictionary! { "N" => Object::Reference(ap_id) });
+            }
+            AnnotKind::Polygon => {
+                let rgb = rgb_from_u8(annot.color.unwrap_or([37, 99, 235]));
+                let fill_rgb = annot.interior_color.map(rgb_from_u8);
+                let stroke_width = annot
+                    .width
+                    .unwrap_or(DEFAULT_STROKE_WIDTH)
+                    .clamp(0.5, 24.0);
+                let opacity = annot.opacity.unwrap_or(DEFAULT_OPACITY).clamp(0.05, 1.0);
+                let (ap_rect, ap_id) = build_polygon_ap(
+                    &mut writer,
+                    &annot.vertices,
+                    rgb,
+                    fill_rgb,
+                    stroke_width,
+                    opacity,
+                );
+                let mut vertices = Vec::with_capacity(annot.vertices.len() * 2);
+                for &[x, y] in &annot.vertices {
+                    vertices.push(Object::Real(x));
+                    vertices.push(Object::Real(y));
+                }
+                annot_dict.set("Subtype", "Polygon");
+                annot_dict.set("F", Object::Integer(ANNOT_FLAG_PRINT));
+                annot_dict.set("Rect", rect_object(ap_rect));
+                annot_dict.set("Vertices", Object::Array(vertices));
+                annot_dict.set("C", rgb_array(rgb));
+                if let Some(frgb) = fill_rgb {
+                    annot_dict.set("IC", rgb_array(frgb));
+                }
+                annot_dict.set(
+                    "BS",
+                    dictionary! { "W" => Object::Real(stroke_width), "S" => "S" },
+                );
+                annot_dict.set("CA", Object::Real(opacity));
+                annot_dict.set("AP", dictionary! { "N" => Object::Reference(ap_id) });
+            }
+            AnnotKind::FreeText => {
+                let parsed_da = annot
+                    .default_appearance
+                    .as_deref()
+                    .map(crate::forms::parse_da_string);
+                let font_size = parsed_da
+                    .as_ref()
+                    .and_then(|d| d.font_size)
+                    .unwrap_or(DEFAULT_FONT_SIZE)
+                    .clamp(6.0, 72.0);
+                let text_rgb = parsed_da
+                    .as_ref()
+                    .and_then(|d| d.text_color)
+                    .unwrap_or_else(|| rgb_from_u8(annot.color.unwrap_or([0, 0, 0])));
+                let fill_rgb = annot.interior_color.map(rgb_from_u8);
+                let opacity = annot.opacity.unwrap_or(DEFAULT_OPACITY).clamp(0.05, 1.0);
+                let rect = annot.rect;
+                let rect_w = (rect[2] - rect[0]).max(4.0);
+                let rect_h = (rect[3] - rect[1]).max(4.0);
+                let text = annot.contents.as_deref().unwrap_or("");
+                let da = annot.default_appearance.clone().unwrap_or_else(|| {
+                    format!(
+                        "/Helv {} Tf {} {} {} rg",
+                        fmt_num(font_size),
+                        fmt_num(text_rgb[0]),
+                        fmt_num(text_rgb[1]),
+                        fmt_num(text_rgb[2]),
+                    )
+                });
+                let ap_id = if text.trim().is_empty() {
+                    build_empty_box_ap(&mut writer, rect_w, rect_h, fill_rgb, opacity)
+                } else {
+                    build_freetext_ap(
+                        pdfium.bindings(),
+                        &mut writer,
+                        rect_w,
+                        rect_h,
+                        page_rotation,
+                        text,
+                        font_size,
+                        text_rgb,
+                        fill_rgb,
+                        opacity,
+                    )?
+                };
+                annot_dict.set("Subtype", "FreeText");
+                annot_dict.set("F", Object::Integer(ANNOT_FLAG_PRINT));
+                annot_dict.set("Rect", rect_object(rect));
+                annot_dict.set("DA", pdf_ascii_string(&da));
+                if let Some(frgb) = fill_rgb {
+                    annot_dict.set("C", rgb_array(frgb));
+                } else if let Some(c) = annot.color {
+                    annot_dict.set("C", rgb_array(rgb_from_u8(c)));
+                }
+                annot_dict.set("CA", Object::Real(opacity));
+                annot_dict.set("AP", dictionary! { "N" => Object::Reference(ap_id) });
+            }
+            AnnotKind::Stamp => {
+                let stamp_name = sanitize_import_stamp_name(annot.stamp_name.as_deref());
+                let rgb = rgb_from_u8(annot.color.unwrap_or([220, 38, 38]));
+                let opacity = annot
+                    .opacity
+                    .unwrap_or(DEFAULT_STAMP_OPACITY)
+                    .clamp(0.05, 1.0);
+                let rect = annot.rect;
+                let rect_w = (rect[2] - rect[0]).max(8.0);
+                let rect_h = (rect[3] - rect[1]).max(8.0);
+                let ap_id = build_stamp_ap(
+                    &mut writer,
+                    rect_w,
+                    rect_h,
+                    page_rotation,
+                    &stamp_name,
+                    rgb,
+                    opacity,
+                );
+                annot_dict.set("Subtype", "Stamp");
+                annot_dict.set("F", Object::Integer(ANNOT_FLAG_PRINT));
+                annot_dict.set("Name", Object::Name(stamp_name.as_bytes().to_vec()));
+                annot_dict.set("Rect", rect_object(rect));
+                annot_dict.set("C", rgb_array(rgb));
+                annot_dict.set("CA", Object::Real(opacity));
+                annot_dict.set("AP", dictionary! { "N" => Object::Reference(ap_id) });
+            }
+            _ => continue,
+        }
+
+        let annot_obj_id = writer.add(annot_dict);
+        append_page_annot(&mut writer, page_id, annot_obj_id)?;
+        page_nm_to_obj
+            .entry(annot.page)
+            .or_default()
+            .entry(nm)
+            .or_insert(annot_obj_id);
+    }
+
+    // 3. Step 1 açıklamalarından `/IRT` taşıyanları (ör. `/RT /Group` ile gruplanmış şekil/vurgu)
+    //    tüm ebeveynler oluşturulduktan sonra bağla.
+    for (page_index, child_obj_id, parent_nm, reply_type) in deferred_step1_irt {
+        if let Some(parent_id) = resolve_parent_obj(
+            &mut writer,
+            page_index,
+            &parent_nm,
+            &mut page_nm_to_obj,
+            &mut page_nm_to_inline_idx,
+        )? {
+            if parent_id != child_obj_id {
+                let rt = reply_type.unwrap_or(ReplyType::Reply);
+                writer.edit(child_obj_id, |dict| {
+                    dict.set("IRT", Object::Reference(parent_id));
+                    dict.set("RT", Object::Name(rt.pdf_name().as_bytes().to_vec()));
+                })?;
+            }
+        }
+    }
+
+    writer.finish(temp)?;
     Ok(())
 }

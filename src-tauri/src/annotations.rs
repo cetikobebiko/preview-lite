@@ -1395,15 +1395,32 @@ pub(crate) fn add_annotation_with_options_report(
     )
 }
 
-/// XFDF içe aktarmasının açıklamalarını (PDF user space geometrisiyle) tek bir artımlı yazımda
-/// ekler. Metin işaretlemeleri `coords` yoksa dikdörtgenden tek dörtgen alır; görünümleri
-/// [`add_annotation_with_ink_report`]'taki gibi PDFium üretir.
+/// XFDF / FDF içe aktarmasının açıklamalarını (PDF user space geometrisiyle) artımlı olarak
+/// ekler.
+/// - Önce topolojik `/IRT` sıralaması ve sayfa bazlı deterministik `/NM` çakışma ayrıştırması
+///   yapılır (çakışan ebeveyn `/NM` yeniden adlandırılırken aynı topludaki yanıtların
+///   `in_reply_to` hedefleri yeni `/NM`'ye yönlendirilir).
+/// - Klasik 8 tip (yanıt olmayanlar) PDFium ile görünüm akışlarıyla (`/AP /N`) oluşturulur.
+/// - Yapısal tipler (`Line`, `Polygon`, `FreeText`, `Stamp`), `/IRT` yanıtları ve `/RC`/`/DS`
+///   zengin metin alanları `StructureWriter` ile artımlı olarak eklenir/yamalanır.
 pub(crate) fn import_annotations_report(
     file_path: String,
     annotations: Vec<crate::xfdf::XfdfAnnotation>,
     password: Option<String>,
 ) -> Result<AtomicWriteReport, DocumentIoError> {
-    use crate::xfdf::AnnotKind;
+    use crate::xfdf::{order_annotations_topologically, AnnotKind, XfdfAnnotation};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let (ordered, _) = order_annotations_topologically(annotations);
+    if ordered.is_empty() {
+        return Err(DocumentIoError::new(
+            "import_annotations",
+            DocumentIoStage::Preflight,
+            CommitState::Prepared,
+            "İçe aktarılacak geçerli açıklama yok".to_string(),
+        ));
+    }
+
     let path = PathBuf::from(&file_path);
     let source = path.clone();
     atomic_write_pdf(
@@ -1412,121 +1429,322 @@ pub(crate) fn import_annotations_report(
         &path,
         move |pdfium, temp| {
             let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
-            let page_count = u32::from(document.page_count()?);
-            let mut by_page: std::collections::BTreeMap<u32, Vec<&crate::xfdf::XfdfAnnotation>> =
-                Default::default();
-            for annotation in &annotations {
-                if annotation.page >= page_count {
-                    return Err(DocumentIoFailure::preflight(format!(
-                        "Açıklamanın sayfası belgede yok: {}",
-                        annotation.page + 1
-                    )));
-                }
-                by_page.entry(annotation.page).or_default().push(annotation);
-            }
-
-            let mut added: std::collections::BTreeMap<u32, (usize, usize)> = Default::default();
-            for (page_index, page_annotations) in by_page {
-                let page = RawPage::load(&document, page_index)?;
-                let before = bindings.FPDFPage_GetAnnotCount(page.handle).max(0);
-                added.insert(page_index, (before as usize, page_annotations.len()));
-                let mut has_appearance_target = false;
-                let mut text_indices = Vec::new();
-
-                for (offset, annotation) in page_annotations.into_iter().enumerate() {
-                    let kind = annotation.kind;
-                    let [left, bottom, right, top] = annotation.rect;
-                    let bounds = PdfRect::new_from_values(bottom, left, top, right);
+            let (page_count, existing_counts, existing_nms_by_page) = {
+                let document =
+                    RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+                let page_count = u32::from(document.page_count()?);
+                let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+                let mut nms_by_page: HashMap<u32, HashSet<String>> = HashMap::new();
+                for annot in &ordered {
+                    if annot.page >= page_count {
+                        return Err(DocumentIoFailure::preflight(format!(
+                            "Açıklamanın sayfası belgede yok: {}",
+                            annot.page + 1
+                        )));
+                    }
+                    if let std::collections::btree_map::Entry::Vacant(e) = counts.entry(annot.page)
                     {
-                        let created =
-                            RawAnnotation::create(&page, kind.pdfium_subtype(), kind.subtype())?;
-                        let now = pdf_date_utc(SystemTime::now());
-                        created.set_string("CreationDate", &now)?;
-                        let color = annotation
-                            .color
-                            .map(|[r, g, b]| (r, g, b))
-                            .unwrap_or((255, 204, 0));
-                        let color_type = if kind == AnnotKind::Text {
-                            COLORTYPE_INTERIOR_COLOR
-                        } else {
-                            COLORTYPE_COLOR
-                        };
-                        created.set_color(color_type, color)?;
-                        let width = annotation.width.unwrap_or(SHAPE_BORDER_WIDTH);
-                        match kind {
-                            AnnotKind::Text => {
-                                created.set_rect(&bounds)?;
-                                created.set_string("Contents", "")?;
-                            }
-                            AnnotKind::Square | AnnotKind::Circle => {
-                                created.set_rect(&bounds)?;
-                                created.set_border_width(width)?;
-                            }
-                            AnnotKind::Ink => {
-                                let strokes: Vec<Vec<FS_POINTF>> = annotation
-                                    .ink
-                                    .iter()
-                                    .map(|stroke| {
-                                        stroke
-                                            .iter()
-                                            .map(|[x, y]| FS_POINTF { x: *x, y: *y })
-                                            .collect()
-                                    })
-                                    .collect();
-                                created.set_rect(&ink_bounds(&strokes, width))?;
-                                created.set_border_width(width)?;
-                                for stroke in &strokes {
-                                    created.add_ink_stroke(stroke)?;
-                                }
-                            }
-                            AnnotKind::Highlight
-                            | AnnotKind::Underline
-                            | AnnotKind::StrikeOut
-                            | AnnotKind::Squiggly => {
-                                created.set_rect(&bounds)?;
-                                if annotation.coords.is_empty() {
-                                    created
-                                        .append_quad_points(&text_markup_quad_points(&bounds))?;
-                                }
-                                for [x1, y1, x2, y2, x3, y3, x4, y4] in
-                                    annotation.coords.as_chunks::<8>().0
-                                {
-                                    created.append_quad_points(&PdfQuadPoints::new_from_values(
-                                        *x1, *y1, *x2, *y2, *x3, *y3, *x4, *y4,
-                                    ))?;
+                        let page = RawPage::load(&document, annot.page)?;
+                        let count = bindings.FPDFPage_GetAnnotCount(page.handle).max(0);
+                        e.insert(count as usize);
+                        let mut nms = HashSet::new();
+                        for idx in 0..count {
+                            if let Ok(raw) = RawAnnotation::get(&page, idx) {
+                                let len = bindings.FPDFAnnot_GetStringValue(
+                                    raw.handle,
+                                    "NM",
+                                    std::ptr::null_mut(),
+                                    0,
+                                );
+                                if len > 2 && len <= 4096 {
+                                    let mut buf = vec![0u16; (len / 2) as usize];
+                                    if bindings.FPDFAnnot_GetStringValue(
+                                        raw.handle,
+                                        "NM",
+                                        buf.as_mut_ptr(),
+                                        len,
+                                    ) == len
+                                    {
+                                        buf.pop();
+                                        let nm = String::from_utf16_lossy(&buf);
+                                        if !nm.is_empty() {
+                                            nms.insert(nm);
+                                        }
+                                    }
                                 }
                             }
                         }
-                        if let Some(contents) = annotation.contents.as_deref() {
-                            created.set_string("Contents", contents)?;
-                        }
-                        if let Some(title) = annotation.title.as_deref() {
-                            created.set_string("T", title)?;
-                        }
-                        if let Some(name) = annotation.name.as_deref() {
-                            created.set_string("NM", name)?;
-                        }
-                        created.set_string("M", annotation.date.as_deref().unwrap_or(&now))?;
-                    }
-                    if kind == AnnotKind::Text {
-                        if let Ok(offset_i32) = c_int::try_from(offset) {
-                            if let Some(idx) = before.checked_add(offset_i32) {
-                                text_indices.push(idx);
-                            }
-                        }
-                    } else {
-                        has_appearance_target = true;
+                        nms_by_page.insert(annot.page, nms);
                     }
                 }
-                if has_appearance_target {
-                    generate_annotation_appearances_batch(&page, (0..before).chain(text_indices))?;
+                (page_count, counts, nms_by_page)
+            };
+
+            // Deterministik /NM çakışma ayrıştırması (sayfa bazlı, topolojik sırada).
+            let mut used_nms_by_page = existing_nms_by_page;
+            let mut batch_nm_remap: HashMap<(u32, String), String> = HashMap::new();
+            let mut resolved_annots: Vec<XfdfAnnotation> = Vec::with_capacity(ordered.len());
+            let mut total_added_by_page: BTreeMap<u32, usize> = BTreeMap::new();
+
+            for mut annot in ordered {
+                if annot.page >= page_count {
+                    continue;
+                }
+                // Önce in_reply_to'yu aynı topluda yeniden adlandırılan ebeveyne yönlendir.
+                if let Some(orig_irt) = annot.in_reply_to.as_ref() {
+                    if let Some(remapped) =
+                        batch_nm_remap.get(&(annot.page, orig_irt.clone()))
+                    {
+                        annot.in_reply_to = Some(remapped.clone());
+                    }
+                }
+                // Çakışan /NM'yi deterministik yeniden adlandır ve toplu haritasına kaydet.
+                if let Some(orig_nm) = annot.name.clone() {
+                    let used = used_nms_by_page.entry(annot.page).or_default();
+                    if used.contains(&orig_nm) {
+                        let mut suffix = 1u32;
+                        let mut candidate = format!("{orig_nm}-import-{suffix}");
+                        while used.contains(&candidate) {
+                            suffix += 1;
+                            candidate = format!("{orig_nm}-import-{suffix}");
+                        }
+                        used.insert(candidate.clone());
+                        batch_nm_remap
+                            .entry((annot.page, orig_nm))
+                            .or_insert_with(|| candidate.clone());
+                        annot.name = Some(candidate);
+                    } else {
+                        used.insert(orig_nm.clone());
+                        batch_nm_remap
+                            .entry((annot.page, orig_nm.clone()))
+                            .or_insert(orig_nm);
+                    }
+                }
+                *total_added_by_page.entry(annot.page).or_insert(0) += 1;
+                resolved_annots.push(annot);
+            }
+
+            // Step 1 (PDFium klasik) ve Step 2 (StructureWriter) ayrımı.
+            let mut step1_by_page: BTreeMap<u32, Vec<XfdfAnnotation>> = BTreeMap::new();
+            let mut step2_annotations: Vec<XfdfAnnotation> = Vec::new();
+            let mut needs_step2_patch = false;
+
+            for annot in resolved_annots {
+                let is_step2 = annot.kind.is_structured()
+                    || (annot.kind == AnnotKind::Text && annot.in_reply_to.is_some());
+                if is_step2 {
+                    step2_annotations.push(annot);
+                } else {
+                    if annot.rich_text.is_some()
+                        || annot.default_style.is_some()
+                        || annot.interior_color.is_some()
+                        || annot.opacity.is_some()
+                        || annot.in_reply_to.is_some()
+                        || annot.reply_type.is_some()
+                    {
+                        needs_step2_patch = true;
+                    }
+                    step1_by_page.entry(annot.page).or_default().push(annot);
                 }
             }
-            let affected_pages: Vec<u32> = added.keys().copied().collect();
-            let mode = save_mutation_for_pages(&document, &source, temp, &affected_pages)?;
-            tracing::info!(operation = "import_annotations", write_mode = ?mode, count = annotations.len(), "Açıklamalar içe aktarıldı");
-            Ok(added)
+
+            let run_step1 = !step1_by_page.is_empty();
+            let run_step2 = !step2_annotations.is_empty() || needs_step2_patch;
+
+            let mut step1_patches: Vec<structured::Step1StructuralPatch> = Vec::new();
+            let mut stage1_file: Option<tempfile::NamedTempFile> = None;
+
+            if run_step1 {
+                let document =
+                    RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+                let affected_step1_pages: Vec<u32> = step1_by_page.keys().copied().collect();
+                for (page_index, page_annotations) in step1_by_page {
+                    let page = RawPage::load(&document, page_index)?;
+                    let before = bindings.FPDFPage_GetAnnotCount(page.handle).max(0);
+                    let mut has_appearance_target = false;
+                    let mut text_indices = Vec::new();
+
+                    for (offset, annotation) in page_annotations.into_iter().enumerate() {
+                        let kind = annotation.kind;
+                        let [left, bottom, right, top] = annotation.rect;
+                        let bounds = PdfRect::new_from_values(bottom, left, top, right);
+                        {
+                            let created = RawAnnotation::create(
+                                &page,
+                                kind.pdfium_subtype(),
+                                kind.subtype(),
+                            )?;
+                            let now = pdf_date_utc(SystemTime::now());
+                            created.set_string(
+                                "CreationDate",
+                                annotation.creation_date.as_deref().unwrap_or(&now),
+                            )?;
+                            let color = annotation
+                                .color
+                                .map(|[r, g, b]| (r, g, b))
+                                .unwrap_or((255, 204, 0));
+                            let color_type = if kind == AnnotKind::Text {
+                                COLORTYPE_INTERIOR_COLOR
+                            } else {
+                                COLORTYPE_COLOR
+                            };
+                            created.set_color(color_type, color)?;
+                            let width = annotation.width.unwrap_or(SHAPE_BORDER_WIDTH);
+                            match kind {
+                                AnnotKind::Text => {
+                                    created.set_rect(&bounds)?;
+                                    created.set_string("Contents", "")?;
+                                }
+                                AnnotKind::Square | AnnotKind::Circle => {
+                                    created.set_rect(&bounds)?;
+                                    created.set_border_width(width)?;
+                                }
+                                AnnotKind::Ink => {
+                                    let strokes: Vec<Vec<FS_POINTF>> = annotation
+                                        .ink
+                                        .iter()
+                                        .map(|stroke| {
+                                            stroke
+                                                .iter()
+                                                .map(|[x, y]| FS_POINTF { x: *x, y: *y })
+                                                .collect()
+                                        })
+                                        .collect();
+                                    created.set_rect(&ink_bounds(&strokes, width))?;
+                                    created.set_border_width(width)?;
+                                    for stroke in &strokes {
+                                        created.add_ink_stroke(stroke)?;
+                                    }
+                                }
+                                AnnotKind::Highlight
+                                | AnnotKind::Underline
+                                | AnnotKind::StrikeOut
+                                | AnnotKind::Squiggly => {
+                                    created.set_rect(&bounds)?;
+                                    if annotation.coords.is_empty() {
+                                        created.append_quad_points(&text_markup_quad_points(
+                                            &bounds,
+                                        ))?;
+                                    }
+                                    for [x1, y1, x2, y2, x3, y3, x4, y4] in
+                                        annotation.coords.as_chunks::<8>().0
+                                    {
+                                        created.append_quad_points(
+                                            &PdfQuadPoints::new_from_values(
+                                                *x1, *y1, *x2, *y2, *x3, *y3, *x4, *y4,
+                                            ),
+                                        )?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if let Some(contents) = annotation.contents.as_deref() {
+                                created.set_string("Contents", contents)?;
+                            }
+                            if let Some(title) = annotation.title.as_deref() {
+                                created.set_string("T", title)?;
+                            }
+                            if let Some(subj) = annotation.subject.as_deref() {
+                                created.set_string("Subj", subj)?;
+                            }
+                            if let Some(name) = annotation.name.as_deref() {
+                                created.set_string("NM", name)?;
+                            }
+                            created
+                                .set_string("M", annotation.date.as_deref().unwrap_or(&now))?;
+                        }
+                        let new_idx = (before as usize) + offset;
+                        if annotation.rich_text.is_some()
+                            || annotation.default_style.is_some()
+                            || annotation.interior_color.is_some()
+                            || annotation.opacity.is_some()
+                            || annotation.in_reply_to.is_some()
+                            || annotation.reply_type.is_some()
+                        {
+                            step1_patches.push(structured::Step1StructuralPatch {
+                                page_index,
+                                annot_index: new_idx,
+                                rich_text: annotation.rich_text,
+                                default_style: annotation.default_style,
+                                subject: annotation.subject,
+                                interior_color: annotation.interior_color,
+                                opacity: annotation.opacity,
+                                in_reply_to: annotation.in_reply_to,
+                                reply_type: annotation.reply_type,
+                            });
+                        }
+                        if kind == AnnotKind::Text {
+                            if let Ok(offset_i32) = c_int::try_from(offset) {
+                                if let Some(idx) = before.checked_add(offset_i32) {
+                                    text_indices.push(idx);
+                                }
+                            }
+                        } else {
+                            has_appearance_target = true;
+                        }
+                    }
+                    if has_appearance_target {
+                        generate_annotation_appearances_batch(
+                            &page,
+                            (0..before).chain(text_indices),
+                        )?;
+                    }
+                }
+                let step1_target = if run_step2 {
+                    let parent_dir = temp.parent().unwrap_or_else(|| Path::new("."));
+                    let tmp = tempfile::NamedTempFile::new_in(parent_dir).map_err(|error| {
+                        DocumentIoFailure::write(format!(
+                            "Ara geçici PDF oluşturulamadı: {error}"
+                        ))
+                    })?;
+                    let target = tmp.path().to_path_buf();
+                    stage1_file = Some(tmp);
+                    target
+                } else {
+                    temp.to_path_buf()
+                };
+                let mode = save_mutation_for_pages(
+                    &document,
+                    &source,
+                    &step1_target,
+                    &affected_step1_pages,
+                )?;
+                tracing::info!(
+                    operation = "import_annotations",
+                    phase = "step1_pdfium",
+                    write_mode = ?mode,
+                    "Klasik açıklamalar içe aktarıldı"
+                );
+            }
+
+            if run_step2 {
+                let step2_source = stage1_file
+                    .as_ref()
+                    .map(|f| f.path())
+                    .unwrap_or(source.as_path());
+                structured::import_annotations_structured_pass(
+                    pdfium,
+                    step2_source,
+                    temp,
+                    password.as_deref(),
+                    &step1_patches,
+                    &step2_annotations,
+                )?;
+                tracing::info!(
+                    operation = "import_annotations",
+                    phase = "step2_structured",
+                    structured_count = step2_annotations.len(),
+                    patched_count = step1_patches.len(),
+                    "Yapısal/IRT/zengin metin açıklamaları içe aktarıldı"
+                );
+            }
+
+            let mut expected: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+            for (page_index, count) in total_added_by_page {
+                let before = existing_counts.get(&page_index).copied().unwrap_or(0);
+                expected.insert(page_index, (before, count));
+            }
+            Ok(expected)
         },
         move |document, added| {
             for (page_index, (before, count)) in added {
@@ -2745,13 +2963,26 @@ mod tests {
                 page: 0,
                 rect: [50.0, y, 150.0, y + 12.0],
                 color: Some([255, 180, 0]),
+                interior_color: None,
+                opacity: None,
                 contents: Some(format!("item-{idx}")),
+                rich_text: None,
+                default_style: None,
+                default_appearance: None,
                 title: Some("Tester".to_string()),
+                subject: None,
                 name: Some(format!("nm-{idx}")),
+                creation_date: None,
                 date: None,
+                in_reply_to: None,
+                reply_type: None,
                 width: Some(1.5),
                 coords: Vec::new(),
                 ink: Vec::new(),
+                line: None,
+                line_endings: None,
+                vertices: Vec::new(),
+                stamp_name: None,
             });
         }
 
