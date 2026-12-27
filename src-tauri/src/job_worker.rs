@@ -4728,7 +4728,8 @@ mod tests {
     #[test]
     fn prepare_print_lays_out_sheets_when_a_layout_is_given() {
         use crate::print_imposition::{
-            PrintBookletSides, PrintLayoutRequest, PrintMode, PrintOrientation,
+            PrintBookletSides, PrintLabelFill, PrintLabelOrder, PrintLayoutRequest, PrintMode,
+            PrintOrientation,
         };
         let directory = tempfile::tempdir().unwrap();
         let snapshot = directory.path().join("snapshot.pdf");
@@ -4764,6 +4765,7 @@ mod tests {
         let booklet = PrintLayoutRequest {
             paper: "A4".into(),
             orientation: PrintOrientation::Auto,
+            duplex: None,
             mode: PrintMode::Booklet {
                 sides: PrintBookletSides::Both,
                 right_binding: false,
@@ -4775,6 +4777,60 @@ mod tests {
         ));
         // One page pads to four: one sheet, both sides, landscape.
         assert_eq!(sheets(), (2, true));
+
+        // Labels layout roundtrips through job IPC and produces portrait A4 label sheet.
+        let labels = PrintLayoutRequest {
+            paper: "A4".into(),
+            orientation: PrintOrientation::Auto,
+            duplex: None,
+            mode: PrintMode::Labels {
+                columns: 2,
+                rows: 7,
+                margin_top_points: 42.94,
+                margin_bottom_points: 42.94,
+                margin_left_points: 13.18,
+                margin_right_points: 13.18,
+                horizontal_gap_points: 7.09,
+                vertical_gap_points: 0.0,
+                order: PrintLabelOrder::Horizontal,
+                fill: PrintLabelFill::RepeatSheet,
+                start_position: 1,
+                border: true,
+                auto_rotate: true,
+            },
+        };
+        assert!(matches!(
+            prepare(Some(vec![0]), Some(labels)).unwrap(),
+            JobResult::File(_)
+        ));
+        assert_eq!(sheets(), (1, false));
+
+        // Invalid label grid is rejected cleanly by the worker.
+        let invalid_labels = PrintLayoutRequest {
+            paper: "A4".into(),
+            orientation: PrintOrientation::Auto,
+            duplex: None,
+            mode: PrintMode::Labels {
+                columns: 0,
+                rows: 7,
+                margin_top_points: 0.0,
+                margin_bottom_points: 0.0,
+                margin_left_points: 0.0,
+                margin_right_points: 0.0,
+                horizontal_gap_points: 0.0,
+                vertical_gap_points: 0.0,
+                order: PrintLabelOrder::Horizontal,
+                fill: PrintLabelFill::PerPage,
+                start_position: 1,
+                border: false,
+                auto_rotate: true,
+            },
+        };
+        assert_eq!(
+            prepare(Some(vec![0]), Some(invalid_labels)).unwrap_err().code,
+            "SESSION_JOB_PRINT_LAYOUT_INVALID"
+        );
+
         // Without a layout the selected pages are copied as they are.
         assert!(matches!(
             prepare(Some(vec![0]), None).unwrap(),
