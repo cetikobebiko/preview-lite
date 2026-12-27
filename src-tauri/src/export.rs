@@ -91,7 +91,14 @@ try { \
         $xsd = 'http://www.w3.org/2001/XMLSchema'; \
         $nsm = New-Object System.Xml.XmlNamespaceManager($doc.NameTable); \
         $nsm.AddNamespace('psf', $psf); \
-        if ([string]::IsNullOrEmpty($doc.DocumentElement.GetPrefixOfNamespace($psk))) { \
+        $psfPrefix = $doc.DocumentElement.GetPrefixOfNamespace($psf); \
+        if ([string]::IsNullOrEmpty($psfPrefix)) { \
+          $psfPrefix = 'psf'; \
+          $doc.DocumentElement.SetAttribute('xmlns:psf', $psf); \
+        } \
+        $pskPrefix = $doc.DocumentElement.GetPrefixOfNamespace($psk); \
+        if ([string]::IsNullOrEmpty($pskPrefix)) { \
+          $pskPrefix = 'psk'; \
           $doc.DocumentElement.SetAttribute('xmlns:psk', $psk); \
         } \
         $xsdPrefix = $doc.DocumentElement.GetPrefixOfNamespace($xsd); \
@@ -103,22 +110,25 @@ try { \
           $doc.DocumentElement.SetAttribute('xmlns:xsi', $xsi); \
         } \
         if ($mediaSchema) { \
-          $feat = $doc.SelectSingleNode(\"//psf:Feature[@name='psk:PageMediaSize']\", $nsm); \
+          $mediaFeatName = ($pskPrefix + ':PageMediaSize'); \
+          $mediaLocal = ($mediaSchema -split ':', 2)[-1]; \
+          $mediaOptName = ($pskPrefix + ':' + $mediaLocal); \
+          $feat = $doc.SelectNodes('//psf:Feature', $nsm) | Where-Object { $_.GetAttribute('name') -eq $mediaFeatName } | Select-Object -First 1; \
           if ($null -eq $feat) { \
-            $feat = $doc.CreateElement('psf', 'Feature', $psf); \
-            $feat.SetAttribute('name', 'psk:PageMediaSize'); \
+            $feat = $doc.CreateElement($psfPrefix, 'Feature', $psf); \
+            $feat.SetAttribute('name', $mediaFeatName); \
             $null = $doc.DocumentElement.AppendChild($feat); \
           } else { \
             $feat.RemoveAll(); \
-            $feat.SetAttribute('name', 'psk:PageMediaSize'); \
+            $feat.SetAttribute('name', $mediaFeatName); \
           } \
-          $opt = $doc.CreateElement('psf', 'Option', $psf); \
-          $opt.SetAttribute('name', $mediaSchema); \
+          $opt = $doc.CreateElement($psfPrefix, 'Option', $psf); \
+          $opt.SetAttribute('name', $mediaOptName); \
           if ($mediaW -and $mediaH) { \
-            foreach ($pair in @(@('psk:MediaSizeWidth', $mediaW), @('psk:MediaSizeHeight', $mediaH))) { \
-              $sp = $doc.CreateElement('psf', 'ScoredProperty', $psf); \
+            foreach ($pair in @(@(($pskPrefix + ':MediaSizeWidth'), $mediaW), @(($pskPrefix + ':MediaSizeHeight'), $mediaH))) { \
+              $sp = $doc.CreateElement($psfPrefix, 'ScoredProperty', $psf); \
               $sp.SetAttribute('name', $pair[0]); \
-              $val = $doc.CreateElement('psf', 'Value', $psf); \
+              $val = $doc.CreateElement($psfPrefix, 'Value', $psf); \
               $val.SetAttribute('type', $xsi, ($xsdPrefix + ':integer')); \
               $val.InnerText = $pair[1]; \
               $null = $sp.AppendChild($val); \
@@ -128,17 +138,18 @@ try { \
           $null = $feat.AppendChild($opt); \
         } \
         if ($effectiveDuplex) { \
-          $feat = $doc.SelectSingleNode(\"//psf:Feature[@name='psk:JobDuplexAllDocumentsContiguously']\", $nsm); \
+          $duplexFeatName = ($pskPrefix + ':JobDuplexAllDocumentsContiguously'); \
+          $feat = $doc.SelectNodes('//psf:Feature', $nsm) | Where-Object { $_.GetAttribute('name') -eq $duplexFeatName } | Select-Object -First 1; \
           if ($null -eq $feat) { \
-            $feat = $doc.CreateElement('psf', 'Feature', $psf); \
-            $feat.SetAttribute('name', 'psk:JobDuplexAllDocumentsContiguously'); \
+            $feat = $doc.CreateElement($psfPrefix, 'Feature', $psf); \
+            $feat.SetAttribute('name', $duplexFeatName); \
             $null = $doc.DocumentElement.AppendChild($feat); \
           } else { \
             $feat.RemoveAll(); \
-            $feat.SetAttribute('name', 'psk:JobDuplexAllDocumentsContiguously'); \
+            $feat.SetAttribute('name', $duplexFeatName); \
           } \
-          $opt = $doc.CreateElement('psf', 'Option', $psf); \
-          $opt.SetAttribute('name', ('psk:' + $effectiveDuplex)); \
+          $opt = $doc.CreateElement($psfPrefix, 'Option', $psf); \
+          $opt.SetAttribute('name', ($pskPrefix + ':' + $effectiveDuplex)); \
           $null = $feat.AppendChild($opt); \
         } \
         Set-PrintConfiguration -PrinterName $printerName -PrintTicketXml $doc.OuterXml; \
@@ -148,7 +159,7 @@ try { \
         $applied = $false; \
       } \
     } \
-    if (-not $applied -and ($paperSize -or $effectiveDuplex)) { \
+    if (-not $applied -and ($paperSize -or $effectiveDuplex) -and (-not $mediaSchema -or $paperSize)) { \
       $cfgParams = @{ PrinterName = $printerName }; \
       if ($paperSize) { $cfgParams['PaperSize'] = $paperSize } \
       if ($effectiveDuplex) { $cfgParams['DuplexingMode'] = $effectiveDuplex } \
@@ -887,8 +898,35 @@ mod tests {
         assert!(decoded.contains(WINDOWS_PRINT_MEDIA_WIDTH_ENV));
         assert!(decoded.contains(WINDOWS_PRINT_MEDIA_HEIGHT_ENV));
         assert!(decoded.contains(WINDOWS_PRINT_DUPLEX_ENV));
-        assert!(decoded.contains("psk:PageMediaSize"));
-        assert!(decoded.contains("psk:JobDuplexAllDocumentsContiguously"));
+        // PrintTicket XML must resolve the driver's actual psk/psf namespace prefix (e.g. ns0000
+        // on Windows V4/XPS drivers) rather than hardcoding literal `psk:` QNames.
+        assert!(decoded.contains("$pskPrefix = $doc.DocumentElement.GetPrefixOfNamespace($psk)"));
+        assert!(decoded.contains("$psfPrefix = $doc.DocumentElement.GetPrefixOfNamespace($psf)"));
+        assert!(decoded.contains("($pskPrefix + ':PageMediaSize')"));
+        assert!(decoded.contains("($pskPrefix + ':MediaSizeWidth')"));
+        assert!(decoded.contains("($pskPrefix + ':MediaSizeHeight')"));
+        assert!(decoded.contains("($pskPrefix + ':JobDuplexAllDocumentsContiguously')"));
+        assert!(decoded.contains("($pskPrefix + ':' + $mediaLocal)"));
+        assert!(decoded.contains("($pskPrefix + ':' + $effectiveDuplex)"));
+        for hardcoded in [
+            "'psk:PageMediaSize'",
+            "'psk:MediaSizeWidth'",
+            "'psk:MediaSizeHeight'",
+            "'psk:JobDuplexAllDocumentsContiguously'",
+            "'psk:' + $effectiveDuplex",
+        ] {
+            assert!(
+                !decoded.contains(hardcoded),
+                "WINDOWS_PRINT_SCRIPT must not hardcode {hardcoded}"
+            );
+        }
+        // Fallback Set-PrintConfiguration must never silently drop an unmapped paper size.
+        assert!(
+            decoded.contains(
+                "if (-not $applied -and ($paperSize -or $effectiveDuplex) -and (-not $mediaSchema -or $paperSize))"
+            ),
+            "fallback must guard against dropping non-enum paper sizes"
+        );
         assert!(decoded.contains("Set-PrintConfiguration"));
         assert!(decoded.contains("finally"));
 
