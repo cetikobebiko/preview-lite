@@ -18,7 +18,7 @@ const OPERATION_LABELS = Object.freeze({
   duplicate_pages: "Sayfa çoğaltma",
   insert_pages: "Dosyadan sayfa ekleme",
   replace_pages: "Sayfa değiştirme",
-  import_xfdf: "XFDF içe aktarma",
+  import_xfdf: "XFDF/FDF içe aktarma",
   set_document_metadata: "Meta veri düzenleme",
   set_page_labels: "Sayfa etiketi düzenleme",
   set_outline: "Yer imi düzenleme",

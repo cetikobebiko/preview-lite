@@ -496,6 +496,69 @@ describe("validated backend client", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it("validates exportSessionXfdf optional format and importSessionXfdf payloads before invoking", async () => {
+    const base = {
+      jobId: JOB_ID,
+      sessionId: "doc",
+      expectedContentGeneration: 2,
+      includeComments: true,
+      includeFields: true,
+      targetPath: "/tmp/out.xfdf",
+    };
+    invokeMock.mockResolvedValue({ status: "completed", value: null });
+
+    await callBackend("exportSessionXfdf", base);
+    expect(invokeMock).toHaveBeenLastCalledWith("export_session_xfdf", base);
+
+    await callBackend("exportSessionXfdf", { ...base, format: "xfdf" });
+    expect(invokeMock).toHaveBeenLastCalledWith("export_session_xfdf", { ...base, format: "xfdf" });
+
+    await callBackend("exportSessionXfdf", { ...base, targetPath: "/tmp/out.fdf", format: "fdf" });
+    expect(invokeMock).toHaveBeenLastCalledWith("export_session_xfdf", {
+      ...base,
+      targetPath: "/tmp/out.fdf",
+      format: "fdf",
+    });
+
+    await callBackend("importSessionXfdf", {
+      sessionId: "doc",
+      expectedContentGeneration: 2,
+      sourcePath: "/tmp/in.fdf",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("import_session_xfdf", {
+      sessionId: "doc",
+      expectedContentGeneration: 2,
+      sourcePath: "/tmp/in.fdf",
+    });
+
+    invokeMock.mockReset();
+
+    await expect(
+      callBackend("exportSessionXfdf", { ...base, format: "xml" }),
+    ).rejects.toMatchObject({
+      command: "export_session_xfdf",
+      message: expect.stringContaining("expected one of: xfdf, fdf"),
+    });
+    await expect(
+      callBackend("exportSessionXfdf", { ...base, format: null }),
+    ).rejects.toMatchObject({
+      command: "export_session_xfdf",
+      message: expect.stringContaining("null is not allowed"),
+    });
+    await expect(
+      callBackend("importSessionXfdf", {
+        sessionId: "doc",
+        expectedContentGeneration: 2,
+        sourcePath: "/tmp/in.fdf",
+        format: "fdf",
+      }),
+    ).rejects.toMatchObject({
+      command: "import_session_xfdf",
+      message: expect.stringContaining("format: unknown field"),
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("validates resetSessionFormFields and flattenSessionFormFields payloads before invoking the backend", async () => {
     invokeMock.mockResolvedValue({});
     await callBackend("resetSessionFormFields", {

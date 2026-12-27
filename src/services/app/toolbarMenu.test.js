@@ -99,6 +99,8 @@ describe("toolbar overflow menu", () => {
     expect(menu().find("security")).toBeDefined();
     expect(image.find("optimize")).toBeUndefined();
     expect(menu().find("optimize")).toBeDefined();
+    expect(image.find("xfdf")).toBeUndefined();
+    expect(menu().find("xfdf")).toMatchObject({ label: "Açıklamalar ve form verisi (XFDF / FDF)…", disabled: false });
     expect(image.find("smart-dark")).toBeDefined();
 
     const idle = menu({ isPdf: false, hasDocument: false, featureUi: gates({ command_palette: on(), page_manipulation: on() }) });

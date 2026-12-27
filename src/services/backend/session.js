@@ -93,6 +93,7 @@ export const exportSessionXfdf = (
   includeComments,
   includeFields,
   targetPath,
+  format = "xfdf",
 ) =>
   runSessionJob(sessionId, (jobId) =>
     callBackend("exportSessionXfdf", {
@@ -102,10 +103,12 @@ export const exportSessionXfdf = (
       includeComments,
       includeFields,
       targetPath,
+      format,
     }),
   ).promise;
 
-// Resolves to `{ snapshot, summary: { fields, annotations, skippedAnnotations } }`.
+// Imports comments and form values from an XFDF or FDF file (auto-detected from file bytes in the job worker).
+// Resolves to `{ snapshot, summary: { fields, annotations, skippedAnnotations, format, replies } }`.
 export const importSessionXfdf = (sessionId, expectedContentGeneration, sourcePath) =>
   callBackend("importSessionXfdf", { sessionId, expectedContentGeneration, sourcePath });
 

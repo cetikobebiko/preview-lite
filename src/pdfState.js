@@ -478,9 +478,9 @@ export async function applyPageMarks(sessionId, generation, op, pages) {
   return await sessionBackend.applySessionPageMarks(sessionId, generation, op, pages);
 }
 
-/** Fills form values and adds comments from an XFDF file (incremental). */
+/** Fills form values and adds comments from an XFDF or FDF file (incremental). */
 export async function importXfdf(sessionId, generation, sourcePath) {
-  await ensureSignedIncrementalEditAccepted(sessionId, generation, "XFDF içe aktarma");
+  await ensureSignedIncrementalEditAccepted(sessionId, generation, "XFDF/FDF içe aktarma");
   return await sessionBackend.importSessionXfdf(sessionId, generation, sourcePath);
 }
 

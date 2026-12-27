@@ -900,14 +900,20 @@ export const CONTRACTS = Object.freeze({
     outputDir: stringType,
     overwrite: booleanType,
   }),
-  exportSessionXfdf: command("export_session_xfdf", {
-    jobId: renderIdentifierType,
-    sessionId: renderIdentifierType,
-    expectedContentGeneration: safeIntegerType,
-    includeComments: booleanType,
-    includeFields: booleanType,
-    targetPath: stringType,
-  }),
+  exportSessionXfdf: command(
+    "export_session_xfdf",
+    {
+      jobId: renderIdentifierType,
+      sessionId: renderIdentifierType,
+      expectedContentGeneration: safeIntegerType,
+      includeComments: booleanType,
+      includeFields: booleanType,
+      targetPath: stringType,
+    },
+    {
+      format: enumOf("xfdf", "fdf"),
+    },
+  ),
   importSessionXfdf: command("import_session_xfdf", {
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,

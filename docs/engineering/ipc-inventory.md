@@ -27,6 +27,16 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-27, Item 24 (XFDF/FDF Support, IRT Replies, and Rich Text):
+> `export_session_xfdf` (`exportSessionXfdf`) accepts an optional validated `format` parameter
+> (`"xfdf" | "fdf"`, defaulting to `"xfdf"` when omitted; invalid strings are rejected pre-invoke by
+> `contracts.js` and on the backend with `SESSION_XFDF_INVALID`). `import_session_xfdf`
+> (`importSessionXfdf`) keeps its exact signature; the main process only bounds/stages raw bytes
+> (≤16 MiB) and the isolated job worker auto-detects `%FDF-` vs XFDF XML from file bytes. Its
+> `XfdfSummary` payload adds backwards-compatible `format` (`"xfdf" | "fdf"`) and `replies` (count
+> of imported `/IRT` replies included in `annotations`) fields alongside `fields`, `annotations`,
+> and `skippedAnnotations`.
+
 > Current-state note — 2026-12-26, Item 20 (Document Compare — Visual Diff Regions):
 > `compare_session_pdf` (`compareSessionPdf`, `PROTECTED_CONTRACT_IDS`) accepts an optional validated
 > `mode` parameter (`"both" | "text" | "visual"`, defaulting to `"both"`; invalid values are rejected
@@ -117,11 +127,11 @@ independent image OCR is unsupported. The public session snapshot omits source
 and working-copy paths. Metadata reads use PDFium; metadata, page-label and outline writes are isolated
 session mutations (`SetMetadata`, `SetPageLabels`, `SetOutline`) written incrementally
 with lopdf in the job worker; alt-text writes are not exposed. Page copies
-(`import_session_pages`) and XFDF imports (`import_session_xfdf`) are isolated
+(`import_session_pages`) and XFDF/FDF imports (`import_session_xfdf`) are isolated
 session mutations (`ImportPages`, `ImportXfdf`); a source PDF chosen by the user
 is copied into the job directory by the mutation engine, never passed to the
 worker as a path. Password-protected copies (`save_session_security_copy`), optimized
-copies (`save_session_optimized_copy`), XFDF
+copies (`save_session_optimized_copy`), XFDF/FDF
 exports, embedded-image exports and Markdown notes (`export_session_notes_markdown`,
 built in Rust from the snapshot's PDF annotations; the webview sends no note text)
 are snapshot jobs that publish files outside the session; `create_pdf_from_images` writes a new PDF from images without
