@@ -220,7 +220,7 @@ describe("mutation history controller", () => {
     expect(historyOperationLabel("duplicate_pages")).toBe("Sayfa çoğaltma");
     expect(historyOperationLabel("insert_pages")).toBe("Dosyadan sayfa ekleme");
     expect(historyOperationLabel("replace_pages")).toBe("Sayfa değiştirme");
-    expect(historyOperationLabel("import_xfdf")).toBe("XFDF içe aktarma");
+    expect(historyOperationLabel("import_xfdf")).toBe("XFDF/FDF içe aktarma");
     expect(historyOperationLabel("set_document_metadata")).toBe("Meta veri düzenleme");
     expect(historyOperationLabel("set_page_labels")).toBe("Sayfa etiketi düzenleme");
     expect(historyOperationLabel("set_outline")).toBe("Yer imi düzenleme");

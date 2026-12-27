@@ -101,7 +101,7 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
       isPdf ? feature("pades_signing", "Belgeyi imzala…", () => ui.openModal("pades_signing"), { id: "pades_signing" }) : null,
       feature("signature_settings", "İmza ayarları (TSA ve güven deposu)…", () => ui.openModal("signature_settings"), { id: "signature_settings" }),
       feature("batch_processing", "Toplu işlem…", () => ui.openModal("batch"), { id: "batch" }),
-      isPdf ? item("xfdf", "Açıklamalar ve form verisi (XFDF)…", () => ui.openModal("xfdf")) : null,
+      isPdf ? item("xfdf", "Açıklamalar ve form verisi (XFDF / FDF)…", () => ui.openModal("xfdf")) : null,
       isPdf ? feature("form_editing", "Formu sıfırla…", actions.onResetForm, formActionExtra("reset_form_fields")) : null,
       isPdf ? feature("form_editing", "Formu düzleştir…", actions.onFlattenForm, formActionExtra("flatten_form_fields")) : null,
       // Destructive export: listed only while the feature can actually run, never as a disabled preview.

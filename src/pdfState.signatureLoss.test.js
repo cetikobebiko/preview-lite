@@ -17,6 +17,7 @@ vi.mock("./services/backend/session.js", () => ({
   autoTagSession: vi.fn(async () => ({ contentGeneration: 2 })),
   setSessionReadingOrder: vi.fn(async () => ({ contentGeneration: 2 })),
   setSessionPageBoxes: vi.fn(async () => ({ contentGeneration: 2 })),
+  importSessionXfdf: vi.fn(async () => ({ contentGeneration: 2 })),
   resetSessionFormFields: vi.fn(async () => ({ snapshot: { contentGeneration: 2 }, resetCount: 1, skippedReadOnlyCount: 0, skippedSignatureCount: 0 })),
   flattenSessionFormFields: vi.fn(async () => ({ snapshot: { contentGeneration: 2 }, flattenedWidgetCount: 1, preservedAnnotationCount: 0, signaturesInvalidated: true })),
 }));
@@ -63,6 +64,7 @@ const incrementalCases = [
   ["autoTagDocument", "autoTagSession", (id) => pdfState.autoTagDocument(id, 1, " tr ")],
   ["setReadingOrder", "setSessionReadingOrder", (id) => pdfState.setReadingOrder(id, 1, { moves: [], tabs: [{ pageIndex: 0, order: "R" }] })],
   ["setPageBoxes", "setSessionPageBoxes", (id) => pdfState.setPageBoxes(id, 1, { pages: [0], changes: [{ box: "crop", spec: { kind: "clear" } }] })],
+  ["importXfdf", "importSessionXfdf", (id) => pdfState.importXfdf(id, 1, "/tmp/comments.fdf")],
 ];
 
 function expectDeclinedBeforeBackend() {

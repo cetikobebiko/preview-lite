@@ -152,4 +152,16 @@ describe("Command Palette policy", () => {
       runnable: false,
     });
   });
+
+  it("advertises XFDF and FDF support for open-xfdf and requires an open PDF", () => {
+    const xfdfCmd = getCommandById("open-xfdf");
+    expect(xfdfCmd).toMatchObject({ id: "open-xfdf", requiresPdf: true, featureId: null });
+    expect(xfdfCmd.title).toContain("XFDF");
+    expect(xfdfCmd.title).toContain("FDF");
+    expect(filterCommands("fdf", productionMac).map((command) => command.id)).toContain("open-xfdf");
+    expect(getCommandPresentation(xfdfCmd, { ...productionMac, isPdf: false })).toMatchObject({
+      visible: true,
+      runnable: false,
+    });
+  });
 });
