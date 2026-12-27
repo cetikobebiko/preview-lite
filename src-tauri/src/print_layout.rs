@@ -3,16 +3,19 @@
 //
 // Ported from PdfCraft 0.14.0, crates/print/src/lib.rs (`layout` and the types, paper list
 // and CUPS media names it needs) and crates/content/src/lib.rs (`Matrix`, the parts used here);
-// MIT OR Apache-2.0, used under MIT. Changes from the original: the shipping-label layout, the
-// Comments & Forms and print-as-image settings, `impose` and the spooler are left out (they
-// work on PdfCraft's own PDF model; `print_imposition` builds the sheets with PDFium instead);
-// `PrintError` reduced to `LayoutError` with Turkish messages.
+// MIT OR Apache-2.0, used under MIT. Changes from the original: the Comments & Forms and
+// print-as-image settings, `impose` and the spooler are left out (they work on PdfCraft's own
+// PDF model; `print_imposition` builds the sheets with PDFium instead); `Layout::Labels` and
+// Windows Print Schema / PrintTicket paper mappings are added; `PrintError` reduced to
+// `LayoutError` with Turkish messages.
 
 //! Yazdırma tabakalarının yerleşimi: her kaynak sayfanın hangi tabakada, hangi matrisle
 //! duracağı. Acrobat'ın Yazdır penceresindeki gibi: Boyut (sığdır, gerçek boyut, küçült, özel
 //! ölçek), tabaka başına birden çok sayfa (ızgara, dört sıra ve kes-diz, çerçeve, otomatik
-//! döndürme), kitapçık (iki yüz, yalnız ön ya da arka; sol ya da sağ ciltleme) ve poster
-//! (bindirme payı, kesim işaretleri). Saf hesap: PDF okumaz ya da yazmaz.
+//! döndürme), kitapçık (iki yüz, yalnız ön ya da arka; sol ya da sağ ciltleme), poster
+//! (bindirme payı, kesim işaretleri) ve etiket düzeni (sütun/satır, kenar boşlukları, yatay/dikey
+//! aralık, sıralama, sayfa başına veya tabakaya tekrarlama, başlangıç etiketi). Saf hesap: PDF
+//! okumaz ya da yazmaz.
 
 /// A PDF transformation matrix `[a b c d e f]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +68,13 @@ impl Matrix {
 /// Maximum number of output sheets permitted by [`layout`] unless overridden via
 /// [`layout_with_limit`]. Matches `job_worker::MAX_JOB_PAGES`.
 pub const DEFAULT_MAX_SHEETS: usize = 10_000;
+
+/// Label grid bounds enforced by [`layout`] and exposed for IPC/UI parity.
+pub const MAX_LABEL_COLS: usize = 20;
+pub const MAX_LABEL_ROWS: usize = 40;
+pub const MAX_LABELS_PER_SHEET: usize = 256;
+/// Minimum usable width/height of a single label cell in points (~4.23 mm).
+pub const MIN_LABEL_DIMENSION: f64 = 12.0;
 
 /// Why sheets cannot be laid out.
 #[derive(Clone, Debug, PartialEq)]
@@ -140,7 +150,26 @@ pub fn booklet_duplex(subset: BookletSubset) -> Duplex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duplex {
     Off,
+    LongEdge,
     ShortEdge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LabelOrder {
+    #[default]
+    Horizontal,
+    HorizontalReversed,
+    Vertical,
+    VerticalReversed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LabelFill {
+    /// Each selected source page fills one label cell in sequence.
+    #[default]
+    PerPage,
+    /// Each selected source page repeats across every available label cell on its sheet.
+    RepeatSheet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -172,6 +201,24 @@ pub enum Layout {
         scale: f64,
         overlap: f64,
         cut_marks: bool,
+    },
+    /// Physical sticker/label sheet grid with explicit sheet margins, inter-label gaps,
+    /// placement order, per-page or repeat-sheet fill, and 1-based start cell position.
+    Labels {
+        cols: usize,
+        rows: usize,
+        margin_top: f64,
+        margin_bottom: f64,
+        margin_left: f64,
+        margin_right: f64,
+        horizontal_gap: f64,
+        vertical_gap: f64,
+        order: LabelOrder,
+        fill: LabelFill,
+        /// 1-based cell index on the first sheet (`1..=cols*rows`), skipping used labels.
+        start_position: usize,
+        border: bool,
+        auto_rotate: bool,
     },
 }
 
@@ -288,6 +335,85 @@ pub fn cups_media(index: usize) -> Option<&'static str> {
         // A size added to PAPERS without a name here: its tests fail, and meanwhile the queue's
         // paper stands, as it did for every size before #1583.
         _ => return None,
+    })
+}
+
+/// Windows Print Schema (`PrintTicketXml`) and `Set-PrintConfiguration` paper metadata for
+/// [`PAPERS`]. Dimensions are in micrometers (portrait: `width_microns <= height_microns`),
+/// matching `psk:MediaSizeWidth` / `psk:MediaSizeHeight`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowsPaper {
+    /// Legacy `MSFT_PrinterConfiguration` `-PaperSize` enum name, when the enum covers this paper.
+    pub paper_size_enum: Option<&'static str>,
+    /// Microsoft Print Schema `psk:PageMediaSize` option name.
+    pub print_schema_name: &'static str,
+    pub width_microns: u32,
+    pub height_microns: u32,
+}
+
+/// Windows paper mapping for `PAPERS[index]`, so Windows print jobs receive paper size via
+/// PrintTicket XML (covering all 21 standard/label/architectural sizes) and `Set-PrintConfiguration`.
+pub fn windows_paper(index: usize) -> Option<WindowsPaper> {
+    let (paper_size_enum, print_schema_name, width_microns, height_microns) =
+        match PAPERS.get(index)?.0 {
+            "US Letter" => (Some("Letter"), "psk:NorthAmericaLetter", 215_900, 279_400),
+            "US Legal" => (Some("Legal"), "psk:NorthAmericaLegal", 215_900, 355_600),
+            "Tabloid" => (Some("Tabloid"), "psk:NorthAmericaTabloid", 279_400, 431_800),
+            "A3" => (Some("A3"), "psk:ISOA3", 297_000, 420_000),
+            "A4" => (Some("A4"), "psk:ISOA4", 210_000, 297_000),
+            "A5" => (Some("A5"), "psk:ISOA5", 148_000, 210_000),
+            "A6" => (None, "psk:ISOA6", 105_000, 148_000),
+            "ARCH A (9 x 12 in)" => (
+                None,
+                "psk:NorthAmericaArchitectureASheet",
+                228_600,
+                304_800,
+            ),
+            "ARCH B (12 x 18 in)" => (
+                None,
+                "psk:NorthAmericaArchitectureBSheet",
+                304_800,
+                457_200,
+            ),
+            "ARCH C (18 x 24 in)" => (
+                None,
+                "psk:NorthAmericaArchitectureCSheet",
+                457_200,
+                609_600,
+            ),
+            "ARCH D (24 x 36 in)" => (
+                None,
+                "psk:NorthAmericaArchitectureDSheet",
+                609_600,
+                914_400,
+            ),
+            "ARCH E1 (30 x 42 in)" => (None, "psk:CustomMediaSize", 762_000, 1_066_800),
+            "ARCH E (36 x 48 in)" => (
+                None,
+                "psk:NorthAmericaArchitectureESheet",
+                914_400,
+                1_219_200,
+            ),
+            "ANSI C (17 x 22 in)" => (Some("CSheet"), "psk:NorthAmericaCSheet", 431_800, 558_800),
+            "ANSI D (22 x 34 in)" => (Some("DSheet"), "psk:NorthAmericaDSheet", 558_800, 863_600),
+            "ANSI E (34 x 44 in)" => (Some("ESheet"), "psk:NorthAmericaESheet", 863_600, 1_117_600),
+            "A2" => (None, "psk:ISOA2", 420_000, 594_000),
+            "A1" => (None, "psk:ISOA1", 594_000, 841_000),
+            "A0" => (None, "psk:ISOA0", 841_000, 1_189_000),
+            "US #10 Envelope (4.125 x 9.5 in)" => (
+                Some("Envelope10"),
+                "psk:NorthAmericaNumber10Envelope",
+                104_775,
+                241_300,
+            ),
+            _ if index == LABEL_PAPER => (None, "psk:NorthAmerica4x6", 101_600, 152_400),
+            _ => return None,
+        };
+    Some(WindowsPaper {
+        paper_size_enum,
+        print_schema_name,
+        width_microns,
+        height_microns,
     })
 }
 
@@ -658,6 +784,153 @@ pub fn layout_with_limit(
                                     .lines
                                     .push([x, y + dy * 2.0, x, y + dy * (MARGIN - 2.0)]);
                             }
+                        }
+                        sheets.push(sheet);
+                    }
+                }
+            }
+        }
+        Layout::Labels {
+            cols,
+            rows,
+            margin_top,
+            margin_bottom,
+            margin_left,
+            margin_right,
+            horizontal_gap,
+            vertical_gap,
+            order,
+            fill,
+            start_position,
+            border,
+            auto_rotate,
+        } => {
+            if cols == 0 || cols > MAX_LABEL_COLS || rows == 0 || rows > MAX_LABEL_ROWS {
+                return Err(LayoutError::Invalid(format!(
+                    "Etiket sütun (1–{MAX_LABEL_COLS}) veya satır (1–{MAX_LABEL_ROWS}) sayısı geçersiz"
+                )));
+            }
+            let Some(cells) = cols
+                .checked_mul(rows)
+                .filter(|&n| n > 0 && n <= MAX_LABELS_PER_SHEET)
+            else {
+                return Err(LayoutError::Invalid(format!(
+                    "Tabaka başına etiket sayısı en fazla {MAX_LABELS_PER_SHEET} olabilir"
+                )));
+            };
+            if start_position == 0 || start_position > cells {
+                return Err(LayoutError::Invalid(format!(
+                    "Başlangıç etiketi 1–{cells} aralığında olmalı"
+                )));
+            }
+            for (value, label) in [
+                (margin_top, "Üst kenar boşluğu"),
+                (margin_bottom, "Alt kenar boşluğu"),
+                (margin_left, "Sol kenar boşluğu"),
+                (margin_right, "Sağ kenar boşluğu"),
+                (horizontal_gap, "Yatay etiket aralığı"),
+                (vertical_gap, "Dikey etiket aralığı"),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(LayoutError::Invalid(format!("{label} geçersiz")));
+                }
+            }
+
+            // Label sheets have a fixed physical sticker grid; Auto preserves portrait sheet
+            // orientation while auto_rotate handles fitting landscape/portrait pages into cells.
+            let size = oriented(paper, settings.orientation, false);
+            let usable_w = size.0 - margin_left - margin_right;
+            let usable_h = size.1 - margin_top - margin_bottom;
+            let cell_w = (usable_w - horizontal_gap * (cols - 1) as f64) / cols as f64;
+            let cell_h = (usable_h - vertical_gap * (rows - 1) as f64) / rows as f64;
+            if !cell_w.is_finite()
+                || !cell_h.is_finite()
+                || cell_w < MIN_LABEL_DIMENSION
+                || cell_h < MIN_LABEL_DIMENSION
+            {
+                return Err(LayoutError::Invalid(
+                    "Etiket ızgarası, kenar boşlukları ve aralıklar kağıda sığmıyor".into(),
+                ));
+            }
+
+            let skip = start_position - 1;
+            let cell_rect = |k: usize| -> [f64; 4] {
+                let (col, row) = match order {
+                    LabelOrder::Horizontal => (k % cols, k / cols),
+                    LabelOrder::HorizontalReversed => (cols - 1 - k % cols, k / cols),
+                    LabelOrder::Vertical => (k / rows, k % rows),
+                    LabelOrder::VerticalReversed => (cols - 1 - k / rows, k % rows),
+                };
+                let x0 = margin_left + col as f64 * (cell_w + horizontal_gap);
+                let y1 = size.1 - margin_top - row as f64 * (cell_h + vertical_gap);
+                [x0, y1 - cell_h, x0 + cell_w, y1]
+            };
+            let place_label = |p: usize, cell: [f64; 4]| -> Result<Placement, LayoutError> {
+                let d = sizes
+                    .get(p)
+                    .copied()
+                    .ok_or_else(|| LayoutError::Invalid("Sayfa boyutu eksik".into()))?;
+                if !(d.0.is_finite() && d.1.is_finite() && d.0 > 0.0 && d.1 > 0.0) {
+                    return Err(LayoutError::Invalid("Sayfa boyutu geçersiz".into()));
+                }
+                let rotate =
+                    auto_rotate && (d.0 > d.1) != (cell_w > cell_h) && (d.0 - d.1).abs() > 1.0;
+                let s = fit_scale(if rotate { (d.1, d.0) } else { d }, (cell_w, cell_h));
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(LayoutError::Invalid("Sayfa etikete ölçeklenemiyor".into()));
+                }
+                Ok(place_in(p, d, cell, s, rotate))
+            };
+
+            match fill {
+                LabelFill::PerPage => {
+                    let total_slots = skip
+                        .checked_add(pages.len())
+                        .ok_or(LayoutError::SheetLimitExceeded(max_sheets))?;
+                    let sheet_count = total_slots.div_ceil(cells);
+                    if sheet_count > max_sheets {
+                        return Err(LayoutError::SheetLimitExceeded(max_sheets));
+                    }
+                    for sheet_index in 0..sheet_count {
+                        let mut sheet = Sheet {
+                            size,
+                            ..Sheet::default()
+                        };
+                        let first_k = if sheet_index == 0 { skip } else { 0 };
+                        for k in first_k..cells {
+                            let slot = sheet_index * cells + k;
+                            let page_idx = slot - skip;
+                            let Some(&p) = pages.get(page_idx) else {
+                                break;
+                            };
+                            let cell = cell_rect(k);
+                            let pl = place_label(p, cell)?;
+                            if border {
+                                // Draw the sticker cell outline so alignment can be checked on plain paper.
+                                sheet.borders.push(cell);
+                            }
+                            sheet.placed.push(pl);
+                        }
+                        sheets.push(sheet);
+                    }
+                }
+                LabelFill::RepeatSheet => {
+                    if pages.len() > max_sheets {
+                        return Err(LayoutError::SheetLimitExceeded(max_sheets));
+                    }
+                    for (sheet_index, &p) in pages.iter().enumerate() {
+                        let mut sheet = Sheet {
+                            size,
+                            ..Sheet::default()
+                        };
+                        let first_k = if sheet_index == 0 { skip } else { 0 };
+                        for k in first_k..cells {
+                            let cell = cell_rect(k);
+                            let pl = place_label(p, cell)?;
+                            if border {
+                                sheet.borders.push(cell);
+                            }
+                            sheet.placed.push(pl);
                         }
                         sheets.push(sheet);
                     }
@@ -1143,5 +1416,311 @@ mod tests {
             layout_with_limit(&[(612.0, 792.0)], &small, 5),
             Err(LayoutError::SheetLimitExceeded(5))
         );
+    }
+
+    fn label_layout(
+        cols: usize,
+        rows: usize,
+        order: LabelOrder,
+        fill: LabelFill,
+        start_position: usize,
+    ) -> Layout {
+        Layout::Labels {
+            cols,
+            rows,
+            margin_top: 36.0,
+            margin_bottom: 36.0,
+            margin_left: 18.0,
+            margin_right: 18.0,
+            horizontal_gap: 12.0,
+            vertical_gap: 6.0,
+            order,
+            fill,
+            start_position,
+            border: true,
+            auto_rotate: false,
+        }
+    }
+
+    #[test]
+    fn labels_per_page_geometry_margins_gaps_orders_and_start_position() {
+        // US Letter (612 x 792), 2x3 grid:
+        // usable_w = 612 - 36 = 576 -> cell_w = (576 - 12) / 2 = 282
+        // usable_h = 792 - 72 = 720 -> cell_h = (720 - 12) / 3 = 236
+        let sizes = vec![(282.0, 236.0); 7];
+        let sheets = layout(
+            &sizes,
+            &settings(
+                (0..7).collect(),
+                label_layout(2, 3, LabelOrder::Horizontal, LabelFill::PerPage, 1),
+            ),
+        )
+        .unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].size, (612.0, 792.0));
+        assert_eq!(
+            sheet_pages(&sheets),
+            [vec![0, 1, 2, 3, 4, 5], vec![6]]
+        );
+        // Exact cell boundaries for top-left (0), top-right (1), bottom-right (5).
+        assert_eq!(sheets[0].borders[0], [18.0, 792.0 - 36.0 - 236.0, 300.0, 756.0]);
+        assert_eq!(sheets[0].borders[1], [312.0, 792.0 - 36.0 - 236.0, 594.0, 756.0]);
+        assert_eq!(sheets[0].borders[5], [312.0, 36.0, 594.0, 272.0]);
+        assert_eq!(sheets[1].borders[0], sheets[0].borders[0]);
+
+        // HorizontalReversed puts cell 0 at top-right, cell 1 at top-left.
+        let hrev = layout(
+            &sizes,
+            &settings(
+                vec![0, 1],
+                label_layout(2, 3, LabelOrder::HorizontalReversed, LabelFill::PerPage, 1),
+            ),
+        )
+        .unwrap();
+        assert_eq!(hrev[0].borders[0], sheets[0].borders[1]);
+        assert_eq!(hrev[0].borders[1], sheets[0].borders[0]);
+
+        // Vertical puts cell 0 top-left, cell 1 middle-left, cell 3 top-right.
+        let vert = layout(
+            &sizes,
+            &settings(
+                vec![0, 1, 2, 3],
+                label_layout(2, 3, LabelOrder::Vertical, LabelFill::PerPage, 1),
+            ),
+        )
+        .unwrap();
+        assert_eq!(vert[0].borders[0], sheets[0].borders[0]);
+        assert_eq!(vert[0].borders[1], sheets[0].borders[2]);
+        assert_eq!(vert[0].borders[3], sheets[0].borders[1]);
+
+        // VerticalReversed puts cell 0 top-right, cell 1 middle-right, cell 3 top-left.
+        let vrev = layout(
+            &sizes,
+            &settings(
+                vec![0, 1, 2, 3],
+                label_layout(2, 3, LabelOrder::VerticalReversed, LabelFill::PerPage, 1),
+            ),
+        )
+        .unwrap();
+        assert_eq!(vrev[0].borders[0], sheets[0].borders[1]);
+        assert_eq!(vrev[0].borders[1], sheets[0].borders[3]);
+        assert_eq!(vrev[0].borders[3], sheets[0].borders[0]);
+
+        // start_position = 5 skips first 4 cells on sheet 1, puts 2 labels on sheet 1 and 1 on sheet 2.
+        let skipped = layout(
+            &sizes,
+            &settings(
+                vec![0, 1, 2],
+                label_layout(2, 3, LabelOrder::Horizontal, LabelFill::PerPage, 5),
+            ),
+        )
+        .unwrap();
+        assert_eq!(sheet_pages(&skipped), [vec![0, 1], vec![2]]);
+        assert_eq!(skipped[0].borders[0], sheets[0].borders[4]);
+        assert_eq!(skipped[0].borders[1], sheets[0].borders[5]);
+        assert_eq!(skipped[1].borders[0], sheets[0].borders[0]);
+    }
+
+    #[test]
+    fn labels_repeat_sheet_fills_remaining_on_first_and_full_on_subsequent() {
+        let sizes = vec![(100.0, 50.0), (100.0, 50.0)];
+        let sheets = layout(
+            &sizes,
+            &settings(
+                vec![0, 1],
+                label_layout(2, 2, LabelOrder::Horizontal, LabelFill::RepeatSheet, 3),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sheet_pages(&sheets),
+            [vec![0, 0], vec![1, 1, 1, 1]]
+        );
+        assert_eq!(sheets[0].borders.len(), 2);
+        assert_eq!(sheets[1].borders.len(), 4);
+        assert_eq!(sheets[0].borders[0], sheets[1].borders[2]);
+        assert_eq!(sheets[0].borders[1], sheets[1].borders[3]);
+    }
+
+    #[test]
+    fn labels_auto_rotate_and_orientation() {
+        // 4 x 6 in thermal label (288 x 432 portrait), 1x1 cell, landscape shipping label (432 x 288).
+        let label_4x6 = Settings {
+            pages: vec![0],
+            paper: PAPERS[LABEL_PAPER].1,
+            orientation: Orientation::Auto,
+            layout: Layout::Labels {
+                cols: 1,
+                rows: 1,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                margin_left: 0.0,
+                margin_right: 0.0,
+                horizontal_gap: 0.0,
+                vertical_gap: 0.0,
+                order: LabelOrder::Horizontal,
+                fill: LabelFill::PerPage,
+                start_position: 1,
+                border: false,
+                auto_rotate: true,
+            },
+        };
+        let rotated = layout(&[(432.0, 288.0)], &label_4x6).unwrap();
+        assert_eq!(rotated[0].size, (288.0, 432.0), "Auto keeps label sheet portrait");
+        assert_eq!(rotated[0].placed[0].matrix.0[0], 0.0, "landscape page rotated 90 deg");
+        assert!(close(rotated[0].placed[0].matrix.0[1], 1.0), "fills 4x6 at 100% scale");
+        assert!(rotated[0].borders.is_empty());
+
+        // Explicit Landscape turns the sheet.
+        let land = layout(
+            &[(432.0, 288.0)],
+            &Settings {
+                orientation: Orientation::Landscape,
+                ..label_4x6
+            },
+        )
+        .unwrap();
+        assert_eq!(land[0].size, (432.0, 288.0));
+        assert!(close(land[0].placed[0].matrix.0[0], 1.0), "fits upright without rotation");
+    }
+
+    #[test]
+    fn labels_rejects_invalid_grids_margins_gaps_start_positions_and_limits() {
+        let sizes = [(200.0, 300.0)];
+        // Grid bounds
+        for (cols, rows) in [
+            (0, 1),
+            (1, 0),
+            (MAX_LABEL_COLS + 1, 1),
+            (1, MAX_LABEL_ROWS + 1),
+            (16, 17), // 272 > 256
+        ] {
+            assert!(matches!(
+                layout(
+                    &sizes,
+                    &settings(
+                        vec![0],
+                        label_layout(cols, rows, LabelOrder::Horizontal, LabelFill::PerPage, 1)
+                    )
+                ),
+                Err(LayoutError::Invalid(_))
+            ));
+        }
+        // start_position bounds
+        for start in [0, 5] {
+            assert!(matches!(
+                layout(
+                    &sizes,
+                    &settings(
+                        vec![0],
+                        label_layout(2, 2, LabelOrder::Horizontal, LabelFill::PerPage, start)
+                    )
+                ),
+                Err(LayoutError::Invalid(_))
+            ));
+        }
+        // Negative / non-finite margins & gaps
+        for bad in [-0.1, f64::NAN, f64::INFINITY] {
+            let mut mode = label_layout(2, 2, LabelOrder::Horizontal, LabelFill::PerPage, 1);
+            if let Layout::Labels { ref mut margin_top, .. } = mode {
+                *margin_top = bad;
+            }
+            assert!(matches!(
+                layout(&sizes, &settings(vec![0], mode)),
+                Err(LayoutError::Invalid(_))
+            ));
+            let mut mode = label_layout(2, 2, LabelOrder::Horizontal, LabelFill::PerPage, 1);
+            if let Layout::Labels {
+                ref mut horizontal_gap,
+                ..
+            } = mode
+            {
+                *horizontal_gap = bad;
+            }
+            assert!(matches!(
+                layout(&sizes, &settings(vec![0], mode)),
+                Err(LayoutError::Invalid(_))
+            ));
+        }
+        // Cell below MIN_LABEL_DIMENSION (margins consume sheet)
+        let too_tight = Layout::Labels {
+            cols: 2,
+            rows: 2,
+            margin_top: 0.0,
+            margin_bottom: 0.0,
+            margin_left: 300.0,
+            margin_right: 300.0,
+            horizontal_gap: 0.0,
+            vertical_gap: 0.0,
+            order: LabelOrder::Horizontal,
+            fill: LabelFill::PerPage,
+            start_position: 1,
+            border: false,
+            auto_rotate: true,
+        };
+        assert!(matches!(
+            layout(&sizes, &settings(vec![0], too_tight)),
+            Err(LayoutError::Invalid(_))
+        ));
+        // Invalid source page dimensions
+        for bad_size in [(0.0, 100.0), (100.0, f64::NAN), (f64::INFINITY, 100.0)] {
+            assert!(matches!(
+                layout(
+                    &[bad_size],
+                    &settings(
+                        vec![0],
+                        label_layout(2, 2, LabelOrder::Horizontal, LabelFill::PerPage, 1)
+                    )
+                ),
+                Err(LayoutError::Invalid(_))
+            ));
+        }
+        // Sheet limits for PerPage and RepeatSheet
+        let per_page_over = settings(
+            vec![0; 11],
+            label_layout(2, 2, LabelOrder::Horizontal, LabelFill::PerPage, 1),
+        );
+        assert_eq!(
+            layout_with_limit(&sizes, &per_page_over, 2),
+            Err(LayoutError::SheetLimitExceeded(2))
+        );
+        let repeat_over = settings(
+            vec![0; 4],
+            label_layout(2, 2, LabelOrder::Horizontal, LabelFill::RepeatSheet, 1),
+        );
+        assert_eq!(
+            layout_with_limit(&sizes, &repeat_over, 3),
+            Err(LayoutError::SheetLimitExceeded(3))
+        );
+    }
+
+    #[test]
+    fn every_paper_has_cups_and_windows_mapping() {
+        for (index, (name, (w_pt, h_pt))) in PAPERS.iter().enumerate() {
+            let media = cups_media(index).unwrap_or_else(|| panic!("missing CUPS media for {name}"));
+            assert!(!media.is_empty());
+            let win =
+                windows_paper(index).unwrap_or_else(|| panic!("missing Windows paper for {name}"));
+            assert!(
+                win.print_schema_name.starts_with("psk:"),
+                "invalid Print Schema name for {name}: {}",
+                win.print_schema_name
+            );
+            assert!(win.width_microns <= win.height_microns, "{name}");
+            let expected_w = (w_pt * 25_400.0 / 72.0).round() as i64;
+            let expected_h = (h_pt * 25_400.0 / 72.0).round() as i64;
+            assert!(
+                (i64::from(win.width_microns) - expected_w).abs() <= 100,
+                "{name}: width {} vs {expected_w}",
+                win.width_microns
+            );
+            assert!(
+                (i64::from(win.height_microns) - expected_h).abs() <= 100,
+                "{name}: height {} vs {expected_h}",
+                win.height_microns
+            );
+        }
+        assert_eq!(cups_media(PAPERS.len()), None);
+        assert_eq!(windows_paper(PAPERS.len()), None);
     }
 }

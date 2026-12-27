@@ -13,8 +13,9 @@
 use crate::incremental_save::RawDocument;
 use crate::job_worker::JobFailure;
 use crate::print_layout::{
-    booklet_duplex, cups_media, layout_with_limit, Binding, BookletSubset, Duplex, Layout,
-    LayoutError, Matrix, Orientation, PageOrder, Settings, Sheet, SizeMode, PAPERS,
+    booklet_duplex, cups_media, layout_with_limit, windows_paper, Binding, BookletSubset, Duplex,
+    LabelFill, LabelOrder, Layout, LayoutError, Matrix, Orientation, PageOrder, Settings, Sheet,
+    SizeMode, WindowsPaper, PAPERS,
 };
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,19 @@ pub struct PrintLayoutRequest {
     /// `print_layout::PAPERS` adlarından biri ("A4", "US Letter", …).
     pub paper: String,
     pub orientation: PrintOrientation,
+    /// İsteğe bağlı çift yüz tercihi. Kitapçık kendi çift yüz ayarını belirler; etiket düzeni
+    /// her zaman tek yüzlüdür.
+    #[serde(default)]
+    pub duplex: Option<PrintDuplex>,
     pub mode: PrintMode,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintDuplex {
+    Off,
+    LongEdge,
+    ShortEdge,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,10 +64,34 @@ pub enum PrintPageOrder {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum PrintLabelOrder {
+    Horizontal,
+    HorizontalReversed,
+    Vertical,
+    VerticalReversed,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintLabelFill {
+    PerPage,
+    RepeatSheet,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum PrintBookletSides {
     Both,
     Front,
     Back,
+}
+
+fn default_label_start_position() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -84,12 +121,31 @@ pub enum PrintMode {
         overlap_points: f64,
         cut_marks: bool,
     },
+    Labels {
+        columns: u32,
+        rows: u32,
+        margin_top_points: f64,
+        margin_bottom_points: f64,
+        margin_left_points: f64,
+        margin_right_points: f64,
+        horizontal_gap_points: f64,
+        vertical_gap_points: f64,
+        order: PrintLabelOrder,
+        fill: PrintLabelFill,
+        #[serde(default = "default_label_start_position")]
+        start_position: u32,
+        #[serde(default)]
+        border: bool,
+        #[serde(default = "default_true")]
+        auto_rotate: bool,
+    },
 }
 
 /// What the spooler is told besides the file: the paper to feed and two-sided printing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpoolOptions {
     pub media: Option<&'static str>,
+    pub windows_paper: Option<WindowsPaper>,
     pub duplex: Duplex,
 }
 
@@ -159,6 +215,43 @@ impl PrintLayoutRequest {
                 overlap: overlap_points,
                 cut_marks,
             },
+            PrintMode::Labels {
+                columns,
+                rows,
+                margin_top_points,
+                margin_bottom_points,
+                margin_left_points,
+                margin_right_points,
+                horizontal_gap_points,
+                vertical_gap_points,
+                order,
+                fill,
+                start_position,
+                border,
+                auto_rotate,
+            } => Layout::Labels {
+                cols: columns as usize,
+                rows: rows as usize,
+                margin_top: margin_top_points,
+                margin_bottom: margin_bottom_points,
+                margin_left: margin_left_points,
+                margin_right: margin_right_points,
+                horizontal_gap: horizontal_gap_points,
+                vertical_gap: vertical_gap_points,
+                order: match order {
+                    PrintLabelOrder::Horizontal => LabelOrder::Horizontal,
+                    PrintLabelOrder::HorizontalReversed => LabelOrder::HorizontalReversed,
+                    PrintLabelOrder::Vertical => LabelOrder::Vertical,
+                    PrintLabelOrder::VerticalReversed => LabelOrder::VerticalReversed,
+                },
+                fill: match fill {
+                    PrintLabelFill::PerPage => LabelFill::PerPage,
+                    PrintLabelFill::RepeatSheet => LabelFill::RepeatSheet,
+                },
+                start_position: start_position as usize,
+                border,
+                auto_rotate,
+            },
         };
         Ok(Settings {
             pages,
@@ -172,13 +265,21 @@ impl PrintLayoutRequest {
         })
     }
 
-    /// The paper by name and, for a two-sided booklet, short-edge duplex (as Acrobat does).
+    /// The paper by name (CUPS + Windows Print Schema) and duplex mode. Two-sided booklets
+    /// always ask for short-edge duplex (as Acrobat does); label sheets are always single-sided.
     pub fn spool_options(&self) -> SpoolOptions {
+        let index = self.paper_index().ok();
         SpoolOptions {
-            media: self.paper_index().ok().and_then(cups_media),
+            media: index.and_then(cups_media),
+            windows_paper: index.and_then(windows_paper),
             duplex: match self.mode {
                 PrintMode::Booklet { sides, .. } => booklet_duplex(booklet_subset(sides)),
-                _ => Duplex::Off,
+                PrintMode::Labels { .. } => Duplex::Off,
+                _ => match self.duplex {
+                    Some(PrintDuplex::LongEdge) => Duplex::LongEdge,
+                    Some(PrintDuplex::ShortEdge) => Duplex::ShortEdge,
+                    Some(PrintDuplex::Off) | None => Duplex::Off,
+                },
             },
         }
     }
@@ -568,6 +669,7 @@ mod tests {
         PrintLayoutRequest {
             paper: paper.into(),
             orientation: PrintOrientation::Auto,
+            duplex: None,
             mode,
         }
     }
@@ -819,6 +921,7 @@ mod tests {
             booklet.spool_options(),
             SpoolOptions {
                 media: Some("A4"),
+                windows_paper: windows_paper(4),
                 duplex: Duplex::ShortEdge
             }
         );
@@ -832,6 +935,7 @@ mod tests {
             multiple.spool_options(),
             SpoolOptions {
                 media: Some("Letter"),
+                windows_paper: windows_paper(0),
                 duplex: Duplex::Off
             }
         );
@@ -856,5 +960,203 @@ mod tests {
             ..booklet
         };
         assert_eq!(front.spool_options().duplex, Duplex::Off);
+    }
+
+    #[test]
+    fn labels_per_page_impose_respects_crop_box_rotation_annotations_and_start_position() {
+        let cropped = SourcePage {
+            crop: Some([20, 20, 180, 280]),
+            ..page(vec![(RED, [0, 0, 200, 300]), (GREEN, [20, 20, 160, 260])])
+        };
+        let rotated_annotated = SourcePage {
+            rotate: 90,
+            annots: vec![
+                (true, BLUE, [20, 20, 180, 280]),
+                (false, RED, [20, 20, 180, 280]),
+            ],
+            ..page(Vec::new())
+        };
+        let mode = PrintMode::Labels {
+            columns: 2,
+            rows: 2,
+            margin_top_points: 36.0,
+            margin_bottom_points: 36.0,
+            margin_left_points: 20.0,
+            margin_right_points: 20.0,
+            horizontal_gap_points: 12.0,
+            vertical_gap_points: 12.0,
+            order: PrintLabelOrder::Horizontal,
+            fill: PrintLabelFill::PerPage,
+            start_position: 2,
+            border: true,
+            auto_rotate: false,
+        };
+        let (sheets, images) = impose_and_render(
+            vec![cropped, rotated_annotated],
+            vec![0, 1],
+            request("US Letter", mode),
+        );
+        assert_eq!(sheets.len(), 1);
+        let sheet = &images[0];
+        assert_eq!(sheet.dimensions(), (612, 792));
+        // Neither cropped-out bleed nor hidden (non-printable) annotation may appear.
+        assert_eq!(count(sheet, [255, 0, 0]), 0);
+        let mut green = [[0usize; 2]; 2];
+        let mut blue = [[0usize; 2]; 2];
+        for (x, y, p) in sheet.enumerate_pixels() {
+            let col = usize::from(x >= 306);
+            let row = usize::from(y >= 396);
+            match p.0[..3] {
+                [0..=40, 215..=255, 0..=40] => green[row][col] += 1,
+                [0..=40, 0..=40, 215..=255] => blue[row][col] += 1,
+                _ => {}
+            }
+        }
+        // Cell 0 (top-left) skipped by start_position=2; page 0 (green) lands top-right;
+        // page 1 (blue printable annot) lands bottom-left.
+        assert_eq!(green[0][0], 0);
+        assert!(green[0][1] > 30_000, "{green:?}");
+        assert_eq!(green[1][0], 0);
+        assert_eq!(green[1][1], 0);
+        assert_eq!(blue[0][0], 0);
+        assert_eq!(blue[0][1], 0);
+        assert!(blue[1][0] > 30_000, "{blue:?}");
+        assert_eq!(blue[1][1], 0);
+    }
+
+    #[test]
+    fn labels_repeat_sheet_and_4x6_thermal_impose_render_correctly() {
+        let mode = PrintMode::Labels {
+            columns: 2,
+            rows: 2,
+            margin_top_points: 24.0,
+            margin_bottom_points: 24.0,
+            margin_left_points: 24.0,
+            margin_right_points: 24.0,
+            horizontal_gap_points: 10.0,
+            vertical_gap_points: 10.0,
+            order: PrintLabelOrder::Horizontal,
+            fill: PrintLabelFill::RepeatSheet,
+            start_position: 1,
+            border: false,
+            auto_rotate: true,
+        };
+        let (sheets, images) = impose_and_render(
+            vec![page(vec![(GREEN, [0, 0, 200, 300])])],
+            vec![0],
+            request("A4", mode),
+        );
+        assert_eq!(sheets.len(), 1);
+        let sheet = &images[0];
+        let mut quadrants = [[0usize; 2]; 2];
+        for (x, y, p) in sheet.enumerate_pixels() {
+            if p.0[0] <= 40 && p.0[1] >= 215 && p.0[2] <= 40 {
+                quadrants[usize::from(y >= sheet.height() / 2)][usize::from(x >= sheet.width() / 2)] +=
+                    1;
+            }
+        }
+        for row in quadrants {
+            for count_in_quad in row {
+                assert!(count_in_quad > 40_000, "{quadrants:?}");
+            }
+        }
+
+        // 4 x 6 in label sheet with a landscape shipping label (432 x 288) auto-rotated to fill.
+        let thermal = PrintMode::Labels {
+            columns: 1,
+            rows: 1,
+            margin_top_points: 0.0,
+            margin_bottom_points: 0.0,
+            margin_left_points: 0.0,
+            margin_right_points: 0.0,
+            horizontal_gap_points: 0.0,
+            vertical_gap_points: 0.0,
+            order: PrintLabelOrder::Horizontal,
+            fill: PrintLabelFill::PerPage,
+            start_position: 1,
+            border: false,
+            auto_rotate: true,
+        };
+        let shipping_label = SourcePage {
+            media: [0, 0, 432, 288],
+            ..page(vec![(BLUE, [0, 0, 432, 288])])
+        };
+        let (sheets, images) = impose_and_render(
+            vec![shipping_label],
+            vec![0],
+            request("4 x 6 in label (101.6 x 152.4 mm)", thermal),
+        );
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(images[0].dimensions(), (288, 432));
+        assert!(
+            count(&images[0], [0, 0, 255]) > 120_000,
+            "rotated 432x288 fills 288x432 thermal label"
+        );
+    }
+
+    #[test]
+    fn labels_and_duplex_ipc_contract_defaults_and_spool_options() {
+        // Labels request omitting optional fields uses defaults (startPosition=1, border=false,
+        // autoRotate=true) and forces duplex off even if explicitly passed.
+        let labels: PrintLayoutRequest = serde_json::from_value(serde_json::json!({
+            "paper": "4 x 6 in label (101.6 x 152.4 mm)",
+            "orientation": "auto",
+            "duplex": "long_edge",
+            "mode": {
+                "kind": "labels",
+                "columns": 2,
+                "rows": 7,
+                "marginTopPoints": 42.94,
+                "marginBottomPoints": 42.94,
+                "marginLeftPoints": 13.18,
+                "marginRightPoints": 13.18,
+                "horizontalGapPoints": 7.09,
+                "verticalGapPoints": 0.0,
+                "order": "horizontal",
+                "fill": "per_page"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            labels.spool_options(),
+            SpoolOptions {
+                media: Some("w288h432"),
+                windows_paper: windows_paper(crate::print_layout::LABEL_PAPER),
+                duplex: Duplex::Off,
+            }
+        );
+        let settings = labels.settings(vec![0]).unwrap();
+        assert!(matches!(
+            settings.layout,
+            Layout::Labels {
+                cols: 2,
+                rows: 7,
+                start_position: 1,
+                border: false,
+                auto_rotate: true,
+                order: LabelOrder::Horizontal,
+                fill: LabelFill::PerPage,
+                ..
+            }
+        ));
+
+        // Explicit duplex on Fit / Multiple is honored.
+        let fit_long: PrintLayoutRequest = serde_json::from_value(serde_json::json!({
+            "paper": "A4",
+            "orientation": "portrait",
+            "duplex": "long_edge",
+            "mode": { "kind": "fit" }
+        }))
+        .unwrap();
+        assert_eq!(fit_long.spool_options().duplex, Duplex::LongEdge);
+
+        let fit_short: PrintLayoutRequest = serde_json::from_value(serde_json::json!({
+            "paper": "A4",
+            "orientation": "portrait",
+            "duplex": "short_edge",
+            "mode": { "kind": "fit" }
+        }))
+        .unwrap();
+        assert_eq!(fit_short.spool_options().duplex, Duplex::ShortEdge);
     }
 }

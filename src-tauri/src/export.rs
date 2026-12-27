@@ -22,19 +22,175 @@ fn cups_job_options(spool: Option<crate::print_imposition::SpoolOptions>) -> Vec
     if let Some(media) = spool.media {
         options.extend(["-o".to_string(), format!("media={media}")]);
     }
-    if spool.duplex == crate::print_layout::Duplex::ShortEdge {
-        options.extend(["-o".to_string(), "sides=two-sided-short-edge".to_string()]);
+    match spool.duplex {
+        crate::print_layout::Duplex::Off => {}
+        crate::print_layout::Duplex::LongEdge => {
+            options.extend(["-o".to_string(), "sides=two-sided-long-edge".to_string()]);
+        }
+        crate::print_layout::Duplex::ShortEdge => {
+            options.extend(["-o".to_string(), "sides=two-sided-short-edge".to_string()]);
+        }
     }
     options
 }
 
 /// Environment variable carrying the PDF path to the constant Windows print script.
 pub(crate) const WINDOWS_PRINT_PATH_ENV: &str = "ANTIGRAVITY_PRINT_FILE_PATH";
+/// Optional Windows `Set-PrintConfiguration -PaperSize` enum name (static table only).
+pub(crate) const WINDOWS_PRINT_PAPER_SIZE_ENV: &str = "ANTIGRAVITY_PRINT_PAPER_SIZE";
+/// Optional Microsoft Print Schema `psk:PageMediaSize` option name (static table only).
+pub(crate) const WINDOWS_PRINT_MEDIA_SCHEMA_ENV: &str = "ANTIGRAVITY_PRINT_MEDIA_SCHEMA";
+/// Optional media width in micrometers for PrintTicket `psk:MediaSizeWidth`.
+pub(crate) const WINDOWS_PRINT_MEDIA_WIDTH_ENV: &str = "ANTIGRAVITY_PRINT_MEDIA_WIDTH_MICRONS";
+/// Optional media height in micrometers for PrintTicket `psk:MediaSizeHeight`.
+pub(crate) const WINDOWS_PRINT_MEDIA_HEIGHT_ENV: &str = "ANTIGRAVITY_PRINT_MEDIA_HEIGHT_MICRONS";
+/// Optional Windows duplexing mode (`OneSided`, `TwoSidedLongEdge`, `TwoSidedShortEdge`).
+pub(crate) const WINDOWS_PRINT_DUPLEX_ENV: &str = "ANTIGRAVITY_PRINT_DUPLEX";
 
-/// Constant PowerShell script used on Windows for printing. Contains no interpolated
-/// paths or user data; reads the target path strictly from `$env:ANTIGRAVITY_PRINT_FILE_PATH`.
-pub(crate) const WINDOWS_PRINT_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
-Start-Process -FilePath $env:ANTIGRAVITY_PRINT_FILE_PATH -Verb Print";
+/// Constant PowerShell script used on Windows for printing. Contains no interpolated paths or
+/// user data; reads the target path and spool options strictly from `ANTIGRAVITY_PRINT_*`
+/// environment variables, applies paper size and duplex to the default Windows printer via
+/// PrintTicket XML (covering all 21 `PAPERS` entries including label and wide-format sizes) with
+/// fallback to `Set-PrintConfiguration -PaperSize / -DuplexingMode`, submits via
+/// `Start-Process -Verb Print`, and restores the previous configuration in `finally`.
+pub(crate) const WINDOWS_PRINT_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'; \
+$paperSize = $env:ANTIGRAVITY_PRINT_PAPER_SIZE; \
+$mediaSchema = $env:ANTIGRAVITY_PRINT_MEDIA_SCHEMA; \
+$mediaW = $env:ANTIGRAVITY_PRINT_MEDIA_WIDTH_MICRONS; \
+$mediaH = $env:ANTIGRAVITY_PRINT_MEDIA_HEIGHT_MICRONS; \
+$duplex = $env:ANTIGRAVITY_PRINT_DUPLEX; \
+$wantsConfig = [bool]($paperSize -or $mediaSchema -or $duplex); \
+$changed = $false; \
+$printerName = $null; \
+$prevXml = $null; \
+$prevPaper = $null; \
+$prevDuplex = $null; \
+try { \
+  if ($wantsConfig) { \
+    $printer = Get-CimInstance -ClassName Win32_Printer -Filter 'Default = True' | Select-Object -First 1; \
+    if ($null -eq $printer -or [string]::IsNullOrWhiteSpace($printer.Name)) { \
+      throw 'Varsayilan Windows yazicisi bulunamadi.'; \
+    } \
+    $printerName = $printer.Name; \
+    $prevConfig = Get-PrintConfiguration -PrinterName $printerName; \
+    $prevXml = $prevConfig.PrintTicketXML; \
+    $prevPaper = $prevConfig.PaperSize; \
+    $prevDuplex = $prevConfig.DuplexingMode; \
+    $effectiveDuplex = $duplex; \
+    if ($effectiveDuplex -eq 'OneSided' -and ($null -eq $prevDuplex -or [string]$prevDuplex -eq 'OneSided')) { \
+      $effectiveDuplex = $null; \
+    } \
+    $applied = $false; \
+    if (-not [string]::IsNullOrWhiteSpace($prevXml) -and ($mediaSchema -or $effectiveDuplex)) { \
+      try { \
+        [xml]$doc = $prevXml; \
+        $psf = 'http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework'; \
+        $psk = 'http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords'; \
+        $xsi = 'http://www.w3.org/2001/XMLSchema-instance'; \
+        $xsd = 'http://www.w3.org/2001/XMLSchema'; \
+        $nsm = New-Object System.Xml.XmlNamespaceManager($doc.NameTable); \
+        $nsm.AddNamespace('psf', $psf); \
+        if ([string]::IsNullOrEmpty($doc.DocumentElement.GetPrefixOfNamespace($psk))) { \
+          $doc.DocumentElement.SetAttribute('xmlns:psk', $psk); \
+        } \
+        $xsdPrefix = $doc.DocumentElement.GetPrefixOfNamespace($xsd); \
+        if ([string]::IsNullOrEmpty($xsdPrefix)) { \
+          $xsdPrefix = 'xsd'; \
+          $doc.DocumentElement.SetAttribute('xmlns:xsd', $xsd); \
+        } \
+        if ([string]::IsNullOrEmpty($doc.DocumentElement.GetPrefixOfNamespace($xsi))) { \
+          $doc.DocumentElement.SetAttribute('xmlns:xsi', $xsi); \
+        } \
+        if ($mediaSchema) { \
+          $feat = $doc.SelectSingleNode(\"//psf:Feature[@name='psk:PageMediaSize']\", $nsm); \
+          if ($null -eq $feat) { \
+            $feat = $doc.CreateElement('psf', 'Feature', $psf); \
+            $feat.SetAttribute('name', 'psk:PageMediaSize'); \
+            $null = $doc.DocumentElement.AppendChild($feat); \
+          } else { \
+            $feat.RemoveAll(); \
+            $feat.SetAttribute('name', 'psk:PageMediaSize'); \
+          } \
+          $opt = $doc.CreateElement('psf', 'Option', $psf); \
+          $opt.SetAttribute('name', $mediaSchema); \
+          if ($mediaW -and $mediaH) { \
+            foreach ($pair in @(@('psk:MediaSizeWidth', $mediaW), @('psk:MediaSizeHeight', $mediaH))) { \
+              $sp = $doc.CreateElement('psf', 'ScoredProperty', $psf); \
+              $sp.SetAttribute('name', $pair[0]); \
+              $val = $doc.CreateElement('psf', 'Value', $psf); \
+              $val.SetAttribute('type', $xsi, ($xsdPrefix + ':integer')); \
+              $val.InnerText = $pair[1]; \
+              $null = $sp.AppendChild($val); \
+              $null = $opt.AppendChild($sp); \
+            } \
+          } \
+          $null = $feat.AppendChild($opt); \
+        } \
+        if ($effectiveDuplex) { \
+          $feat = $doc.SelectSingleNode(\"//psf:Feature[@name='psk:JobDuplexAllDocumentsContiguously']\", $nsm); \
+          if ($null -eq $feat) { \
+            $feat = $doc.CreateElement('psf', 'Feature', $psf); \
+            $feat.SetAttribute('name', 'psk:JobDuplexAllDocumentsContiguously'); \
+            $null = $doc.DocumentElement.AppendChild($feat); \
+          } else { \
+            $feat.RemoveAll(); \
+            $feat.SetAttribute('name', 'psk:JobDuplexAllDocumentsContiguously'); \
+          } \
+          $opt = $doc.CreateElement('psf', 'Option', $psf); \
+          $opt.SetAttribute('name', ('psk:' + $effectiveDuplex)); \
+          $null = $feat.AppendChild($opt); \
+        } \
+        Set-PrintConfiguration -PrinterName $printerName -PrintTicketXml $doc.OuterXml; \
+        $applied = $true; \
+        $changed = $true; \
+      } catch { \
+        $applied = $false; \
+      } \
+    } \
+    if (-not $applied -and ($paperSize -or $effectiveDuplex)) { \
+      $cfgParams = @{ PrinterName = $printerName }; \
+      if ($paperSize) { $cfgParams['PaperSize'] = $paperSize } \
+      if ($effectiveDuplex) { $cfgParams['DuplexingMode'] = $effectiveDuplex } \
+      Set-PrintConfiguration @cfgParams; \
+      $applied = $true; \
+      $changed = $true; \
+    } \
+    if (-not $applied -and ($mediaSchema -or $effectiveDuplex)) { \
+      throw 'Windows yazici kagidi veya cift yuz ayari uygulanamadi.'; \
+    } \
+  } \
+  $proc = Start-Process -FilePath $env:ANTIGRAVITY_PRINT_FILE_PATH -Verb Print -PassThru; \
+  if ($changed) { \
+    if ($null -ne $proc) { \
+      $null = $proc.WaitForExit(15000); \
+    } else { \
+      Start-Sleep -Milliseconds 3000; \
+    } \
+  } \
+} finally { \
+  if ($changed -and -not [string]::IsNullOrWhiteSpace($printerName)) { \
+    try { \
+      if (-not [string]::IsNullOrWhiteSpace($prevXml)) { \
+        Set-PrintConfiguration -PrinterName $printerName -PrintTicketXml $prevXml; \
+      } else { \
+        $restoreParams = @{ PrinterName = $printerName }; \
+        if ($null -ne $prevPaper) { $restoreParams['PaperSize'] = $prevPaper } \
+        if ($null -ne $prevDuplex) { $restoreParams['DuplexingMode'] = $prevDuplex } \
+        if ($restoreParams.Count -gt 1) { Set-PrintConfiguration @restoreParams } \
+      } \
+    } catch {} \
+  } \
+}";
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn windows_duplex_mode(duplex: crate::print_layout::Duplex) -> &'static str {
+    match duplex {
+        crate::print_layout::Duplex::Off => "OneSided",
+        crate::print_layout::Duplex::LongEdge => "TwoSidedLongEdge",
+        crate::print_layout::Duplex::ShortEdge => "TwoSidedShortEdge",
+    }
+}
 
 /// `-EncodedCommand` expects UTF-16LE base64; deterministic for the constant script.
 pub(crate) fn windows_print_encoded_script() -> String {
@@ -60,20 +216,47 @@ pub(crate) fn windows_print_powershell_args() -> Vec<OsString> {
     .collect()
 }
 
-/// Builds the Windows print `Command` without interpolating `print_path` into any
-/// PowerShell command string.
+/// Builds the Windows print `Command` without interpolating `print_path` or spool options into
+/// any PowerShell command string. Clears all optional `ANTIGRAVITY_PRINT_*` environment variables
+/// first so inherited parent environment values cannot spoof paper or duplex settings.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn windows_print_command(print_path: &Path) -> Command {
+pub(crate) fn windows_print_command(
+    print_path: &Path,
+    spool: Option<crate::print_imposition::SpoolOptions>,
+) -> Command {
     let mut command = Command::new("powershell.exe");
     command
         .args(windows_print_powershell_args())
+        .env_remove(WINDOWS_PRINT_PAPER_SIZE_ENV)
+        .env_remove(WINDOWS_PRINT_MEDIA_SCHEMA_ENV)
+        .env_remove(WINDOWS_PRINT_MEDIA_WIDTH_ENV)
+        .env_remove(WINDOWS_PRINT_MEDIA_HEIGHT_ENV)
+        .env_remove(WINDOWS_PRINT_DUPLEX_ENV)
         .env(WINDOWS_PRINT_PATH_ENV, print_path)
         .stdin(Stdio::null());
+    if let Some(spool) = spool {
+        if let Some(paper) = spool.windows_paper {
+            if let Some(size_enum) = paper.paper_size_enum {
+                command.env(WINDOWS_PRINT_PAPER_SIZE_ENV, size_enum);
+            }
+            command
+                .env(WINDOWS_PRINT_MEDIA_SCHEMA_ENV, paper.print_schema_name)
+                .env(
+                    WINDOWS_PRINT_MEDIA_WIDTH_ENV,
+                    paper.width_microns.to_string(),
+                )
+                .env(
+                    WINDOWS_PRINT_MEDIA_HEIGHT_ENV,
+                    paper.height_microns.to_string(),
+                );
+        }
+        command.env(WINDOWS_PRINT_DUPLEX_ENV, windows_duplex_mode(spool.duplex));
+    }
     command
 }
 
-/// `spool` (paper, duplex) goes to CUPS on macOS and Linux; Windows prints with the
-/// application's defaults.
+/// `spool` (paper, duplex) goes to CUPS (`lpr`/`lp`) on macOS and Linux, and to the default
+/// Windows printer via PrintTicket / `Set-PrintConfiguration` in `windows_print_command`.
 pub(crate) fn submit_print_file(
     print_path: &Path,
     spool: Option<crate::print_imposition::SpoolOptions>,
@@ -94,9 +277,7 @@ pub(crate) fn submit_print_file(
         command
     };
     #[cfg(target_os = "windows")]
-    let _ = spool;
-    #[cfg(target_os = "windows")]
-    let mut command = windows_print_command(print_path);
+    let mut command = windows_print_command(print_path, spool);
     let status = child_processes.run_with_timeout(
         &mut command,
         std::time::Duration::from_secs(120),
@@ -449,18 +630,29 @@ mod tests {
     #[test]
     fn laid_out_prints_tell_cups_the_paper_and_short_edge_duplex() {
         use crate::print_imposition::SpoolOptions;
-        use crate::print_layout::Duplex;
+        use crate::print_layout::{windows_paper, Duplex};
         assert!(cups_job_options(None).is_empty());
         let booklet = SpoolOptions {
             media: Some("A4"),
+            windows_paper: windows_paper(4),
             duplex: Duplex::ShortEdge,
         };
         assert_eq!(
             cups_job_options(Some(booklet)),
             ["-o", "media=A4", "-o", "sides=two-sided-short-edge"]
         );
+        let long_edge = SpoolOptions {
+            media: Some("Letter"),
+            windows_paper: windows_paper(0),
+            duplex: Duplex::LongEdge,
+        };
+        assert_eq!(
+            cups_job_options(Some(long_edge)),
+            ["-o", "media=Letter", "-o", "sides=two-sided-long-edge"]
+        );
         let plain = SpoolOptions {
             media: None,
+            windows_paper: None,
             duplex: Duplex::Off,
         };
         assert!(cups_job_options(Some(plain)).is_empty());
@@ -656,8 +848,11 @@ mod tests {
 
     #[test]
     fn windows_print_command_never_interpolates_path_into_powershell_script() {
+        use crate::print_imposition::SpoolOptions;
+        use crate::print_layout::{windows_paper, Duplex};
+
         let hostile = Path::new(r#"C:\Temp\a$(calc.exe)`"b\doc.pdf"#);
-        let command = windows_print_command(hostile);
+        let command = windows_print_command(hostile, None);
         assert_eq!(command.get_program(), "powershell.exe");
 
         let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
@@ -687,11 +882,251 @@ mod tests {
         assert!(!decoded.contains("calc.exe"));
         assert!(!decoded.contains("doc.pdf"));
         assert!(decoded.contains(WINDOWS_PRINT_PATH_ENV));
+        assert!(decoded.contains(WINDOWS_PRINT_PAPER_SIZE_ENV));
+        assert!(decoded.contains(WINDOWS_PRINT_MEDIA_SCHEMA_ENV));
+        assert!(decoded.contains(WINDOWS_PRINT_MEDIA_WIDTH_ENV));
+        assert!(decoded.contains(WINDOWS_PRINT_MEDIA_HEIGHT_ENV));
+        assert!(decoded.contains(WINDOWS_PRINT_DUPLEX_ENV));
+        assert!(decoded.contains("psk:PageMediaSize"));
+        assert!(decoded.contains("psk:JobDuplexAllDocumentsContiguously"));
+        assert!(decoded.contains("Set-PrintConfiguration"));
+        assert!(decoded.contains("finally"));
 
+        // Without spool options, all spool env vars are explicitly removed so parent env cannot spoof them.
         let envs: Vec<_> = command.get_envs().collect();
         assert!(envs.contains(&(
             std::ffi::OsStr::new(WINDOWS_PRINT_PATH_ENV),
             Some(hostile.as_os_str()),
         )));
+        for removed in [
+            WINDOWS_PRINT_PAPER_SIZE_ENV,
+            WINDOWS_PRINT_MEDIA_SCHEMA_ENV,
+            WINDOWS_PRINT_MEDIA_WIDTH_ENV,
+            WINDOWS_PRINT_MEDIA_HEIGHT_ENV,
+            WINDOWS_PRINT_DUPLEX_ENV,
+        ] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(removed), None)),
+                "expected {removed} to be cleared when spool is None"
+            );
+        }
+
+        // With booklet spool options (A4 + short-edge duplex), exact env vars are propagated while
+        // the encoded PowerShell script remains byte-for-byte identical (no interpolation).
+        let booklet = SpoolOptions {
+            media: Some("A4"),
+            windows_paper: windows_paper(4),
+            duplex: Duplex::ShortEdge,
+        };
+        let booklet_cmd = windows_print_command(hostile, Some(booklet));
+        let booklet_args: Vec<&std::ffi::OsStr> = booklet_cmd.get_args().collect();
+        assert_eq!(booklet_args, args, "script must remain constant");
+        let booklet_envs: Vec<_> = booklet_cmd.get_envs().collect();
+        assert!(booklet_envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_PAPER_SIZE_ENV),
+            Some(std::ffi::OsStr::new("A4")),
+        )));
+        assert!(booklet_envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_SCHEMA_ENV),
+            Some(std::ffi::OsStr::new("psk:ISOA4")),
+        )));
+        assert!(booklet_envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_WIDTH_ENV),
+            Some(std::ffi::OsStr::new("210000")),
+        )));
+        assert!(booklet_envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_HEIGHT_ENV),
+            Some(std::ffi::OsStr::new("297000")),
+        )));
+        assert!(booklet_envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_DUPLEX_ENV),
+            Some(std::ffi::OsStr::new("TwoSidedShortEdge")),
+        )));
+    }
+
+    #[test]
+    fn windows_print_command_covers_all_papers_and_duplex_modes() {
+        use crate::print_imposition::SpoolOptions;
+        use crate::print_layout::{cups_media, windows_paper, Duplex, LABEL_PAPER, PAPERS};
+
+        // 4 x 6 in label has no legacy -PaperSize enum: must leave PAPER_SIZE cleared and pass PrintTicket schema + microns.
+        let label_spool = SpoolOptions {
+            media: cups_media(LABEL_PAPER),
+            windows_paper: windows_paper(LABEL_PAPER),
+            duplex: Duplex::Off,
+        };
+        let cmd = windows_print_command(Path::new("label.pdf"), Some(label_spool));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(std::ffi::OsStr::new(WINDOWS_PRINT_PAPER_SIZE_ENV), None)));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_SCHEMA_ENV),
+            Some(std::ffi::OsStr::new("psk:NorthAmerica4x6")),
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_WIDTH_ENV),
+            Some(std::ffi::OsStr::new("101600")),
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_HEIGHT_ENV),
+            Some(std::ffi::OsStr::new("152400")),
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new(WINDOWS_PRINT_DUPLEX_ENV),
+            Some(std::ffi::OsStr::new("OneSided")),
+        )));
+
+        // Every paper in PAPERS propagates valid schema + dimensions; every Duplex maps cleanly.
+        for (index, (name, _)) in PAPERS.iter().enumerate() {
+            let win_paper = windows_paper(index).unwrap();
+            let spool = SpoolOptions {
+                media: cups_media(index),
+                windows_paper: Some(win_paper),
+                duplex: Duplex::LongEdge,
+            };
+            let cmd = windows_print_command(Path::new("doc.pdf"), Some(spool));
+            let envs: Vec<_> = cmd.get_envs().collect();
+            assert!(
+                envs.contains(&(
+                    std::ffi::OsStr::new(WINDOWS_PRINT_MEDIA_SCHEMA_ENV),
+                    Some(std::ffi::OsStr::new(win_paper.print_schema_name)),
+                )),
+                "missing schema env for {name}"
+            );
+            assert!(envs.contains(&(
+                std::ffi::OsStr::new(WINDOWS_PRINT_DUPLEX_ENV),
+                Some(std::ffi::OsStr::new("TwoSidedLongEdge")),
+            )));
+            if let Some(size_enum) = win_paper.paper_size_enum {
+                assert!(envs.contains(&(
+                    std::ffi::OsStr::new(WINDOWS_PRINT_PAPER_SIZE_ENV),
+                    Some(std::ffi::OsStr::new(size_enum)),
+                )));
+            } else {
+                assert!(envs.contains(&(
+                    std::ffi::OsStr::new(WINDOWS_PRINT_PAPER_SIZE_ENV),
+                    None,
+                )));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cupsfilter_accepts_imposed_booklet_and_label_pdfs_with_cups_options() {
+        use crate::print_imposition::{
+            impose, PrintBookletSides, PrintDuplex, PrintLabelFill, PrintLabelOrder,
+            PrintLayoutRequest, PrintMode, PrintOrientation,
+        };
+
+        let cupsfilter = Path::new("/usr/sbin/cupsfilter");
+        let airprint_ppd = Path::new(
+            "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/PrintCore.framework/Versions/A/Resources/AirPrint.ppd",
+        );
+        if !cupsfilter.is_file() || !airprint_ppd.is_file() {
+            return;
+        }
+
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pdf/page-boxes.pdf");
+        let directory = tempfile::tempdir().unwrap();
+        let pdfium = get_pdfium().unwrap();
+
+        let cases = [
+            (
+                "booklet-a4.pdf",
+                PrintLayoutRequest {
+                    paper: "A4".into(),
+                    orientation: PrintOrientation::Auto,
+                    duplex: None,
+                    mode: PrintMode::Booklet {
+                        sides: PrintBookletSides::Both,
+                        right_binding: false,
+                    },
+                },
+                vec![0, 1, 2, 3],
+                2usize,
+                "media=A4 sides=two-sided-short-edge",
+            ),
+            (
+                "labels-a4.pdf",
+                PrintLayoutRequest {
+                    paper: "A4".into(),
+                    orientation: PrintOrientation::Auto,
+                    duplex: None,
+                    mode: PrintMode::Labels {
+                        columns: 2,
+                        rows: 7,
+                        margin_top_points: 42.94,
+                        margin_bottom_points: 42.94,
+                        margin_left_points: 13.18,
+                        margin_right_points: 13.18,
+                        horizontal_gap_points: 7.09,
+                        vertical_gap_points: 0.0,
+                        order: PrintLabelOrder::Horizontal,
+                        fill: PrintLabelFill::RepeatSheet,
+                        start_position: 1,
+                        border: true,
+                        auto_rotate: true,
+                    },
+                },
+                vec![0],
+                1usize,
+                "media=A4",
+            ),
+            (
+                "fit-letter-long-edge.pdf",
+                PrintLayoutRequest {
+                    paper: "US Letter".into(),
+                    orientation: PrintOrientation::Portrait,
+                    duplex: Some(PrintDuplex::LongEdge),
+                    mode: PrintMode::Fit,
+                },
+                vec![0, 1],
+                2usize,
+                "media=Letter sides=two-sided-long-edge",
+            ),
+        ];
+
+        for (file_name, request, pages, expected_sheets, expected_cups_opts) in cases {
+            let output_pdf = directory.path().join(file_name);
+            let sheets = impose(
+                pdfium.bindings(),
+                &fixture,
+                None,
+                &request.settings(pages).unwrap(),
+                &output_pdf,
+            )
+            .unwrap();
+            assert_eq!(sheets.len(), expected_sheets, "{file_name}");
+
+            let options = cups_job_options(Some(request.spool_options()));
+            let out = Command::new(cupsfilter)
+                .arg("-p")
+                .arg(airprint_ppd)
+                .args(&options)
+                .arg("-m")
+                .arg("image/pwg-raster")
+                .arg(&output_pdf)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "cupsfilter failed for {file_name}: {stderr}"
+            );
+            assert!(
+                out.stdout.starts_with(b"RaS2"),
+                "expected PWG Raster RaS2 header for {file_name}, got {} bytes",
+                out.stdout.len()
+            );
+            assert!(
+                stderr.contains(expected_cups_opts),
+                "cupsfilter stderr for {file_name} did not echo '{expected_cups_opts}': {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("has {expected_sheets} page")),
+                "cupsfilter stderr for {file_name} did not report {expected_sheets} page(s): {stderr}"
+            );
+        }
     }
 }
