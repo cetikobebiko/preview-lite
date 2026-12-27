@@ -88,6 +88,9 @@ pub(crate) struct ImportFixupParams<'a> {
     pub orig_dest_page_count: u32,
     pub replace_count: u32,
     pub dest_was_signed: bool,
+    /// `save_logged` artımlı yazdıysa `true`, tam yeniden yazımla (`WriteMode::Rewritten`)
+    /// nesne numaraları yeniden dağıtıldıysa `false`.
+    pub orig_object_ids_preserved: bool,
 }
 
 #[derive(Debug, Default)]
@@ -474,8 +477,6 @@ pub(crate) fn apply_post_import_fixup(
             surviving_orig_pages.push((idx as u32, page_id));
         }
     }
-    let surviving_orig_page_set: HashSet<ObjectId> =
-        surviving_orig_pages.iter().map(|&(_, id)| id).collect();
     let dst_page_id_to_index: HashMap<ObjectId, u16> = temp_pages
         .iter()
         .enumerate()
@@ -510,36 +511,38 @@ pub(crate) fn apply_post_import_fixup(
         .collect();
     let src_named_dests = read_named_destinations(&source_doc);
 
-    // Değiştirilen veya aynı belgeden çoğaltılan sayfaların orijinal hedef ObjectId haritası.
-    let orig_dest_pages: Vec<ObjectId> = if params.same_document {
-        src_pages.clone()
-    } else if params.replace_count > 0 {
-        let orig_bytes = read_bounded_bytes(params.orig_dest_path, MAX_IMPORT_FIXUP_BYTES, || {
-            "Orijinal hedef PDF 256 MiB sınırını aşıyor".to_string()
-        })
-        .map_err(DocumentIoFailure::preflight)?;
-        let orig_doc = Document::load_mem_with_options(
-            &orig_bytes,
-            LoadOptions {
-                filter: Some(non_stream_filter),
-                max_decompressed_size: Some(MAX_DECOMPRESSED_STREAM_BYTES),
-                ..Default::default()
-            },
-        )
-        .map_err(|error| {
-            DocumentIoFailure::preflight(format!("Orijinal hedef PDF ayrıştırılamadı: {error}"))
-        })?;
-        collect_page_ids(&orig_doc).map_err(DocumentIoFailure::preflight)?
-    } else {
-        Vec::new()
-    };
-
+    // Değiştirilen sayfaların orijinal hedef ObjectId haritası: yalnızca artımlı kayıtta
+    // (orijinal ObjectId'ler korunduğunda) kurulur. `WriteMode::Rewritten` durumunda tüm nesne
+    // numaraları yeniden dağıtıldığından eski ObjectId eşleştirmesi yapılmaz.
     let mut replaced_page_remap: HashMap<ObjectId, ObjectId> = HashMap::new();
-    if params.replace_count > 0 && orig_dest_pages.len() == params.orig_dest_page_count as usize {
-        for k in 0..params.replace_count as usize {
-            if let Some(&old_id) = orig_dest_pages.get(at + k) {
-                let target_slot = k.min(inserted.saturating_sub(1));
-                replaced_page_remap.insert(old_id, imported_page_ids[target_slot]);
+    if params.replace_count > 0 && params.orig_object_ids_preserved {
+        let orig_dest_pages: Vec<ObjectId> = if params.same_document {
+            src_pages.clone()
+        } else {
+            let orig_bytes =
+                read_bounded_bytes(params.orig_dest_path, MAX_IMPORT_FIXUP_BYTES, || {
+                    "Orijinal hedef PDF 256 MiB sınırını aşıyor".to_string()
+                })
+                .map_err(DocumentIoFailure::preflight)?;
+            let orig_doc = Document::load_mem_with_options(
+                &orig_bytes,
+                LoadOptions {
+                    filter: Some(non_stream_filter),
+                    max_decompressed_size: Some(MAX_DECOMPRESSED_STREAM_BYTES),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| {
+                DocumentIoFailure::preflight(format!("Orijinal hedef PDF ayrıştırılamadı: {error}"))
+            })?;
+            collect_page_ids(&orig_doc).map_err(DocumentIoFailure::preflight)?
+        };
+        if orig_dest_pages.len() == params.orig_dest_page_count as usize {
+            for k in 0..params.replace_count as usize {
+                if let Some(&old_id) = orig_dest_pages.get(at + k) {
+                    let target_slot = k.min(inserted.saturating_sub(1));
+                    replaced_page_remap.insert(old_id, imported_page_ids[target_slot]);
+                }
             }
         }
     }
@@ -799,6 +802,22 @@ pub(crate) fn apply_post_import_fixup(
     }
 
     // 5. Kopyalanan sayfalardaki `/Subtype /Link` hedeflerini yeni sayfalara yeniden bağla.
+    // Aynı kaynak sayfanın birden fazla kopyalandığı çok sayfalı içe aktarmalarda (ör. `[0, 1, 0]`)
+    // sonraki batch'ler kendi batch'inde olmayan ama ilk batch'te eklenen kaynak sayfalara
+    // `first_imported_src_to_dst` üzerinden bağlanır.
+    let mut first_imported_src_to_dst: HashMap<u32, ObjectId> = HashMap::new();
+    for (slot, &src_page_idx) in params.source_indices.iter().enumerate() {
+        first_imported_src_to_dst
+            .entry(src_page_idx)
+            .or_insert(imported_page_ids[slot]);
+    }
+    let same_doc_layout = params.same_document.then_some(SameDocPageLayout {
+        temp_pages: &temp_pages,
+        at_index: at,
+        inserted,
+        replace_count: params.replace_count as usize,
+    });
+
     let mut claimed_link_ids = surviving_link_ids;
     for batch in &batches {
         let batch_src_to_dst: HashMap<u32, ObjectId> = batch
@@ -835,10 +854,8 @@ pub(crate) fn apply_post_import_fixup(
                     &src_page_id_to_index,
                     &src_named_dests,
                     &batch_src_to_dst,
-                    params.same_document,
-                    &orig_dest_pages,
-                    &surviving_orig_page_set,
-                    &replaced_page_remap,
+                    &first_imported_src_to_dst,
+                    same_doc_layout,
                 );
 
                 let needs_p_fix = match annot_entry {
@@ -2289,45 +2306,64 @@ fn sanitize_dest_tail(source: &Document, raw_tail: &[Object]) -> Vec<Object> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct SameDocPageLayout<'a> {
+    temp_pages: &'a [ObjectId],
+    at_index: usize,
+    inserted: usize,
+    replace_count: usize,
+}
+
+impl SameDocPageLayout<'_> {
+    /// Aynı belgedeki orijinal 0-tabanlı `src_page_idx` sayfasının ekleme/değiştirme sonrası
+    /// `temp_pages` içindeki güncel `ObjectId`'sini sayfa-indeksi aritmetiği ile bulur
+    /// (hem artımlı kayıtta hem `WriteMode::Rewritten` tam yeniden yazımında çalışır).
+    fn resolve_page_id(&self, src_page_idx: u32) -> Option<ObjectId> {
+        let idx = src_page_idx as usize;
+        let target_idx = if idx < self.at_index {
+            idx
+        } else if idx < self.at_index.saturating_add(self.replace_count) {
+            let offset = idx - self.at_index;
+            self.at_index + offset.min(self.inserted.saturating_sub(1))
+        } else {
+            idx.checked_sub(self.replace_count)?
+                .checked_add(self.inserted)?
+        };
+        self.temp_pages.get(target_idx).copied()
+    }
+}
+
 fn resolve_imported_target(
     spec: Option<ResolvedDestSpec>,
     batch_src_to_dst: &HashMap<u32, ObjectId>,
-    same_document: bool,
-    orig_dest_pages: &[ObjectId],
-    surviving_orig_page_set: &HashSet<ObjectId>,
-    replaced_page_remap: &HashMap<ObjectId, ObjectId>,
+    first_imported_src_to_dst: &HashMap<u32, ObjectId>,
+    same_doc_layout: Option<SameDocPageLayout<'_>>,
 ) -> DestUpdate {
     let Some(spec) = spec else {
         return DestUpdate::Clear;
     };
-    if let Some(&new_dst_page_id) = batch_src_to_dst.get(&spec.src_page_idx) {
+    if let Some(&new_dst_page_id) = batch_src_to_dst
+        .get(&spec.src_page_idx)
+        .or_else(|| first_imported_src_to_dst.get(&spec.src_page_idx))
+    {
         return DestUpdate::SetExplicit(new_dst_page_id, spec.tail);
     }
-    if same_document {
-        if let Some(&orig_page_id) = orig_dest_pages.get(spec.src_page_idx as usize) {
-            if surviving_orig_page_set.contains(&orig_page_id) {
-                return DestUpdate::SetExplicit(orig_page_id, spec.tail);
-            }
-            if let Some(&remapped_id) = replaced_page_remap.get(&orig_page_id) {
-                return DestUpdate::SetExplicit(remapped_id, spec.tail);
-            }
+    if let Some(layout) = same_doc_layout {
+        if let Some(target_page_id) = layout.resolve_page_id(spec.src_page_idx) {
+            return DestUpdate::SetExplicit(target_page_id, spec.tail);
         }
     }
     DestUpdate::Clear
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_imported_link_update(
     source: &Document,
     src_link: &Dictionary,
     src_page_id_to_index: &HashMap<ObjectId, u32>,
     src_named_dests: &NamedDestinations,
     batch_src_to_dst: &HashMap<u32, ObjectId>,
-    same_document: bool,
-    orig_dest_pages: &[ObjectId],
-    surviving_orig_page_set: &HashSet<ObjectId>,
-    replaced_page_remap: &HashMap<ObjectId, ObjectId>,
+    first_imported_src_to_dst: &HashMap<u32, ObjectId>,
+    same_doc_layout: Option<SameDocPageLayout<'_>>,
 ) -> LinkUpdatePlan {
     let dest = match src_link.get(b"Dest") {
         Ok(src_dest) => {
@@ -2335,10 +2371,8 @@ fn plan_imported_link_update(
             resolve_imported_target(
                 spec,
                 batch_src_to_dst,
-                same_document,
-                orig_dest_pages,
-                surviving_orig_page_set,
-                replaced_page_remap,
+                first_imported_src_to_dst,
+                same_doc_layout,
             )
         }
         Err(_) => DestUpdate::Keep,
@@ -2364,10 +2398,8 @@ fn plan_imported_link_update(
                 resolve_imported_target(
                     spec,
                     batch_src_to_dst,
-                    same_document,
-                    orig_dest_pages,
-                    surviving_orig_page_set,
-                    replaced_page_remap,
+                    first_imported_src_to_dst,
+                    same_doc_layout,
                 )
             } else {
                 // Harici eylemler (/URI, /GoToR, /Launch, /Named vb.) olduğu gibi korunur.
@@ -2919,7 +2951,11 @@ mod tests {
         doc.save(path).unwrap();
     }
 
-    fn build_rich_three_page_form_and_link_pdf(path: &Path, with_custom_font: bool) {
+    fn build_rich_three_page_form_and_link_pdf(
+        path: &Path,
+        with_custom_font: bool,
+        with_sig_placeholder: bool,
+    ) {
         let mut doc = Document::with_version("1.7");
         let pages_id = doc.new_object_id();
         let p0 = doc.new_object_id();
@@ -3018,10 +3054,12 @@ mod tests {
             "MK" => dictionary! { "CA" => str_lit("Submit") },
             "Rect" => rect([50.0, 500.0, 130.0, 520.0]), "F" => 4, "P" => p0,
         });
-        let w_sig = doc.add_object(dictionary! {
-            "Type" => "Annot", "Subtype" => "Widget",
-            "FT" => "Sig", "T" => str_lit("sig_slot"),
-            "Rect" => rect([50.0, 450.0, 200.0, 480.0]), "F" => 4, "P" => p0,
+        let w_sig = with_sig_placeholder.then(|| {
+            doc.add_object(dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget",
+                "FT" => "Sig", "T" => str_lit("sig_slot"),
+                "Rect" => rect([50.0, 450.0, 200.0, 480.0]), "F" => 4, "P" => p0,
+            })
         });
         // 6. Cross-page radio `spread_radio` (opt1 on p0, opt2 on p2) -> tests partial import pruning!
         let spread_parent = doc.new_object_id();
@@ -3146,17 +3184,25 @@ mod tests {
         let c1 = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
         let c2 = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
 
+        let mut p0_annots: Vec<Object> = vec![
+            w_name.into(), w_agree.into(), w_red.into(), w_blue.into(),
+            w_city.into(), w_country.into(), w_btn.into(),
+        ];
+        if let Some(sig) = w_sig {
+            p0_annots.push(sig.into());
+        }
+        p0_annots.extend([
+            w_o1.into(),
+            l0_explicit.into(), l1_goto.into(), l2_named_str.into(), l3_goto_named.into(),
+            l4_to_p2.into(), l5_uri.into(), l6_gotor.into(),
+        ]);
+
         doc.objects.insert(
             p0,
             Object::Dictionary(dictionary! {
                 "Type" => "Page", "Parent" => pages_id,
                 "MediaBox" => rect([0.0, 0.0, 612.0, 792.0]), "Contents" => c0,
-                "Annots" => vec![
-                    w_name.into(), w_agree.into(), w_red.into(), w_blue.into(),
-                    w_city.into(), w_country.into(), w_btn.into(), w_sig.into(), w_o1.into(),
-                    l0_explicit.into(), l1_goto.into(), l2_named_str.into(), l3_goto_named.into(),
-                    l4_to_p2.into(), l5_uri.into(), l6_gotor.into(),
-                ],
+                "Annots" => p0_annots,
             }),
         );
         doc.objects.insert(
@@ -3189,12 +3235,18 @@ mod tests {
             font_dict.set("TiRo", tiro);
             font_dict.set("CustomF", custom_f);
         }
+        let mut af_fields: Vec<Object> = vec![
+            w_name.into(), w_agree.into(), radio_parent.into(), addr_root.into(),
+            w_country.into(), w_btn.into(),
+        ];
+        if let Some(sig) = w_sig {
+            af_fields.push(sig.into());
+        }
+        af_fields.extend([
+            spread_parent.into(), w_total.into(), w_tags.into(), w_footer.into(),
+        ]);
         let acroform = doc.add_object(dictionary! {
-            "Fields" => vec![
-                w_name.into(), w_agree.into(), radio_parent.into(), addr_root.into(),
-                w_country.into(), w_btn.into(), w_sig.into(), spread_parent.into(),
-                w_total.into(), w_tags.into(), w_footer.into(),
-            ],
+            "Fields" => af_fields,
             "DR" => dictionary! { "Font" => font_dict },
             "DA" => str_lit(if with_custom_font { "/TiRo 11 Tf 0 0 1 rg" } else { "/Helv 10 Tf 0 g" }),
             "Q" => 1,
@@ -3229,7 +3281,7 @@ mod tests {
     fn same_doc_duplicate_registers_forms_remaps_links_and_stays_fillable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("doc.pdf");
-        build_rich_three_page_form_and_link_pdf(&path, false);
+        build_rich_three_page_form_and_link_pdf(&path, false, true);
         let original = fs::read(&path).unwrap();
 
         // Duplicate pages [0, 1] at index 2 -> [P0, P1, DupP0, DupP1, P2].
@@ -3431,7 +3483,7 @@ mod tests {
         let dest = dir.path().join("dest-plain.pdf");
         let source = dir.path().join("source-rich.pdf");
         save_plain_pdf(&dest, 1);
-        build_rich_three_page_form_and_link_pdf(&source, true);
+        build_rich_three_page_form_and_link_pdf(&source, true, true);
         let original = fs::read(&dest).unwrap();
 
         // Insert pages [0, 1] of 3-page source at index 1 (leaving source page 2 unimported!).
@@ -3941,7 +3993,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let signed = dir.path().join("signed.pdf");
         let src = dir.path().join("src.pdf");
-        build_rich_three_page_form_and_link_pdf(&src, false);
+        build_rich_three_page_form_and_link_pdf(&src, false, true);
 
         // Build a 2-page signed PDF with a signature widget on page 0.
         {
@@ -4039,7 +4091,7 @@ mod tests {
         .unwrap();
         let original = fs::read(&dest).unwrap();
         let src = dir.path().join("src.pdf");
-        build_rich_three_page_form_and_link_pdf(&src, true);
+        build_rich_three_page_form_and_link_pdf(&src, true, true);
 
         run_import(&dest, Some(&src), vec![0, 1], 1, 0).unwrap();
         let saved = fs::read(&dest).unwrap();
@@ -4166,5 +4218,135 @@ mod tests {
         let (info, fields) = read_fields(&dest, 1);
         assert_eq!(info.form_type, FormType::AcroForm);
         assert_eq!(fields.len(), 1);
+    }
+
+    fn shift_startxref_on_disk(path: &Path) {
+        let bytes = fs::read(path).unwrap();
+        let kw = bytes
+            .windows(b"startxref".len())
+            .rposition(|w| w == b"startxref")
+            .unwrap();
+        let offset: usize = String::from_utf8_lossy(&bytes[kw + 9..])
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        let mut shifted = bytes[..kw].to_vec();
+        shifted.extend_from_slice(format!("startxref\n{}\n%%EOF\n", offset + 7).as_bytes());
+        fs::write(path, shifted).unwrap();
+    }
+
+    #[test]
+    fn unsigned_rewritten_fallback_preserves_same_doc_links_and_safe_cross_doc_replace() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // (a) Unsigned shifted-startxref same-doc duplicate: forces WriteMode::Rewritten!
+        // Page 0 has links to Page 1 (explicit/GoTo/named) and Page 2 (non-duplicated).
+        // Duplicating [0] at index 1 yields [P0, DupP0, P1, P2].
+        let dup_path = dir.path().join("rewritten-dup.pdf");
+        build_rich_three_page_form_and_link_pdf(&dup_path, false, false);
+        shift_startxref_on_disk(&dup_path);
+        let before_dup = fs::read(&dup_path).unwrap();
+        assert!(find_xref_inconsistency(&before_dup).is_some());
+
+        run_import(&dup_path, None, vec![0], 1, 0).unwrap();
+
+        let after_dup = fs::read(&dup_path).unwrap();
+        assert!(
+            !after_dup.starts_with(&before_dup),
+            "unsigned shifted-startxref must take WriteMode::Rewritten fallback"
+        );
+        assert_eq!(find_xref_inconsistency(&after_dup), None);
+
+        // Duplicated page (index 1) must still link to surviving P1 (now index 2) and P2 (now index 3)!
+        let dup_links = read_pdfium_links(&dup_path, 1);
+        assert_eq!(dup_links.len(), 7);
+        assert_eq!(dup_links[0].0, Some(2));
+        assert_eq!(dup_links[1].0, Some(2));
+        assert_eq!(dup_links[2].0, Some(2));
+        assert_eq!(dup_links[3].0, Some(2));
+        assert_eq!(dup_links[4].0, Some(3));
+        assert_eq!(dup_links[5].1.as_deref(), Some("https://example.com/keep"));
+
+        let (_, dup_fields) = read_fields(&dup_path, 1);
+        assert_eq!(by_name(&dup_fields, "name_2")[0].value.as_deref(), Some("Ada"));
+
+        // (b) Unsigned shifted-startxref cross-doc replace: forces WriteMode::Rewritten!
+        // Replacing page 1 with source page 0 must prune page 1's orphan fields (`total`, `tags`)
+        // without corrupting surviving page 0 / page 2 fields or links via stale ObjectIds.
+        let rep_dest = dir.path().join("rewritten-replace.pdf");
+        let rep_src = dir.path().join("rep-src.pdf");
+        build_rich_three_page_form_and_link_pdf(&rep_dest, false, false);
+        build_rich_three_page_form_and_link_pdf(&rep_src, false, false);
+        shift_startxref_on_disk(&rep_dest);
+        assert!(find_xref_inconsistency(&fs::read(&rep_dest).unwrap()).is_some());
+
+        run_import(&rep_dest, Some(&rep_src), vec![0], 1, 1).unwrap();
+        assert_eq!(find_xref_inconsistency(&fs::read(&rep_dest).unwrap()), None);
+
+        // Surviving P0 & P2 fields intact; replaced P1 orphan fields (`total`, `tags`) pruned;
+        // newly imported P1 fields registered cleanly (`name_2`).
+        let (_, p0_fields) = read_fields(&rep_dest, 0);
+        let (_, p1_fields) = read_fields(&rep_dest, 1);
+        let (_, p2_fields) = read_fields(&rep_dest, 2);
+        assert_eq!(by_name(&p0_fields, "name")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(by_name(&p1_fields, "name_2")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(by_name(&p2_fields, "footer_note")[0].value.as_deref(), Some("End"));
+        assert!(by_name(&p1_fields, "total").is_empty());
+
+        let loaded = Document::load(&rep_dest).unwrap();
+        let af = resolve_in_doc(&loaded, loaded.catalog().unwrap().get(b"AcroForm").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(!af.has(b"CO"), "replaced page 1 /CO entry must be pruned");
+        // Surviving P0's link to surviving P2 (index 2) remains intact!
+        assert_eq!(read_pdfium_links(&rep_dest, 0)[4].0, Some(2));
+    }
+
+    #[test]
+    fn cross_doc_repeated_source_pages_preserve_cross_links_in_later_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest-plain.pdf");
+        let src = dir.path().join("src-rich.pdf");
+        save_plain_pdf(&dest, 1);
+        build_rich_three_page_form_and_link_pdf(&src, false, true);
+
+        // Insert source pages [0, 1, 0] at index 1 -> [Plain0, Src0_copy1, Src1, Src0_copy2].
+        run_import(&dest, Some(&src), vec![0, 1, 0], 1, 0).unwrap();
+
+        // Batch 0: Src0_copy1 (page 1) links to Src1 (page 2); non-imported src page 2 cleared.
+        let copy1_links = read_pdfium_links(&dest, 1);
+        assert_eq!(copy1_links.len(), 7);
+        assert_eq!(copy1_links[0].0, Some(2));
+        assert_eq!(copy1_links[1].0, Some(2));
+        assert_eq!(copy1_links[2].0, Some(2));
+        assert_eq!(copy1_links[3].0, Some(2));
+        assert_eq!(copy1_links[4].0, None);
+        assert_eq!(copy1_links[5].1.as_deref(), Some("https://example.com/keep"));
+
+        // Batch 0: Src1 (page 2) back-link points to Src0_copy1 (page 1).
+        let p1_links = read_pdfium_links(&dest, 2);
+        assert_eq!(p1_links.len(), 1);
+        assert_eq!(p1_links[0].0, Some(1));
+
+        // Batch 1: Src0_copy2 (page 3) must STILL resolve cross-links to imported Src1 (page 2)
+        // via first_imported_src_to_dst instead of clearing them!
+        let copy2_links = read_pdfium_links(&dest, 3);
+        assert_eq!(copy2_links.len(), 7);
+        assert_eq!(copy2_links[0].0, Some(2));
+        assert_eq!(copy2_links[1].0, Some(2));
+        assert_eq!(copy2_links[2].0, Some(2));
+        assert_eq!(copy2_links[3].0, Some(2));
+        assert_eq!(copy2_links[4].0, None);
+        assert_eq!(copy2_links[5].1.as_deref(), Some("https://example.com/keep"));
+
+        // Batch 0 and Batch 1 have independent disambiguated form fields.
+        let (_, f1) = read_fields(&dest, 1);
+        let (_, f3) = read_fields(&dest, 3);
+        assert_eq!(by_name(&f1, "name")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(by_name(&f3, "name_2")[0].value.as_deref(), Some("Ada"));
     }
 }

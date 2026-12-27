@@ -55,10 +55,10 @@ fn save_logged(
     source: &Path,
     temp: &Path,
     affected_pages: &[u32],
-) -> Result<(), DocumentIoFailure> {
+) -> Result<WriteMode, DocumentIoFailure> {
     let mode = save_mutation_for_pages(document, source, temp, affected_pages)?;
     tracing::info!(operation, write_mode = ?mode, "Sayfa mutasyonu kaydedildi");
-    Ok(())
+    Ok(mode)
 }
 
 #[derive(Clone, Debug)]
@@ -897,15 +897,26 @@ pub(crate) fn import_pages_report(
             )) {
                 return Err(DocumentIoFailure::write("Sayfalar kopyalanamadı"));
             }
-            drop(source_document);
             let inserted = indices.len() as u32;
             // Değiştirilen sayfalar eklenenlerin hemen arkasındadır; sondan başa silinir.
             for offset in (0..replace_count).rev() {
                 bindings.FPDFPage_Delete(document.handle, (at_index + inserted + offset) as c_int);
             }
             let affected_pages: Vec<u32> = (at_index..at_index + inserted).collect();
-            save_logged("import_pages", &document, &target, temp, &affected_pages)?;
+            let write_mode =
+                save_logged("import_pages", &document, &target, temp, &affected_pages)?;
+            // `source_document`, `save_logged` ve `document` kapanışı tamamlanana kadar canlı
+            // kalmalı: `FPDF_ImportPagesByIndex` kopyaladığı bazı dolaylı referanslarda (ör.
+            // içe aktarılmayan `/Parent` veya `/Dest`) kaynak `CPDF_IndirectObjectHolder`
+            // işaretçisini tutabilir; `FPDF_FULL_REWRITE` sırasında `source_document` daha önce
+            // kapatılmışsa PDFium `GetObjectsWithReferences` içinde çöker (SIGSEGV).
             drop(document);
+            drop(source_document);
+            if dest_was_signed && write_mode == WriteMode::Rewritten {
+                return Err(DocumentIoFailure::write(
+                    "İmzalı belge artımlı (incremental) kaydedilemedi; imzaları korumak için tam yeniden yazıma geçilmedi",
+                ));
+            }
 
             let fixup = import_fixup::apply_post_import_fixup(import_fixup::ImportFixupParams {
                 temp_path: temp,
@@ -917,6 +928,7 @@ pub(crate) fn import_pages_report(
                 orig_dest_page_count: page_count,
                 replace_count,
                 dest_was_signed,
+                orig_object_ids_preserved: write_mode != WriteMode::Rewritten,
             })?;
 
             Ok((page_count + inserted - replace_count, at_index, sizes, fixup))
