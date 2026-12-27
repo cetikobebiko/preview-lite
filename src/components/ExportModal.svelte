@@ -11,6 +11,10 @@
     exportSessionTextToFile,
     printSessionPdf,
   } from "../services/backend/index.js";
+  import {
+    PRINT_LABEL_BOUNDS,
+    computeLabelCellSizePoints,
+  } from "../services/backend/contracts.js";
   import { exportErrorMessage } from "../services/app/exportErrorMessage.js";
   import {
     outputConflictMessage,
@@ -53,7 +57,23 @@
   let docFormat = $state("docx");
   
   // Print layout (print_layout in Rust): "as_is" sends the pages unchanged.
-  const PRINT_PAPERS = ["A4", "A3", "A5", "US Letter", "US Legal"];
+  const MM_PER_INCH = 25.4;
+  const PT_PER_INCH = 72;
+  const mmToPoints = (mm) => (mm * PT_PER_INCH) / MM_PER_INCH;
+  const pointsToMm = (pt) => (pt * MM_PER_INCH) / PT_PER_INCH;
+  const parseNumericInput = (raw) =>
+    raw === "" || raw === null || raw === undefined ? Number.NaN : Number(raw);
+
+  const PRINT_PAPERS = [
+    { value: "A4", label: "A4" },
+    { value: "A3", label: "A3" },
+    { value: "A5", label: "A5" },
+    { value: "A6", label: "A6" },
+    { value: "US Letter", label: "US Letter" },
+    { value: "US Legal", label: "US Legal" },
+    { value: "4 x 6 in label (101.6 x 152.4 mm)", label: "4 × 6 inç etiket (101,6 × 152,4 mm)" },
+    { value: "US #10 Envelope (4.125 x 9.5 in)", label: "US #10 Zarf (4,125 × 9,5 inç)" },
+  ];
   const PRINT_MODES = {
     as_is: "Olduğu gibi",
     fit: "Kağıda sığdır",
@@ -62,10 +82,85 @@
     multiple: "Tabakaya birden çok sayfa",
     booklet: "Kitapçık",
     poster: "Poster",
+    labels: "Etiket düzeni",
   };
+  const PRINT_DUPLEX_OPTIONS = [
+    { value: "off", label: "Tek yüz" },
+    { value: "long_edge", label: "Çift yüz (uzun kenar)" },
+    { value: "short_edge", label: "Çift yüz (kısa kenar)" },
+  ];
+  const LABEL_PRESETS = {
+    a4_2x7: {
+      label: "A4 — 2×7 (14 etiket · 99,1 × 38,1 mm)",
+      paper: "A4",
+      orientation: "portrait",
+      columns: 2,
+      rows: 7,
+      marginTopMm: 15.15,
+      marginBottomMm: 15.15,
+      marginLeftMm: 4.65,
+      marginRightMm: 4.65,
+      horizontalGapMm: 2.5,
+      verticalGapMm: 0,
+    },
+    a4_3x7: {
+      label: "A4 — 3×7 (21 etiket · 63,5 × 38,1 mm)",
+      paper: "A4",
+      orientation: "portrait",
+      columns: 3,
+      rows: 7,
+      marginTopMm: 15.15,
+      marginBottomMm: 15.15,
+      marginLeftMm: 7.25,
+      marginRightMm: 7.25,
+      horizontalGapMm: 2.5,
+      verticalGapMm: 0,
+    },
+    a4_3x8: {
+      label: "A4 — 3×8 (24 etiket · 70 × 37 mm)",
+      paper: "A4",
+      orientation: "portrait",
+      columns: 3,
+      rows: 8,
+      marginTopMm: 0.5,
+      marginBottomMm: 0.5,
+      marginLeftMm: 0,
+      marginRightMm: 0,
+      horizontalGapMm: 0,
+      verticalGapMm: 0,
+    },
+    letter_3x10: {
+      label: "US Letter — 3×10 (30 etiket · 66,7 × 25,4 mm)",
+      paper: "US Letter",
+      orientation: "portrait",
+      columns: 3,
+      rows: 10,
+      marginTopMm: 12.7,
+      marginBottomMm: 12.7,
+      marginLeftMm: 4.76,
+      marginRightMm: 4.76,
+      horizontalGapMm: 3.18,
+      verticalGapMm: 0,
+    },
+    shipping_4x6: {
+      label: "4 × 6 inç kargo etiketi (1×1)",
+      paper: "4 x 6 in label (101.6 x 152.4 mm)",
+      orientation: "portrait",
+      columns: 1,
+      rows: 1,
+      marginTopMm: 0,
+      marginBottomMm: 0,
+      marginLeftMm: 0,
+      marginRightMm: 0,
+      horizontalGapMm: 0,
+      verticalGapMm: 0,
+    },
+  };
+
   let printMode = $state("as_is");
   let printPaper = $state("A4");
   let printOrientation = $state("auto");
+  let printDuplex = $state("off");
   let perSheet = $state(2);
   let sheetOrder = $state("horizontal");
   let sheetBorder = $state(false);
@@ -75,15 +170,180 @@
   let posterOverlapMm = $state(10);
   let posterCutMarks = $state(true);
 
-  function printLayout() {
+  let labelPreset = $state("a4_2x7");
+  let labelColumns = $state(2);
+  let labelRows = $state(7);
+  let labelMarginTopMm = $state(15.15);
+  let labelMarginBottomMm = $state(15.15);
+  let labelMarginLeftMm = $state(4.65);
+  let labelMarginRightMm = $state(4.65);
+  let labelHorizontalGapMm = $state(2.5);
+  let labelVerticalGapMm = $state(0);
+  let labelOrder = $state("horizontal");
+  let labelFill = $state("per_page");
+  let labelStartPosition = $state(1);
+  let labelBorder = $state(false);
+  let labelAutoRotate = $state(true);
+
+  function applyLabelPreset(presetId) {
+    labelPreset = presetId;
+    const preset = LABEL_PRESETS[presetId];
+    if (!preset) return;
+    printPaper = preset.paper;
+    printOrientation = preset.orientation;
+    labelColumns = preset.columns;
+    labelRows = preset.rows;
+    labelMarginTopMm = preset.marginTopMm;
+    labelMarginBottomMm = preset.marginBottomMm;
+    labelMarginLeftMm = preset.marginLeftMm;
+    labelMarginRightMm = preset.marginRightMm;
+    labelHorizontalGapMm = preset.horizontalGapMm;
+    labelVerticalGapMm = preset.verticalGapMm;
+    const maxStart = preset.columns * preset.rows;
+    if (!Number.isInteger(Number(labelStartPosition)) || Number(labelStartPosition) > maxStart || Number(labelStartPosition) < 1) {
+      labelStartPosition = 1;
+    }
+  }
+
+  function markCustomLabelPreset() {
+    if (printMode === "labels") {
+      labelPreset = "custom";
+    }
+  }
+
+  function evaluateLabelLayout(pageCount) {
+    const columns = parseNumericInput(labelColumns);
+    const rows = parseNumericInput(labelRows);
+    if (!Number.isInteger(columns) || columns < PRINT_LABEL_BOUNDS.minColumns || columns > PRINT_LABEL_BOUNDS.maxColumns) {
+      return { ok: false, error: `Sütun sayısı ${PRINT_LABEL_BOUNDS.minColumns} ile ${PRINT_LABEL_BOUNDS.maxColumns} arasında tam sayı olmalıdır.` };
+    }
+    if (!Number.isInteger(rows) || rows < PRINT_LABEL_BOUNDS.minRows || rows > PRINT_LABEL_BOUNDS.maxRows) {
+      return { ok: false, error: `Satır sayısı ${PRINT_LABEL_BOUNDS.minRows} ile ${PRINT_LABEL_BOUNDS.maxRows} arasında tam sayı olmalıdır.` };
+    }
+    const cellsPerSheet = columns * rows;
+    if (cellsPerSheet > PRINT_LABEL_BOUNDS.maxCellsPerSheet) {
+      return { ok: false, error: `Tabaka başına etiket sayısı en fazla ${PRINT_LABEL_BOUNDS.maxCellsPerSheet} olabilir (${columns}×${rows} = ${cellsPerSheet}).` };
+    }
+
+    const marginTopMm = parseNumericInput(labelMarginTopMm);
+    const marginBottomMm = parseNumericInput(labelMarginBottomMm);
+    const marginLeftMm = parseNumericInput(labelMarginLeftMm);
+    const marginRightMm = parseNumericInput(labelMarginRightMm);
+    const horizontalGapMm = parseNumericInput(labelHorizontalGapMm);
+    const verticalGapMm = parseNumericInput(labelVerticalGapMm);
+    const measurements = [
+      marginTopMm,
+      marginBottomMm,
+      marginLeftMm,
+      marginRightMm,
+      horizontalGapMm,
+      verticalGapMm,
+    ];
+    if (measurements.some((value) => !Number.isFinite(value) || value < 0)) {
+      return { ok: false, error: "Kenar boşlukları ve etiket aralıkları 0 veya daha büyük olmalıdır." };
+    }
+
+    const startPosition = parseNumericInput(labelStartPosition);
+    if (!Number.isInteger(startPosition) || startPosition < 1 || startPosition > cellsPerSheet) {
+      return { ok: false, error: `Başlangıç konumu 1 ile ${cellsPerSheet} arasında tam sayı olmalıdır.` };
+    }
+
+    const mode = {
+      kind: "labels",
+      columns,
+      rows,
+      marginTopPoints: mmToPoints(marginTopMm),
+      marginBottomPoints: mmToPoints(marginBottomMm),
+      marginLeftPoints: mmToPoints(marginLeftMm),
+      marginRightPoints: mmToPoints(marginRightMm),
+      horizontalGapPoints: mmToPoints(horizontalGapMm),
+      verticalGapPoints: mmToPoints(verticalGapMm),
+      order: labelOrder,
+      fill: labelFill,
+      startPosition,
+      border: labelBorder,
+      autoRotate: labelAutoRotate,
+    };
+
+    const cell = computeLabelCellSizePoints(printPaper, printOrientation, mode);
+    if (!cell || cell.cellW < PRINT_LABEL_BOUNDS.minCellPoints || cell.cellH < PRINT_LABEL_BOUNDS.minCellPoints) {
+      return {
+        ok: false,
+        error: "Her etiket en az 4,2 mm (12 pt) genişlik ve yüksekliğe sahip olmalıdır; kenar boşluğu, aralık veya ızgarayı küçültün.",
+      };
+    }
+
+    const effectivePages = Math.max(1, pageCount);
+    const firstSheetCapacity = cellsPerSheet - (startPosition - 1);
+    const sheetCount =
+      labelFill === "repeat_sheet"
+        ? effectivePages
+        : effectivePages <= firstSheetCapacity
+          ? 1
+          : 1 + Math.ceil((effectivePages - firstSheetCapacity) / cellsPerSheet);
+    if (sheetCount > PRINT_LABEL_BOUNDS.maxSheets) {
+      return { ok: false, error: `Yazdırma tabaka sayısı sınırı (${PRINT_LABEL_BOUNDS.maxSheets}) aşıldı.` };
+    }
+
+    return {
+      ok: true,
+      mode,
+      cellsPerSheet,
+      cellWidthMm: pointsToMm(cell.cellW),
+      cellHeightMm: pointsToMm(cell.cellH),
+      sheetCount,
+    };
+  }
+
+  let selectedPageCountForPreview = $derived.by(() => {
+    const selection = selectPages();
+    return selection.ok && selection.pages.length > 0 ? selection.pages.length : maxPages;
+  });
+
+  let labelFeedback = $derived.by(() => {
+    if (printMode !== "labels") return null;
+    return evaluateLabelLayout(selectedPageCountForPreview);
+  });
+
+  let labelMaxStartPosition = $derived.by(() => {
+    const c = parseNumericInput(labelColumns);
+    const r = parseNumericInput(labelRows);
+    if (!Number.isInteger(c) || !Number.isInteger(r) || c < 1 || r < 1) {
+      return PRINT_LABEL_BOUNDS.maxCellsPerSheet;
+    }
+    return Math.min(c * r, PRINT_LABEL_BOUNDS.maxCellsPerSheet);
+  });
+
+  function formatMm(mm) {
+    return mm.toFixed(1).replace(".", ",");
+  }
+
+  function printLayout(selectedPageCount = maxPages) {
     if (printMode === "as_is") return null;
+    if (printMode === "labels") {
+      const evaluated = evaluateLabelLayout(selectedPageCount);
+      if (!evaluated.ok) return null;
+      return {
+        paper: printPaper,
+        orientation: printOrientation,
+        mode: evaluated.mode,
+      };
+    }
     const mode = { kind: printMode };
     if (printMode === "multiple") Object.assign(mode, { perSheet: Number(perSheet), order: sheetOrder, border: sheetBorder });
     if (printMode === "booklet") Object.assign(mode, { sides: bookletSides, rightBinding: bookletRightBinding });
     if (printMode === "poster") {
-      Object.assign(mode, { percent: Number(posterPercent), overlapPoints: (Number(posterOverlapMm) * 72) / 25.4, cutMarks: posterCutMarks });
+      Object.assign(mode, { percent: Number(posterPercent), overlapPoints: mmToPoints(Number(posterOverlapMm)), cutMarks: posterCutMarks });
     }
-    return { paper: printPaper, orientation: printMode === "booklet" ? "auto" : printOrientation, mode };
+    const layout = {
+      paper: printPaper,
+      orientation: printMode === "booklet" ? "auto" : printOrientation,
+      mode,
+    };
+    if (printMode !== "booklet" && printDuplex !== "off") {
+      layout.duplex = printDuplex;
+    }
+    return layout;
   }
 
   let isExporting = $state(false);
@@ -190,8 +450,22 @@
                   onclose?.();
               }
           } else if (exportType === "print") {
+              if (printMode === "labels") {
+                  const evaluated = evaluateLabelLayout(selectedPages.length);
+                  if (!evaluated.ok) {
+                      errorMsg = evaluated.error;
+                      return;
+                  }
+              } else if (printMode === "poster") {
+                  const pct = parseNumericInput(posterPercent);
+                  const overlap = parseNumericInput(posterOverlapMm);
+                  if (!Number.isFinite(pct) || pct <= 0 || !Number.isFinite(overlap) || overlap < 0) {
+                      errorMsg = "Poster ölçeği 0'dan büyük, bindirme payı 0 veya daha büyük olmalıdır.";
+                      return;
+                  }
+              }
               const ranges = pageRange.trim() ? selectedPages : null;
-              await printSessionPdf(sessionId, contentGeneration, ranges, printLayout());
+              await printSessionPdf(sessionId, contentGeneration, ranges, printLayout(selectedPages.length));
               onsuccess?.("Yazdırma işlemi başlatıldı!");
               onclose?.();
           }
@@ -273,7 +547,16 @@
       <div class="grid gap-3">
         <div class="grid gap-1.5">
           <Label for="print-mode" class="text-xs text-muted-foreground">Sayfa Düzeni</Label>
-          <select id="print-mode" bind:value={printMode} class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+          <select
+            id="print-mode"
+            bind:value={printMode}
+            onchange={(event) => {
+              if (event.currentTarget.value === "labels" && labelPreset !== "custom") {
+                applyLabelPreset(labelPreset);
+              }
+            }}
+            class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          >
             {#each Object.entries(PRINT_MODES) as [value, label] (value)}
               <option {value}>{label}</option>
             {/each}
@@ -283,21 +566,39 @@
           <div class="grid grid-cols-2 gap-3">
             <div class="grid gap-1.5">
               <Label for="print-paper" class="text-xs text-muted-foreground">Kağıt</Label>
-              <select id="print-paper" bind:value={printPaper} class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
-                {#each PRINT_PAPERS as paper (paper)}<option value={paper}>{paper}</option>{/each}
+              <select
+                id="print-paper"
+                bind:value={printPaper}
+                onchange={markCustomLabelPreset}
+                class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+              >
+                {#each PRINT_PAPERS as paper (paper.value)}<option value={paper.value}>{paper.label}</option>{/each}
               </select>
             </div>
             {#if printMode !== "booklet"}
               <div class="grid gap-1.5">
                 <Label for="print-orientation" class="text-xs text-muted-foreground">Yön</Label>
-                <select id="print-orientation" bind:value={printOrientation} class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
-                  <option value="auto">Otomatik</option>
+                <select
+                  id="print-orientation"
+                  bind:value={printOrientation}
+                  onchange={markCustomLabelPreset}
+                  class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+                >
+                  <option value="auto">{printMode === "labels" ? "Otomatik (Dikey)" : "Otomatik"}</option>
                   <option value="portrait">Dikey</option>
                   <option value="landscape">Yatay</option>
                 </select>
               </div>
             {/if}
           </div>
+          {#if printMode !== "booklet" && printMode !== "labels"}
+            <div class="grid gap-1.5">
+              <Label for="print-duplex" class="text-xs text-muted-foreground">Çift yüz</Label>
+              <select id="print-duplex" bind:value={printDuplex} class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+                {#each PRINT_DUPLEX_OPTIONS as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
+              </select>
+            </div>
+          {/if}
         {/if}
         {#if printMode === "multiple"}
           <div class="grid grid-cols-2 gap-3">
@@ -337,7 +638,7 @@
               </select>
             </div>
           </div>
-          <small class="text-xs text-muted-foreground">İki yüz seçiliyken macOS ve Linux'ta kısa kenardan çift taraflı yazdırma istenir.</small>
+          <small class="text-xs text-muted-foreground">İki yüz seçiliyken macOS, Linux ve Windows'ta kısa kenardan çift taraflı yazdırma istenir.</small>
         {:else if printMode === "poster"}
           <div class="grid grid-cols-2 gap-3">
             <div class="grid gap-1.5">
@@ -350,8 +651,132 @@
             </div>
           </div>
           <label class="flex items-center gap-2 text-xs"><input type="checkbox" bind:checked={posterCutMarks} /> Kesim işaretleri</label>
+        {:else if printMode === "labels"}
+          <div class="grid gap-3">
+            <div class="grid gap-1.5">
+              <Label for="print-label-preset" class="text-xs text-muted-foreground">Etiket Şablonu</Label>
+              <select
+                id="print-label-preset"
+                value={labelPreset}
+                onchange={(event) => applyLabelPreset(event.currentTarget.value)}
+                class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+              >
+                {#each Object.entries(LABEL_PRESETS) as [id, preset] (id)}
+                  <option value={id}>{preset.label}</option>
+                {/each}
+                <option value="custom">Özel düzen</option>
+              </select>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="grid gap-1.5">
+                <Label for="print-label-columns" class="text-xs text-muted-foreground">Sütun (1–20)</Label>
+                <Input
+                  id="print-label-columns"
+                  type="number"
+                  min={PRINT_LABEL_BOUNDS.minColumns}
+                  max={PRINT_LABEL_BOUNDS.maxColumns}
+                  step="1"
+                  bind:value={labelColumns}
+                  oninput={markCustomLabelPreset}
+                />
+              </div>
+              <div class="grid gap-1.5">
+                <Label for="print-label-rows" class="text-xs text-muted-foreground">Satır (1–40)</Label>
+                <Input
+                  id="print-label-rows"
+                  type="number"
+                  min={PRINT_LABEL_BOUNDS.minRows}
+                  max={PRINT_LABEL_BOUNDS.maxRows}
+                  step="1"
+                  bind:value={labelRows}
+                  oninput={markCustomLabelPreset}
+                />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-4 gap-2">
+              <div class="grid gap-1.5">
+                <Label for="print-label-margin-top" class="text-xs text-muted-foreground">Üst (mm)</Label>
+                <Input id="print-label-margin-top" type="number" min="0" step="0.1" bind:value={labelMarginTopMm} oninput={markCustomLabelPreset} />
+              </div>
+              <div class="grid gap-1.5">
+                <Label for="print-label-margin-bottom" class="text-xs text-muted-foreground">Alt (mm)</Label>
+                <Input id="print-label-margin-bottom" type="number" min="0" step="0.1" bind:value={labelMarginBottomMm} oninput={markCustomLabelPreset} />
+              </div>
+              <div class="grid gap-1.5">
+                <Label for="print-label-margin-left" class="text-xs text-muted-foreground">Sol (mm)</Label>
+                <Input id="print-label-margin-left" type="number" min="0" step="0.1" bind:value={labelMarginLeftMm} oninput={markCustomLabelPreset} />
+              </div>
+              <div class="grid gap-1.5">
+                <Label for="print-label-margin-right" class="text-xs text-muted-foreground">Sağ (mm)</Label>
+                <Input id="print-label-margin-right" type="number" min="0" step="0.1" bind:value={labelMarginRightMm} oninput={markCustomLabelPreset} />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="grid gap-1.5">
+                <Label for="print-label-gap-h" class="text-xs text-muted-foreground">Yatay aralık (mm)</Label>
+                <Input id="print-label-gap-h" type="number" min="0" step="0.1" bind:value={labelHorizontalGapMm} oninput={markCustomLabelPreset} />
+              </div>
+              <div class="grid gap-1.5">
+                <Label for="print-label-gap-v" class="text-xs text-muted-foreground">Dikey aralık (mm)</Label>
+                <Input id="print-label-gap-v" type="number" min="0" step="0.1" bind:value={labelVerticalGapMm} oninput={markCustomLabelPreset} />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div class="grid gap-1.5">
+                <Label for="print-label-fill" class="text-xs text-muted-foreground">Doldurma modu</Label>
+                <select id="print-label-fill" bind:value={labelFill} class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+                  <option value="per_page">Sıralı (her sayfaya bir etiket)</option>
+                  <option value="repeat_sheet">Tabakaya tekrarla (aynı sayfa)</option>
+                </select>
+              </div>
+              <div class="grid gap-1.5">
+                <Label for="print-label-order" class="text-xs text-muted-foreground">Etiket sırası</Label>
+                <select id="print-label-order" bind:value={labelOrder} class="h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
+                  <option value="horizontal">Yatay</option>
+                  <option value="horizontal_reversed">Yatay (ters)</option>
+                  <option value="vertical">Dikey</option>
+                  <option value="vertical_reversed">Dikey (ters)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 items-end gap-3">
+              <div class="grid gap-1.5">
+                <Label for="print-label-start" class="text-xs text-muted-foreground">Başlangıç konumu (1–{labelMaxStartPosition})</Label>
+                <Input
+                  id="print-label-start"
+                  type="number"
+                  min="1"
+                  max={labelMaxStartPosition}
+                  step="1"
+                  bind:value={labelStartPosition}
+                />
+              </div>
+              <div class="flex flex-col gap-1.5 pb-1">
+                <label class="flex items-center gap-2 text-xs"><input type="checkbox" bind:checked={labelBorder} /> Etiket kenarlığı çiz</label>
+                <label class="flex items-center gap-2 text-xs"><input type="checkbox" bind:checked={labelAutoRotate} /> Etikete sığdırmak için döndür</label>
+              </div>
+            </div>
+
+            {#if labelFeedback}
+              {#if labelFeedback.ok}
+                <div class="rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground" data-testid="label-layout-summary">
+                  Etiket boyutu: {formatMm(labelFeedback.cellWidthMm)} × {formatMm(labelFeedback.cellHeightMm)} mm · Tabakada {labelFeedback.cellsPerSheet} etiket · Tahmini {labelFeedback.sheetCount} tabaka{Number(labelStartPosition) > 1 ? ` · İlk tabakada ${labelStartPosition}. konumdan başlar` : ""}
+                </div>
+              {:else}
+                <div class="rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive" data-testid="label-layout-error">
+                  {labelFeedback.error}
+                </div>
+              {/if}
+            {/if}
+            <small class="text-xs text-muted-foreground">Etiket düzeni tek yüzlü yazdırılır; otomatik yön kağıdı dikey tutar.</small>
+          </div>
         {/if}
-        <p class="text-center text-xs text-muted-foreground">Belge doğrudan işletim sisteminin varsayılan yazdırma kuyruğuna gönderilecektir.</p>
+        <p class="text-center text-xs text-muted-foreground">Belge doğrudan işletim sisteminin varsayılan yazdırma kuyruğuna gönderilecektir.{printMode !== "as_is" ? " Seçili kağıt boyutu ve çift yüz ayarı yazıcı sürücüsüne iletilir." : ""}</p>
       </div>
     {/if}
   </div>

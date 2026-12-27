@@ -197,24 +197,192 @@ const annotationOptionsWire = objectOf(
   },
 );
 
-// print_imposition::PrintLayoutRequest: paper by print_layout::PAPERS name, mode tagged by kind.
-const printLayoutWire = objectOf({
-  paper: stringType,
-  orientation: enumOf("auto", "portrait", "landscape"),
-  mode: objectOf(
-    { kind: enumOf("fit", "actual", "shrink", "scale", "multiple", "booklet", "poster") },
-    {
-      percent: numberType,
-      perSheet: u32Type,
-      order: enumOf("horizontal", "horizontal_reversed", "vertical", "vertical_reversed", "cut_stack"),
-      border: booleanType,
-      sides: enumOf("both", "front", "back"),
-      rightBinding: booleanType,
-      overlapPoints: numberType,
-      cutMarks: booleanType,
-    },
-  ),
+// Mirrors `print_layout::PAPERS` (points, portrait `(width, height)`).
+export const PRINT_PAPER_DIMENSIONS = Object.freeze({
+  "US Letter": Object.freeze([612.0, 792.0]),
+  "US Legal": Object.freeze([612.0, 1008.0]),
+  Tabloid: Object.freeze([792.0, 1224.0]),
+  A3: Object.freeze([841.89, 1190.55]),
+  A4: Object.freeze([595.28, 841.89]),
+  A5: Object.freeze([419.53, 595.28]),
+  A6: Object.freeze([297.64, 419.53]),
+  "ARCH A (9 x 12 in)": Object.freeze([648.0, 864.0]),
+  "ARCH B (12 x 18 in)": Object.freeze([864.0, 1296.0]),
+  "ARCH C (18 x 24 in)": Object.freeze([1296.0, 1728.0]),
+  "ARCH D (24 x 36 in)": Object.freeze([1728.0, 2592.0]),
+  "ARCH E1 (30 x 42 in)": Object.freeze([2160.0, 3024.0]),
+  "ARCH E (36 x 48 in)": Object.freeze([2592.0, 3456.0]),
+  "ANSI C (17 x 22 in)": Object.freeze([1224.0, 1584.0]),
+  "ANSI D (22 x 34 in)": Object.freeze([1584.0, 2448.0]),
+  "ANSI E (34 x 44 in)": Object.freeze([2448.0, 3168.0]),
+  A2: Object.freeze([1190.55, 1683.78]),
+  A1: Object.freeze([1683.78, 2383.94]),
+  A0: Object.freeze([2383.94, 3370.39]),
+  "4 x 6 in label (101.6 x 152.4 mm)": Object.freeze([288.0, 432.0]),
+  "US #10 Envelope (4.125 x 9.5 in)": Object.freeze([297.0, 684.0]),
 });
+
+export const PRINT_LABEL_BOUNDS = Object.freeze({
+  minColumns: 1,
+  maxColumns: 20,
+  minRows: 1,
+  maxRows: 40,
+  maxCellsPerSheet: 256,
+  minCellPoints: 12.0,
+  maxSheets: 10_000,
+});
+
+/**
+ * Computes sheet and single-label cell dimensions in points for a `labels` print layout.
+ * Mirrors `print_layout::layout`: `"auto"` keeps the sheet portrait so physical sticker grids never flip unexpectedly.
+ */
+export function computeLabelCellSizePoints(paper, orientation, mode) {
+  const dims = PRINT_PAPER_DIMENSIONS[paper];
+  if (!dims) return null;
+  const [portraitW, portraitH] = dims;
+  const sheetW = orientation === "landscape" ? portraitH : portraitW;
+  const sheetH = orientation === "landscape" ? portraitW : portraitH;
+  const cellW =
+    (sheetW -
+      mode.marginLeftPoints -
+      mode.marginRightPoints -
+      mode.horizontalGapPoints * (mode.columns - 1)) /
+    mode.columns;
+  const cellH =
+    (sheetH -
+      mode.marginTopPoints -
+      mode.marginBottomPoints -
+      mode.verticalGapPoints * (mode.rows - 1)) /
+    mode.rows;
+  return { sheetW, sheetH, cellW, cellH };
+}
+
+const PRINT_MODE_REQUIRED_FIELDS = Object.freeze({
+  fit: Object.freeze([]),
+  actual: Object.freeze([]),
+  shrink: Object.freeze([]),
+  scale: Object.freeze(["percent"]),
+  multiple: Object.freeze(["perSheet", "order", "border"]),
+  booklet: Object.freeze(["sides", "rightBinding"]),
+  poster: Object.freeze(["percent", "overlapPoints", "cutMarks"]),
+  labels: Object.freeze([
+    "columns",
+    "rows",
+    "marginTopPoints",
+    "marginBottomPoints",
+    "marginLeftPoints",
+    "marginRightPoints",
+    "horizontalGapPoints",
+    "verticalGapPoints",
+    "order",
+    "fill",
+  ]),
+});
+const PRINT_MODE_OPTIONAL_FIELDS = Object.freeze({
+  labels: Object.freeze(["startPosition", "border", "autoRotate"]),
+});
+const PRINT_LABEL_ORDERS = Object.freeze([
+  "horizontal",
+  "horizontal_reversed",
+  "vertical",
+  "vertical_reversed",
+]);
+const nonNegativeNumberType = Object.freeze({ type: "number", min: 0 });
+const printPaperEnum = enumOf(...Object.keys(PRINT_PAPER_DIMENSIONS));
+const printDuplexEnum = enumOf("off", "long_edge", "short_edge");
+
+// print_imposition::PrintLayoutRequest: paper by print_layout::PAPERS name, optional duplex, mode tagged by kind.
+const printLayoutWire = objectOf(
+  {
+    paper: printPaperEnum,
+    orientation: enumOf("auto", "portrait", "landscape"),
+    mode: objectOf(
+      { kind: enumOf("fit", "actual", "shrink", "scale", "multiple", "booklet", "poster", "labels") },
+      {
+        percent: numberType,
+        perSheet: u32Type,
+        order: enumOf("horizontal", "horizontal_reversed", "vertical", "vertical_reversed", "cut_stack"),
+        border: booleanType,
+        sides: enumOf("both", "front", "back"),
+        rightBinding: booleanType,
+        overlapPoints: nonNegativeNumberType,
+        cutMarks: booleanType,
+        columns: Object.freeze({
+          type: "number",
+          integer: true,
+          min: PRINT_LABEL_BOUNDS.minColumns,
+          max: PRINT_LABEL_BOUNDS.maxColumns,
+        }),
+        rows: Object.freeze({
+          type: "number",
+          integer: true,
+          min: PRINT_LABEL_BOUNDS.minRows,
+          max: PRINT_LABEL_BOUNDS.maxRows,
+        }),
+        marginTopPoints: nonNegativeNumberType,
+        marginBottomPoints: nonNegativeNumberType,
+        marginLeftPoints: nonNegativeNumberType,
+        marginRightPoints: nonNegativeNumberType,
+        horizontalGapPoints: nonNegativeNumberType,
+        verticalGapPoints: nonNegativeNumberType,
+        fill: enumOf("per_page", "repeat_sheet"),
+        startPosition: Object.freeze({
+          type: "number",
+          integer: true,
+          min: 1,
+          max: PRINT_LABEL_BOUNDS.maxCellsPerSheet,
+        }),
+        autoRotate: booleanType,
+      },
+      (mode) => {
+        const required = PRINT_MODE_REQUIRED_FIELDS[mode.kind];
+        const optional = PRINT_MODE_OPTIONAL_FIELDS[mode.kind] ?? [];
+        const keys = Object.keys(mode).filter((key) => key !== "kind");
+        if (
+          !required.every((key) => keys.includes(key)) ||
+          !keys.every((key) => required.includes(key) || optional.includes(key))
+        ) {
+          return `print mode ${mode.kind} must carry required fields (${required.join(", ") || "none"}) and only allowed optional fields (${optional.join(", ") || "none"})`;
+        }
+        if ((mode.kind === "scale" || mode.kind === "poster") && mode.percent <= 0) {
+          return `print mode ${mode.kind} percent must be > 0`;
+        }
+        if (mode.kind === "multiple" && (mode.perSheet < 1 || mode.perSheet > 256)) {
+          return "print mode multiple perSheet must be between 1 and 256";
+        }
+        if (mode.kind === "labels") {
+          if (!PRINT_LABEL_ORDERS.includes(mode.order)) {
+            return `labels order must be one of: ${PRINT_LABEL_ORDERS.join(", ")}`;
+          }
+          const cellsPerSheet = mode.columns * mode.rows;
+          if (cellsPerSheet > PRINT_LABEL_BOUNDS.maxCellsPerSheet) {
+            return `labels columns * rows must be <= ${PRINT_LABEL_BOUNDS.maxCellsPerSheet}`;
+          }
+          if (mode.startPosition !== undefined && mode.startPosition > cellsPerSheet) {
+            return `labels startPosition must be between 1 and ${cellsPerSheet}`;
+          }
+        }
+        return null;
+      },
+    ),
+  },
+  {
+    duplex: printDuplexEnum,
+  },
+  (layout) => {
+    if (layout.mode.kind === "labels") {
+      const cell = computeLabelCellSizePoints(layout.paper, layout.orientation, layout.mode);
+      if (
+        !cell ||
+        cell.cellW < PRINT_LABEL_BOUNDS.minCellPoints ||
+        cell.cellH < PRINT_LABEL_BOUNDS.minCellPoints
+      ) {
+        return `labels cell width and height must each be >= ${PRINT_LABEL_BOUNDS.minCellPoints} points`;
+      }
+    }
+    return null;
+  },
+);
 
 const sanitizationAcknowledgementsWire = objectOf({
   acknowledgeSignatureInvalidation: booleanType,
