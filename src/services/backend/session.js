@@ -204,7 +204,8 @@ export const saveSessionSecurityCopy = (sessionId, expectedContentGeneration, op
     }),
   ).promise;
 
-// `layout` (paper, orientation, mode) lays the pages out on sheets; null prints them as they are.
+// `layout` (paper, orientation, optional duplex, mode including labels) lays the pages out on
+// sheets; null prints them as they are.
 export const printSessionPdf = (
   sessionId,
   expectedContentGeneration,

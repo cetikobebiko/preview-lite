@@ -91,6 +91,93 @@ describe("validated backend client", () => {
     });
   });
 
+  it("validates printSessionPdf labels layout, duplex, and paper bounds before invoke", async () => {
+    const base = {
+      jobId: JOB_ID,
+      sessionId: "sid",
+      expectedContentGeneration: 1,
+      pageRange: [0, 1],
+    };
+    const validLabelsMode = {
+      kind: "labels",
+      columns: 2,
+      rows: 7,
+      marginTopPoints: 42.94,
+      marginBottomPoints: 42.94,
+      marginLeftPoints: 13.18,
+      marginRightPoints: 13.18,
+      horizontalGapPoints: 7.09,
+      verticalGapPoints: 0,
+      order: "horizontal",
+      fill: "per_page",
+      startPosition: 1,
+      border: false,
+      autoRotate: true,
+    };
+
+    invokeMock.mockResolvedValue("ok");
+    await callBackend("printSessionPdf", {
+      ...base,
+      layout: { paper: "A4", orientation: "auto", mode: validLabelsMode },
+    });
+    await callBackend("printSessionPdf", {
+      ...base,
+      layout: {
+        paper: "4 x 6 in label (101.6 x 152.4 mm)",
+        orientation: "portrait",
+        mode: {
+          kind: "labels",
+          columns: 1,
+          rows: 1,
+          marginTopPoints: 0,
+          marginBottomPoints: 0,
+          marginLeftPoints: 0,
+          marginRightPoints: 0,
+          horizontalGapPoints: 0,
+          verticalGapPoints: 0,
+          order: "vertical_reversed",
+          fill: "repeat_sheet",
+        },
+      },
+    });
+    await callBackend("printSessionPdf", {
+      ...base,
+      layout: { paper: "US Letter", orientation: "landscape", duplex: "short_edge", mode: { kind: "fit" } },
+    });
+    expect(invokeMock).toHaveBeenCalledTimes(3);
+    invokeMock.mockReset();
+
+    const invalidLayouts = [
+      [{ paper: "B7", orientation: "auto", mode: { kind: "fit" } }, "expected one of"],
+      [{ paper: "A4", orientation: "auto", duplex: "both", mode: { kind: "fit" } }, "expected one of: off, long_edge, short_edge"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, columns: 0 } }, "expected value >= 1"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, columns: 21 } }, "expected value <= 20"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, rows: 41 } }, "expected value <= 40"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, columns: 16, rows: 17 } }, "columns * rows must be <= 256"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, marginTopPoints: -1 } }, "expected value >= 0"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, horizontalGapPoints: -0.5 } }, "expected value >= 0"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, order: "cut_stack" } }, "labels order must be one of"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, fill: "tile" } }, "expected one of: per_page, repeat_sheet"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, startPosition: 0 } }, "expected value >= 1"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, startPosition: 15 } }, "startPosition must be between 1 and 14"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, marginLeftPoints: 300, marginRightPoints: 300 } }, ">= 12 points"],
+      // `auto` keeps A4 portrait (595.28 x 841.89 pt), so 585 pt horizontal margin shrinks cell width below 12 pt even if landscape would fit.
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, columns: 1, rows: 1, marginLeftPoints: 292, marginRightPoints: 292, horizontalGapPoints: 0, verticalGapPoints: 0 } }, ">= 12 points"],
+      [{ paper: "A4", orientation: "auto", mode: { ...validLabelsMode, perSheet: 4 } }, "only allowed optional fields"],
+      [{ paper: "A4", orientation: "auto", mode: { kind: "fit", columns: 2 } }, "only allowed optional fields"],
+    ];
+
+    for (const [layout, message] of invalidLayouts) {
+      await expect(
+        callBackend("printSessionPdf", { ...base, layout }),
+      ).rejects.toMatchObject({
+        command: "print_session_pdf",
+        message: expect.stringContaining(message),
+      });
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("rejects null for non-Option fields and malformed tuples", async () => {
     await expect(
       callBackend("getSessionPageCount", {

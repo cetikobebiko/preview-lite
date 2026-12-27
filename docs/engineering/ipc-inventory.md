@@ -27,6 +27,24 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-27, Item 25 (Print: Labels Layout, Duplex, and Windows Paper/Duplex Propagation):
+> `print_session_pdf` (`printSessionPdf`) keeps its top-level command signature
+> (`jobId, sessionId, expectedContentGeneration, pageRange?, layout?`), and extends
+> `PrintLayoutRequest` (`layout`, camelCase, validated pre-invoke in `contracts.js` against all 21
+> `print_layout::PAPERS` names) with:
+> - optional `duplex` (`"off" | "long_edge" | "short_edge"`, defaulting to `"off"` when omitted;
+>   ignored for `booklet` [which forces `short_edge` for `both` and `off` for `front`/`back`] and
+>   `labels` [always `off`]); propagated to CUPS (`media=` / `sides=`) on macOS/Linux and to the
+>   constant `-EncodedCommand` PowerShell script (`ANTIGRAVITY_PRINT_*` env vars, PrintTicket XML
+>   with `Set-PrintConfiguration` fallback and post-print restore) on Windows;
+> - new `mode.kind = "labels"` variant (`columns` 1..=20, `rows` 1..=40, `columns * rows <= 256`,
+>   non-negative finite `marginTopPoints`/`marginBottomPoints`/`marginLeftPoints`/`marginRightPoints`/
+>   `horizontalGapPoints`/`verticalGapPoints`, derived cell width/height `>= 12.0` pt with `"auto"`
+>   orientation keeping portrait, `order` in `"horizontal" | "horizontal_reversed" | "vertical" |
+>   "vertical_reversed"`, `fill` in `"per_page" | "repeat_sheet"`, optional `startPosition`
+>   `1..=(columns * rows)` [default 1], optional `border` [default false], optional `autoRotate`
+>   [default true]).
+
 > Current-state note — 2026-12-27, Item 24 (XFDF/FDF Support, IRT Replies, and Rich Text):
 > `export_session_xfdf` (`exportSessionXfdf`) accepts an optional validated `format` parameter
 > (`"xfdf" | "fdf"`, defaulting to `"xfdf"` when omitted; invalid strings are rejected pre-invoke by
