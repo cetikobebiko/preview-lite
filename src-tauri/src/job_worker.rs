@@ -244,13 +244,15 @@ pub enum JobCommand {
     InspectPageBoxes {
         request: crate::page_boxes::PageBoxInspectRequest,
     },
-    /// Read-only: the snapshot's comments and/or form values as an XFDF file; see `xfdf`.
+    /// Read-only: the snapshot's comments and/or form values as an XFDF or FDF file; see `xfdf`.
     ExportXfdf {
         include_comments: bool,
         include_fields: bool,
-        /// Written as `<f href>`.
+        /// Written as `<f href>` (XFDF) or `/F (...)` (FDF).
         file_name: String,
         output_name: String,
+        #[serde(default)]
+        format: crate::xfdf::ExchangeFormat,
     },
     /// Writes the distinct images on `pages` (empty: all) as PNG files; see `embedded_images`.
     ExtractEmbeddedImages {
@@ -1213,20 +1215,22 @@ fn execute_command(
             include_fields,
             file_name,
             output_name,
+            format,
         } => {
             let output_path = checked_output_path(job_dir, &output_name)?;
-            let text = crate::xfdf::export_snapshot(
+            let bytes = crate::xfdf::export_snapshot_bytes(
                 snapshot_path,
                 credential,
                 include_comments,
                 include_fields,
                 &file_name,
+                format,
             )
             .map_err(|message| job_failed("SESSION_XFDF_EXPORT_FAILED", message))?;
-            fs::write(&output_path, text).map_err(|error| {
+            fs::write(&output_path, bytes).map_err(|error| {
                 job_failed(
                     "SESSION_JOB_OUTPUT_WRITE_FAILED",
-                    format!("XFDF yazılamadı: {error}"),
+                    format!("XFDF/FDF yazılamadı: {error}"),
                 )
             })?;
             Ok(JobResult::File(output_path))
@@ -2880,11 +2884,11 @@ fn execute_mutate_pdf_command(
         input_name, xfdf, ..
     } = recipe
     {
-        let xfdf_text = load_xfdf_input(job_dir, input_name.as_deref(), xfdf)?;
+        let input_bytes = load_xfdf_input_bytes(job_dir, input_name.as_deref(), xfdf)?;
         copy_mutation_input(snapshot_path, &output_path)?;
-        let (_, summary) = crate::xfdf::import_report_with_summary(
+        let (_, summary) = crate::xfdf::import_bytes_report_with_summary(
             output_path.to_string_lossy().to_string(),
-            xfdf_text,
+            input_bytes,
             credential.map(str::to_string),
         )
         .map_err(|error| {
@@ -3016,20 +3020,20 @@ fn load_staged_mutation_recipe(
     read_json_bounded_reader(file, MAX_STAGED_MUTATION_RECIPE_BYTES)
 }
 
-fn load_xfdf_input(
+fn load_xfdf_input_bytes(
     job_dir: &Path,
     input_name: Option<&str>,
     inline: Option<String>,
-) -> Result<String, JobFailure> {
+) -> Result<Vec<u8>, JobFailure> {
     if let Some(name) = input_name {
         let staged = checked_existing_output_path(job_dir, name)?;
         let metadata = fs::metadata(&staged).map_err(|error| {
-            JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF okunamadı: {error}"))
+            JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF/FDF okunamadı: {error}"))
         })?;
         if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
             return Err(job_failed(
                 "SESSION_XFDF_INVALID",
-                "XFDF dosyası 16 MiB sınırını aşıyor",
+                "XFDF/FDF dosyası 16 MiB sınırını aşıyor",
             ));
         }
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
@@ -3039,22 +3043,19 @@ fn load_xfdf_input(
                     .read_to_end(&mut bytes)
             })
             .map_err(|error| {
-                JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF okunamadı: {error}"))
+                JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF/FDF okunamadı: {error}"))
             })?;
         if bytes.len() > crate::xfdf::MAX_XFDF_BYTES {
             return Err(job_failed(
                 "SESSION_XFDF_INVALID",
-                "XFDF dosyası 16 MiB sınırını aşıyor",
+                "XFDF/FDF dosyası 16 MiB sınırını aşıyor",
             ));
         }
-        return String::from_utf8(bytes).map_err(|error| {
-            JobFailure::new(
-                "SESSION_XFDF_INVALID",
-                format!("XFDF geçerli UTF-8 değil: {error}"),
-            )
-        });
+        return Ok(bytes);
     }
-    inline.ok_or_else(|| job_failed("SESSION_XFDF_INVALID", "XFDF girdisi bulunamadı"))
+    inline
+        .map(String::into_bytes)
+        .ok_or_else(|| job_failed("SESSION_XFDF_INVALID", "XFDF/FDF girdisi bulunamadı"))
 }
 
 fn validate_response_protocol_path(response: &Path) -> Result<(), JobFailure> {
