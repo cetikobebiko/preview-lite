@@ -1,3 +1,5 @@
+mod import_fixup;
+
 use crate::document_io::{
     atomic_write_pdf, ensure_unprotected, AtomicWriteReport, CommitState, DocumentIoError,
     DocumentIoFailure, DocumentIoStage,
@@ -53,10 +55,10 @@ fn save_logged(
     source: &Path,
     temp: &Path,
     affected_pages: &[u32],
-) -> Result<(), DocumentIoFailure> {
+) -> Result<WriteMode, DocumentIoFailure> {
     let mode = save_mutation_for_pages(document, source, temp, affected_pages)?;
     tracing::info!(operation, write_mode = ?mode, "Sayfa mutasyonu kaydedildi");
-    Ok(())
+    Ok(mode)
 }
 
 #[derive(Clone, Debug)]
@@ -797,8 +799,10 @@ const MAX_IMPORTED_PAGES: usize = 10_000;
 /// `replace_count` > 0 ise eklenen sayfalardan hemen sonra gelen o kadar eski sayfa silinir;
 /// böylece `at_index`'ten başlayan sayfalar kaynaktakilerle değiştirilmiş olur.
 ///
-/// PDFium (`FPDF_ImportPagesByIndex`) sayfa içeriğini ve açıklamaları kopyalar; form alanları
-/// belgenin AcroForm'una, bağlantı hedefleri ise yeni sayfalara bağlanmaz.
+/// PDFium (`FPDF_ImportPagesByIndex`) sayfa içeriğini ve açıklamaları kopyalar; ardından
+/// `import_fixup` kopyalanan form alanlarını hedef `/AcroForm`'a artımlı olarak kaydeder,
+/// değiştirilen sayfalardan kalan yetim alanları temizler ve dahili bağlantı hedeflerini yeni
+/// sayfalara yeniden bağlar.
 pub(crate) fn import_pages_report(
     file_path: String,
     source: Option<PathBuf>,
@@ -827,8 +831,10 @@ pub(crate) fn import_pages_report(
             let bindings = pdfium.bindings();
             let document = RawDocument::open_for_mutation(bindings, &target, password.as_deref())?;
             let page_count = u32::from(document.page_count()?);
+            let dest_was_signed = bindings.FPDF_GetSignatureCount(document.handle) > 0;
             // Çoğaltmada kaynak, düzenlenen belgenin ayrı açılmış bir kopyasıdır: PDFium aynı
             // handle'ı hem kaynak hem hedef olarak kullanmaz.
+            let same_document = source.is_none();
             let (source_path, source_password) = match &source {
                 Some(path) => (path.as_path(), None),
                 None => (target.as_path(), password.as_deref()),
@@ -891,17 +897,43 @@ pub(crate) fn import_pages_report(
             )) {
                 return Err(DocumentIoFailure::write("Sayfalar kopyalanamadı"));
             }
-            drop(source_document);
             let inserted = indices.len() as u32;
             // Değiştirilen sayfalar eklenenlerin hemen arkasındadır; sondan başa silinir.
             for offset in (0..replace_count).rev() {
                 bindings.FPDFPage_Delete(document.handle, (at_index + inserted + offset) as c_int);
             }
             let affected_pages: Vec<u32> = (at_index..at_index + inserted).collect();
-            save_logged("import_pages", &document, &target, temp, &affected_pages)?;
-            Ok((page_count + inserted - replace_count, at_index, sizes))
+            let write_mode =
+                save_logged("import_pages", &document, &target, temp, &affected_pages)?;
+            // `source_document`, `save_logged` ve `document` kapanışı tamamlanana kadar canlı
+            // kalmalı: `FPDF_ImportPagesByIndex` kopyaladığı bazı dolaylı referanslarda (ör.
+            // içe aktarılmayan `/Parent` veya `/Dest`) kaynak `CPDF_IndirectObjectHolder`
+            // işaretçisini tutabilir; `FPDF_FULL_REWRITE` sırasında `source_document` daha önce
+            // kapatılmışsa PDFium `GetObjectsWithReferences` içinde çöker (SIGSEGV).
+            drop(document);
+            drop(source_document);
+            if dest_was_signed && write_mode == WriteMode::Rewritten {
+                return Err(DocumentIoFailure::write(
+                    "İmzalı belge artımlı (incremental) kaydedilemedi; imzaları korumak için tam yeniden yazıma geçilmedi",
+                ));
+            }
+
+            let fixup = import_fixup::apply_post_import_fixup(import_fixup::ImportFixupParams {
+                temp_path: temp,
+                orig_dest_path: &target,
+                source_path,
+                same_document,
+                source_indices: &indices,
+                at_index,
+                orig_dest_page_count: page_count,
+                replace_count,
+                dest_was_signed,
+                orig_object_ids_preserved: write_mode != WriteMode::Rewritten,
+            })?;
+
+            Ok((page_count + inserted - replace_count, at_index, sizes, fixup))
         },
-        move |document, (expected_count, at_index, sizes)| {
+        move |document, (expected_count, at_index, sizes, fixup)| {
             let count = u32::from(document.pages().len());
             if count != *expected_count {
                 return Err(DocumentIoFailure::invariant(format!(
@@ -919,6 +951,74 @@ pub(crate) fn import_pages_report(
                     return Err(DocumentIoFailure::invariant(format!(
                         "Eklenen {}. sayfanın boyutu kaynaktakiyle uyuşmuyor",
                         offset + 1
+                    )));
+                }
+            }
+            if fixup.expect_acroform {
+                let info = crate::forms::read_form_info(document);
+                if info.form_type == crate::forms::FormType::None {
+                    return Err(DocumentIoFailure::invariant(
+                        "İçe aktarılan form alanları AcroForm'a kaydedilemedi",
+                    ));
+                }
+                if info.form_type != crate::forms::FormType::XfaFull {
+                    for &page_index in &fixup.imported_form_pages {
+                        let widgets =
+                            crate::forms::read_page_form_fields(document, page_index).map_err(
+                                |error| {
+                                    DocumentIoFailure::invariant(format!(
+                                        "İçe aktarılan sayfa {page_index} form alanları doğrulanamadı: {error:?}"
+                                    ))
+                                },
+                            )?;
+                        if widgets.is_empty() {
+                            return Err(DocumentIoFailure::invariant(format!(
+                                "İçe aktarılan sayfa {page_index} form alanları PDFium tarafından okunamadı"
+                            )));
+                        }
+                    }
+                }
+            }
+            for &(page_index, annot_index, expected_target_page) in &fixup.expected_link_targets {
+                let page_u16 = u16::try_from(page_index).map_err(|_| {
+                    DocumentIoFailure::invariant("Bağlantı doğrulama sayfa indeksi aralık dışında")
+                })?;
+                let page = document.pages().get(page_u16).map_err(|error| {
+                    DocumentIoFailure::invariant(format!(
+                        "Bağlantı doğrulama sayfası {page_index} yüklenemedi: {error}"
+                    ))
+                })?;
+                // pdfium-render 0.8.37'nin `page.links().get()` işlevi `start_pos` olarak
+                // annotation indeksi geçer; `page.annotations().get(annot_index)` doğrudan ilgili
+                // Link annotation'ını verir.
+                let annot = page.annotations().get(annot_index).map_err(|error| {
+                    DocumentIoFailure::invariant(format!(
+                        "Sayfa {page_index} annotation {annot_index} PDFium'da bulunamadı: {error}"
+                    ))
+                })?;
+                let PdfPageAnnotation::Link(ref link_annot) = annot else {
+                    return Err(DocumentIoFailure::invariant(format!(
+                        "Sayfa {page_index} annotation {annot_index} Link türünde değil"
+                    )));
+                };
+                let link = link_annot.link().map_err(|error| {
+                    DocumentIoFailure::invariant(format!(
+                        "Sayfa {page_index} bağlantı {annot_index} okunamadı: {error}"
+                    ))
+                })?;
+                let actual_target = link
+                    .destination()
+                    .and_then(|dest| dest.page_index().ok())
+                    .or_else(|| match link.action() {
+                        Some(PdfAction::LocalDestination(local)) => local
+                            .destination()
+                            .ok()
+                            .and_then(|dest| dest.page_index().ok()),
+                        _ => None,
+                    });
+                if actual_target != Some(expected_target_page) {
+                    return Err(DocumentIoFailure::invariant(format!(
+                        "Sayfa {page_index} bağlantı {annot_index} hedefi {actual_target:?}, beklenen {expected_target_page}"
                     )));
                 }
             }
