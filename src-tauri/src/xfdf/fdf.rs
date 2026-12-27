@@ -17,6 +17,7 @@ const MAX_FDF_CONTAINER_DEPTH: usize = 64;
 const MAX_FDF_TOKENS: usize = 2_000_000;
 const MAX_FDF_STRING_BYTES: usize = MAX_TEXT_CHARS * 4;
 const MAX_FDF_REF_DEPTH: usize = 32;
+const MAX_FDF_FIELD_TRAVERSAL_NODES: usize = MAX_ITEMS * 4;
 
 // ---------------------------------------------------------------------------
 // PDFDocEncoding tablosu (ISO 32000-1 Ek D.2) ve metin kodlama/çözme
@@ -1226,6 +1227,7 @@ fn parse_fdf_fields(
 
     struct Frame<'a> {
         obj: &'a FdfObj,
+        depth: usize,
         prefix: Vec<String>,
         prefix_bytes: usize,
         ancestors: Vec<ObjId>,
@@ -1236,13 +1238,22 @@ fn parse_fdf_fields(
         .rev()
         .map(|obj| Frame {
             obj,
+            depth: 0,
             prefix: Vec::new(),
             prefix_bytes: 0,
             ancestors: Vec::new(),
         })
         .collect();
+    let mut visited_nodes: usize = 0;
 
     while let Some(frame) = stack.pop() {
+        visited_nodes += 1;
+        if visited_nodes > MAX_FDF_FIELD_TRAVERSAL_NODES {
+            return Err("FDF /Fields düğüm sayısı sınırı aşıldı".into());
+        }
+        if frame.depth >= MAX_FIELD_DEPTH {
+            return Err("FDF alan iç içelik sınırı aşıldı".into());
+        }
         let mut ancestors = frame.ancestors;
         if let Some(id) = frame.obj.as_ref() {
             if ancestors.contains(&id) {
@@ -1383,6 +1394,7 @@ fn parse_fdf_fields(
                 for kid in kids.iter().rev() {
                     stack.push(Frame {
                         obj: kid,
+                        depth: frame.depth + 1,
                         prefix: path.clone(),
                         prefix_bytes: path_bytes,
                         ancestors: ancestors.clone(),

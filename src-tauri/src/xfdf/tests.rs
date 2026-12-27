@@ -1,6 +1,7 @@
 use super::*;
 use crate::signature_verification::inspect::inspect_signatures;
 use crate::signature_verification::{ByteRangeStatus, CryptographicIntegrityStatus};
+use lopdf::dictionary;
 
 fn blank_annot(kind: AnnotKind, page: u32, rect: [f32; 4]) -> XfdfAnnotation {
     XfdfAnnotation {
@@ -348,6 +349,43 @@ fn fdf_parser_rejects_adversarial_and_malformed_inputs() {
     let mut huge = b"%FDF-1.2\n".to_vec();
     huge.resize(MAX_XFDF_BYTES + 1, b' ');
     assert!(parse_bytes(&huge).unwrap_err().contains("16 MiB"));
+
+    // 9. Exponential binary DAG bomb in /Kids (40 levels, no /V or /RV) must fail fast!
+    let mut dag_fdf = String::from("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ 2 0 R ] >> >>\nendobj\n");
+    for i in 2..=41 {
+        dag_fdf.push_str(&format!(
+            "{i} 0 obj\n<< /Kids [ {} 0 R {} 0 R ] >>\nendobj\n",
+            i + 1,
+            i + 1
+        ));
+    }
+    dag_fdf.push_str("42 0 obj\n<< >>\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF");
+    assert!(
+        parse_bytes(dag_fdf.as_bytes())
+            .unwrap_err()
+            .contains("düğüm sayısı"),
+        "binary /Kids DAG blowup must be rejected"
+    );
+
+    // 10. Deep /T-less /Kids chain exceeding MAX_FIELD_DEPTH (64) must fail!
+    let mut deep_tless =
+        String::from("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ 2 0 R ] >> >>\nendobj\n");
+    for i in 2..=(MAX_FIELD_DEPTH + 4) {
+        deep_tless.push_str(&format!(
+            "{i} 0 obj\n<< /Kids [ {} 0 R ] >>\nendobj\n",
+            i + 1
+        ));
+    }
+    deep_tless.push_str(&format!(
+        "{} 0 obj\n<< /T (leaf) /V (x) >>\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF",
+        MAX_FIELD_DEPTH + 5
+    ));
+    assert!(
+        parse_bytes(deep_tless.as_bytes())
+            .unwrap_err()
+            .contains("iç içelik"),
+        "/T-less /Kids chain over MAX_FIELD_DEPTH must be rejected"
+    );
 }
 
 #[test]
@@ -703,7 +741,42 @@ fn irt_import_orders_reply_before_parent_and_multi_level_chains_xfdf_and_fdf() {
         assert_eq!(summary.replies, 3);
         assert_eq!(summary.format, format);
 
-        // Verify via export AND via `annotations::enrich_page_annotations`!
+        // Verify via export AND via PDFium + `annotations::enrich_page_annotations`!
+        let enriched = read_enriched_page_annotations(&path, 0);
+        assert_eq!(enriched.len(), 4);
+        let en_by_nm = |nm: &str| {
+            enriched
+                .iter()
+                .find(|a| a.nm.as_deref() == Some(nm))
+                .unwrap_or_else(|| panic!("missing enriched annotation {nm}: {enriched:#?}"))
+        };
+        let en_p1 = en_by_nm("p1");
+        assert_eq!(en_p1.parent_id, None);
+        assert_eq!(en_p1.parent_nm, None);
+        assert_eq!(en_p1.author.as_deref(), Some("Umut"));
+        assert_eq!(en_p1.contents.as_deref(), Some("Ana vurgu"));
+
+        let en_r1 = en_by_nm("r1");
+        assert_eq!(en_r1.parent_id.as_deref(), Some(en_p1.id.as_str()));
+        assert_eq!(en_r1.parent_nm.as_deref(), Some("p1"));
+        assert_eq!(en_r1.reply_type.as_deref(), Some("R"));
+        assert_eq!(en_r1.author.as_deref(), Some("Alice"));
+        assert_eq!(en_r1.subject.as_deref(), Some("Konu-1"));
+        assert_eq!(en_r1.contents.as_deref(), Some("Birinci seviye yanıt"));
+
+        let en_r2 = en_by_nm("r2");
+        assert_eq!(en_r2.parent_id.as_deref(), Some(en_r1.id.as_str()));
+        assert_eq!(en_r2.parent_nm.as_deref(), Some("r1"));
+        assert_eq!(en_r2.reply_type.as_deref(), Some("R"));
+        assert_eq!(en_r2.author.as_deref(), Some("Bob"));
+        assert_eq!(en_r2.contents.as_deref(), Some("İkinci seviye yanıt"));
+
+        let en_g1 = en_by_nm("g1");
+        assert_eq!(en_g1.parent_id.as_deref(), Some(en_p1.id.as_str()));
+        assert_eq!(en_g1.parent_nm.as_deref(), Some("p1"));
+        assert_eq!(en_g1.reply_type.as_deref(), Some("Group"));
+        assert_eq!(en_g1.contents.as_deref(), Some("Grup üyesi"));
+
         let exported =
             export_snapshot_bytes(&path, None, true, false, "chain.pdf", format).unwrap();
         let reparsed = parse_bytes(&exported).unwrap();
@@ -787,6 +860,95 @@ fn irt_import_links_reply_to_existing_annotation_and_disambiguates_nm_collisions
         find("ext-r1-import-1").in_reply_to.as_deref(),
         Some("note-1-import-1")
     );
+
+    // Also verify via production PDFium + `annotations::enrich_page_annotations` readback!
+    let enriched = read_enriched_page_annotations(&path, 0);
+    assert_eq!(enriched.len(), 4);
+    let en = |nm: &str| {
+        enriched
+            .iter()
+            .find(|a| a.nm.as_deref() == Some(nm))
+            .unwrap()
+    };
+    let orig = en("note-1");
+    let ext = en("ext-r1");
+    let remapped_parent = en("note-1-import-1");
+    let remapped_reply = en("ext-r1-import-1");
+    assert_eq!(ext.parent_id.as_deref(), Some(orig.id.as_str()));
+    assert_eq!(ext.parent_nm.as_deref(), Some("note-1"));
+    assert_eq!(ext.reply_type.as_deref(), Some("R"));
+    assert_eq!(
+        remapped_reply.parent_id.as_deref(),
+        Some(remapped_parent.id.as_str())
+    );
+    assert_eq!(remapped_reply.parent_nm.as_deref(), Some("note-1-import-1"));
+    assert_eq!(remapped_reply.reply_type.as_deref(), Some("R"));
+    assert_eq!(remapped_reply.author.as_deref(), Some("Carol"));
+}
+
+fn read_enriched_page_annotations(path: &Path, page_index: u32) -> Vec<crate::annotations::AnnotationData> {
+    let mut items = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+        let doc = crate::pdf_engine::open_pdfium_doc(pdfium, &path.to_string_lossy(), None)?;
+        crate::annotations::read_page_annotations(&doc, page_index)
+    })
+    .unwrap();
+    let lopdf_doc = Document::load(path).unwrap();
+    crate::annotations::enrich_page_annotations(&lopdf_doc, page_index, &mut items);
+    items
+}
+
+#[test]
+fn irt_import_refuses_widget_and_link_as_irt_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = standard_form(dir.path());
+
+    // Attach explicit /NM to an existing Widget annotation and add a Link annotation with /NM.
+    {
+        let mut doc = Document::load(&path).unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let mut annots = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let widget_id = annots[0].as_reference().unwrap();
+        doc.get_dictionary_mut(widget_id).unwrap().set(
+            "NM",
+            Object::String(b"widget-target".to_vec(), StringFormat::Literal),
+        );
+        let link_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![Object::Real(10.0), Object::Real(10.0), Object::Real(60.0), Object::Real(30.0)],
+            "NM" => Object::String(b"link-target".to_vec(), StringFormat::Literal),
+        });
+        annots.push(Object::Reference(link_id));
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Annots", Object::Array(annots));
+        doc.save(&path).unwrap();
+    }
+
+    let xfdf = r##"<xfdf><annots>
+        <text page="0" rect="10,10,30,30" name="reply-to-widget" inreplyto="widget-target" replyType="R"><contents>Widget yanıt denemesi</contents></text>
+        <text page="0" rect="40,10,60,30" name="reply-to-link" inreplyto="link-target" replyType="R"><contents>Link yanıt denemesi</contents></text>
+    </annots></xfdf>"##;
+    import_report(path.to_string_lossy().into_owned(), xfdf.to_string(), None).unwrap();
+
+    // Neither imported note may carry /IRT pointing to the refused Widget or Link parent.
+    let enriched = read_enriched_page_annotations(&path, 0);
+    for nm in ["reply-to-widget", "reply-to-link"] {
+        let item = enriched
+            .iter()
+            .find(|a| a.nm.as_deref() == Some(nm))
+            .unwrap();
+        assert_eq!(item.parent_id, None, "{nm} must not link to refused parent");
+        assert_eq!(item.parent_nm, None, "{nm} must not link to refused parent");
+        assert_eq!(item.reply_type, None, "{nm} must not carry /RT without /IRT");
+    }
 }
 
 #[test]

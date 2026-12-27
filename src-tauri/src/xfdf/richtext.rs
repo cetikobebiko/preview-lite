@@ -301,8 +301,7 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
     let mut drop_depth: usize = 0;
     let mut node_count: usize = 0;
     let mut out = String::new();
-    let mut saw_body_root = false;
-    let mut emitted_any_outside_body = false;
+    let mut body_attrs: Option<Vec<(String, String)>> = None;
 
     loop {
         let event = reader
@@ -345,16 +344,15 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
                     FrameKind::Unwrap => {
                         stack.push(FrameKind::Unwrap);
                     }
-                    FrameKind::Emit(tag) => {
-                        if tag == "body" && stack.len() == 1 && !saw_body_root && out.is_empty() {
-                            saw_body_root = true;
-                        } else if tag == "body" {
-                            // İç içe veya ikinci <body> soyulur, içeriği korunur.
-                            stack.push(FrameKind::Unwrap);
-                            continue;
-                        } else if !saw_body_root && stack.len() == 1 {
-                            emitted_any_outside_body = true;
+                    FrameKind::Emit("body") => {
+                        // İlk üst düzey <body> özniteliklerini sakla; tüm <body> etiketlerini
+                        // soyup en sonda tek kök <body ...>...</body> olarak sarmala.
+                        if body_attrs.is_none() && stack.len() == 1 {
+                            body_attrs = Some(sanitize_attributes("body", &start)?);
                         }
+                        stack.push(FrameKind::Unwrap);
+                    }
+                    FrameKind::Emit(tag) => {
                         let attrs = sanitize_attributes(tag, &start)?;
                         if tag == "br" {
                             write_void_tag(&mut out, tag, &attrs);
@@ -383,16 +381,10 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
                 }
                 if let FrameKind::Emit(tag) = classify_tag(&local) {
                     if tag == "body" {
-                        if stack.len() == 1 && !saw_body_root && out.is_empty() {
-                            saw_body_root = true;
-                            let attrs = sanitize_attributes(tag, &start)?;
-                            write_open_tag(&mut out, tag, &attrs);
-                            out.push_str("</body>");
+                        if body_attrs.is_none() && stack.len() == 1 {
+                            body_attrs = Some(sanitize_attributes("body", &start)?);
                         }
                     } else {
-                        if !saw_body_root && stack.len() == 1 {
-                            emitted_any_outside_body = true;
-                        }
                         let attrs = sanitize_attributes(tag, &start)?;
                         write_void_tag(&mut out, tag, &attrs);
                     }
@@ -422,9 +414,6 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
                     .xml_content(XmlVersion::Implicit1_0)
                     .map_err(|error| format!("Zengin metin çözülemedi: {error}"))?;
                 if !decoded.is_empty() {
-                    if !saw_body_root && stack.len() == 1 && !decoded.trim().is_empty() {
-                        emitted_any_outside_body = true;
-                    }
                     out.push_str(&xml_escape(&decoded));
                 }
             }
@@ -438,9 +427,6 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
                 let entity = format!("&{name};");
                 let resolved = quick_xml::escape::unescape(&entity)
                     .map_err(|error| format!("Zengin metin varlığı çözülemedi: {error}"))?;
-                if !saw_body_root && stack.len() == 1 && !resolved.trim().is_empty() {
-                    emitted_any_outside_body = true;
-                }
                 out.push_str(&xml_escape(&resolved));
             }
             Event::CData(cdata) => {
@@ -449,9 +435,6 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
                 }
                 let text = String::from_utf8_lossy(&cdata);
                 if !text.is_empty() {
-                    if !saw_body_root && stack.len() == 1 && !text.trim().is_empty() {
-                        emitted_any_outside_body = true;
-                    }
                     out.push_str(&xml_escape(&text));
                 }
             }
@@ -463,11 +446,12 @@ pub(crate) fn sanitize_rich_text(raw: &str) -> Result<String, String> {
         }
     }
 
-    let final_xml = if saw_body_root && !emitted_any_outside_body {
-        out.trim().to_string()
-    } else {
-        format!("<body xmlns=\"{XHTML_NS}\">{out}</body>")
-    };
+    let root_attrs =
+        body_attrs.unwrap_or_else(|| vec![("xmlns".to_string(), XHTML_NS.to_string())]);
+    let mut final_xml = String::with_capacity(out.len() + 64);
+    write_open_tag(&mut final_xml, "body", &root_attrs);
+    final_xml.push_str(&out);
+    final_xml.push_str("</body>");
 
     if final_xml.chars().count() > MAX_RICH_TEXT_CHARS {
         return Err("Temizlenmiş zengin metin karakter sınırını aşıyor".into());
@@ -633,6 +617,51 @@ mod tests {
         assert_eq!(
             sanitize_default_style("background: expression(alert(1))"),
             None
+        );
+    }
+
+    #[test]
+    fn always_emits_single_well_formed_body_root_even_with_trailing_or_multiple_bodies() {
+        for raw in [
+            "<body dir=\"ltr\"><p>a</p></body><p>b</p>",
+            "<body><p>a</p></body>trailing text",
+            "leading<body><p>a</p></body>trailing",
+            "<body><p>first</p></body><body><p>second</p></body>",
+        ] {
+            let clean = sanitize_rich_text(raw).unwrap();
+            assert!(
+                clean.starts_with("<body ") && clean.ends_with("</body>"),
+                "must have single <body> root: {clean}"
+            );
+            // Verify well-formed single-root XML via quick-xml event depth tracking.
+            let mut reader = quick_xml::Reader::from_str(&clean);
+            let mut depth = 0usize;
+            let mut root_count = 0usize;
+            loop {
+                match reader.read_event().unwrap() {
+                    Event::Start(_) => {
+                        if depth == 0 {
+                            root_count += 1;
+                        }
+                        depth += 1;
+                    }
+                    Event::Empty(_) => {
+                        if depth == 0 {
+                            root_count += 1;
+                        }
+                    }
+                    Event::End(_) => depth -= 1,
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(depth, 0, "unbalanced XML: {clean}");
+            assert_eq!(root_count, 1, "expected exactly 1 root element: {clean}");
+        }
+        let trailing = sanitize_rich_text("<body dir=\"ltr\"><p>a</p></body><p>b</p>").unwrap();
+        assert_eq!(
+            trailing,
+            "<body xmlns=\"http://www.w3.org/1999/xhtml\" dir=\"ltr\"><p>a</p><p>b</p></body>"
         );
     }
 }

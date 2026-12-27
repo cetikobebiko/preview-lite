@@ -2064,6 +2064,7 @@ fn collect_field_rich_values(doc: &Document) -> HashMap<String, String> {
 
     struct Frame<'a> {
         obj: &'a Object,
+        depth: usize,
         prefix: Vec<String>,
         visited: Vec<ObjectId>,
     }
@@ -2072,12 +2073,19 @@ fn collect_field_rich_values(doc: &Document) -> HashMap<String, String> {
         .rev()
         .map(|obj| Frame {
             obj,
+            depth: 0,
             prefix: Vec::new(),
             visited: Vec::new(),
         })
         .collect();
+    let max_nodes = MAX_ITEMS * 4;
+    let mut visited_nodes = 0usize;
 
     while let Some(frame) = stack.pop() {
+        visited_nodes += 1;
+        if visited_nodes > max_nodes || frame.depth >= MAX_FIELD_DEPTH {
+            continue;
+        }
         let mut visited = frame.visited;
         if let Ok(id) = frame.obj.as_reference() {
             if visited.contains(&id) {
@@ -2114,6 +2122,7 @@ fn collect_field_rich_values(doc: &Document) -> HashMap<String, String> {
             for kid in kids.iter().rev() {
                 stack.push(Frame {
                     obj: kid,
+                    depth: frame.depth + 1,
                     prefix: path.clone(),
                     visited: visited.clone(),
                 });
@@ -2377,6 +2386,7 @@ fn persist_field_rich_values_report(
             let mut target_updates: Vec<(ObjectId, String)> = Vec::new();
             struct Frame {
                 obj: Object,
+                depth: usize,
                 prefix: Vec<String>,
                 visited: Vec<ObjectId>,
             }
@@ -2385,12 +2395,19 @@ fn persist_field_rich_values_report(
                 .rev()
                 .map(|obj| Frame {
                     obj,
+                    depth: 0,
                     prefix: Vec::new(),
                     visited: Vec::new(),
                 })
                 .collect();
+            let max_nodes = MAX_ITEMS * 4;
+            let mut visited_nodes = 0usize;
 
             while let Some(frame) = stack.pop() {
+                visited_nodes += 1;
+                if visited_nodes > max_nodes || frame.depth >= MAX_FIELD_DEPTH {
+                    continue;
+                }
                 let mut visited = frame.visited;
                 let obj_id = frame.obj.as_reference().ok();
                 if let Some(id) = obj_id {
@@ -2433,6 +2450,7 @@ fn persist_field_rich_values_report(
                         for kid in kids.iter().rev() {
                             stack.push(Frame {
                                 obj: kid.clone(),
+                                depth: frame.depth + 1,
                                 prefix: path.clone(),
                                 visited: visited.clone(),
                             });
