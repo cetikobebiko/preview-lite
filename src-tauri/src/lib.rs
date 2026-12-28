@@ -1582,6 +1582,7 @@ pub fn run() {
             document_session::generate_session_rgb_derived_process_preview,
             document_session::extract_session_pages,
             document_session::split_session_pdf,
+            document_session::split_session_pdf_by_size,
             document_session::discard_candidate_session,
             document_session::get_session_page_count,
             document_session::get_session_page_sizes,

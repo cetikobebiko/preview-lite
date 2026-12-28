@@ -3688,3 +3688,209 @@ fn ephemeral_job_worker_compares_documents_across_modes_and_v12_backward_compat(
         "SESSION_JOB_WORKER_CANCELLED"
     );
 }
+
+#[test]
+fn split_by_size_worker_splits_validates_and_cancels_over_ipc() {
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    fn write_sized_pdf(path: &std::path::Path, page_payload_bytes: &[usize]) {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::with_capacity(page_payload_bytes.len());
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &payload_size in page_payload_bytes {
+            let width: i64 = 64;
+            let height: i64 = ((payload_size / (64 * 3)).max(1)) as i64;
+            let pixel_len = (width * height * 3) as usize;
+            let mut pixels = Vec::with_capacity(pixel_len);
+            for _ in 0..pixel_len {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                pixels.push((rng & 0xFF) as u8);
+            }
+            let image_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => width,
+                    "Height" => height,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                pixels,
+            ));
+            let resources_id = doc.add_object(dictionary! {
+                "XObject" => dictionary! {
+                    "Im0" => image_id,
+                },
+            });
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                b"q 200 0 0 200 50 50 cm /Im0 Do Q\n".to_vec(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => page_payload_bytes.len() as i64,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    // 1. Multi-part split + oversized middle page over real subprocess IPC
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = directory.path().join("snapshot.pdf");
+    write_sized_pdf(&snapshot, &[4_000, 4_000, 20_000, 4_000]);
+    let max_bytes = 12 * 1024u64;
+
+    let response = run_worker(
+        directory.path(),
+        401,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "SplitPdfBySize": {
+                    "max_bytes": max_bytes
+                }
+            }
+        }),
+    );
+    let split = &response["result"]["Ok"]["SplitBySizeCopies"];
+    assert_eq!(split["report"]["signaturesInvalidated"], false);
+    let parts = split["parts"].as_array().expect("parts array");
+    assert_eq!(parts.len(), 3, "expected 3 parts: {parts:?}");
+    assert_eq!(parts[0]["startPage"], 0);
+    assert_eq!(parts[0]["endPage"], 1);
+    assert_eq!(parts[0]["exceedsLimit"], false);
+    assert!(parts[0]["byteSize"].as_u64().unwrap() <= max_bytes);
+
+    assert_eq!(parts[1]["startPage"], 2);
+    assert_eq!(parts[1]["endPage"], 2);
+    assert_eq!(parts[1]["exceedsLimit"], true);
+    assert!(parts[1]["byteSize"].as_u64().unwrap() > max_bytes);
+
+    assert_eq!(parts[2]["startPage"], 3);
+    assert_eq!(parts[2]["endPage"], 3);
+    assert_eq!(parts[2]["exceedsLimit"], false);
+    assert!(parts[2]["byteSize"].as_u64().unwrap() <= max_bytes);
+
+    // Scratch trial file must be cleaned up.
+    assert!(!directory.path().join("split-size-trial.pdf").exists());
+
+    // Every produced file must reopen cleanly in a separate validation worker.
+    for (idx, part) in parts.iter().enumerate() {
+        let path = std::path::Path::new(part["path"].as_str().unwrap());
+        assert!(path.is_file());
+        assert_eq!(
+            fs::metadata(path).unwrap().len(),
+            part["byteSize"].as_u64().unwrap()
+        );
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let validation = run_worker(
+            directory.path(),
+            410 + idx as u64,
+            json!({
+                "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+                "snapshot_path": snapshot,
+                "credential": null,
+                "command": {
+                    "ValidateMutationOutput": {
+                        "output_name": file_name
+                    }
+                }
+            }),
+        );
+        assert_eq!(validation["result"]["Ok"], "MutationValidated");
+    }
+
+    // 2. Signed PDF reports signaturesInvalidated = true
+    let signed_dir = tempfile::tempdir().unwrap();
+    let signed_snapshot = signed_dir.path().join("snapshot.pdf");
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/sanitization/signature.pdf"
+        ),
+        &signed_snapshot,
+    )
+    .unwrap();
+    let signed_resp = run_worker(
+        signed_dir.path(),
+        420,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": signed_snapshot,
+            "credential": null,
+            "command": {
+                "SplitPdfBySize": {
+                    "max_bytes": 1024 * 1024
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        signed_resp["result"]["Ok"]["SplitBySizeCopies"]["report"]["signaturesInvalidated"], true,
+        "{signed_resp}"
+    );
+
+    // 3. Invalid max_bytes returns SESSION_JOB_INVALID_SPLIT_SIZE
+    let invalid_resp = run_worker(
+        directory.path(),
+        421,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "SplitPdfBySize": {
+                    "max_bytes": 512
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        invalid_resp["result"]["Err"]["code"],
+        "SESSION_JOB_INVALID_SPLIT_SIZE"
+    );
+
+    // 4. Cooperative cancellation via PREPRESS_CANCELLATION_MARKER
+    fs::write(directory.path().join("prepress-cancel.requested"), b"").unwrap();
+    let cancelled = run_worker(
+        directory.path(),
+        422,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": {
+                "SplitPdfBySize": {
+                    "max_bytes": max_bytes
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        cancelled["result"]["Err"]["code"],
+        "SESSION_JOB_WORKER_CANCELLED"
+    );
+    assert!(!directory.path().join("split-size-trial.pdf").exists());
+}
