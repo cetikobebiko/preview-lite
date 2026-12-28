@@ -77,6 +77,10 @@ export async function splitSessionPdf(sessionId, expectedContentGeneration, rang
   return await manipulationBackend.splitSessionPdf(sessionId, expectedContentGeneration, ranges, outputDir, overwrite);
 }
 
+export async function splitSessionPdfBySize(sessionId, expectedContentGeneration, maxBytes, outputDir, overwrite = false) {
+  return await manipulationBackend.splitSessionPdfBySize(sessionId, expectedContentGeneration, maxBytes, outputDir, overwrite);
+}
+
 // Read-only text and/or visual comparison with another PDF; returns { jobId, promise, cancel }.
 export function startDocumentCompare(
   sessionId,

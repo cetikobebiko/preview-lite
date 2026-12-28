@@ -6,7 +6,7 @@
   import { Button } from "$lib/components/ui/button";
   import { Input } from "$lib/components/ui/input";
   import { Label } from "$lib/components/ui/label";
-  import { mergeSessionPdfs, splitSessionPdf } from "../pdfState.js";
+  import { mergeSessionPdfs, splitSessionPdf, splitSessionPdfBySize } from "../pdfState.js";
   import { createPdfFromImages } from "../services/backend/document.js";
   import { ask, open, save } from "@tauri-apps/plugin-dialog";
   import {
@@ -17,13 +17,21 @@
   import { mergeTargetConflict } from "../services/app/mergeTargetGuard.js";
   import FeatureNotice from "./FeatureNotice.svelte";
   import { parsePageRanges, toPhysicalRanges } from "../utils/pageRanges.js";
-  import { bookmarkRangesText, everyNPagesRangesText } from "../services/splitRanges.js";
+  import {
+    SPLIT_SIZE_PRESETS,
+    bookmarkRangesText,
+    everyNPagesRangesText,
+    formatSplitBySizeSummary,
+    parseSplitMaxBytes,
+  } from "../services/splitRanges.js";
   import { FeatureUnavailableError, guardFeatureAction } from "../featureActionGuard.js";
   import { getFeaturePresentation, getRuntimeFeatureContext } from "../featureRegistry.js";
   import { notifyPluginExportCompleted } from "../services/app/pluginHookDispatcher.js";
   import { copySignatureNote, readSignatureCount, withSignatureLoss } from "../services/copySignatures.js";
 
-  // pageOrder is the display order (viewer.pageOrder); typed numbers are display positions.
+  // pageOrder is the display order (viewer.pageOrder); typed numbers in range mode are display
+  // positions mapped via toPhysicalRanges. Size-based splitting always operates in the document's
+  // physical page order (0-based indices reported as 1-based physical page numbers).
   // outline: top-level bookmarks (viewer.outlineList) for splitting at bookmarks.
   let { currentFilePath = "", maxPages = 0, pageOrder = null, outline = [], sessionId = "", contentGeneration = 0, initialMode = "merge", onclose, onsuccess } = $props();
 
@@ -37,9 +45,15 @@
   let filesToMerge = $state(untrack(() => (currentFilePath ? [currentFilePath] : [])));
   
   // Split state
+  let splitStrategy = $state("ranges"); // 'ranges' or 'size'
   let splitRangesText = $state("1-1");
   let splitEvery = $state(1);
+  let splitMaxSize = $state("10");
+  let splitSizeUnit = $state("MB");
   const bookmarkRanges = $derived(bookmarkRangesText(outline, maxPages, pageOrder));
+  const hasCustomPageOrder = $derived(
+    Array.isArray(pageOrder) && pageOrder.some((physical, display) => physical !== display),
+  );
 
   // Images to PDF: one page per image, in list order.
   const IMAGE_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"];
@@ -66,6 +80,17 @@
 
   function selectMode(nextMode) {
     mode = nextMode;
+    errorMsg = "";
+  }
+
+  function selectSplitStrategy(nextStrategy) {
+    splitStrategy = nextStrategy;
+    errorMsg = "";
+  }
+
+  function applySizePreset(preset) {
+    splitMaxSize = preset.value;
+    splitSizeUnit = preset.unit;
     errorMsg = "";
   }
 
@@ -189,6 +214,11 @@
 
   async function performSplit() {
     errorMsg = "";
+    if (splitStrategy === "size") {
+      await performSplitBySize();
+      return;
+    }
+
     const parsed = parsePageRanges(splitRangesText, maxPages, { mode: "ranges" });
     // The backend splits physical PDF page ranges.
     const physical = parsed.ok ? toPhysicalRanges(parsed.ranges, pageOrder) : parsed;
@@ -204,7 +234,7 @@
         directory: true,
         multiple: false
       });
-      
+
       if (saveDir) {
         let outDir = Array.isArray(saveDir) ? saveDir[0] : saveDir;
         if (!sessionId) throw new Error("Aktif document session bulunamadı.");
@@ -228,8 +258,61 @@
       }
     } catch(e) {
       errorMsg = "Bölme hatası: " + exportErrorMessage(e);
+    } finally {
+      isProcessing = false;
     }
-    isProcessing = false;
+  }
+
+  async function performSplitBySize() {
+    if (maxPages < 1) {
+      errorMsg = "Bölünecek sayfa bulunamadı.";
+      return;
+    }
+    const parsedSize = parseSplitMaxBytes(splitMaxSize, splitSizeUnit);
+    if (!parsedSize.ok) {
+      errorMsg = parsedSize.error;
+      return;
+    }
+    const maxBytes = parsedSize.maxBytes;
+
+    isProcessing = true;
+    try {
+      const saveDir = await open({
+        directory: true,
+        multiple: false,
+      });
+
+      if (saveDir) {
+        const outDir = Array.isArray(saveDir) ? saveDir[0] : saveDir;
+        if (!sessionId) throw new Error("Aktif document session bulunamadı.");
+        const result = await publishWithOverwriteConfirmation(
+          (overwrite) => splitSessionPdfBySize(sessionId, contentGeneration, maxBytes, outDir, overwrite),
+          (names) =>
+            ask(outputConflictMessage(names), {
+              title: "Dosyalar Zaten Var",
+              kind: "warning",
+              okLabel: "Üzerine Yaz",
+              cancelLabel: "İptal",
+            }),
+        );
+        if (result.status === "declined") {
+          errorMsg = "Bölme iptal edildi; mevcut dosyalara dokunulmadı.";
+        } else if (result.status === "completed") {
+          const parts = Array.isArray(result.value?.parts) ? result.value.parts : [];
+          const totalPages = parts.length > 0
+            ? parts.reduce((sum, part) => sum + Math.abs(part.endPage - part.startPage) + 1, 0)
+            : maxPages;
+          notifyPluginExportCompleted("pdf", totalPages);
+          const summary = formatSplitBySizeSummary(result.value, maxBytes);
+          onsuccess?.(withSignatureLoss(summary, result.value, "split"));
+          onclose?.();
+        }
+      }
+    } catch (e) {
+      errorMsg = "Bölme hatası: " + exportErrorMessage(e);
+    } finally {
+      isProcessing = false;
+    }
   }
 </script>
 
@@ -298,17 +381,62 @@
       </div>
     {:else}
       <p class="text-xs text-muted-foreground">Geçerli belgenin toplam sayfa sayısı: {maxPages}</p>
-      <div class="grid gap-1.5">
-        <Label for="split-ranges-input" class="text-xs text-muted-foreground">Bölünecek Aralıklar (Örn: 1-3, 5, 8-10)</Label>
-        <Input id="split-ranges-input" type="text" bind:value={splitRangesText} placeholder="1-5, 8, 11-13" />
+      <div class="grid grid-cols-2 gap-0.5 rounded-md bg-black/5 p-0.5 dark:bg-white/10" role="group" aria-label="Bölme yöntemi">
+        <button type="button" class="rounded-[5px] py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs" aria-pressed={splitStrategy === 'ranges'} disabled={isProcessing} onclick={() => selectSplitStrategy('ranges')}>Sayfa aralıkları</button>
+        <button type="button" class="rounded-[5px] py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs" aria-pressed={splitStrategy === 'size'} disabled={isProcessing} onclick={() => selectSplitStrategy('size')}>Dosya boyutuna göre</button>
       </div>
-      <div class="flex flex-wrap items-center gap-2 text-xs">
-        <span class="text-muted-foreground">Aralıkları doldur:</span>
-        <Input class="h-8 w-16" type="number" min="1" max={maxPages} aria-label="Parça başına sayfa" bind:value={splitEvery} />
-        <Button variant="outline" size="sm" onclick={() => (splitRangesText = everyNPagesRangesText(maxPages, Number(splitEvery)) || splitRangesText)}>Her N sayfada</Button>
-        <Button variant="outline" size="sm" onclick={() => (splitRangesText = bookmarkRanges)} disabled={!bookmarkRanges} title={bookmarkRanges ? "" : "Belgede sayfaya giden üst düzey yer imi yok"}>Üst düzey yer imlerine göre</Button>
-      </div>
-      <p class="text-xs text-muted-foreground">Yukarıdaki her bir aralık için seçtiğiniz klasörde belge adı ve sayfa aralığıyla adlandırılan ayrı bir PDF oluşturulacaktır (ör. rapor_sayfa_1-3.pdf).</p>
+      {#if splitStrategy === 'ranges'}
+        <div class="grid gap-1.5">
+          <Label for="split-ranges-input" class="text-xs text-muted-foreground">Bölünecek Aralıklar (Örn: 1-3, 5, 8-10)</Label>
+          <Input id="split-ranges-input" type="text" bind:value={splitRangesText} placeholder="1-5, 8, 11-13" />
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-muted-foreground">Aralıkları doldur:</span>
+          <Input class="h-8 w-16" type="number" min="1" max={maxPages} aria-label="Parça başına sayfa" bind:value={splitEvery} />
+          <Button variant="outline" size="sm" onclick={() => (splitRangesText = everyNPagesRangesText(maxPages, Number(splitEvery)) || splitRangesText)}>Her N sayfada</Button>
+          <Button variant="outline" size="sm" onclick={() => (splitRangesText = bookmarkRanges)} disabled={!bookmarkRanges} title={bookmarkRanges ? "" : "Belgede sayfaya giden üst düzey yer imi yok"}>Üst düzey yer imlerine göre</Button>
+        </div>
+        <p class="text-xs text-muted-foreground">Yukarıdaki her bir aralık için seçtiğiniz klasörde belge adı ve sayfa aralığıyla adlandırılan ayrı bir PDF oluşturulacaktır (ör. rapor_sayfa_1-3.pdf).</p>
+      {:else}
+        <div class="grid gap-1.5">
+          <Label for="split-max-size-input" class="text-xs text-muted-foreground">Hedef azami dosya boyutu</Label>
+          <div class="flex items-center gap-2">
+            <Input
+              id="split-max-size-input"
+              type="text"
+              inputmode="decimal"
+              bind:value={splitMaxSize}
+              placeholder="10"
+              disabled={isProcessing}
+            />
+            <select
+              id="split-max-size-unit"
+              aria-label="Boyut birimi"
+              bind:value={splitSizeUnit}
+              disabled={isProcessing}
+              class="h-9 rounded-md border border-input bg-background px-2.5 text-sm"
+            >
+              <option value="MB">MB</option>
+              <option value="KB">KB</option>
+            </select>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-muted-foreground">Hızlı seçim:</span>
+          {#each SPLIT_SIZE_PRESETS as preset (preset.label)}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={isProcessing}
+              onclick={() => applySizePreset(preset)}
+            >{preset.label}</Button>
+          {/each}
+        </div>
+        <p class="text-xs text-muted-foreground">Her parça seçtiğiniz klasörde belge adı ve sayfa aralığıyla adlandırılır (ör. rapor_sayfa_1-3.pdf). Tek bir sayfa hedef boyutu tek başına aşıyorsa ayrı bir dosya olarak kaydedilir ve sonuç özetinde bildirilir.</p>
+        {#if hasCustomPageOrder}
+          <p class="rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground" role="note">Dosya boyutuna göre bölme, belgenin fiziksel sayfa sırasını kullanır.</p>
+        {/if}
+      {/if}
       {#if signatureCount > 0}
         <p class="rounded-md bg-amber-500/10 px-3 py-2 text-xs" role="note">{copySignatureNote("split")}</p>
       {/if}

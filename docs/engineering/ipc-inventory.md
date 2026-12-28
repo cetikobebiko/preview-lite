@@ -27,6 +27,19 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-28, Item 27 (Split PDF by Max File Size):
+> A new isolated session snapshot job command `split_session_pdf_by_size`
+> (`splitSessionPdfBySize`, `PROTECTED_CONTRACT_IDS`) is registered in `generate_handler!`:
+> payload `{ jobId, sessionId, expectedContentGeneration, maxBytes, outputDir, overwrite }`
+> (`maxBytes` validated integer in `[10 * 1024, 2 * 1024 * 1024 * 1024]`; invalid values are
+> rejected pre-invoke in `contracts.js` and on the backend with `SESSION_JOB_INVALID_SPLIT_SIZE`,
+> private `outputDir` paths are rejected, and existing output files fail with
+> `SESSION_JOB_OUTPUT_CONFLICT` when `overwrite` is `false`). It runs exclusively inside the
+> ephemeral job worker (`JobCommand::SplitPdfBySize`) with PDFium on the immutable session
+> snapshot, validates each output with `validate_job_pdf_output`, publishes atomically with
+> `accept_job_output_set`, and returns `SessionJobOutcome<SplitBySizeOutcome>`
+> (`{ outputs, parts: [{ startPage, endPage, byteSize, exceedsLimit, outputPath }], signaturesInvalidated }`).
+
 > Current-state note — 2026-12-27, Item 25 (Print: Labels Layout, Duplex, and Windows Paper/Duplex Propagation):
 > `print_session_pdf` (`printSessionPdf`) keeps its top-level command signature
 > (`jobId, sessionId, expectedContentGeneration, pageRange?, layout?`), and extends
@@ -276,6 +289,7 @@ tarafından enjekte edildiği için istemci payload sütunundan çıkarılmışt
 | `scan_with_continuity_camera_into_session` | `job_id: String; session_id: String; expected_content_generation: u64; at_index: u32; page_fit: ScanPageFit` (`{ width, height }` pt, 1–14400, bilinmeyen alan reddedilir); pencere anchor'ı backend'de `WebviewWindow`'dan hesaplanır | `src-tauri/src/lib.rs` (macOS: `continuity_scan::scan_into_session`; diğer platformlar `FEATURE_UNAVAILABLE`), private async. Session-job: tek tarama kapısı (`CONTINUITY_SCAN_BUSY`) → `<instance>/scans/scan-*` (0700) → `antigravity-macos-helper scan` job çocuk süreci (iptal/kapanış/zaman aşımı öldürür) → çıktı doğrulama (yalnız `scan.pdf` / `scan-NNN.jpg\|png`, symlink yok, ≤ 100 sayfa, dosya ≤ 256 MiB, toplam ≤ 512 MiB) → görseller `images_to_pdf::build_pdf_fitted` ile yeni PDF → `ImportPages` mutasyonu (kaynak job dizinine kopyalanır; worker kullanıcı yolunu görmez). Tarama dizini her durumda silinir. Dönüş `SessionJobOutcome<ContinuityScanImport { snapshot, kind }>`; menü seçimsiz kapanırsa `cancelled`; hata kodları `CONTINUITY_SCAN_NO_DEVICE`, `_TIMEOUT`, `_UNSUPPORTED_CONTENT`, `_LIMIT_EXCEEDED`, `_OUTPUT_INVALID`, `_FAILED`; bekleme sırasında belge değiştiyse `STALE_GENERATION` | evet | `src/services/backend/platform.js` (`startContinuityCameraScan`, iptal edilebilir handle) ← `actions.js` `startContinuityCameraScanAction` ← `services/app/continuityScanController.js` |
 | `export_session_notes_markdown` | `job_id: String; session_id: String; expected_content_generation: u64; target_path: String; options: NotesExportOptions` (`{ utcOffsetMinutes?: -720…840 }`, bilinmeyen alan reddedilir) | `src-tauri/src/document_session.rs`, session-job: `reject_private_target` + `.md`/`.txt` hedef → job worker `ExportNotesMarkdown` (`notes_export.rs`, PDFium) → `validate_job_text_output` (UTF-8, ≤ 16 MiB) → `accept_job_output_file` (atomik). Not yoksa `NOTES_EXPORT_EMPTY`, dosya yazılmaz | evet | `src/services/app/notesExportController.js` through `session.js` (`exportSessionNotesMarkdown`, iptal edilebilir handle) |
 | `merge_session_pdfs` | `job_id: String; session_id: String; expected_content_generation: u64; additional_paths: Vec<String>; target_path: String` | `src-tauri/src/document_session.rs`, session-job: `reject_private_target` + girdi limiti (`SESSION_JOB_INPUT_LIMIT_EXCEEDED`) + otoritatif hedef-çakışma koruması (`SESSION_JOB_MERGE_TARGET_CONFLICT`: `target_path` açık oturumun `display_path`'i veya `additional_paths` içindeki herhangi bir dosyayla canonical yol, sembolik bağ veya hardlink/dosya kimliği olarak eşleşirse job worker başlamadan ve yayın öncesinde reddedilir) → job worker `MergePdf` → `validate_job_pdf_output` → `accept_job_output_file` (atomik) | evet | `src/services/app/documentTransformController.js`, `src/components/MergeSplitModal.svelte` through `pdfState.mergeSessionPdfs` / `manipulation.js` |
+| `split_session_pdf_by_size` | `job_id: String; session_id: String; expected_content_generation: u64; max_bytes: u64; output_dir: String; overwrite: bool` | `src-tauri/src/document_session.rs`, session-job: `max_bytes` aralığı (`10 KiB..=2 GiB`, `SESSION_JOB_INVALID_SPLIT_SIZE`) + `reject_private_path(&output_dir)` → job worker `SplitPdfBySize` (PDFium, kooperatif iptal) → `validate_job_pdf_output` → `accept_job_output_set` (atomik; `overwrite=false` çakışmasında `SESSION_JOB_OUTPUT_CONFLICT`) | evet | `src/components/MergeSplitModal.svelte` through `pdfState.splitSessionPdfBySize` / `manipulation.js` |
 
 ## Eşleşme sınıfları
 

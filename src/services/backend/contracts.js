@@ -935,6 +935,12 @@ const formAuthorOp = objectOf(
   },
 );
 
+const splitMaxBytesType = Object.freeze({
+  type: "number",
+  integer: true,
+  min: 10 * 1024,
+  max: 2 * 1024 * 1024 * 1024,
+});
 const compareModeType = enumOf("text", "visual", "both");
 
 const padesSigningLevelType = enumOf("pades_b_b", "pades_b_t", "pades_b_l_t", "pades_b_l_t_a");
@@ -1619,6 +1625,15 @@ export const CONTRACTS = Object.freeze({
     // See exportSessionPagesAsImages.
     overwrite: booleanType,
   }),
+  splitSessionPdfBySize: command("split_session_pdf_by_size", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    maxBytes: splitMaxBytesType,
+    outputDir: stringType,
+    // See exportSessionPagesAsImages.
+    overwrite: booleanType,
+  }),
   detectScannedPages: command("detect_scanned_pages", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,
@@ -1957,6 +1972,7 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "performOcrOnPage",
   "mergeSessionPdfs",
   "splitSessionPdf",
+  "splitSessionPdfBySize",
   "compareSessionPdf",
 ]);
 

@@ -9,6 +9,7 @@ const EXPORT_ERROR_TITLES = Object.freeze({
   SESSION_JOB_OUTPUT_ROLLBACK_FAILED: "Dışa aktarma yarıda kaldı ve tamamen geri alınamadı.",
   SESSION_JOB_WORKER_MEMORY_LIMIT: "İşlem PDF motorunun bellek sınırını aştığı için durduruldu.",
   SESSION_JOB_MERGE_TARGET_CONFLICT: "Birleştirme hedefi kaynak dosyalardan biri olamaz.",
+  SESSION_JOB_INVALID_SPLIT_SIZE: "Geçersiz hedef dosya boyutu.",
 });
 
 const FALLBACK_MESSAGE = "Dışa aktarma başarısız oldu.";
