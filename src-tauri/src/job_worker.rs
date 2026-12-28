@@ -26,7 +26,19 @@ pub(crate) const MAX_JOB_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_JOB_TEXT_CHARS: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_JOB_TEXT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOB_PAGES: usize = 10_000;
+pub(crate) const MIN_SPLIT_MAX_BYTES: u64 = 10 * 1024;
+pub(crate) const MAX_SPLIT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const SPLIT_BY_SIZE_TRIAL_FILE_NAME: &str = "split-size-trial.pdf";
 static NEXT_JOB_WORKER_EXCHANGE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn validate_split_max_bytes(max_bytes: u64) -> Result<(), String> {
+    if !(MIN_SPLIT_MAX_BYTES..=MAX_SPLIT_MAX_BYTES).contains(&max_bytes) {
+        return Err(format!(
+            "Hedef dosya boyutu {MIN_SPLIT_MAX_BYTES} bayt ile {MAX_SPLIT_MAX_BYTES} bayt arasında olmalıdır (girilen: {max_bytes} bayt)"
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct JobPageText {
@@ -229,6 +241,9 @@ pub enum JobCommand {
     },
     SplitPdf {
         ranges: Vec<(u32, u32)>,
+    },
+    SplitPdfBySize {
+        max_bytes: u64,
     },
     MergePdf {
         additional_input_names: Vec<String>,
@@ -577,6 +592,12 @@ pub enum JobResult {
         paths: Vec<PathBuf>,
         report: crate::copy_jobs::CopySignatureReport,
     },
+    /// Size-bounded split outputs; the pages are copied into new documents, so the
+    /// snapshot's signatures are not valid in them.
+    SplitBySizeCopies {
+        parts: Vec<SplitBySizeWorkerPart>,
+        report: crate::copy_jobs::CopySignatureReport,
+    },
     /// Merge output; `report` covers the snapshot and every added input.
     MergedCopy {
         path: PathBuf,
@@ -595,6 +616,17 @@ pub enum JobResult {
     DocTimestampPrepared(crate::signature_signing::PreparedDocTimestampOutcome),
     DocTimestampFinalized(crate::signature_signing::FinalizedDocTimestampOutcome),
     LtvMaterialExtracted(crate::signature_signing::ExtractedLtvMaterial),
+}
+
+/// One size-bounded split part produced inside the job worker directory.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitBySizeWorkerPart {
+    pub path: PathBuf,
+    pub start_page: u32,
+    pub end_page: u32,
+    pub byte_size: u64,
+    pub exceeds_limit: bool,
 }
 
 /// One OCR'd page of a `SearchableCopy` request: the OCR bitmap size and the job-directory
@@ -700,6 +732,7 @@ pub fn run_job(
                 | JobCommand::GenerateRgbDerivedProcessPreview { .. }
                 | JobCommand::ExportNotesMarkdown { .. }
                 | JobCommand::CompareDocuments { .. }
+                | JobCommand::SplitPdfBySize { .. }
         );
         let exchange_id = NEXT_JOB_WORKER_EXCHANGE_ID.fetch_add(1, Ordering::Relaxed);
         let response_path = job_dir.join(format!("worker-response-{exchange_id}.json"));
@@ -1167,6 +1200,11 @@ fn execute_command(
         JobCommand::SplitPdf { ranges } => {
             let (paths, report) = split_pdf(snapshot_path, credential, job_dir, &ranges)?;
             Ok(JobResult::SplitCopies { paths, report })
+        }
+        JobCommand::SplitPdfBySize { max_bytes } => {
+            let (parts, report) =
+                split_pdf_by_size(snapshot_path, credential, job_dir, max_bytes)?;
+            Ok(JobResult::SplitBySizeCopies { parts, report })
         }
         JobCommand::MergePdf {
             additional_input_names,
@@ -2493,33 +2531,209 @@ fn split_pdf(
         }
         let output_path =
             checked_output_path(job_dir, &split_output_file_name(range_index, start))?;
-        let mut output = pdfium.create_new_pdf().map_err(|error| {
-            job_failed(
-                "SESSION_JOB_SPLIT_FAILED",
-                format!("Split PDF oluşturulamadı: {error}"),
-            )
-        })?;
-        for page_index in start..=end {
-            let destination = output.pages().len();
-            output
-                .pages_mut()
-                .copy_page_from_document(&document, page_index as u16, destination)
-                .map_err(|error| {
-                    job_failed(
-                        "SESSION_JOB_SPLIT_FAILED",
-                        format!("Split sayfası kopyalanamadı: {error}"),
-                    )
-                })?;
-        }
-        output.save_to_file(&output_path).map_err(|error| {
-            job_failed(
-                "SESSION_JOB_OUTPUT_WRITE_FAILED",
-                format!("Split çıktısı kaydedilemedi: {error}"),
-            )
-        })?;
+        save_pdf_page_range(&pdfium, &document, start, end, &output_path)?;
         outputs.push(output_path);
     }
     Ok((outputs, report))
+}
+
+struct TrialFileGuard(PathBuf);
+
+impl Drop for TrialFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn save_pdf_page_range(
+    pdfium: &Pdfium,
+    document: &PdfDocument<'_>,
+    start: u32,
+    end: u32,
+    target_path: &Path,
+) -> Result<u64, JobFailure> {
+    let mut output = pdfium.create_new_pdf().map_err(|error| {
+        job_failed(
+            "SESSION_JOB_SPLIT_FAILED",
+            format!("Split PDF oluşturulamadı: {error}"),
+        )
+    })?;
+    for page_index in start..=end {
+        let destination = output.pages().len();
+        output
+            .pages_mut()
+            .copy_page_from_document(document, page_index as u16, destination)
+            .map_err(|error| {
+                job_failed(
+                    "SESSION_JOB_SPLIT_FAILED",
+                    format!("Split sayfası kopyalanamadı: {error}"),
+                )
+            })?;
+    }
+    output.save_to_file(target_path).map_err(|error| {
+        job_failed(
+            "SESSION_JOB_OUTPUT_WRITE_FAILED",
+            format!("Split çıktısı kaydedilemedi: {error}"),
+        )
+    })?;
+    let metadata = fs::metadata(target_path).map_err(|error| {
+        job_failed(
+            "SESSION_JOB_OUTPUT_READ_FAILED",
+            format!("Split çıktısı boyutu okunamadı: {error}"),
+        )
+    })?;
+    Ok(metadata.len())
+}
+
+/// Finds the largest inclusive `end` in `start..=last_page` whose measured byte
+/// size is `<= max_bytes`, using exponential probing followed by binary search.
+/// Returns `(end, exceeds_limit)`. If even `[start..=start]` exceeds `max_bytes`,
+/// returns `(start, true)`.
+fn find_max_fitting_end(
+    start: u32,
+    last_page: u32,
+    max_bytes: u64,
+    mut measure: impl FnMut(u32, u32) -> Result<u64, JobFailure>,
+) -> Result<(u32, bool), JobFailure> {
+    debug_assert!(start <= last_page);
+    let single_size = measure(start, start)?;
+    if single_size > max_bytes {
+        return Ok((start, true));
+    }
+    if start == last_page {
+        return Ok((start, false));
+    }
+
+    let mut best_end = start;
+    let mut fail_end: Option<u32> = None;
+    let mut probe_count: u64 = 2;
+
+    loop {
+        let candidate_end = (u64::from(start) + probe_count - 1).min(u64::from(last_page)) as u32;
+        let candidate_size = measure(start, candidate_end)?;
+        if candidate_size <= max_bytes {
+            best_end = candidate_end;
+            if candidate_end == last_page {
+                break;
+            }
+            probe_count = probe_count.saturating_mul(2);
+        } else {
+            fail_end = Some(candidate_end);
+            break;
+        }
+    }
+
+    if let Some(mut high) = fail_end {
+        while best_end + 1 < high {
+            let mid = best_end + (high - best_end) / 2;
+            let mid_size = measure(start, mid)?;
+            if mid_size <= max_bytes {
+                best_end = mid;
+            } else {
+                high = mid;
+            }
+        }
+    }
+
+    Ok((best_end, false))
+}
+
+fn split_pdf_by_size(
+    snapshot_path: &Path,
+    credential: Option<&str>,
+    job_dir: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<SplitBySizeWorkerPart>, crate::copy_jobs::CopySignatureReport), JobFailure> {
+    validate_split_max_bytes(max_bytes)
+        .map_err(|message| job_failed("SESSION_JOB_INVALID_SPLIT_SIZE", message))?;
+    let marker = job_dir.join(PREPRESS_CANCELLATION_MARKER);
+    let check_cancelled = || {
+        if marker.exists() {
+            Err(job_failed(
+                "SESSION_JOB_WORKER_CANCELLED",
+                "Dosya boyutuna göre bölme işlemi iptal edildi",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+
+    let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+    let document =
+        crate::pdf_engine::open_pdfium_doc(&pdfium, &snapshot_path.to_string_lossy(), credential)
+            .map_err(pdf_open_failed)?;
+    let page_count = usize::from(document.pages().len());
+    if page_count == 0 || page_count > MAX_JOB_PAGES {
+        return Err(job_failed(
+            "SESSION_JOB_INVALID_SPLIT_RANGES",
+            format!("PDF sayfa sayısı bölme sınırları dışında: {page_count}"),
+        ));
+    }
+    let page_count = page_count as u32;
+    let last_page = page_count - 1;
+
+    // Only pages are copied: the signature fields' AcroForm and the signed bytes
+    // stay behind, so no output carries a valid signature of the snapshot.
+    let report = crate::copy_jobs::CopySignatureReport {
+        signatures_invalidated: crate::signature_verification::discovery::copy_loses_signatures(
+            pdfium.bindings(),
+            snapshot_path,
+            credential,
+        ),
+    };
+
+    let trial_path = checked_output_path(job_dir, SPLIT_BY_SIZE_TRIAL_FILE_NAME)?;
+    let _trial_guard = TrialFileGuard(trial_path.clone());
+
+    let mut parts = Vec::new();
+    let mut start: u32 = 0;
+
+    while start < page_count {
+        check_cancelled()?;
+        let mut last_trial: Option<(u32, u32)> = None;
+        let (best_end, single_exceeded) =
+            find_max_fitting_end(start, last_page, max_bytes, |s, e| {
+                check_cancelled()?;
+                let size = save_pdf_page_range(&pdfium, &document, s, e, &trial_path)?;
+                last_trial = Some((s, e));
+                Ok(size)
+            })?;
+
+        let part_index = parts.len();
+        let output_path =
+            checked_output_path(job_dir, &split_output_file_name(part_index, start))?;
+        let byte_size = if last_trial == Some((start, best_end)) && trial_path.is_file() {
+            fs::rename(&trial_path, &output_path).map_err(|error| {
+                job_failed(
+                    "SESSION_JOB_OUTPUT_WRITE_FAILED",
+                    format!("Split çıktısı taşınamadı: {error}"),
+                )
+            })?;
+            fs::metadata(&output_path)
+                .map_err(|error| {
+                    job_failed(
+                        "SESSION_JOB_OUTPUT_READ_FAILED",
+                        format!("Split çıktısı boyutu okunamadı: {error}"),
+                    )
+                })?
+                .len()
+        } else {
+            check_cancelled()?;
+            save_pdf_page_range(&pdfium, &document, start, best_end, &output_path)?
+        };
+
+        parts.push(SplitBySizeWorkerPart {
+            path: output_path,
+            start_page: start,
+            end_page: best_end,
+            byte_size,
+            exceeds_limit: single_exceeded || byte_size > max_bytes,
+        });
+        start = best_end + 1;
+    }
+
+    Ok((parts, report))
 }
 
 fn merge_pdf(
@@ -5005,5 +5219,272 @@ mod tests {
         let err = accumulate_semantic_text_budget(&mut chars_mb, &mut bytes_mb, "🎉🎉🎉", 10, 10)
             .unwrap_err();
         assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
+    }
+
+    fn write_sized_test_pdf(path: &Path, page_payload_bytes: &[usize]) {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::with_capacity(page_payload_bytes.len());
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &payload_size in page_payload_bytes {
+            let width: i64 = 64;
+            let height: i64 = ((payload_size / (64 * 3)).max(1)) as i64;
+            let pixel_len = (width * height * 3) as usize;
+            let mut pixels = Vec::with_capacity(pixel_len);
+            for _ in 0..pixel_len {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                pixels.push((rng & 0xFF) as u8);
+            }
+            let image_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => width,
+                    "Height" => height,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                pixels,
+            ));
+            let resources_id = doc.add_object(dictionary! {
+                "XObject" => dictionary! {
+                    "Im0" => image_id,
+                },
+            });
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                b"q 200 0 0 200 50 50 cm /Im0 Do Q\n".to_vec(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => page_payload_bytes.len() as i64,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    fn pdfium_page_count(path: &Path) -> u32 {
+        let pdfium = crate::pdf_engine::get_pdfium().unwrap();
+        let document =
+            crate::pdf_engine::open_pdfium_doc(&pdfium, &path.to_string_lossy(), None).unwrap();
+        u32::from(document.pages().len())
+    }
+
+    #[test]
+    fn validate_split_max_bytes_enforces_bounds() {
+        assert!(validate_split_max_bytes(0).is_err());
+        assert!(validate_split_max_bytes(MIN_SPLIT_MAX_BYTES - 1).is_err());
+        assert!(validate_split_max_bytes(MIN_SPLIT_MAX_BYTES).is_ok());
+        assert!(validate_split_max_bytes(10 * 1024 * 1024).is_ok());
+        assert!(validate_split_max_bytes(MAX_SPLIT_MAX_BYTES).is_ok());
+        assert!(validate_split_max_bytes(MAX_SPLIT_MAX_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn find_max_fitting_end_uses_logarithmic_trials_and_handles_edge_cases() {
+        // 10_000 pages of 100 bytes each + 500 byte overhead, limit allows 731 pages.
+        let mut trials = 0usize;
+        let (end, exceeds) = find_max_fitting_end(0, 9_999, 500 + 731 * 100, |s, e| {
+            trials += 1;
+            Ok(500 + u64::from(e - s + 1) * 100)
+        })
+        .unwrap();
+        assert_eq!(end, 730);
+        assert!(!exceeds);
+        assert!(trials <= 25, "expected O(log k) trials, got {trials}");
+
+        // Single oversized page.
+        let (end, exceeds) = find_max_fitting_end(3, 10, 10_240, |s, e| {
+            assert_eq!((s, e), (3, 3));
+            Ok(20_000)
+        })
+        .unwrap();
+        assert_eq!(end, 3);
+        assert!(exceeds);
+
+        // Single remaining page that fits.
+        let (end, exceeds) = find_max_fitting_end(5, 5, 10_240, |_, _| Ok(5_000)).unwrap();
+        assert_eq!(end, 5);
+        assert!(!exceeds);
+
+        // All remaining pages fit.
+        let (end, exceeds) =
+            find_max_fitting_end(2, 9, 100_000, |s, e| Ok(u64::from(e - s + 1) * 1_000)).unwrap();
+        assert_eq!(end, 9);
+        assert!(!exceeds);
+    }
+
+    #[test]
+    fn split_by_size_packs_multiple_parts_and_removes_trial_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot.pdf");
+        // 6 pages * ~5 KB each => total > 30 KB; with 14 KB limit we get multiple chunks.
+        write_sized_test_pdf(&snapshot, &[5_000, 5_000, 5_000, 5_000, 5_000, 5_000]);
+        let max_bytes = 14 * 1024;
+
+        let result = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "split-size-job",
+            "split-size-session",
+            JobCommand::SplitPdfBySize { max_bytes },
+        )
+        .unwrap();
+        let JobResult::SplitBySizeCopies { parts, report } = through_ipc(result) else {
+            panic!("expected SplitBySizeCopies");
+        };
+        assert!(!report.signatures_invalidated);
+        assert!(
+            parts.len() > 1,
+            "expected multiple parts, got {}",
+            parts.len()
+        );
+        assert!(
+            !directory.path().join(SPLIT_BY_SIZE_TRIAL_FILE_NAME).exists(),
+            "trial file must be removed before returning"
+        );
+
+        let mut expected_start = 0u32;
+        for (idx, part) in parts.iter().enumerate() {
+            assert_eq!(part.start_page, expected_start);
+            assert!(part.end_page >= part.start_page);
+            assert!(!part.exceeds_limit);
+            assert!(
+                part.byte_size <= max_bytes,
+                "part {idx} exceeded max_bytes: {} > {max_bytes}",
+                part.byte_size
+            );
+            assert_eq!(
+                part.path.file_name().unwrap().to_str().unwrap(),
+                split_output_file_name(idx, part.start_page)
+            );
+            assert_eq!(fs::metadata(&part.path).unwrap().len(), part.byte_size);
+            assert_eq!(
+                pdfium_page_count(&part.path),
+                part.end_page - part.start_page + 1
+            );
+            expected_start = part.end_page + 1;
+        }
+        assert_eq!(expected_start, 6);
+    }
+
+    #[test]
+    fn split_by_size_marks_single_oversized_page_and_continues() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot.pdf");
+        // Page 0: ~2 KB, Page 1: ~20 KB (> 12 KB limit), Page 2: ~2 KB
+        write_sized_test_pdf(&snapshot, &[2_000, 20_000, 2_000]);
+        let max_bytes = 12 * 1024;
+
+        let result = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "split-size-oversized-job",
+            "split-size-oversized-session",
+            JobCommand::SplitPdfBySize { max_bytes },
+        )
+        .unwrap();
+        let JobResult::SplitBySizeCopies { parts, .. } = through_ipc(result) else {
+            panic!("expected SplitBySizeCopies");
+        };
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            (parts[0].start_page, parts[0].end_page, parts[0].exceeds_limit),
+            (0, 0, false)
+        );
+        assert!(parts[0].byte_size <= max_bytes);
+        assert_eq!(
+            (parts[1].start_page, parts[1].end_page, parts[1].exceeds_limit),
+            (1, 1, true)
+        );
+        assert!(parts[1].byte_size > max_bytes);
+        assert_eq!(
+            (parts[2].start_page, parts[2].end_page, parts[2].exceeds_limit),
+            (2, 2, false)
+        );
+        assert!(parts[2].byte_size <= max_bytes);
+        assert!(!directory.path().join(SPLIT_BY_SIZE_TRIAL_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn split_by_size_rejects_invalid_max_bytes_and_honors_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = signature_fixture(directory.path(), UNSIGNED, "snapshot.pdf");
+
+        for invalid in [0, MIN_SPLIT_MAX_BYTES - 1, MAX_SPLIT_MAX_BYTES + 1] {
+            let err = execute_command(
+                directory.path(),
+                &snapshot,
+                None,
+                "split-size-invalid-job",
+                "split-size-invalid-session",
+                JobCommand::SplitPdfBySize { max_bytes: invalid },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "SESSION_JOB_INVALID_SPLIT_SIZE");
+        }
+
+        fs::write(directory.path().join(PREPRESS_CANCELLATION_MARKER), b"").unwrap();
+        let err = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "split-size-cancel-job",
+            "split-size-cancel-session",
+            JobCommand::SplitPdfBySize {
+                max_bytes: MIN_SPLIT_MAX_BYTES,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_WORKER_CANCELLED");
+        assert!(!directory.path().join(SPLIT_BY_SIZE_TRIAL_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn split_by_size_reports_signature_invalidation_for_signed_snapshots() {
+        for (source, expected) in [(SIGNED, true), (UNSIGNED, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let snapshot = signature_fixture(directory.path(), source, "snapshot.pdf");
+            let result = execute_command(
+                directory.path(),
+                &snapshot,
+                None,
+                "split-size-sig-job",
+                "split-size-sig-session",
+                JobCommand::SplitPdfBySize {
+                    max_bytes: 1024 * 1024,
+                },
+            )
+            .unwrap();
+            let JobResult::SplitBySizeCopies { parts, report } = through_ipc(result) else {
+                panic!("expected SplitBySizeCopies");
+            };
+            assert_eq!(report.signatures_invalidated, expected, "{source}");
+            assert_eq!(parts.len(), 1);
+            assert_eq!(pdfium_signature_count(&parts[0].path), 0, "{source}");
+        }
     }
 }

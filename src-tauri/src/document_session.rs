@@ -9665,6 +9665,26 @@ pub struct SplitOutcome {
     pub signatures_invalidated: bool,
 }
 
+/// One size-bounded split output part.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitBySizePart {
+    pub start_page: u32,
+    pub end_page: u32,
+    pub byte_size: u64,
+    pub exceeds_limit: bool,
+    pub output_path: String,
+}
+
+/// Published size-bounded split outputs and whether the snapshot's signatures were lost in them.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitBySizeOutcome {
+    pub outputs: Vec<String>,
+    pub parts: Vec<SplitBySizePart>,
+    pub signatures_invalidated: bool,
+}
+
 #[tauri::command]
 pub async fn split_session_pdf(
     job_id: String,
@@ -9706,6 +9726,110 @@ pub async fn split_session_pdf(
                     accept_job_output_set(&context, sources, &planned, &output_dir, overwrite)?;
                 Ok(SplitOutcome {
                     outputs,
+                    signatures_invalidated: report.signatures_invalidated,
+                })
+            },
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn split_session_pdf_by_size(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    max_bytes: u64,
+    output_dir: String,
+    overwrite: bool,
+    store: State<'_, DocumentSessionStore>,
+) -> Result<SessionJobOutcome<SplitBySizeOutcome>, DocumentSessionError> {
+    store.reject_private_path(Path::new(&output_dir))?;
+    crate::job_worker::validate_split_max_bytes(max_bytes)
+        .map_err(|message| DocumentSessionError::new("SESSION_JOB_INVALID_SPLIT_SIZE", message))?;
+    let stem = session_output_name_stem(&store, &session_id).await;
+    store
+        .run_snapshot_job(
+            &job_id,
+            &session_id,
+            expected_content_generation,
+            move |context| {
+                context.cancellation.check_cancelled()?;
+                let output_dir = PathBuf::from(output_dir);
+                let result = crate::job_worker::run_job(
+                    &context,
+                    JobCommand::SplitPdfBySize { max_bytes },
+                    Duration::from_secs(300),
+                )?;
+                let JobResult::SplitBySizeCopies {
+                    parts: worker_parts,
+                    report,
+                } = result
+                else {
+                    return Err(SessionJobOperationError::failed_with_code(
+                        "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                        "Split-by-size worker beklenmeyen sonuç döndürdü",
+                    ));
+                };
+                if worker_parts.is_empty() {
+                    return Err(SessionJobOperationError::failed_with_code(
+                        "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                        "Split-by-size worker en az bir parça döndürmelidir",
+                    ));
+                }
+                let mut expected_next_page = 0u32;
+                let mut ranges = Vec::with_capacity(worker_parts.len());
+                for part in &worker_parts {
+                    if part.start_page != expected_next_page || part.end_page < part.start_page {
+                        return Err(SessionJobOperationError::failed_with_code(
+                            "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                            "Split-by-size worker tutarsız sayfa aralıkları döndürdü",
+                        ));
+                    }
+                    ranges.push((part.start_page, part.end_page));
+                    expected_next_page = part.end_page.saturating_add(1);
+                }
+                let planned = planned_split_outputs(&ranges, &stem)?;
+                preflight_job_output_set(&output_dir, &planned, overwrite)?;
+                let sources = worker_parts
+                    .iter()
+                    .map(|part| validate_job_pdf_output(&context, &part.path))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let byte_sizes = sources
+                    .iter()
+                    .map(|source| {
+                        fs::metadata(source)
+                            .map(|meta| meta.len())
+                            .map_err(|error| {
+                                SessionJobOperationError::failed_with_code(
+                                    "SESSION_JOB_OUTPUT_READ_FAILED",
+                                    format!("Split çıktısı boyutu okunamadı: {error}"),
+                                )
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let outputs =
+                    accept_job_output_set(&context, sources, &planned, &output_dir, overwrite)?;
+                if outputs.len() != worker_parts.len() {
+                    return Err(SessionJobOperationError::failed_with_code(
+                        "SESSION_JOB_WORKER_PROTOCOL_ERROR",
+                        "Split-by-size çıktı sayısı parça sayısıyla eşleşmedi",
+                    ));
+                }
+                let parts = worker_parts
+                    .into_iter()
+                    .zip(outputs.iter())
+                    .zip(byte_sizes)
+                    .map(|((part, output_path), actual_byte_size)| SplitBySizePart {
+                        start_page: part.start_page,
+                        end_page: part.end_page,
+                        byte_size: actual_byte_size,
+                        exceeds_limit: part.exceeds_limit || actual_byte_size > max_bytes,
+                        output_path: output_path.clone(),
+                    })
+                    .collect();
+                Ok(SplitBySizeOutcome {
+                    outputs,
+                    parts,
                     signatures_invalidated: report.signatures_invalidated,
                 })
             },
@@ -24732,5 +24856,338 @@ mod tests {
             "ReplacementCommitted must clear history"
         );
         assert!(!blob_path.exists());
+    }
+
+    fn write_sized_session_pdf(path: &Path, page_payload_bytes: &[usize]) {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let mut kids = Vec::with_capacity(page_payload_bytes.len());
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for &payload_size in page_payload_bytes {
+            let width: i64 = 64;
+            let height: i64 = ((payload_size / (64 * 3)).max(1)) as i64;
+            let pixel_len = (width * height * 3) as usize;
+            let mut pixels = Vec::with_capacity(pixel_len);
+            for _ in 0..pixel_len {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                pixels.push((rng & 0xFF) as u8);
+            }
+            let image_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => width,
+                    "Height" => height,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                pixels,
+            ));
+            let resources_id = doc.add_object(dictionary! {
+                "XObject" => dictionary! {
+                    "Im0" => image_id,
+                },
+            });
+            let content_id = doc.add_object(Stream::new(
+                dictionary! {},
+                b"q 200 0 0 200 50 50 cm /Im0 Do Q\n".to_vec(),
+            ));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => page_payload_bytes.len() as i64,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.save(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_session_pdf_by_size_rejects_invalid_max_bytes_and_private_output_dir() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("rapor.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &original);
+
+        for invalid_max in [
+            0u64,
+            crate::job_worker::MIN_SPLIT_MAX_BYTES - 1,
+            crate::job_worker::MAX_SPLIT_MAX_BYTES + 1,
+        ] {
+            let err = split_session_pdf_by_size(
+                Uuid::new_v4().to_string(),
+                session_id.clone(),
+                1,
+                invalid_max,
+                documents.path().to_string_lossy().to_string(),
+                false,
+                app.state(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, "SESSION_JOB_INVALID_SPLIT_SIZE");
+        }
+
+        let private_dir = store.temp_root.join("private-split-out");
+        let err = split_session_pdf_by_size(
+            Uuid::new_v4().to_string(),
+            session_id,
+            1,
+            crate::job_worker::MIN_SPLIT_MAX_BYTES,
+            private_dir.to_string_lossy().to_string(),
+            false,
+            app.state(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "DOCUMENT_SESSION_PRIVATE_TARGET");
+        assert!(store.job_registry.lock().active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_session_pdf_by_size_splits_multi_part_and_handles_overwrite_conflicts() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("rapor.pdf");
+        write_sized_session_pdf(&original, &[5_000, 5_000, 5_000, 5_000, 5_000, 5_000]);
+        let output_dir = documents.path().join("split-out");
+        fs::create_dir(&output_dir).unwrap();
+
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &original);
+        let max_bytes = 14 * 1024;
+
+        let SessionJobOutcome::Completed { value: outcome, .. } = split_session_pdf_by_size(
+            Uuid::new_v4().to_string(),
+            session_id.clone(),
+            1,
+            max_bytes,
+            output_dir.to_string_lossy().to_string(),
+            false,
+            app.state(),
+        )
+        .await
+        .unwrap() else {
+            panic!("split_session_pdf_by_size did not complete");
+        };
+
+        assert!(!outcome.signatures_invalidated);
+        assert!(outcome.parts.len() > 1);
+        assert_eq!(outcome.outputs.len(), outcome.parts.len());
+
+        // Verify exact JSON camelCase contract.
+        let wire = serde_json::to_value(&outcome).unwrap();
+        assert!(wire["outputs"].is_array());
+        assert_eq!(wire["signaturesInvalidated"], false);
+        let first_wire = &wire["parts"][0];
+        assert_eq!(first_wire["startPage"], 0);
+        assert!(first_wire["endPage"].is_u64());
+        assert!(first_wire["byteSize"].is_u64());
+        assert_eq!(first_wire["exceedsLimit"], false);
+        assert_eq!(first_wire["outputPath"], outcome.outputs[0]);
+
+        let mut expected_page = 0u32;
+        for (part, output_path) in outcome.parts.iter().zip(&outcome.outputs) {
+            assert_eq!(&part.output_path, output_path);
+            assert_eq!(part.start_page, expected_page);
+            assert!(part.end_page >= part.start_page);
+            assert!(!part.exceeds_limit);
+            assert!(part.byte_size <= max_bytes);
+            assert_eq!(fs::metadata(output_path).unwrap().len(), part.byte_size);
+            expected_page = part.end_page + 1;
+        }
+        assert_eq!(expected_page, 6);
+
+        // Overwrite conflict: re-running with overwrite=false must fail with SESSION_JOB_OUTPUT_CONFLICT.
+        let first_file = PathBuf::from(&outcome.outputs[0]);
+        let sentinel = b"existing-sentinel-bytes";
+        fs::write(&first_file, sentinel).unwrap();
+        let conflict = split_session_pdf_by_size(
+            Uuid::new_v4().to_string(),
+            session_id.clone(),
+            1,
+            max_bytes,
+            output_dir.to_string_lossy().to_string(),
+            false,
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let SessionJobOutcome::Failed { error: failure, .. } = conflict else {
+            panic!("expected conflict failure, got {conflict:?}");
+        };
+        assert_eq!(failure.code, SESSION_JOB_OUTPUT_CONFLICT_CODE);
+        let conflict_names = failure
+            .conflicting_names
+            .as_ref()
+            .map(|names| names.0.as_slice())
+            .unwrap_or(&[]);
+        assert!(
+            conflict_names.contains(
+                &first_file
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            ),
+            "expected first output name in {conflict_names:?}"
+        );
+        assert_eq!(fs::read(&first_file).unwrap(), sentinel);
+
+        // Overwrite=true succeeds and replaces the sentinel with a valid PDF.
+        let SessionJobOutcome::Completed { value: overwritten, .. } = split_session_pdf_by_size(
+            Uuid::new_v4().to_string(),
+            session_id,
+            1,
+            max_bytes,
+            output_dir.to_string_lossy().to_string(),
+            true,
+            app.state(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected overwrite to complete");
+        };
+        assert_eq!(overwritten.outputs, outcome.outputs);
+        assert_ne!(fs::read(&first_file).unwrap(), sentinel);
+        assert!(store.job_registry.lock().active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_session_pdf_by_size_reports_oversized_single_page() {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("buyuk.pdf");
+        write_sized_session_pdf(&original, &[2_000, 20_000, 2_000]);
+        let output_dir = documents.path().join("out");
+        fs::create_dir(&output_dir).unwrap();
+
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &original);
+        let max_bytes = 12 * 1024;
+
+        let SessionJobOutcome::Completed { value: outcome, .. } = split_session_pdf_by_size(
+            Uuid::new_v4().to_string(),
+            session_id,
+            1,
+            max_bytes,
+            output_dir.to_string_lossy().to_string(),
+            false,
+            app.state(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected split to complete");
+        };
+
+        assert_eq!(outcome.parts.len(), 3);
+        assert_eq!(outcome.outputs.len(), 3);
+        assert_eq!(
+            (
+                outcome.parts[0].start_page,
+                outcome.parts[0].end_page,
+                outcome.parts[0].exceeds_limit
+            ),
+            (0, 0, false)
+        );
+        assert_eq!(
+            (
+                outcome.parts[1].start_page,
+                outcome.parts[1].end_page,
+                outcome.parts[1].exceeds_limit
+            ),
+            (1, 1, true)
+        );
+        assert!(outcome.parts[1].byte_size > max_bytes);
+        assert_eq!(
+            (
+                outcome.parts[2].start_page,
+                outcome.parts[2].end_page,
+                outcome.parts[2].exceeds_limit
+            ),
+            (2, 2, false)
+        );
+        assert!(store.job_registry.lock().active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_session_pdf_by_size_works_for_encrypted_and_signed_sessions() {
+        // 1. Encrypted active session
+        let encrypted_dir = tempfile::tempdir().unwrap();
+        let encrypted_out = encrypted_dir.path().join("enc-out");
+        fs::create_dir(&encrypted_out).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let enc_session_id = open_encrypted_test_session(&store, &encrypted_dir);
+
+        let SessionJobOutcome::Completed { value: enc_out, .. } = split_session_pdf_by_size(
+            Uuid::new_v4().to_string(),
+            enc_session_id,
+            1,
+            1024 * 1024,
+            encrypted_out.to_string_lossy().to_string(),
+            false,
+            app.state(),
+        )
+        .await
+        .unwrap() else {
+            panic!("encrypted split-by-size did not complete");
+        };
+        assert_eq!(enc_out.parts.len(), 1);
+        assert!(Path::new(&enc_out.outputs[0]).is_file());
+
+        // 2. Signed vs unsigned signatures_invalidated propagation
+        let signed = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join("sanitization/signature.pdf");
+        for (source, expected) in [(signed, true), (fixture_path("minimal.pdf"), false)] {
+            let docs = tempfile::tempdir().unwrap();
+            let original = docs.path().join("belge.pdf");
+            fs::copy(&source, &original).unwrap();
+            let out_dir = docs.path().join("out");
+            fs::create_dir(&out_dir).unwrap();
+            let app = test_command_app();
+            let store = app.state::<DocumentSessionStore>();
+            let session_id = open_test_session(&store, &original);
+
+            let SessionJobOutcome::Completed { value: outcome, .. } = split_session_pdf_by_size(
+                Uuid::new_v4().to_string(),
+                session_id,
+                1,
+                1024 * 1024,
+                out_dir.to_string_lossy().to_string(),
+                false,
+                app.state(),
+            )
+            .await
+            .unwrap() else {
+                panic!("signed split-by-size did not complete");
+            };
+            assert_eq!(outcome.signatures_invalidated, expected, "{source:?}");
+            assert_eq!(outcome.outputs.len(), 1);
+            assert_eq!(outcome.parts.len(), 1);
+            assert!(store.job_registry.lock().active.is_empty());
+        }
     }
 }
