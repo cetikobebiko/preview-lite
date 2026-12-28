@@ -57,6 +57,17 @@ describe("exportErrorMessage", () => {
     );
   });
 
+  it("explains invalid split max size errors with or without detail", () => {
+    expect(
+      exportErrorMessage(
+        jobError("SESSION_JOB_INVALID_SPLIT_SIZE", "Hedef boyut 10 KB ile 2048 MB arasında olmalıdır."),
+      ),
+    ).toBe("Geçersiz hedef dosya boyutu. Hedef boyut 10 KB ile 2048 MB arasında olmalıdır.");
+    expect(exportErrorMessage(jobError("SESSION_JOB_INVALID_SPLIT_SIZE", ""))).toBe(
+      "Geçersiz hedef dosya boyutu.",
+    );
+  });
+
   it("falls back to the raw message without an Error: prefix", () => {
     expect(exportErrorMessage(jobError("SESSION_JOB_WORKER_CRASHED", "Worker çöktü"))).toBe(
       "Worker çöktü",

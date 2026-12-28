@@ -11,6 +11,11 @@ export const splitSessionPdf = (sessionId, expectedContentGeneration, ranges, ou
     callBackend("splitSessionPdf", { jobId, sessionId, expectedContentGeneration, ranges, outputDir, overwrite }),
   ).promise;
 
+export const splitSessionPdfBySize = (sessionId, expectedContentGeneration, maxBytes, outputDir, overwrite = false) =>
+  runSessionJob(sessionId, (jobId) =>
+    callBackend("splitSessionPdfBySize", { jobId, sessionId, expectedContentGeneration, maxBytes, outputDir, overwrite }),
+  ).promise;
+
 // Returns { jobId, promise, cancel }; the promise resolves to the comparison.
 export const startDocumentCompare = (
   sessionId,

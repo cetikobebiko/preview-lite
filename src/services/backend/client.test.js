@@ -205,6 +205,36 @@ describe("validated backend client", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
+  it("validates splitSessionPdfBySize maxBytes bounds and payload fields before invoke", async () => {
+    const base = {
+      jobId: JOB_ID,
+      sessionId: "sid",
+      expectedContentGeneration: 1,
+      outputDir: "/tmp",
+      overwrite: false,
+    };
+    invokeMock.mockResolvedValue("ok");
+    await callBackend("splitSessionPdfBySize", { ...base, maxBytes: 10 * 1024 });
+    await callBackend("splitSessionPdfBySize", { ...base, maxBytes: 2 * 1024 * 1024 * 1024, overwrite: true });
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    invokeMock.mockReset();
+
+    for (const [payload, message] of [
+      [{ ...base, maxBytes: 10 * 1024 - 1 }, "expected value >= 10240"],
+      [{ ...base, maxBytes: 2 * 1024 * 1024 * 1024 + 1 }, "expected value <= 2147483648"],
+      [{ ...base, maxBytes: 0 }, "expected value >= 10240"],
+      [{ ...base, maxBytes: 10_240.5 }, "expected integer"],
+      [{ ...base, maxBytes: null }, "null is not allowed"],
+      [{ ...base, maxBytes: 10_240, extra: true }, "extra: unknown field"],
+    ]) {
+      await expect(callBackend("splitSessionPdfBySize", payload)).rejects.toMatchObject({
+        command: "split_session_pdf_by_size",
+        message: expect.stringContaining(message),
+      });
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it("rejects integer values outside the Rust type range", async () => {
     await expect(
       callBackend("renderSessionThumbnail", {

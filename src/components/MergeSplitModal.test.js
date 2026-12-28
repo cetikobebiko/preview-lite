@@ -9,6 +9,7 @@ const dialogMocks = vi.hoisted(() => ({
 const pdfStateMocks = vi.hoisted(() => ({
   mergeSessionPdfs: vi.fn(),
   splitSessionPdf: vi.fn(),
+  splitSessionPdfBySize: vi.fn(),
 }));
 
 const sessionMocks = vi.hoisted(() => ({
@@ -327,5 +328,228 @@ describe("MergeSplitModal signatures", () => {
     const { onsuccess } = renderModal(signaturesInvalidated ? 1 : 0, "split");
     await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
     await waitFor(() => expect(onsuccess).toHaveBeenCalledWith(message));
+  });
+});
+
+describe("MergeSplitModal split by size", () => {
+  const originalAnimate = Element.prototype.animate;
+  const originalAlert = window.alert;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    Element.prototype.animate = vi.fn(() => ({ finished: Promise.resolve(), cancel: vi.fn(), onfinish: null }));
+    window.alert = vi.fn();
+    sessionMocks.getSessionFormInfo.mockResolvedValue({ form_type: "None", signature_count: 0 });
+    dialogMocks.open.mockResolvedValue("/out");
+    pdfStateMocks.splitSessionPdfBySize.mockResolvedValue({
+      outputs: ["/out/doc_sayfa_1-5.pdf", "/out/doc_sayfa_6-10.pdf"],
+      parts: [
+        { startPage: 0, endPage: 4, byteSize: 4_000_000, exceedsLimit: false, outputPath: "/out/doc_sayfa_1-5.pdf" },
+        { startPage: 5, endPage: 9, byteSize: 3_500_000, exceedsLimit: false, outputPath: "/out/doc_sayfa_6-10.pdf" },
+      ],
+      signaturesInvalidated: false,
+    });
+  });
+
+  afterEach(() => {
+    Element.prototype.animate = originalAnimate;
+    window.alert = originalAlert;
+  });
+
+  async function openSplitBySize(extraProps = {}) {
+    const onclose = vi.fn();
+    const onsuccess = vi.fn();
+    render(MergeSplitModal, {
+      props: {
+        currentFilePath: "/doc.pdf",
+        maxPages: 10,
+        sessionId: "session-1",
+        contentGeneration: 4,
+        initialMode: "split",
+        onclose,
+        onsuccess,
+        ...extraProps,
+      },
+    });
+    const sizeTab = screen.getByRole("button", { name: "Dosya boyutuna göre" });
+    await fireEvent.click(sizeTab);
+    return { onclose, onsuccess };
+  }
+
+  it("switches to size mode with 10 MB default and preserves range mode switching", async () => {
+    await openSplitBySize();
+
+    expect(screen.getByRole("button", { name: "Dosya boyutuna göre" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Sayfa aralıkları" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByLabelText(/Hedef azami dosya boyutu/).value).toBe("10");
+    expect(screen.getByLabelText("Boyut birimi").value).toBe("MB");
+    expect(screen.getByText(/Tek bir sayfa hedef boyutu tek başına aşıyorsa/)).toBeTruthy();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Sayfa aralıkları" }));
+    expect(screen.getByLabelText(/Bölünecek Aralıklar/)).toBeTruthy();
+  });
+
+  it.each([
+    ["", "MB", "Hedef dosya boyutunu girin."],
+    ["abc", "MB", "geçerli bir sayı"],
+    ["0", "MB", "0'dan büyük"],
+    ["-5", "MB", "0'dan büyük"],
+    ["9", "KB", "en az 10 KB"],
+    ["2049", "MB", "en fazla 2048 MB"],
+  ])("shows inline validation error for (%j, %j) without calling the backend", async (value, unit, message) => {
+    await openSplitBySize();
+    await fireEvent.change(screen.getByLabelText("Boyut birimi"), { target: { value: unit } });
+    await fireEvent.input(screen.getByLabelText(/Hedef azami dosya boyutu/), { target: { value } });
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    expect(screen.getByRole("alert").textContent).toContain(message);
+    expect(dialogMocks.open).not.toHaveBeenCalled();
+    expect(pdfStateMocks.splitSessionPdfBySize).not.toHaveBeenCalled();
+  });
+
+  it("applies preset buttons (5 MB, 10 MB, 25 MB) and resets unit to MB", async () => {
+    const { onclose } = await openSplitBySize();
+    await fireEvent.change(screen.getByLabelText("Boyut birimi"), { target: { value: "KB" } });
+    await fireEvent.input(screen.getByLabelText(/Hedef azami dosya boyutu/), { target: { value: "5" } });
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+    expect(screen.getByRole("alert").textContent).toContain("en az 10 KB");
+
+    await fireEvent.click(screen.getByRole("button", { name: "25 MB" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText(/Hedef azami dosya boyutu/).value).toBe("25");
+    expect(screen.getByLabelText("Boyut birimi").value).toBe("MB");
+
+    await fireEvent.click(screen.getByRole("button", { name: "5 MB" }));
+    expect(screen.getByLabelText(/Hedef azami dosya boyutu/).value).toBe("5");
+
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+    await waitFor(() => expect(onclose).toHaveBeenCalled());
+    expect(pdfStateMocks.splitSessionPdfBySize).toHaveBeenCalledWith(
+      "session-1",
+      4,
+      5 * 1024 * 1024,
+      "/out",
+      false,
+    );
+  });
+
+  it("supports decimal MB and KB targets and reports normal split success + plugin hook", async () => {
+    const { onclose, onsuccess } = await openSplitBySize();
+    await fireEvent.input(screen.getByLabelText(/Hedef azami dosya boyutu/), { target: { value: "2.5" } });
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    await waitFor(() => expect(onclose).toHaveBeenCalled());
+    expect(pdfStateMocks.splitSessionPdfBySize).toHaveBeenCalledWith(
+      "session-1",
+      4,
+      2_621_440,
+      "/out",
+      false,
+    );
+    expect(pluginHookMocks.notifyPluginExportCompleted).toHaveBeenCalledWith("pdf", 10);
+    expect(onsuccess).toHaveBeenCalledWith("PDF 2 parçaya bölündü ve klasöre kaydedildi.");
+  });
+
+  it("reports oversized single pages (1-based) in onsuccess summary", async () => {
+    pdfStateMocks.splitSessionPdfBySize.mockResolvedValueOnce({
+      outputs: ["/out/doc_sayfa_1-2.pdf", "/out/doc_sayfa_3.pdf", "/out/doc_sayfa_4-5.pdf"],
+      parts: [
+        { startPage: 0, endPage: 1, byteSize: 4_000_000, exceedsLimit: false, outputPath: "/out/doc_sayfa_1-2.pdf" },
+        { startPage: 2, endPage: 2, byteSize: 12_500_000, exceedsLimit: true, outputPath: "/out/doc_sayfa_3.pdf" },
+        { startPage: 3, endPage: 4, byteSize: 3_000_000, exceedsLimit: false, outputPath: "/out/doc_sayfa_4-5.pdf" },
+      ],
+      signaturesInvalidated: false,
+    });
+    const { onclose, onsuccess } = await openSplitBySize({ maxPages: 5 });
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    await waitFor(() => expect(onclose).toHaveBeenCalled());
+    expect(pluginHookMocks.notifyPluginExportCompleted).toHaveBeenCalledWith("pdf", 5);
+    expect(onsuccess).toHaveBeenCalledWith(
+      "PDF 3 parçaya bölündü ve klasöre kaydedildi. Hedef boyutu (10 MB) tek başına aşan sayfa: 3.",
+    );
+  });
+
+  it("handles overwrite conflict confirmation and decline cleanly", async () => {
+    const conflictError = Object.assign(new Error("conflict"), {
+      code: "SESSION_JOB_OUTPUT_CONFLICT",
+      jobOutcome: {
+        status: "failed",
+        error: {
+          code: "SESSION_JOB_OUTPUT_CONFLICT",
+          conflictingNames: ["doc_sayfa_1-5.pdf"],
+        },
+      },
+    });
+
+    // Decline first
+    pdfStateMocks.splitSessionPdfBySize.mockRejectedValueOnce(conflictError);
+    dialogMocks.ask.mockResolvedValueOnce(false);
+    const { onclose, onsuccess } = await openSplitBySize();
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("mevcut dosyalara dokunulmadı"));
+    expect(onclose).not.toHaveBeenCalled();
+    expect(onsuccess).not.toHaveBeenCalled();
+    expect(pluginHookMocks.notifyPluginExportCompleted).not.toHaveBeenCalled();
+
+    // Confirm on retry
+    pdfStateMocks.splitSessionPdfBySize.mockRejectedValueOnce(conflictError);
+    dialogMocks.ask.mockResolvedValueOnce(true);
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    await waitFor(() => expect(onclose).toHaveBeenCalled());
+    expect(pdfStateMocks.splitSessionPdfBySize).toHaveBeenLastCalledWith(
+      "session-1",
+      4,
+      10 * 1024 * 1024,
+      "/out",
+      true,
+    );
+    expect(onsuccess).toHaveBeenCalledWith("PDF 2 parçaya bölündü ve klasöre kaydedildi.");
+  });
+
+  it("maps SESSION_JOB_INVALID_SPLIT_SIZE backend errors inline", async () => {
+    pdfStateMocks.splitSessionPdfBySize.mockRejectedValueOnce(
+      Object.assign(new Error("Boyut 10 KB ile 2048 MB arasında olmalıdır."), {
+        code: "SESSION_JOB_INVALID_SPLIT_SIZE",
+      }),
+    );
+    const { onclose } = await openSplitBySize();
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe(
+        "Bölme hatası: Geçersiz hedef dosya boyutu. Boyut 10 KB ile 2048 MB arasında olmalıdır.",
+      ),
+    );
+    expect(onclose).not.toHaveBeenCalled();
+  });
+
+  it("shows signature note in size mode and appends signature loss to onsuccess", async () => {
+    sessionMocks.getSessionFormInfo.mockResolvedValue({ form_type: "AcroForm", signature_count: 2 });
+    pdfStateMocks.splitSessionPdfBySize.mockResolvedValueOnce({
+      outputs: ["/out/doc_sayfa_1.pdf", "/out/doc_sayfa_2-3.pdf"],
+      parts: [
+        { startPage: 0, endPage: 0, byteSize: 15_000_000, exceedsLimit: true, outputPath: "/out/doc_sayfa_1.pdf" },
+        { startPage: 1, endPage: 2, byteSize: 2_000_000, exceedsLimit: false, outputPath: "/out/doc_sayfa_2-3.pdf" },
+      ],
+      signaturesInvalidated: true,
+    });
+    const { onsuccess } = await openSplitBySize({ maxPages: 3 });
+
+    expect(await screen.findByText(/Bölünen dosyalara yalnız sayfalar kopyalanır/)).toBeTruthy();
+    await fireEvent.click(screen.getByText("Böl ve Kaydet", { selector: "button" }));
+
+    await waitFor(() =>
+      expect(onsuccess).toHaveBeenCalledWith(
+        "PDF 2 parçaya bölündü ve klasöre kaydedildi. Hedef boyutu (10 MB) tek başına aşan sayfa: 1. Belgedeki dijital imzalar bölünen dosyalarda geçerli değildir.",
+      ),
+    );
+  });
+
+  it("notes physical page order when pageOrder differs from document order", async () => {
+    await openSplitBySize({ maxPages: 3, pageOrder: [2, 0, 1] });
+    expect(screen.getByText(/belgenin fiziksel sayfa sırasını kullanır/)).toBeTruthy();
   });
 });
