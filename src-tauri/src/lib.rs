@@ -65,6 +65,7 @@ pub mod signature_signing;
 pub mod signature_trust;
 pub mod signature_verification;
 pub mod signing_broker;
+pub mod ttf_subset;
 pub mod tts;
 pub mod worker;
 pub mod xfdf;

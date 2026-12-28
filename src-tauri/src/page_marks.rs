@@ -22,8 +22,10 @@
 //! point): döndürülmüş sayfada üstbilgi okuyucunun gördüğü üst kenardadır.
 //!
 //! Metin yalnız WinAnsi karakterleri taşıyorsa standart Helvetica kullanılır (gömülmez). Türkçe
-//! ğ ş ı İ gibi karakterlerde bulunan ilk TrueType sistem fontu tümüyle gömülür; PDFium alt küme
-//! çıkarmadığı için bu, dosyaya işlem başına birkaç yüz kB ekler.
+//! ğ ş ı İ gibi karakterlerde bulunan ilk TrueType sistem fontu, hedef sayfalarda fiilen çizilecek
+//! Unicode karakter kümesine göre salt-Rust alt kümeleme ([`crate::ttf_subset`]) ile küçültülüp
+//! gömülür; alt kümeleme desteklenmeyen bir font biçiminde (örn. CFF/OTF veya TTC) ya da beklenmeyen
+//! bir tablo düzeninde hata verirse mevcut davranış korunarak tam font baytlarına geri düşülür.
 
 use crate::annotations::PageDisplayTransform;
 use crate::document_io::{
@@ -34,7 +36,7 @@ use crate::incremental_save::{save_mutation_for_pages, RawDocument, RawPage};
 use lopdf::Object;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::raw::{c_int, c_ulong};
 use std::path::{Path, PathBuf};
 
@@ -467,14 +469,71 @@ impl DisplayFrame {
     }
 }
 
+/// `c` WinAnsi (Windows-1252) ile yazılabilir mi.
+fn win_ansi_char(c: char) -> bool {
+    const EXTRA: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+    matches!(c as u32, 0x20..=0x7E | 0xA0..=0xFF)
+        || matches!(c, '\n' | '\r' | '\t')
+        || EXTRA.contains(c)
+}
+
 /// `text` WinAnsi (Windows-1252) ile yazılabilir mi; değilse TrueType gömülür.
 pub(crate) fn win_ansi(text: &str) -> bool {
-    const EXTRA: &str = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
-    text.chars().all(|c| {
-        matches!(c as u32, 0x20..=0x7E | 0xA0..=0xFF)
-            || matches!(c, '\n' | '\r' | '\t')
-            || EXTRA.contains(c)
-    })
+    text.chars().all(win_ansi_char)
+}
+
+/// İşlemin tüm hedef sayfalarda fiilen çizeceği Unicode skaler değerlerini toplar.
+/// Metin çizmeyen işlemlerde (`Background`, `Remove`) `None` döner.
+fn collect_rendered_chars(
+    op: &PageMarkOp,
+    target_count: usize,
+    page_count: u32,
+) -> Result<Option<BTreeSet<char>>, DocumentIoFailure> {
+    match op {
+        PageMarkOp::HeaderFooter { spec, .. } => {
+            let bates0 = spec
+                .texts
+                .iter()
+                .find_map(|text| bates_start(text))
+                .unwrap_or(1);
+            let mut chars = BTreeSet::new();
+            for position in 0..target_count {
+                let number = spec
+                    .start_number
+                    .checked_add(position as u32)
+                    .ok_or_else(|| DocumentIoFailure::preflight("Sayfa numaraları çok büyük"))?;
+                let bates = bates0
+                    .checked_add(position as u64)
+                    .ok_or_else(|| DocumentIoFailure::preflight("Bates numaraları çok büyük"))?;
+                for template in &spec.texts {
+                    if template.trim().is_empty() {
+                        continue;
+                    }
+                    let expanded =
+                        expand(template, number, page_count as usize, bates, spec.date);
+                    for line in expanded.lines() {
+                        if !line.trim().is_empty() {
+                            chars.extend(line.chars());
+                        }
+                    }
+                }
+            }
+            Ok(Some(chars))
+        }
+        PageMarkOp::Watermark { spec, .. } => {
+            let mut chars = BTreeSet::new();
+            for line in spec
+                .text
+                .trim()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+            {
+                chars.extend(line.chars());
+            }
+            Ok(Some(chars))
+        }
+        PageMarkOp::Background { .. } | PageMarkOp::Remove { .. } => Ok(None),
+    }
 }
 
 /// Belgeye yüklenmiş bir font; düşerken bırakılır.
@@ -484,10 +543,69 @@ struct LoadedFont<'a> {
 }
 
 impl<'a> LoadedFont<'a> {
-    fn load(document: &RawDocument<'a>, needs_unicode: bool) -> Result<Self, DocumentIoFailure> {
-        let bindings = document.bindings;
-        let handle = if needs_unicode {
-            let bytes = SYSTEM_FONT_CANDIDATES
+    fn load_truetype_bytes(
+        document: &RawDocument<'a>,
+        bytes: &[u8],
+    ) -> Result<FPDF_FONT, DocumentIoFailure> {
+        let size = u32::try_from(bytes.len())
+            .map_err(|_| DocumentIoFailure::preflight("Sistem fontu çok büyük"))?;
+        Ok(document.bindings.FPDFText_LoadFont(
+            document.handle,
+            bytes.as_ptr(),
+            size,
+            FPDF_FONT_TRUETYPE,
+            1,
+        ))
+    }
+
+    fn load_from_system_bytes(
+        document: &RawDocument<'a>,
+        full_bytes: &[u8],
+        used_chars: &BTreeSet<char>,
+    ) -> Result<Self, DocumentIoFailure> {
+        let handle = match crate::ttf_subset::subset_ttf(full_bytes, used_chars) {
+            Ok(subset_bytes) if subset_bytes.len() < full_bytes.len() => {
+                let subset_handle = Self::load_truetype_bytes(document, &subset_bytes)?;
+                if !subset_handle.is_null() {
+                    subset_handle
+                } else {
+                    tracing::warn!(
+                        subset_len = subset_bytes.len(),
+                        full_len = full_bytes.len(),
+                        char_count = used_chars.len(),
+                        "PDFium declined subsetted TTF; falling back to full font bytes"
+                    );
+                    Self::load_truetype_bytes(document, full_bytes)?
+                }
+            }
+            Ok(_) => Self::load_truetype_bytes(document, full_bytes)?,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    full_len = full_bytes.len(),
+                    char_count = used_chars.len(),
+                    "TTF subsetting declined font; falling back to full font bytes"
+                );
+                Self::load_truetype_bytes(document, full_bytes)?
+            }
+        };
+        if handle.is_null() {
+            return Err(DocumentIoFailure::write("Font yüklenemedi"));
+        }
+        Ok(Self {
+            bindings: document.bindings,
+            handle,
+        })
+    }
+
+    fn load_with_mode(
+        document: &RawDocument<'a>,
+        used_chars: &BTreeSet<char>,
+        allow_subset: bool,
+    ) -> Result<Self, DocumentIoFailure> {
+        let needs_unicode = used_chars.iter().any(|&c| !win_ansi_char(c));
+        if needs_unicode {
+            let full_bytes = SYSTEM_FONT_CANDIDATES
                 .iter()
                 .find_map(|path| std::fs::read(path).ok())
                 .ok_or_else(|| {
@@ -495,16 +613,26 @@ impl<'a> LoadedFont<'a> {
                         "Bu karakterler için gömülecek bir TrueType sistem fontu bulunamadı",
                     )
                 })?;
-            let size = u32::try_from(bytes.len())
-                .map_err(|_| DocumentIoFailure::preflight("Sistem fontu çok büyük"))?;
-            bindings.FPDFText_LoadFont(document.handle, bytes.as_ptr(), size, FPDF_FONT_TRUETYPE, 1)
+            if allow_subset {
+                Self::load_from_system_bytes(document, &full_bytes, used_chars)
+            } else {
+                let handle = Self::load_truetype_bytes(document, &full_bytes)?;
+                if handle.is_null() {
+                    return Err(DocumentIoFailure::write("Font yüklenemedi"));
+                }
+                Ok(Self {
+                    bindings: document.bindings,
+                    handle,
+                })
+            }
         } else {
-            bindings.FPDFText_LoadStandardFont(document.handle, "Helvetica")
-        };
-        if handle.is_null() {
-            return Err(DocumentIoFailure::write("Font yüklenemedi"));
+            let bindings = document.bindings;
+            let handle = bindings.FPDFText_LoadStandardFont(document.handle, "Helvetica");
+            if handle.is_null() {
+                return Err(DocumentIoFailure::write("Font yüklenemedi"));
+            }
+            Ok(Self { bindings, handle })
         }
-        Ok(Self { bindings, handle })
     }
 }
 
@@ -695,6 +823,17 @@ fn write_marks(
     pages: &[u32],
     temp: &Path,
 ) -> Result<(), DocumentIoFailure> {
+    write_marks_with_subset_mode(pdfium, source, op, pages, temp, true)
+}
+
+fn write_marks_with_subset_mode(
+    pdfium: &Pdfium,
+    source: &Path,
+    op: &PageMarkOp,
+    pages: &[u32],
+    temp: &Path,
+    allow_subset: bool,
+) -> Result<(), DocumentIoFailure> {
     // Okumalar (sayfa sayısı, görüntü dönüşümleri) pdfium-render ile; düzenleme ham PDFium ile.
     let (page_count, frames) = {
         let reader = pdfium
@@ -724,17 +863,12 @@ fn write_marks(
         (page_count, frames)
     };
 
+    let rendered_chars = collect_rendered_chars(op, frames.len(), page_count)?;
     let bindings = pdfium.bindings();
     let document = RawDocument::open_for_mutation(bindings, source, None)?;
-    let font = match op {
-        PageMarkOp::HeaderFooter { spec, .. } => Some(LoadedFont::load(
-            &document,
-            spec.texts.iter().any(|text| !win_ansi(text)),
-        )?),
-        PageMarkOp::Watermark { spec, .. } => {
-            Some(LoadedFont::load(&document, !win_ansi(&spec.text))?)
-        }
-        _ => None,
+    let font = match rendered_chars.as_ref() {
+        Some(chars) => Some(LoadedFont::load_with_mode(&document, chars, allow_subset)?),
+        None => None,
     };
     let removes = op.removes();
     let bates0 = match op {
@@ -1361,5 +1495,332 @@ mod tests {
         assert!(err.contains("yinelenen"), "{err}");
         assert!(validate_request(&op, &[2, 0, 2]).is_err());
         assert!(validate_request(&op, &[0, 1, 2]).is_ok());
+    }
+
+    fn apply_with_full_font(path: &Path, op: PageMarkOp, pages: Vec<u32>) {
+        let target = path.to_path_buf();
+        let source = target.clone();
+        atomic_write_pdf(
+            OPERATION,
+            std::slice::from_ref(&target),
+            &target,
+            move |pdfium, temp| {
+                write_marks_with_subset_mode(pdfium, &source, &op, &pages, temp, false)
+            },
+            |_, ()| Ok(()),
+        )
+        .unwrap();
+    }
+
+    fn render_page_rgba(path: &Path, page: u16, target_width: i32) -> (u32, u32, Vec<u8>) {
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(u32, u32, Vec<u8>), String> {
+            let document = pdfium
+                .load_pdf_from_file(path, None)
+                .map_err(|e| e.to_string())?;
+            let page = document.pages().get(page).map_err(|e| e.to_string())?;
+            let config = PdfRenderConfig::new()
+                .set_target_width(target_width)
+                .render_form_data(true);
+            let bitmap = page.render_with_config(&config).map_err(|e| e.to_string())?;
+            let width = bitmap.width() as u32;
+            let height = bitmap.height() as u32;
+            let bytes = bitmap.as_rgba_bytes();
+            Ok((width, height, bytes))
+        })
+        .unwrap()
+    }
+
+    /// Returns `(base_font_names, font_file2_compressed_lens, font_file2_uncompressed_lens)`.
+    fn inspect_embedded_fonts(path: &Path) -> (Vec<String>, Vec<usize>, Vec<usize>) {
+        let doc = lopdf::Document::load(path).unwrap();
+        let mut base_fonts = Vec::new();
+        let mut compressed_lens = Vec::new();
+        let mut uncompressed_lens = Vec::new();
+        for object in doc.objects.values() {
+            if let Ok(dict) = object.as_dict() {
+                if dict
+                    .get(b"Type")
+                    .ok()
+                    .and_then(|o| o.as_name().ok())
+                    == Some(b"Font")
+                {
+                    if let Ok(name) = dict.get(b"BaseFont").and_then(|o| o.as_name()) {
+                        base_fonts.push(String::from_utf8_lossy(name).into_owned());
+                    }
+                }
+                if let Ok(Object::Reference(ff2_id)) = dict.get(b"FontFile2") {
+                    if let Ok(stream) = doc.get_object(*ff2_id).and_then(|o| o.as_stream()) {
+                        compressed_lens.push(stream.content.len());
+                        let plain = stream
+                            .decompressed_content()
+                            .unwrap_or_else(|_| stream.content.clone());
+                        uncompressed_lens.push(plain.len());
+                    }
+                }
+            }
+        }
+        base_fonts.sort();
+        base_fonts.dedup();
+        (base_fonts, compressed_lens, uncompressed_lens)
+    }
+
+    #[test]
+    fn subset_ttf_reduces_embedded_font_size_for_header_bates_and_watermark() {
+        let full_ttf = SYSTEM_FONT_CANDIDATES
+            .iter()
+            .find_map(|p| std::fs::read(p).ok())
+            .expect("host must provide a TrueType system font from SYSTEM_FONT_CANDIDATES");
+
+        // 1. Turkish Header/Footer + Bates across 3 pages
+        let hf_op = header(
+            [
+                "Şirket — Ağaç",
+                "<<Bates Number#6#100#İĞ->>",
+                "",
+                "",
+                "<<Sayfa 1 / n>>",
+                "<<dd.mm.yyyy>>",
+            ],
+            false,
+        );
+        let (_dir_sub, path_sub) = copy("three-distinct-pages.pdf");
+        let (_dir_full, path_full) = copy("three-distinct-pages.pdf");
+        let orig_len = std::fs::metadata(&path_sub).unwrap().len() as usize;
+
+        apply(&path_sub, hf_op.clone(), Vec::new()).unwrap();
+        apply_with_full_font(&path_full, hf_op, Vec::new());
+
+        let sub_delta = std::fs::metadata(&path_sub).unwrap().len() as usize - orig_len;
+        let full_delta = std::fs::metadata(&path_full).unwrap().len() as usize - orig_len;
+        let (_sub_names, sub_ff2_comp, sub_ff2_raw) = inspect_embedded_fonts(&path_sub);
+        let (_full_names, full_ff2_comp, full_ff2_raw) = inspect_embedded_fonts(&path_full);
+
+        assert_eq!(sub_ff2_raw.len(), 1, "expected one subset FontFile2 stream");
+        assert_eq!(full_ff2_raw.len(), 1, "expected one full FontFile2 stream");
+        assert_eq!(full_ff2_raw[0], full_ttf.len());
+
+        println!(
+            "[header+bates] full_ttf={}B (FontFile2 comp={}B, pdf_delta={}B) -> subset_ttf={}B (FontFile2 comp={}B, pdf_delta={}B)",
+            full_ff2_raw[0], full_ff2_comp[0], full_delta,
+            sub_ff2_raw[0], sub_ff2_comp[0], sub_delta
+        );
+
+        assert!(
+            sub_ff2_raw[0] * 10 < full_ff2_raw[0],
+            "subset TTF ({}) should be <10% of full TTF ({})",
+            sub_ff2_raw[0],
+            full_ff2_raw[0]
+        );
+        assert!(
+            sub_delta * 10 < full_delta,
+            "subset PDF delta ({}) should be <10% of full PDF delta ({})",
+            sub_delta,
+            full_delta
+        );
+
+        // Verify Bates numbers expanded cleanly on all 3 pages
+        for page in 0..3u16 {
+            let text = page_text(&path_sub, page);
+            assert!(text.contains("Şirket — Ağaç"), "{text}");
+            assert!(text.contains(&format!("İĞ-00010{page}")), "{text}");
+            assert!(text.contains(&format!("Sayfa {} / 3", page + 1)), "{text}");
+        }
+
+        // 2. Turkish Watermark
+        let wm_op = watermark("GİZLİ — ÖRNEK ŞUBE ğşıİöüç", false);
+        let (_dir_wm_sub, path_wm_sub) = copy("ai-text-rich.pdf");
+        let (_dir_wm_full, path_wm_full) = copy("ai-text-rich.pdf");
+        let wm_orig_len = std::fs::metadata(&path_wm_sub).unwrap().len() as usize;
+
+        apply(&path_wm_sub, wm_op.clone(), Vec::new()).unwrap();
+        apply_with_full_font(&path_wm_full, wm_op, Vec::new());
+
+        let wm_sub_delta = std::fs::metadata(&path_wm_sub).unwrap().len() as usize - wm_orig_len;
+        let wm_full_delta = std::fs::metadata(&path_wm_full).unwrap().len() as usize - wm_orig_len;
+        let (_, wm_sub_comp, wm_sub_raw) = inspect_embedded_fonts(&path_wm_sub);
+        let (_, wm_full_comp, wm_full_raw) = inspect_embedded_fonts(&path_wm_full);
+
+        println!(
+            "[watermark] full_ttf={}B (FontFile2 comp={}B, pdf_delta={}B) -> subset_ttf={}B (FontFile2 comp={}B, pdf_delta={}B)",
+            wm_full_raw[0], wm_full_comp[0], wm_full_delta,
+            wm_sub_raw[0], wm_sub_comp[0], wm_sub_delta
+        );
+
+        assert!(wm_sub_delta * 10 < wm_full_delta);
+        assert!(page_text(&path_wm_sub, 0).contains("GİZLİ — ÖRNEK ŞUBE ğşıİöüç"));
+    }
+
+    #[test]
+    fn subset_ttf_roundtrips_all_turkish_and_ascii_chars_in_pdfium_text_extraction() {
+        let (_dir, path) = copy("ai-text-rich.pdf");
+        let sample = "ğ ş ı İ ö ü ç Ğ Ş Ö Ü Ç 0123456789 ABCxyz";
+        apply(
+            &path,
+            header([sample, "", "", "", "<<Bates Number#6#7#TR->>", "<<Sayfa 1 / n>>"], false),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let extracted = page_text(&path, 0);
+        for expected in [
+            "ğ", "ş", "ı", "İ", "ö", "ü", "ç", "Ğ", "Ş", "Ö", "Ü", "Ç",
+            "0123456789", "ABCxyz", "TR-000007", "Sayfa 1 / 3",
+        ] {
+            assert!(
+                extracted.contains(expected),
+                "extracted text missing {expected:?}: {extracted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn subset_ttf_matches_full_ttf_pixel_rendering_in_pdfium() {
+        let (_dir_sub, path_sub) = copy("minimal.pdf");
+        let (_dir_full, path_full) = copy("minimal.pdf");
+
+        let op_hf = header(
+            [
+                "Ağaç Şube — ğşıİöüç ĞŞÖÜÇ",
+                "<<Bates Number#6#42#İŞ->>",
+                "",
+                "",
+                "<<Sayfa 1 / n>>",
+                "<<dd.mm.yyyy>>",
+            ],
+            false,
+        );
+        let op_wm = watermark("GİZLİ — ÖRNEK ŞUBE", false);
+
+        apply(&path_sub, op_hf.clone(), Vec::new()).unwrap();
+        apply(&path_sub, op_wm.clone(), Vec::new()).unwrap();
+
+        apply_with_full_font(&path_full, op_hf, Vec::new());
+        apply_with_full_font(&path_full, op_wm, Vec::new());
+
+        let (w1, h1, rgba_sub) = render_page_rgba(&path_sub, 0, 1200);
+        let (w2, h2, rgba_full) = render_page_rgba(&path_full, 0, 1200);
+        assert_eq!((w1, h1), (w2, h2));
+        assert_eq!(rgba_sub.len(), rgba_full.len());
+
+        let mut diff_pixels = 0usize;
+        let mut max_channel_diff = 0u8;
+        for (p1, p2) in rgba_sub.chunks_exact(4).zip(rgba_full.chunks_exact(4)) {
+            if p1 != p2 {
+                diff_pixels += 1;
+                for c in 0..4 {
+                    max_channel_diff = max_channel_diff.max(p1[c].abs_diff(p2[c]));
+                }
+            }
+        }
+        println!(
+            "[pixel_parity] {}x{} diff_pixels={} max_channel_diff={}",
+            w1, h1, diff_pixels, max_channel_diff
+        );
+        assert_eq!(
+            diff_pixels, 0,
+            "subset TTF rendering diverged from full TTF: {diff_pixels} differing pixels (max channel diff {max_channel_diff})"
+        );
+    }
+
+    #[test]
+    fn sequential_multi_mark_operations_with_different_charsets_render_and_extract_cleanly() {
+        let (_dir_sub, path_sub) = copy("minimal.pdf");
+        let (_dir_full, path_full) = copy("minimal.pdf");
+
+        let op1 = header(["Şubat 2026 — Çiçek", "", "", "", "", ""], false);
+        let op2 = watermark("Ağustos — Işık Özgür", false);
+        let op3 = header(["", "", "", "", "Üçüncü İşlem — ğşİ", ""], false);
+
+        for op in [&op1, &op2, &op3] {
+            apply(&path_sub, op.clone(), Vec::new()).unwrap();
+            apply_with_full_font(&path_full, op.clone(), Vec::new());
+        }
+
+        // All three operations must round-trip cleanly in PDFium text extraction.
+        let extracted = page_text(&path_sub, 0);
+        for phrase in [
+            "Şubat 2026 — Çiçek",
+            "Ağustos — Işık Özgür",
+            "Üçüncü İşlem — ğşİ",
+        ] {
+            assert!(
+                extracted.contains(phrase),
+                "missing {phrase:?} after sequential marks: {extracted:?}"
+            );
+        }
+
+        // Embedded subset fonts must have distinct BaseFont names (distinct 6-letter subset tags).
+        let (base_fonts, ff2_comp, _ff2_raw) = inspect_embedded_fonts(&path_sub);
+        assert_eq!(ff2_comp.len(), 3, "expected 3 separate subset FontFile2 streams");
+        let subset_tagged: Vec<&String> = base_fonts
+            .iter()
+            .filter(|name| {
+                let b = name.as_bytes();
+                b.len() > 7 && b[6] == b'+' && b[..6].iter().all(|c| c.is_ascii_uppercase())
+            })
+            .collect();
+        println!("[sequential_marks] base_fonts={base_fonts:?} ff2_comp={ff2_comp:?}");
+        assert!(
+            subset_tagged.len() >= 3,
+            "expected >= 3 distinct subset-tagged BaseFont names, got {base_fonts:?}"
+        );
+
+        // Pixel parity against full-font sequential marks.
+        let (_, _, rgba_sub) = render_page_rgba(&path_sub, 0, 1200);
+        let (_, _, rgba_full) = render_page_rgba(&path_full, 0, 1200);
+        assert_eq!(rgba_sub, rgba_full, "sequential multi-mark rendering must match full TTF");
+    }
+
+    #[test]
+    fn win_ansi_only_marks_use_standard_helvetica_without_embedding_ttf() {
+        let (_dir, path) = copy("minimal.pdf");
+        let orig_len = std::fs::metadata(&path).unwrap().len() as usize;
+
+        apply(
+            &path,
+            header(
+                ["Confidential — €100", "", "", "", "Page <<1>> of <<n>>", "<<yyyy-mm-dd>>"],
+                false,
+            ),
+            Vec::new(),
+        )
+        .unwrap();
+        apply(&path, watermark("DRAFT COPY", false), Vec::new()).unwrap();
+
+        let (base_fonts, ff2_comp, _) = inspect_embedded_fonts(&path);
+        let delta = std::fs::metadata(&path).unwrap().len() as usize - orig_len;
+        assert!(
+            ff2_comp.is_empty(),
+            "WinAnsi marks must not embed any TrueType FontFile2 stream, got {ff2_comp:?}"
+        );
+        assert!(
+            base_fonts.iter().any(|name| name == "Helvetica"),
+            "WinAnsi marks must use standard Helvetica, got {base_fonts:?}"
+        );
+        assert!(delta < 8 * 1024, "WinAnsi marks delta too large: {delta}");
+        let text = page_text(&path, 0);
+        assert!(text.contains("Confidential — €100"), "{text}");
+        assert!(text.contains("DRAFT COPY"), "{text}");
+    }
+
+    #[test]
+    fn loader_falls_back_gracefully_when_subsetter_declines_font() {
+        // CFF/OTF bytes are declined by subset_ttf without panicking, and load_from_system_bytes
+        // safely falls through to PDFium without panicking (returning Err("Font yüklenemedi")
+        // for invalid dummy bytes).
+        let (_dir, path) = copy("minimal.pdf");
+        let mut fake_cff = vec![0u8; 64];
+        fake_cff[0..4].copy_from_slice(b"OTTO");
+        let chars: BTreeSet<char> = ['ğ', 'ş'].into_iter().collect();
+        assert!(crate::ttf_subset::subset_ttf(&fake_cff, &chars).is_err());
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            let doc = RawDocument::open_for_mutation(pdfium.bindings(), &path, None)
+                .map_err(|e| format!("{e:?}"))?;
+            let res = LoadedFont::load_from_system_bytes(&doc, &fake_cff, &chars);
+            assert!(res.is_err(), "invalid CFF stub should fail cleanly, not panic");
+            Ok(())
+        })
+        .unwrap();
     }
 }
