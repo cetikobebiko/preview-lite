@@ -15,26 +15,21 @@
 //! kez yüklenir ve bütün sayfalarda paylaşılır.
 
 use crate::incremental_save::{save_copy, RawDocument, RawPage, FPDF_FULL_REWRITE};
+use crate::ocr_detection::{classify_page, PageOcrClass};
 pub(crate) use crate::page_geometry::PageFrame;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::os::raw::{c_int, c_ulong};
+use std::os::raw::c_int;
 use std::path::Path;
 
 /// `RenderOcrPage` ölçeği; OCR katmanıyla (`OcrLayer`) aynı.
 pub(crate) const OCR_RENDER_SCALE: f32 = 2.0;
-/// Boşluk olmayan karakter sayısı bunun altındaysa sayfanın metin katmanı yok sayılır
-/// (`detect_scanned_pages` ile aynı eşik).
-pub(crate) const SCANNED_PAGE_MAX_TEXT_CHARS: usize = 20;
 pub(crate) const MAX_SEARCHABLE_PAGES: usize = 2_000;
 pub(crate) const MAX_SEARCHABLE_WORDS: usize = 2_000_000;
 /// Bir kelimede en fazla karakter; daha uzunu OCR gürültüsüdür ve atlanır.
 pub(crate) const MAX_WORD_CHARS: usize = 256;
 
-const FPDF_PAGEOBJ_IMAGE: c_int = 3;
-const FPDF_PAGEOBJ_FORM: c_int = 5;
 const FPDF_TEXTRENDERMODE_INVISIBLE: c_int = 3;
-const MAX_FORM_DEPTH: usize = 8;
 /// Bitmap boyutu ile sayfa boyutu arasındaki izinli fark (piksel; yuvarlama).
 const BITMAP_SIZE_TOLERANCE: f64 = 1.5;
 /// Kapalı formül ile `FPDF_DeviceToPage` arasındaki izinli fark (pt).
@@ -180,12 +175,10 @@ pub(crate) fn plan(
         let page = RawPage::load(&document, page_index).map_err(|failure| {
             SearchableFailure::new("SEARCHABLE_PDF_INVALID_PAGES", failure.detail)
         })?;
-        let skip = if text_char_count(bindings, page.handle) >= SCANNED_PAGE_MAX_TEXT_CHARS {
-            Some(SkipReason::HasText)
-        } else if !has_image(bindings, page.handle) {
-            Some(SkipReason::NoImage)
-        } else {
-            None
+        let skip = match classify_page(bindings, page.handle) {
+            PageOcrClass::Scanned => None,
+            PageOcrClass::HasText => Some(SkipReason::HasText),
+            PageOcrClass::NoImage => Some(SkipReason::NoImage),
         };
         plans.push(PagePlan { page_index, skip });
     }
@@ -264,53 +257,6 @@ pub(crate) fn requested_pages(
         )));
     }
     Ok(requested)
-}
-
-/// Sayfadaki boşluk olmayan karakterler (PDFium'un ürettiği boşluk ve satır sonları dahil değil).
-fn text_char_count(bindings: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> usize {
-    let text = bindings.FPDFText_LoadPage(page);
-    if text.is_null() {
-        return 0;
-    }
-    let count = bindings.FPDFText_CountChars(text).max(0);
-    let visible = (0..count)
-        .filter(|&index| {
-            char::from_u32(bindings.FPDFText_GetUnicode(text, index))
-                .is_some_and(|c| c != '\0' && !c.is_whitespace())
-        })
-        .count();
-    bindings.FPDFText_ClosePage(text);
-    visible
-}
-
-/// Sayfada (form XObject'ler içinde de) en az bir görüntü nesnesi var mı.
-fn has_image(bindings: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> bool {
-    let count = bindings.FPDFPage_CountObjects(page).max(0);
-    (0..count).any(|index| object_has_image(bindings, bindings.FPDFPage_GetObject(page, index), 0))
-}
-
-fn object_has_image(
-    bindings: &dyn PdfiumLibraryBindings,
-    object: FPDF_PAGEOBJECT,
-    depth: usize,
-) -> bool {
-    if object.is_null() {
-        return false;
-    }
-    match bindings.FPDFPageObj_GetType(object) {
-        FPDF_PAGEOBJ_IMAGE => true,
-        FPDF_PAGEOBJ_FORM if depth < MAX_FORM_DEPTH => {
-            let count = bindings.FPDFFormObj_CountObjects(object).max(0);
-            (0..count).any(|index| {
-                object_has_image(
-                    bindings,
-                    bindings.FPDFFormObj_GetObject(object, index as c_ulong),
-                    depth + 1,
-                )
-            })
-        }
-        _ => false,
-    }
 }
 
 /// Font metrikleri, font boyutu 1 için (em).

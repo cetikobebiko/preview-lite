@@ -36,6 +36,7 @@ mod macos_helper;
 pub mod manipulation;
 pub mod notes_export;
 pub mod ocr;
+pub(crate) mod ocr_detection;
 pub(crate) mod output_names;
 pub mod page_boxes;
 pub mod page_geometry;
@@ -350,7 +351,10 @@ const MACOS_SHARE_OUTPUT_LIMITS: document_session::ChildOutputLimits =
         max_stderr_bytes: 16 * 1024,
     };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+const MACOS_VISION_OCR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[cfg(any(target_os = "macos", test))]
 const MACOS_VISION_OCR_OUTPUT_LIMITS: document_session::ChildOutputLimits =
     document_session::ChildOutputLimits {
         max_stdout_bytes: 8 * 1024 * 1024,
@@ -588,10 +592,438 @@ async fn perform_ocr_on_page(
     _expected_content_generation: u64,
     _page_index: u32,
 ) -> Result<String, document_session::DocumentSessionError> {
-    Err(document_session::DocumentSessionError::new(
+    Err(non_macos_vision_ocr_unavailable_error())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn non_macos_vision_ocr_unavailable_error() -> document_session::DocumentSessionError {
+    document_session::DocumentSessionError::new(
         "FEATURE_UNAVAILABLE",
         "Apple Vision yerel OCR motoru sadece macOS üzerinde desteklenmektedir.",
-    ))
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+const SUPPORTED_STANDALONE_OCR_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
+
+#[cfg(any(target_os = "macos", test))]
+fn reject_ocr_image_private_path(
+    path: &Path,
+    private_root: &Path,
+    history_root: Option<&Path>,
+) -> Result<(), document_session::DocumentSessionError> {
+    let map_private = |_| {
+        document_session::DocumentSessionError::new(
+            "OCR_IMAGE_PRIVATE_PATH_REJECTED",
+            "Özel oturum veya geçici dizin dosyaları OCR için açılamaz.",
+        )
+    };
+    document_session::reject_private_target(path, private_root).map_err(map_private)?;
+    if let Some(history_root) = history_root {
+        document_session::reject_private_target(path, history_root).map_err(map_private)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn has_supported_ocr_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            SUPPORTED_STANDALONE_OCR_IMAGE_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+/// Bağımsız görseli güvenlik sınırlarından geçirir, açık dosya tanıtıcısından
+/// (TOCTOU ve FIFO bloklaması olmadan) sınırlı çözücüyle doğrular, opsiyonel
+/// görüntüleyici dönüşümünü uygular ve `0o700` geçici dizinde PNG olarak sahneler.
+#[cfg(any(target_os = "macos", test))]
+fn validate_and_stage_ocr_image(
+    path: &Path,
+    rotation: i32,
+    flip_h: bool,
+    flip_v: bool,
+    private_root: &Path,
+    history_root: Option<&Path>,
+) -> Result<(tempfile::TempDir, std::path::PathBuf), document_session::DocumentSessionError> {
+    use image::ImageDecoder;
+
+    let path_invalid = |message: String| {
+        document_session::DocumentSessionError::new("OCR_IMAGE_PATH_INVALID", message)
+    };
+    let symlink_rejected = || {
+        document_session::DocumentSessionError::new(
+            "OCR_IMAGE_SYMLINK_REJECTED",
+            "Sembolik bağlantılar OCR için açılamaz.",
+        )
+    };
+    let unsupported_format = || {
+        document_session::DocumentSessionError::new(
+            "OCR_IMAGE_UNSUPPORTED_FORMAT",
+            "Desteklenmeyen görsel biçimi. Yalnız PNG, JPEG, WebP ve BMP dosyaları desteklenir.",
+        )
+    };
+
+    if path.as_os_str().is_empty()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || !path.is_absolute()
+    {
+        return Err(path_invalid(
+            "OCR görsel yolu geçersiz: yalnız mutlak dosya yolu kabul edilir.".to_string(),
+        ));
+    }
+    reject_ocr_image_private_path(path, private_root, history_root)?;
+
+    let link_meta = std::fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            document_session::DocumentSessionError::new(
+                "OCR_IMAGE_NOT_FOUND",
+                "Görsel dosyası bulunamadı.",
+            )
+        } else {
+            path_invalid(format!("Görsel dosyası doğrulanamadı: {error}"))
+        }
+    })?;
+    if link_meta.file_type().is_symlink() {
+        return Err(symlink_rejected());
+    }
+    if !link_meta.file_type().is_file() {
+        return Err(path_invalid(
+            "OCR yalnızca düzenli görsel dosyalarını destekler.".to_string(),
+        ));
+    }
+
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| path_invalid(format!("Görsel dosya yolu çözümlenemedi: {error}")))?;
+    reject_ocr_image_private_path(&canonical, private_root, history_root)?;
+
+    let canonical_meta = std::fs::symlink_metadata(&canonical).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            document_session::DocumentSessionError::new(
+                "OCR_IMAGE_NOT_FOUND",
+                "Görsel dosyası bulunamadı.",
+            )
+        } else {
+            path_invalid(format!("Görsel dosyası doğrulanamadı: {error}"))
+        }
+    })?;
+    if canonical_meta.file_type().is_symlink() {
+        return Err(symlink_rejected());
+    }
+    if !canonical_meta.file_type().is_file() {
+        return Err(path_invalid(
+            "OCR yalnızca düzenli görsel dosyalarını destekler.".to_string(),
+        ));
+    }
+    if !has_supported_ocr_image_extension(path) || !has_supported_ocr_image_extension(&canonical) {
+        return Err(unsupported_format());
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&canonical)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(libc::ELOOP) {
+                    symlink_rejected()
+                } else if error.kind() == std::io::ErrorKind::NotFound {
+                    document_session::DocumentSessionError::new(
+                        "OCR_IMAGE_NOT_FOUND",
+                        "Görsel dosyası bulunamadı.",
+                    )
+                } else {
+                    path_invalid(format!("Görsel dosyası açılamadı: {error}"))
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&canonical).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            document_session::DocumentSessionError::new(
+                "OCR_IMAGE_NOT_FOUND",
+                "Görsel dosyası bulunamadı.",
+            )
+        } else {
+            path_invalid(format!("Görsel dosyası açılamadı: {error}"))
+        }
+    })?;
+
+    let fd_meta = file
+        .metadata()
+        .map_err(|error| path_invalid(format!("Görsel dosya bilgisi okunamadı: {error}")))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(path_invalid(
+            "OCR yalnızca düzenli görsel dosyalarını destekler.".to_string(),
+        ));
+    }
+    if fd_meta.len() == 0 {
+        return Err(document_session::DocumentSessionError::new(
+            "OCR_IMAGE_CORRUPT",
+            "Görsel dosyası boş.",
+        ));
+    }
+    if fd_meta.len() > MAX_IMAGE_BYTES {
+        return Err(document_session::DocumentSessionError::new(
+            "OCR_IMAGE_TOO_LARGE",
+            image_too_large_error(),
+        ));
+    }
+
+    let map_decode_error = |error: image::ImageError| match error {
+        image::ImageError::Limits(_) => document_session::DocumentSessionError::new(
+            "OCR_IMAGE_TOO_LARGE",
+            image_too_large_error(),
+        ),
+        image::ImageError::Unsupported(_) => unsupported_format(),
+        other => document_session::DocumentSessionError::new(
+            "OCR_IMAGE_CORRUPT",
+            format!("Görsel çözümlenemedi: {other}"),
+        ),
+    };
+
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|error| {
+            document_session::DocumentSessionError::new(
+                "OCR_IMAGE_CORRUPT",
+                format!("Görsel biçimi okunamadı: {error}"),
+            )
+        })?;
+    match reader.format() {
+        Some(
+            image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Bmp,
+        ) => {}
+        Some(_) => return Err(unsupported_format()),
+        None => {
+            return Err(document_session::DocumentSessionError::new(
+                "OCR_IMAGE_CORRUPT",
+                "Görsel dosyası bozuk veya tanınmayan içerik taşıyor.",
+            ));
+        }
+    }
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_BYTES);
+    reader.limits(limits);
+
+    let decoder = reader.into_decoder().map_err(map_decode_error)?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(document_session::DocumentSessionError::new(
+            "OCR_IMAGE_CORRUPT",
+            "Görsel boyutları geçersiz.",
+        ));
+    }
+    let rgba_bytes = u64::from(width) * u64::from(height) * 4;
+    if decoder.total_bytes() > MAX_IMAGE_BYTES || rgba_bytes > MAX_IMAGE_BYTES {
+        return Err(document_session::DocumentSessionError::new(
+            "OCR_IMAGE_TOO_LARGE",
+            image_too_large_error(),
+        ));
+    }
+
+    let decoded = image::DynamicImage::from_decoder(decoder).map_err(map_decode_error)?;
+    let transformed = apply_image_transformations(decoded, rotation, flip_h, flip_v);
+
+    let staging_dir = tempfile::Builder::new()
+        .prefix("antigravity-vision-ocr-")
+        .tempdir()
+        .map_err(|error| {
+            document_session::DocumentSessionError::new(
+                "OCR_VISION_FAILED",
+                format!("OCR geçici çalışma alanı oluşturulamadı: {error}"),
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staging_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| {
+                document_session::DocumentSessionError::new(
+                    "OCR_VISION_FAILED",
+                    format!("OCR geçici dizin izinleri ayarlanamadı: {error}"),
+                )
+            })?;
+    }
+
+    let staged_path = staging_dir.path().join("vision-ocr-input.png");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let output_file = options.open(&staged_path).map_err(|error| {
+            document_session::DocumentSessionError::new(
+                "OCR_VISION_FAILED",
+                format!("OCR geçici görseli oluşturulamadı: {error}"),
+            )
+        })?;
+        let mut writer = std::io::BufWriter::new(output_file);
+        transformed
+            .write_to(&mut writer, image::ImageFormat::Png)
+            .map_err(|error| {
+                document_session::DocumentSessionError::new(
+                    "OCR_VISION_FAILED",
+                    format!("OCR görseli hazırlanamadı: {error}"),
+                )
+            })?;
+    }
+
+    Ok((staging_dir, staged_path))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn perform_ocr_on_image_blocking<F>(
+    path: &Path,
+    rotation: i32,
+    flip_h: bool,
+    flip_v: bool,
+    private_root: &Path,
+    history_root: Option<&Path>,
+    cancellation_token: &tokio_util::sync::CancellationToken,
+    timeout: std::time::Duration,
+    output_limits: document_session::ChildOutputLimits,
+    build_command: F,
+) -> Result<String, document_session::DocumentSessionError>
+where
+    F: FnOnce(&Path) -> Result<std::process::Command, String>,
+{
+    let checkpoint =
+        document_session::SessionJobCancellationCheckpoint::new(cancellation_token.clone());
+    if checkpoint.is_cancel_requested() {
+        return Err(document_session::DocumentSessionError::new(
+            "OCR_VISION_CANCELLED",
+            "Apple Vision OCR iptal edildi.",
+        ));
+    }
+
+    let (_staging_dir, staged_path) = validate_and_stage_ocr_image(
+        path,
+        rotation,
+        flip_h,
+        flip_v,
+        private_root,
+        history_root,
+    )?;
+
+    let mut command = build_command(&staged_path)
+        .map_err(|message| document_session::DocumentSessionError::new("OCR_VISION_FAILED", message))?;
+    let children = document_session::SessionJobChildProcessOwner::default();
+    let output = children
+        .run_process_tree_with_bounded_output_timeout(
+            &mut command,
+            timeout,
+            &checkpoint,
+            output_limits,
+        )
+        .map_err(|error| match error {
+            document_session::SessionJobOperationError::Cancelled(_) => {
+                document_session::DocumentSessionError::new(
+                    "OCR_VISION_CANCELLED",
+                    "Apple Vision OCR iptal edildi.",
+                )
+            }
+            document_session::SessionJobOperationError::Failed(failure)
+                if failure.code == document_session::CHILD_TIMEOUT_CODE =>
+            {
+                document_session::DocumentSessionError::new(
+                    "OCR_VISION_TIMEOUT",
+                    "Apple Vision OCR zaman aşımına uğradı.",
+                )
+            }
+            document_session::SessionJobOperationError::Failed(failure)
+                if failure.code == "SESSION_JOB_CHILD_OUTPUT_TOO_LARGE" =>
+            {
+                document_session::DocumentSessionError::new(
+                    "OCR_VISION_OUTPUT_TOO_LARGE",
+                    "Apple Vision OCR çıktısı boyut sınırını aşıyor.",
+                )
+            }
+            document_session::SessionJobOperationError::Failed(failure) => {
+                document_session::DocumentSessionError::new("OCR_VISION_FAILED", failure.message)
+            }
+        })?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let detail = child_stderr_detail(&output.stderr);
+        Err(document_session::DocumentSessionError::new(
+            "OCR_VISION_FAILED",
+            if detail.is_empty() {
+                format!("macOS Apple Vision OCR yürütülemedi ({}).", output.status)
+            } else {
+                format!("macOS Apple Vision OCR yürütülemedi: {detail}")
+            },
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn perform_ocr_on_image(
+    path: String,
+    rotation: Option<i32>,
+    flip_h: Option<bool>,
+    flip_v: Option<bool>,
+    store: tauri::State<'_, document_session::DocumentSessionStore>,
+    shutdown: tauri::State<'_, AppShutdownToken>,
+) -> Result<String, document_session::DocumentSessionError> {
+    let private_root = store.temp_root.clone();
+    let history_root = store.persistent_history_root();
+    let cancel_token = shutdown.0.child_token();
+    let rotation = rotation.unwrap_or(0);
+    let flip_h = flip_h.unwrap_or(false);
+    let flip_v = flip_v.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        perform_ocr_on_image_blocking(
+            Path::new(&path),
+            rotation,
+            flip_h,
+            flip_v,
+            &private_root,
+            history_root.as_deref(),
+            &cancel_token,
+            MACOS_VISION_OCR_TIMEOUT,
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+            |staged_path| {
+                macos_helper::ocr_command_args(staged_path).and_then(macos_helper::helper_command)
+            },
+        )
+    })
+    .await
+    .map_err(|error| {
+        document_session::DocumentSessionError::new(
+            "OCR_VISION_FAILED",
+            format!("Apple Vision OCR görevi tamamlanamadı: {error}"),
+        )
+    })?
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+async fn perform_ocr_on_image(
+    _path: String,
+    _rotation: Option<i32>,
+    _flip_h: Option<bool>,
+    _flip_v: Option<bool>,
+) -> Result<String, document_session::DocumentSessionError> {
+    Err(non_macos_vision_ocr_unavailable_error())
 }
 
 // Görsel İşleme Komutları
@@ -1649,6 +2081,7 @@ pub fn run() {
             ocr::get_available_ocr_languages,
             ocr::run_ocr_on_page,
             perform_ocr_on_page,
+            perform_ocr_on_image,
             share_file_macos,
             share_external_file_macos,
             scan_with_continuity_camera_into_session,
@@ -2337,6 +2770,356 @@ mod tests {
 
         let canonical = validate_external_share_path(&public_file, &private_root).unwrap();
         assert_eq!(canonical, public_file.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn non_macos_vision_ocr_error_uses_feature_unavailable_code() {
+        let error = non_macos_vision_ocr_unavailable_error();
+        assert_eq!(error.code, "FEATURE_UNAVAILABLE");
+        assert!(error.message.contains("macOS"), "{}", error.message);
+
+        // Cross-platform pre-spawn cancellation & limits check (Windows/Linux/macOS).
+        let root = tempfile::tempdir().unwrap();
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let err = perform_ocr_on_image_blocking(
+            &root.path().join("unused.png"),
+            0,
+            false,
+            false,
+            root.path(),
+            None,
+            &cancelled,
+            MACOS_VISION_OCR_TIMEOUT,
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+            |_| unreachable!("cancelled before staging or spawning"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "OCR_VISION_CANCELLED");
+    }
+
+    #[test]
+    fn standalone_ocr_image_validation_enforces_security_and_format_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let private_root = root.path().join("session-temp-root");
+        let history_root = root.path().join("persistent-history");
+        let session_dir = private_root.join("instance-1").join("sessions").join("s1");
+        let public_dir = root.path().join("public");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&history_root).unwrap();
+        std::fs::create_dir_all(&public_dir).unwrap();
+
+        let write_png = |path: &Path| {
+            image::RgbaImage::from_pixel(16, 12, image::Rgba([255, 255, 255, 255]))
+                .save_with_format(path, image::ImageFormat::Png)
+                .unwrap();
+        };
+
+        let public_png = public_dir.join("valid.png");
+        write_png(&public_png);
+        let private_png = session_dir.join("working.png");
+        write_png(&private_png);
+        let history_png = history_root.join("entry.png");
+        write_png(&history_png);
+
+        let validate = |path: &Path| {
+            validate_and_stage_ocr_image(
+                path,
+                0,
+                false,
+                false,
+                &private_root,
+                Some(&history_root),
+            )
+            .map_err(|error| error.code)
+        };
+
+        // Boş, göreli ve NUL içeren yollar reddedilir.
+        assert_eq!(validate(Path::new("")).unwrap_err(), "OCR_IMAGE_PATH_INVALID");
+        assert_eq!(
+            validate(Path::new("relative.png")).unwrap_err(),
+            "OCR_IMAGE_PATH_INVALID"
+        );
+        assert_eq!(
+            validate(Path::new("/tmp/a\0b.png")).unwrap_err(),
+            "OCR_IMAGE_PATH_INVALID"
+        );
+
+        // Özel oturum/geçmiş dizinleri reddedilir.
+        assert_eq!(
+            validate(&private_png).unwrap_err(),
+            "OCR_IMAGE_PRIVATE_PATH_REJECTED"
+        );
+        assert_eq!(
+            validate(&history_png).unwrap_err(),
+            "OCR_IMAGE_PRIVATE_PATH_REJECTED"
+        );
+
+        // Eksik dosya ve dizin.
+        assert_eq!(
+            validate(&public_dir.join("missing.png")).unwrap_err(),
+            "OCR_IMAGE_NOT_FOUND"
+        );
+        assert_eq!(
+            validate(&public_dir).unwrap_err(),
+            "OCR_IMAGE_PATH_INVALID"
+        );
+
+        // Desteklenmeyen uzantılar (.svg, .pdf, uzantısız) reddedilir.
+        for (name, bytes) in [
+            ("vector.svg", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice()),
+            ("doc.pdf", b"%PDF-1.4\n".as_slice()),
+            ("noext", b"hello".as_slice()),
+        ] {
+            let file = public_dir.join(name);
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(
+                validate(&file).unwrap_err(),
+                "OCR_IMAGE_UNSUPPORTED_FORMAT",
+                "{name}"
+            );
+        }
+
+        // Boş ve bozuk / sahte .png dosyaları reddedilir.
+        let empty_png = public_dir.join("empty.png");
+        std::fs::write(&empty_png, b"").unwrap();
+        assert_eq!(validate(&empty_png).unwrap_err(), "OCR_IMAGE_CORRUPT");
+
+        let fake_pdf_as_png = public_dir.join("disguised.png");
+        std::fs::write(&fake_pdf_as_png, b"%PDF-1.4\nnot an image").unwrap();
+        assert_eq!(validate(&fake_pdf_as_png).unwrap_err(), "OCR_IMAGE_CORRUPT");
+
+        // GIF başlığı .png uzantısı arkasına saklanırsa reddedilir.
+        let gif_as_png = public_dir.join("gif-disguised.png");
+        std::fs::write(&gif_as_png, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
+        assert_eq!(
+            validate(&gif_as_png).unwrap_err(),
+            "OCR_IMAGE_UNSUPPORTED_FORMAT"
+        );
+
+        // Boyut / bellek sınırını aşan BMP başlığı çözülmeden reddedilir.
+        let wide_bmp = public_dir.join("wide.bmp");
+        write_bmp_header(&wide_bmp, MAX_IMAGE_DIMENSION as i32 + 1, 1);
+        assert_eq!(validate(&wide_bmp).unwrap_err(), "OCR_IMAGE_TOO_LARGE");
+
+        let rgba_bomb = public_dir.join("rgba-bomb.bmp");
+        write_bmp_header(&rgba_bomb, MAX_IMAGE_DIMENSION as i32, 4097);
+        assert_eq!(validate(&rgba_bomb).unwrap_err(), "OCR_IMAGE_TOO_LARGE");
+
+        #[cfg(unix)]
+        {
+            // Symlink doğrudan reddedilir.
+            let link_to_public = public_dir.join("link.png");
+            std::os::unix::fs::symlink(&public_png, &link_to_public).unwrap();
+            assert_eq!(
+                validate(&link_to_public).unwrap_err(),
+                "OCR_IMAGE_SYMLINK_REJECTED"
+            );
+
+            // Symlink üst dizin üzerinden özel oturum dizinine erişim reddedilir.
+            let link_dir = public_dir.join("dir-link");
+            std::os::unix::fs::symlink(&session_dir, &link_dir).unwrap();
+            assert_eq!(
+                validate(&link_dir.join("working.png")).unwrap_err(),
+                "OCR_IMAGE_PRIVATE_PATH_REJECTED"
+            );
+
+            // FIFO özel dosyası bloklanmadan reddedilir.
+            let fifo_path = public_dir.join("pipe.png");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+            let mkfifo_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(mkfifo_rc, 0);
+            assert_eq!(validate(&fifo_path).unwrap_err(), "OCR_IMAGE_PATH_INVALID");
+        }
+
+        // Desteklenen tüm biçimler (PNG, JPEG, WebP, BMP) + döndürme doğru sahnelenir ve drop'ta silinir.
+        let source_img = image::RgbImage::from_pixel(20, 10, image::Rgb([12, 34, 56]));
+        for (file_name, format) in [
+            ("ok.png", image::ImageFormat::Png),
+            ("ok.jpg", image::ImageFormat::Jpeg),
+            ("ok.webp", image::ImageFormat::WebP),
+            ("ok.bmp", image::ImageFormat::Bmp),
+        ] {
+            let input = public_dir.join(file_name);
+            source_img.save_with_format(&input, format).unwrap();
+            let staged_dir_path;
+            {
+                let (staging_dir, staged_png) = validate_and_stage_ocr_image(
+                    &input,
+                    90,
+                    false,
+                    false,
+                    &private_root,
+                    Some(&history_root),
+                )
+                .unwrap();
+                staged_dir_path = staging_dir.path().to_path_buf();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&staged_dir_path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o700, "{file_name}");
+                }
+                let decoded = image::open(&staged_png).unwrap();
+                // 20x10 görsel 90° döndürülünce 10x20 olur.
+                assert_eq!((decoded.width(), decoded.height()), (10, 20), "{file_name}");
+            }
+            assert!(
+                !staged_dir_path.exists(),
+                "staging dir must be removed on drop for {file_name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_ocr_image_runner_handles_success_empty_error_overflow_timeout_and_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let private_root = root.path().join("private");
+        std::fs::create_dir(&private_root).unwrap();
+        let image_path = root.path().join("sample.png");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([255, 255, 255]))
+            .save_with_format(&image_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let make_helper = |name: &str, body: &str| {
+            let script = root.path().join(name);
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            script
+        };
+
+        let run_with = |script: &Path,
+                        token: &tokio_util::sync::CancellationToken,
+                        timeout: std::time::Duration,
+                        limits: document_session::ChildOutputLimits| {
+            let script = script.to_path_buf();
+            perform_ocr_on_image_blocking(
+                &image_path,
+                0,
+                false,
+                false,
+                &private_root,
+                None,
+                token,
+                timeout,
+                limits,
+                move |staged_path| {
+                    let mut cmd = std::process::Command::new(&script);
+                    cmd.arg("ocr").arg(staged_path);
+                    Ok(cmd)
+                },
+            )
+        };
+
+        let token = tokio_util::sync::CancellationToken::new();
+
+        // 1. Başarılı OCR: metin kırpılarak döner ve sahnelenen PNG argüman olarak geçer.
+        let ok_helper = make_helper(
+            "helper-ok",
+            "test \"$1\" = ocr && test -f \"$2\" && printf '  Merhaba Dünya\\nİkinci Satır  \\n'",
+        );
+        let text = run_with(
+            &ok_helper,
+            &token,
+            std::time::Duration::from_secs(10),
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(text, "Merhaba Dünya\nİkinci Satır");
+
+        // 2. Boş Vision çıktısı sentinel metin yerine "" döner (#74, #75).
+        let empty_helper = make_helper("helper-empty", "printf '   \\n'");
+        let empty = run_with(
+            &empty_helper,
+            &token,
+            std::time::Duration::from_secs(10),
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+        )
+        .unwrap();
+        assert_eq!(empty, "");
+
+        // 3. Sıfır dışı çıkış stderr detayı ile OCR_VISION_FAILED döner.
+        let fail_helper = make_helper("helper-fail", "echo 'Vision başarısız' >&2; exit 70");
+        let err = run_with(
+            &fail_helper,
+            &token,
+            std::time::Duration::from_secs(10),
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "OCR_VISION_FAILED");
+        assert!(err.message.contains("Vision başarısız"), "{}", err.message);
+
+        // 4. Çıktı sınırı aşımı süreci öldürür ve OCR_VISION_OUTPUT_TOO_LARGE döner.
+        let spam_helper = make_helper("helper-spam", "exec yes");
+        let err = run_with(
+            &spam_helper,
+            &token,
+            std::time::Duration::from_secs(15),
+            document_session::ChildOutputLimits {
+                max_stdout_bytes: 1024,
+                max_stderr_bytes: 1024,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "OCR_VISION_OUTPUT_TOO_LARGE");
+
+        // 5. Zaman aşımı OCR_VISION_TIMEOUT döner.
+        let slow_helper = make_helper("helper-slow", "exec sleep 30");
+        let err = run_with(
+            &slow_helper,
+            &token,
+            std::time::Duration::from_millis(200),
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "OCR_VISION_TIMEOUT");
+
+        // 6. İptal OCR_VISION_CANCELLED döner.
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let err = run_with(
+            &ok_helper,
+            &cancelled,
+            std::time::Duration::from_secs(10),
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "OCR_VISION_CANCELLED");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn standalone_ocr_image_works_end_to_end_with_compiled_macos_vision_helper() {
+        let root = tempfile::tempdir().unwrap();
+        let private_root = root.path().join("private");
+        std::fs::create_dir(&private_root).unwrap();
+        // WebP görseli PNG olarak sahnelenip gerçek Apple Vision yardımcısına iletilir.
+        let webp_path = root.path().join("blank.webp");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]))
+            .save_with_format(&webp_path, image::ImageFormat::WebP)
+            .unwrap();
+
+        let token = tokio_util::sync::CancellationToken::new();
+        let result = perform_ocr_on_image_blocking(
+            &webp_path,
+            0,
+            false,
+            false,
+            &private_root,
+            None,
+            &token,
+            MACOS_VISION_OCR_TIMEOUT,
+            MACOS_VISION_OCR_OUTPUT_LIMITS,
+            |staged_path| {
+                macos_helper::ocr_command_args(staged_path).and_then(macos_helper::helper_command)
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "");
     }
 }
 
