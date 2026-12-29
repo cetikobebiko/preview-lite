@@ -35,6 +35,7 @@ describe("Command Palette policy", () => {
     expect(filterCommands("markdown", productionMac).map((command) => command.id)).toEqual(["export-notes-md"]);
     const ocrCommands = filterCommands("OCR", productionMac);
     expect(ocrCommands.map((command) => command.id)).toContain("run-ocr-page");
+    expect(ocrCommands.map((command) => command.id)).toContain("toggle-ocr-banner");
   });
 
   it("maps the sanitization command to the sanitization feature and lists it only while runnable", () => {

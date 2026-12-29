@@ -63,6 +63,7 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
       id: "tools",
       label: "Araçlar",
       items: [
+        isPdf && feature("ocr", "Sayfa OCR şeridi", () => ui.togglePanel("pageOcr"), panel("pageOcr")),
         feature("macos_vision_ocr", "Metni tanı (OCR)", actions.onRunOcr),
         viewer.isSpeaking
           ? featureUi("text_to_speech").visible

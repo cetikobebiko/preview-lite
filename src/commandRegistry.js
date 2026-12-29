@@ -24,6 +24,7 @@ export const COMMANDS = Object.freeze([
   { id: "stop-speak", title: "Sesli Okumayı Durdur", icon: "⏹️", category: "Ses", featureId: "text_to_speech" },
   { id: "share-macos", title: "macOS Paylaşım Menüsü (Share Sheet)", icon: "📤", category: "Paylaşım", featureId: "macos_share" },
   { id: "open-ai-assistant", title: "Yapay Zeka Asistanı / Belge Özetle", icon: "🤖", category: "Yapay Zeka", featureId: "local_ai" },
+  { id: "toggle-ocr-banner", title: "Sayfa OCR Şeridini Göster / Gizle (Tesseract)", icon: "🔤", category: "OCR", featureId: "ocr", requiresPdf: true },
   { id: "run-ocr-page", title: "Taranmış Sayfaya OCR Uygula (Apple Vision)", icon: "👁️", category: "OCR", featureId: "macos_vision_ocr", requiresPdf: true },
   { id: "open-searchable-pdf", title: "Aranabilir PDF Olarak Kaydet (OCR Metin Katmanı)", icon: "🔎", category: "OCR", featureId: "searchable_pdf_export", requiresPdf: true },
   { id: "toggle-dark-mode", title: "Akıllı Gece Modu (Smart Dark Mode)", icon: "🌙", category: "Görünüm", featureId: "pdf_viewer" },

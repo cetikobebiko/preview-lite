@@ -422,6 +422,7 @@ export function createFeatureRuntime({
       "stop-speak": tts.stopSpeaking,
       "share-macos": share.share,
       "open-ai-assistant": () => ui.setPanel("aiAssistant", true),
+      "toggle-ocr-banner": () => ui.togglePanel("pageOcr"),
       "run-ocr-page": ocr.run,
       "toggle-dark-mode": toggleDarkMode,
       "toggle-book-mode": viewerRuntime.navigation.toggleBookMode,

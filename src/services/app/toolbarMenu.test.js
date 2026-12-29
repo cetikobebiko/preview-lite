@@ -176,4 +176,16 @@ describe("toolbar overflow menu", () => {
     expect(none.find("reset_form_fields").disabled).toBe(true);
     expect(none.find("flatten_form_fields").disabled).toBe(true);
   });
+
+  it("toggles the opt-in page OCR banner in Araçlar for PDFs only", () => {
+    const { find, ui, onFeatureAction } = menu({ featureUi: gates({ ocr: on("EXPERIMENTAL") }) });
+    const entry = find("ocr");
+    expect(entry).toMatchObject({ label: "Sayfa OCR şeridi", checked: false, disabled: false, badge: "Deneysel" });
+
+    entry.onSelect();
+    expect(onFeatureAction).toHaveBeenCalledWith("ocr", expect.any(Function));
+    expect(ui.togglePanel).toHaveBeenCalledWith("pageOcr");
+
+    expect(menu({ isPdf: false, featureUi: gates({ ocr: on() }) }).find("ocr")).toBeUndefined();
+  });
 });

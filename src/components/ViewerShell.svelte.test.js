@@ -11,7 +11,7 @@ vi.mock("./PdfPage.svelte", async () => import("./ViewerShell.pdfPageProbe.svelt
 
 const PAGE_COUNT = 4;
 
-function setup({ isPdf = true, documentCompareState = null, showCompareHighlights = false } = {}) {
+function setup({ isPdf = true, documentCompareState = null, showCompareHighlights = false, showOcrBanner = false } = {}) {
   const viewer = createViewerState();
   viewer.pageOrder = Array.from({ length: PAGE_COUNT }, (_, index) => index);
   const searchState = createSearchState();
@@ -40,6 +40,7 @@ function setup({ isPdf = true, documentCompareState = null, showCompareHighlight
       getSensitiveDataHighlights: (pageIndex) => sensitive.byPage[pageIndex] ?? [],
       documentCompareState,
       showCompareHighlights,
+      showOcrBanner,
       secureRedactionState: redaction,
       onSelectFile: vi.fn(), onPageIntersect: vi.fn(), onSearchHighlightReady: vi.fn(),
       onSessionSnapshot: vi.fn(), onCanvasMouseDown: vi.fn(), onCanvasMouseMove: vi.fn(), onCanvasMouseUp: vi.fn(),
@@ -148,6 +149,23 @@ describe("ViewerShell per-page props", () => {
     for (let page = 0; page < PAGE_COUNT; page += 1) {
       expect(latest(page, "approximateCoveragePreview")).toBeNull();
     }
+  });
+
+  it("shows the opt-in OCR banner only on the active spread when requested", () => {
+    const hidden = setup({ showOcrBanner: false });
+    for (let page = 0; page < PAGE_COUNT; page += 1) {
+      expect(latest(page, "showOcrBanner")).toBe(false);
+    }
+    expect(updatesAfter(() => { hidden.viewer.currentPageIndex = 2; })).toEqual([]);
+    cleanup();
+    probeLog.length = 0;
+    probeValues.clear();
+
+    const { viewer } = setup({ showOcrBanner: true });
+    expect([0, 1, 2, 3].map((page) => latest(page, "showOcrBanner"))).toEqual([true, false, false, false]);
+
+    expect(updatesAfter(() => { viewer.currentPageIndex = 2; })).toEqual(["0:showOcrBanner", "2:showOcrBanner"]);
+    expect([0, 1, 2, 3].map((page) => latest(page, "showOcrBanner"))).toEqual([false, false, true, false]);
   });
 
   it("forwards compare filter and activeItemId while preserving EMPTY identity on unaffected pages", async () => {
