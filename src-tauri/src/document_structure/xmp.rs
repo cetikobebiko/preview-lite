@@ -24,6 +24,15 @@ const DC: &str = "http://purl.org/dc/elements/1.1/";
 const PDF: &str = "http://ns.adobe.com/pdf/1.3/";
 const XMP: &str = "http://ns.adobe.com/xap/1.0/";
 
+const EMPTY_PACKET: &str = concat!(
+    "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n",
+    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n",
+    "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n",
+    "</rdf:RDF>\n",
+    "</x:xmpmeta>\n",
+    "<?xpacket end=\"w\"?>",
+);
+
 /// How an XMP property holds its value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
@@ -53,6 +62,23 @@ fn property(key: &str) -> Option<(&'static str, &'static str, Shape)> {
 pub(crate) fn sync_info(xmp: &str, key: &str, value: &str) -> Option<String> {
     let (name, ns, shape) = property(key)?;
     set_property(xmp, name, ns, shape, value)
+}
+
+/// Synthesizes a minimal UTF-8 XMP packet (ISO 32000-2 §14.3.2) populated with every non-empty
+/// entry that maps to an XMP property. Returns `None` when no entry yields an XMP property.
+pub(crate) fn build_packet(entries: &[(&str, &str)]) -> Option<String> {
+    let mut packet = EMPTY_PACKET.to_string();
+    let mut populated = false;
+    for &(key, value) in entries {
+        if value.is_empty() {
+            continue;
+        }
+        if let Some(next) = sync_info(&packet, key, value) {
+            packet = next;
+            populated = true;
+        }
+    }
+    populated.then_some(packet)
 }
 
 /// XML text for `s`: markup characters escaped, characters XML can't hold dropped.
@@ -316,5 +342,137 @@ mod tests {
                 let _ = set_property(packet, "pdf:Keywords", PDF, Shape::Text, value);
             }
         }
+    }
+
+    #[test]
+    fn build_packet_creates_well_formed_xmp_with_all_six_fields() {
+        let entries = [
+            ("Title", "Çeyrek & <Rapor> \"2026\""),
+            ("Author", "Şule Ağaoğlu"),
+            ("Subject", "İzmir > Bütçe & Planlama"),
+            ("Keywords", "bütçe, ğüşıöç, <tag>"),
+            ("Creator", "Antigravity Editör & Araç"),
+            ("Producer", "PDF Üretici \"v2\""),
+        ];
+        let packet = build_packet(&entries).expect("non-empty entries must produce a packet");
+        assert!(
+            packet.starts_with("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"),
+            "{packet}"
+        );
+        assert!(packet.ends_with("<?xpacket end=\"w\"?>"), "{packet}");
+        assert!(
+            packet.contains(
+                "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Çeyrek &amp; &lt;Rapor&gt; &quot;2026&quot;</rdf:li></rdf:Alt></dc:title>"
+            ),
+            "{packet}"
+        );
+        assert!(
+            packet.contains(
+                "<dc:creator><rdf:Seq><rdf:li>Şule Ağaoğlu</rdf:li></rdf:Seq></dc:creator>"
+            ),
+            "{packet}"
+        );
+        assert!(
+            packet.contains(
+                "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">İzmir &gt; Bütçe &amp; Planlama</rdf:li></rdf:Alt></dc:description>"
+            ),
+            "{packet}"
+        );
+        assert!(
+            packet.contains("<pdf:Keywords>bütçe, ğüşıöç, &lt;tag&gt;</pdf:Keywords>"),
+            "{packet}"
+        );
+        assert!(
+            packet.contains(
+                "<xmp:CreatorTool>Antigravity Editör &amp; Araç</xmp:CreatorTool>"
+            ),
+            "{packet}"
+        );
+        assert!(
+            packet.contains("<pdf:Producer>PDF Üretici &quot;v2&quot;</pdf:Producer>"),
+            "{packet}"
+        );
+
+        // Verify strict XML well-formedness and namespace bindings via quick-xml.
+        let mut reader = quick_xml::reader::NsReader::from_str(&packet);
+        let mut buf = Vec::new();
+        let mut resolved_props = Vec::new();
+        loop {
+            match reader.read_resolved_event_into(&mut buf) {
+                Ok((quick_xml::name::ResolveResult::Bound(ns), quick_xml::events::Event::Start(e))) => {
+                    resolved_props.push((
+                        String::from_utf8_lossy(ns.as_ref()).into_owned(),
+                        String::from_utf8_lossy(e.local_name().as_ref()).into_owned(),
+                    ));
+                }
+                Ok((quick_xml::name::ResolveResult::Unbound, quick_xml::events::Event::Start(e))) => {
+                    panic!(
+                        "unexpected unbound start element: {}",
+                        String::from_utf8_lossy(e.name().as_ref())
+                    );
+                }
+                Ok((_, quick_xml::events::Event::Eof)) => break,
+                Ok(_) => {}
+                Err(error) => panic!("synthesized XMP is not well-formed XML: {error}\n{packet}"),
+            }
+            buf.clear();
+        }
+        for (ns, local) in [
+            (DC, "title"),
+            (DC, "creator"),
+            (DC, "description"),
+            (PDF, "Keywords"),
+            (XMP, "CreatorTool"),
+            (PDF, "Producer"),
+        ] {
+            assert!(
+                resolved_props.iter().any(|(n, l)| n == ns && l == local),
+                "missing ({ns}, {local}) in {resolved_props:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_packet_returns_none_when_no_xmp_values_are_populated() {
+        assert_eq!(build_packet(&[]), None);
+        assert_eq!(
+            build_packet(&[
+                ("Title", ""),
+                ("Author", ""),
+                ("Subject", ""),
+                ("Keywords", ""),
+                ("Creator", ""),
+                ("Producer", ""),
+            ]),
+            None
+        );
+        assert_eq!(build_packet(&[("UnknownKey", "value")]), None);
+    }
+
+    #[test]
+    fn sync_info_updates_and_removes_creator_and_producer_on_existing_xmp() {
+        let with_creator = sync_info(PACKET, "Creator", "Yeni Editör <1.0>").unwrap();
+        assert!(
+            with_creator.contains(
+                "<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"><xmp:CreatorTool>Yeni Editör &lt;1.0&gt;</xmp:CreatorTool></rdf:Description>"
+            ),
+            "{with_creator}"
+        );
+        let with_producer = sync_info(&with_creator, "Producer", "Yeni Üretici & Co").unwrap();
+        assert!(
+            with_producer.contains("<pdf:Producer>Yeni Üretici &amp; Co</pdf:Producer>"),
+            "{with_producer}"
+        );
+        assert!(!with_producer.contains("Writer 1.0"), "{with_producer}");
+        // Existing properties remain intact.
+        assert!(with_producer.contains("Untitled 1"), "{with_producer}");
+        assert!(with_producer.contains("Old Author"), "{with_producer}");
+
+        // Clearing both removes their elements while preserving everything else.
+        let cleared = sync_info(&with_producer, "Creator", "").unwrap();
+        let cleared = sync_info(&cleared, "Producer", "").unwrap();
+        assert!(!cleared.contains("xmp:CreatorTool"), "{cleared}");
+        assert!(!cleared.contains("pdf:Producer"), "{cleared}");
+        assert!(cleared.contains("Untitled 1"), "{cleared}");
     }
 }

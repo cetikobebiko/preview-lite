@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 
-pub const WORKER_PROTOCOL_VERSION: u16 = 9;
+pub const WORKER_PROTOCOL_VERSION: u16 = 10;
 pub const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_WORKER_RESPONSE_BYTES: usize =
     crate::pdf_engine::render_service::MAX_RENDER_BYTES + 64 * 1024;
@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn enriched_annotation_data_round_trips_through_bincode_v9() {
-        assert_eq!(WORKER_PROTOCOL_VERSION, 9);
+        const { assert!(WORKER_PROTOCOL_VERSION >= 9) };
         let response = WorkerResponse {
             protocol_version: WORKER_PROTOCOL_VERSION,
             request_id: 77,
@@ -615,6 +615,36 @@ mod tests {
                     items[1].line_endings,
                     Some(["None".to_string(), "ClosedArrow".to_string()])
                 );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn metadata_with_producer_round_trips_through_bincode_v10() {
+        assert_eq!(WORKER_PROTOCOL_VERSION, 10);
+        let response = WorkerResponse {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            request_id: 78,
+            result: Ok(WorkerResult::Metadata(crate::PdfMetadata {
+                title: "Çeyrek Raporu".to_string(),
+                author: "Şule Ağaoğlu".to_string(),
+                subject: "Bütçe Özeti".to_string(),
+                keywords: "bütçe, İzmir".to_string(),
+                creator: "Antigravity Writer".to_string(),
+                producer: "Antigravity PDF Engine".to_string(),
+            })),
+        };
+        let frame = encode_response(&response).unwrap();
+        let decoded = decode_response(&frame[4..]).unwrap();
+        match decoded.result.unwrap() {
+            WorkerResult::Metadata(meta) => {
+                assert_eq!(meta.title, "Çeyrek Raporu");
+                assert_eq!(meta.author, "Şule Ağaoğlu");
+                assert_eq!(meta.subject, "Bütçe Özeti");
+                assert_eq!(meta.keywords, "bütçe, İzmir");
+                assert_eq!(meta.creator, "Antigravity Writer");
+                assert_eq!(meta.producer, "Antigravity PDF Engine");
             }
             other => panic!("unexpected result: {other:?}"),
         }

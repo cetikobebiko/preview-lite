@@ -1,15 +1,18 @@
-//! Belge meta verisi düzenleme: `/Info`'nun Title, Author, Subject ve Keywords girdileri.
+//! Belge meta verisi düzenleme: `/Info`'nun Title, Author, Subject, Keywords, Creator ve
+//! Producer girdileri.
 //!
 //! Katalog bir XMP paketi (`/Root /Metadata`) taşıyorsa değişen her girdi pakette de güncellenir
-//! (bkz. [`super::xmp`]); yoksa paket eklenmez. Creator ve Producer belgeyi üreten uygulamayı
-//! anlatır ve burada değiştirilmez. Sonuç PDFium'un `FPDF_GetMetaText` okumasıyla doğrulanır.
+//! (bkz. [`super::xmp`]). Paket yoksa (veya `/Metadata` `null` ise) ve sonuçta en az bir alan
+//! doluysa ISO 32000-2 §14.3.2 uyumlu minimal bir UTF-8 XMP akışı oluşturulup kataloğa eklenir;
+//! tüm alanlar boşsa boş bir XMP akışı eklenmez. Sonuç PDFium'un `FPDF_GetMetaText` okumasıyla
+//! doğrulanır.
 
 use super::{text_of, xmp, StructureWriter};
 use crate::document_io::{
     atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
     DocumentIoStage,
 };
-use lopdf::{Dictionary, Object, Stream};
+use lopdf::{dictionary, Dictionary, Object, Stream};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -29,11 +32,15 @@ pub struct DocumentMetadataEdit {
     pub author: String,
     pub subject: String,
     pub keywords: String,
+    #[serde(default)]
+    pub creator: String,
+    #[serde(default)]
+    pub producer: String,
 }
 
 impl DocumentMetadataEdit {
     /// `/Info` anahtarları, PDFium etiketleri ve istenen (kırpılmış) değerleri.
-    fn entries(&self) -> [(&'static str, PdfDocumentMetadataTagType, &str); 4] {
+    fn entries(&self) -> [(&'static str, PdfDocumentMetadataTagType, &str); 6] {
         [
             (
                 "Title",
@@ -54,6 +61,16 @@ impl DocumentMetadataEdit {
                 "Keywords",
                 PdfDocumentMetadataTagType::Keywords,
                 self.keywords.trim(),
+            ),
+            (
+                "Creator",
+                PdfDocumentMetadataTagType::Creator,
+                self.creator.trim(),
+            ),
+            (
+                "Producer",
+                PdfDocumentMetadataTagType::Producer,
+                self.producer.trim(),
             ),
         ]
     }
@@ -117,8 +134,9 @@ fn write_metadata(
         Some(Object::Dictionary(dict)) => (None, dict),
         _ => (None, Dictionary::new()),
     };
+    let entries = edit.entries();
     let mut changed = Vec::new();
-    for (key, _, value) in edit.entries() {
+    for (key, _, value) in entries {
         let current = info
             .get(key.as_bytes())
             .ok()
@@ -145,23 +163,33 @@ fn write_metadata(
             writer.trailer_mut().set("Info", Object::Reference(id));
         }
     }
-    sync_xmp(&mut writer, &changed)?;
+    let all_entries: Vec<(&str, &str)> = entries.iter().map(|&(k, _, v)| (k, v)).collect();
+    sync_xmp(&mut writer, &changed, &all_entries)?;
     writer.finish(temp)
 }
 
-/// Kataloğun XMP paketini değişen girdilerle uyumlu hale getirir. Paket yoksa, dolaylı bir
-/// stream değilse ya da güvenle düzenlenemiyorsa (UTF-8 değil, çözülemiyor, çok büyük) olduğu
-/// gibi kalır.
+/// Kataloğun XMP paketini meta veri girdileriyle uyumlu hale getirir.
+///
+/// Katalogda `/Metadata` yoksa (veya `null` ise) ve en az bir alan doluysa minimal bir XMP paketi
+/// oluşturulup sıkıştırmasız (`/Type /Metadata`, `/Subtype /XML`) dolaylı akış olarak eklenir.
+/// Mevcut bir paket dolaylı akış değilse ya da güvenle düzenlenemiyorsa (UTF-8 değil, çözülemiyor,
+/// çok büyük) olduğu gibi kalır.
 fn sync_xmp(
     writer: &mut StructureWriter,
     changed: &[(&str, &str)],
+    all_entries: &[(&str, &str)],
 ) -> Result<(), DocumentIoFailure> {
     let catalog = writer.catalog_id()?;
-    let Ok(Object::Reference(id)) = writer.dict(catalog)?.get(b"Metadata").cloned() else {
-        return Ok(());
+    let metadata_entry = writer.dict(catalog)?.get(b"Metadata").ok().cloned();
+    let id = match metadata_entry {
+        None | Some(Object::Null) => return attach_new_xmp(writer, catalog, all_entries),
+        Some(Object::Reference(id)) => id,
+        Some(_) => return Ok(()),
     };
-    let Ok(Object::Stream(stream)) = writer.object(id).cloned() else {
-        return Ok(());
+    let stream = match writer.object(id).cloned() {
+        Ok(Object::Null) => return attach_new_xmp(writer, catalog, all_entries),
+        Ok(Object::Stream(stream)) => stream,
+        _ => return Ok(()),
     };
     let Ok(bytes) = stream.get_plain_content_with_limit(MAX_XMP_BYTES) else {
         return Ok(());
@@ -188,6 +216,27 @@ fn sync_xmp(
         id,
         Stream::new(dict, packet.into_bytes()).with_compression(false),
     );
+    Ok(())
+}
+
+/// Dolu meta veri girdilerinden yeni bir UTF-8 XMP akışı üretip `/Root /Metadata` olarak bağlar.
+/// Tüm girdiler boşsa akış eklemez.
+fn attach_new_xmp(
+    writer: &mut StructureWriter,
+    catalog: lopdf::ObjectId,
+    all_entries: &[(&str, &str)],
+) -> Result<(), DocumentIoFailure> {
+    let Some(packet) = xmp::build_packet(all_entries) else {
+        return Ok(());
+    };
+    let dict = dictionary! {
+        "Type" => "Metadata",
+        "Subtype" => "XML",
+    };
+    let id = writer.add(Stream::new(dict, packet.into_bytes()).with_compression(false));
+    writer.edit(catalog, |catalog_dict| {
+        catalog_dict.set("Metadata", Object::Reference(id));
+    })?;
     Ok(())
 }
 
@@ -224,11 +273,24 @@ mod tests {
 </rdf:Description></rdf:RDF></x:xmpmeta>\n<?xpacket end=\"w\"?>";
 
     fn edit(title: &str, author: &str, subject: &str, keywords: &str) -> DocumentMetadataEdit {
+        edit_all(title, author, subject, keywords, "", "")
+    }
+
+    fn edit_all(
+        title: &str,
+        author: &str,
+        subject: &str,
+        keywords: &str,
+        creator: &str,
+        producer: &str,
+    ) -> DocumentMetadataEdit {
         DocumentMetadataEdit {
             title: title.into(),
             author: author.into(),
             subject: subject.into(),
             keywords: keywords.into(),
+            creator: creator.into(),
+            producer: producer.into(),
         }
     }
 
@@ -297,19 +359,301 @@ mod tests {
             let info = doc.add_object(dictionary! {
                 "Title" => Object::string_literal("Old"),
                 "Subject" => Object::string_literal("Gone"),
+                "Creator" => Object::string_literal("OldCreator"),
                 "Producer" => Object::string_literal("Writer"),
+                "CreationDate" => Object::string_literal("D:20260101000000Z"),
             });
             doc.trailer.set("Info", info);
         });
         let (_dir, path) = write_temp(&bytes);
-        set(&path, edit("New", "", "  ", "")).unwrap();
+        set(&path, edit_all("New", "", "  ", "", "", "Writer")).unwrap();
         assert_eq!(
             info(&path),
             vec![
+                ("CreationDate".to_string(), "D:20260101000000Z".to_string()),
                 ("Producer".to_string(), "Writer".to_string()),
                 ("Title".to_string(), "New".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn creator_and_producer_update_and_clear_with_pdfium_readback() {
+        let bytes = pdf_with(1, |doc, _, _| {
+            let info = doc.add_object(dictionary! {
+                "Title" => Object::string_literal("Rapor"),
+                "Creator" => Object::string_literal("Old App"),
+                "Producer" => Object::string_literal("Old Producer"),
+            });
+            doc.trailer.set("Info", info);
+        });
+        let (_dir, path) = write_temp(&bytes);
+
+        set(
+            &path,
+            edit_all(
+                "Rapor",
+                "Yazar",
+                "Konu",
+                "etiket",
+                "Antigravity Editör & <v2>",
+                "Antigravity Üretici \"2026\"",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            info(&path),
+            vec![
+                ("Author".to_string(), "Yazar".to_string()),
+                ("Creator".to_string(), "Antigravity Editör & <v2>".to_string()),
+                ("Keywords".to_string(), "etiket".to_string()),
+                (
+                    "Producer".to_string(),
+                    "Antigravity Üretici \"2026\"".to_string(),
+                ),
+                ("Subject".to_string(), "Konu".to_string()),
+                ("Title".to_string(), "Rapor".to_string()),
+            ]
+        );
+
+        let (creator, producer) = crate::pdf_engine::with_pdfium::<_, String>(|pdfium| {
+            let loaded = pdfium
+                .load_pdf_from_file(&path, None)
+                .map_err(|e| e.to_string())?;
+            let readback = |tag| {
+                loaded
+                    .metadata()
+                    .get(tag)
+                    .map(|entry| entry.value().to_string())
+                    .unwrap_or_default()
+            };
+            Ok((
+                readback(PdfDocumentMetadataTagType::Creator),
+                readback(PdfDocumentMetadataTagType::Producer),
+            ))
+        })
+        .unwrap();
+        assert_eq!(creator, "Antigravity Editör & <v2>");
+        assert_eq!(producer, "Antigravity Üretici \"2026\"");
+
+        // Clearing Creator and Producer removes them from both /Info and XMP.
+        set(&path, edit_all("Rapor", "Yazar", "Konu", "etiket", "", "  ")).unwrap();
+        assert_eq!(
+            info(&path),
+            vec![
+                ("Author".to_string(), "Yazar".to_string()),
+                ("Keywords".to_string(), "etiket".to_string()),
+                ("Subject".to_string(), "Konu".to_string()),
+                ("Title".to_string(), "Rapor".to_string()),
+            ]
+        );
+        let xmp_xml = packet(&path);
+        assert!(!xmp_xml.contains("xmp:CreatorTool"), "{xmp_xml}");
+        assert!(!xmp_xml.contains("pdf:Producer"), "{xmp_xml}");
+
+        let (creator, producer) = crate::pdf_engine::with_pdfium::<_, String>(|pdfium| {
+            let loaded = pdfium
+                .load_pdf_from_file(&path, None)
+                .map_err(|e| e.to_string())?;
+            let readback = |tag| {
+                loaded
+                    .metadata()
+                    .get(tag)
+                    .map(|entry| entry.value().to_string())
+                    .unwrap_or_default()
+            };
+            Ok((
+                readback(PdfDocumentMetadataTagType::Creator),
+                readback(PdfDocumentMetadataTagType::Producer),
+            ))
+        })
+        .unwrap();
+        assert!(creator.is_empty());
+        assert!(producer.is_empty());
+    }
+
+    #[test]
+    fn xmp_is_created_when_absent_and_parsed_cleanly_by_consumers() {
+        // Pre-existing /Info entry (Title) without /Root /Metadata: editing another field must
+        // synthesize a valid XMP stream containing ALL non-empty resulting fields, not just the
+        // changed one.
+        let bytes = pdf_with(1, |doc, _, _| {
+            let info = doc.add_object(dictionary! {
+                "Title" => lopdf::text_string("Mevcut Başlık"),
+            });
+            doc.trailer.set("Info", info);
+        });
+        let (_dir, path) = write_temp(&bytes);
+
+        set(
+            &path,
+            edit_all(
+                "Mevcut Başlık",
+                "Şule Ağaoğlu",
+                "Özet & Plan",
+                "k1, k2",
+                "Editör 1.0",
+                "Üretici 2.0",
+            ),
+        )
+        .unwrap();
+
+        let output = std::fs::read(&path).unwrap();
+        assert!(
+            output.starts_with(&bytes),
+            "incremental update must preserve original bytes"
+        );
+
+        let doc = lopdf::Document::load(&path).unwrap();
+        let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let meta_ref = doc
+            .get_dictionary(catalog_id)
+            .unwrap()
+            .get(b"Metadata")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let stream = doc.get_object(meta_ref).unwrap().as_stream().unwrap();
+        assert_eq!(stream.dict.get(b"Type").unwrap().as_name().unwrap(), b"Metadata");
+        assert_eq!(stream.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"XML");
+        assert!(
+            !stream.dict.has(b"Filter"),
+            "ISO 32000-2 §14.3.2 metadata stream must be uncompressed"
+        );
+
+        let xml = String::from_utf8(stream.content.clone()).unwrap();
+        assert!(
+            xml.starts_with("<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"),
+            "{xml}"
+        );
+        assert!(xml.ends_with("<?xpacket end=\"w\"?>"), "{xml}");
+        assert!(xml.contains("Mevcut Başlık"), "{xml}");
+        assert!(xml.contains("Şule Ağaoğlu"), "{xml}");
+        assert!(xml.contains("Özet &amp; Plan"), "{xml}");
+        assert!(xml.contains("<pdf:Keywords>k1, k2</pdf:Keywords>"), "{xml}");
+        assert!(
+            xml.contains("<xmp:CreatorTool>Editör 1.0</xmp:CreatorTool>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<pdf:Producer>Üretici 2.0</pdf:Producer>"),
+            "{xml}"
+        );
+
+        // Existing XMP consumers must parse the newly created stream cleanly.
+        let parsed = crate::pdf_x_readiness::XmpPacket::parse(&stream.content)
+            .expect("pdf_x_readiness XmpPacket must parse created XMP");
+        assert_eq!(
+            parsed.get("http://purl.org/dc/elements/1.1/", "title").as_deref(),
+            Some("Mevcut Başlık")
+        );
+        assert_eq!(
+            parsed.get("http://purl.org/dc/elements/1.1/", "creator").as_deref(),
+            Some("Şule Ağaoğlu")
+        );
+        assert_eq!(
+            parsed.get("http://ns.adobe.com/xap/1.0/", "CreatorTool").as_deref(),
+            Some("Editör 1.0")
+        );
+        assert_eq!(
+            parsed.get("http://ns.adobe.com/pdf/1.3/", "Producer").as_deref(),
+            Some("Üretici 2.0")
+        );
+
+        let a11y_audit = crate::a11y::audit_accessibility_document(&doc);
+        assert_eq!(
+            a11y_audit.document_facts.xmp_title,
+            crate::a11y::AccessibilityTextState::Present
+        );
+    }
+
+    #[test]
+    fn xmp_is_created_when_catalog_metadata_is_null() {
+        let bytes = pdf_with(1, |doc, catalog, _| {
+            doc.get_object_mut(catalog)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Metadata", Object::Null);
+        });
+        let (_dir, path) = write_temp(&bytes);
+
+        set(&path, edit_all("Başlık", "", "", "", "Uygulama", "")).unwrap();
+        let xml = packet(&path);
+        assert!(xml.contains("Başlık"), "{xml}");
+        assert!(
+            xml.contains("<xmp:CreatorTool>Uygulama</xmp:CreatorTool>"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn clearing_all_fields_on_xmp_less_pdf_does_not_create_empty_xmp() {
+        let bytes = pdf_with(1, |doc, _, _| {
+            let info = doc.add_object(dictionary! {
+                "Title" => Object::string_literal("Old"),
+                "Creator" => Object::string_literal("OldApp"),
+            });
+            doc.trailer.set("Info", info);
+        });
+        let (_dir, path) = write_temp(&bytes);
+
+        set(&path, edit_all("", "", "", "", "", "")).unwrap();
+        assert!(info(&path).is_empty());
+
+        let doc = lopdf::Document::load(&path).unwrap();
+        let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        assert!(
+            !doc.get_dictionary(catalog_id).unwrap().has(b"Metadata"),
+            "clearing all fields on an XMP-less PDF must not attach an empty XMP stream"
+        );
+    }
+
+    #[test]
+    fn existing_xmp_schemas_are_preserved_when_editing_creator_and_producer() {
+        const RICH_PACKET: &str = "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\
+<pdfuaid:part>1</pdfuaid:part><xmp:CreateDate>2026-01-01T00:00:00Z</xmp:CreateDate><xmp:CreatorTool>LegacyTool</xmp:CreatorTool>\
+</rdf:Description>\
+<rdf:Description rdf:about=\"\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"><pdf:Producer>LegacyProducer</pdf:Producer></rdf:Description>\
+</rdf:RDF></x:xmpmeta>\n<?xpacket end=\"w\"?>";
+
+        let bytes = pdf_with(1, |doc, catalog, _| {
+            let xmp = doc.add_object(Stream::new(
+                dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+                RICH_PACKET.as_bytes().to_vec(),
+            ));
+            doc.get_object_mut(catalog)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Metadata", xmp);
+            let info = doc.add_object(dictionary! {
+                "Creator" => Object::string_literal("LegacyTool"),
+                "Producer" => Object::string_literal("LegacyProducer"),
+            });
+            doc.trailer.set("Info", info);
+        });
+        let (_dir, path) = write_temp(&bytes);
+
+        set(&path, edit_all("", "", "", "", "ModernTool", "ModernProducer")).unwrap();
+        let xml = packet(&path);
+        assert!(xml.contains("<pdfuaid:part>1</pdfuaid:part>"), "{xml}");
+        assert!(
+            xml.contains("<xmp:CreateDate>2026-01-01T00:00:00Z</xmp:CreateDate>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<xmp:CreatorTool>ModernTool</xmp:CreatorTool>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<pdf:Producer>ModernProducer</pdf:Producer>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("LegacyTool"), "{xml}");
+        assert!(!xml.contains("LegacyProducer"), "{xml}");
     }
 
     #[test]
@@ -347,11 +691,19 @@ mod tests {
     #[test]
     fn an_unchanged_request_is_rejected_without_touching_the_file() {
         let bytes = pdf_with(1, |doc, _, _| {
-            let info = doc.add_object(dictionary! { "Title" => Object::string_literal("Same") });
+            let info = doc.add_object(dictionary! {
+                "Title" => Object::string_literal("Same"),
+                "Creator" => Object::string_literal("SameCreator"),
+                "Producer" => Object::string_literal("SameProducer"),
+            });
             doc.trailer.set("Info", info);
         });
         let (_dir, path) = write_temp(&bytes);
-        let error = set(&path, edit("Same", "", "", "")).unwrap_err();
+        let error = set(
+            &path,
+            edit_all("Same", "", "", "", "SameCreator", "SameProducer"),
+        )
+        .unwrap_err();
         assert!(error.detail.contains("değişiklik yok"), "{}", error.detail);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
@@ -361,6 +713,8 @@ mod tests {
         let long = "a".repeat(MAX_METADATA_VALUE_CHARS + 1);
         assert!(validate_request(&edit(&long, "", "", "")).is_err());
         assert!(validate_request(&edit("", "a\0b", "", "")).is_err());
-        assert!(validate_request(&edit("ok", "", "", "")).is_ok());
+        assert!(validate_request(&edit_all("", "", "", "", &long, "")).is_err());
+        assert!(validate_request(&edit_all("", "", "", "", "", "a\0b")).is_err());
+        assert!(validate_request(&edit_all("ok", "", "", "", "app", "prod")).is_ok());
     }
 }

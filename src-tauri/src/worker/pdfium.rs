@@ -481,6 +481,7 @@ fn extract_metadata(document: &PdfDocument<'_>) -> crate::PdfMetadata {
         subject: value(PdfDocumentMetadataTagType::Subject),
         keywords: value(PdfDocumentMetadataTagType::Keywords),
         creator: value(PdfDocumentMetadataTagType::Creator),
+        producer: value(PdfDocumentMetadataTagType::Producer),
     }
 }
 
@@ -1762,5 +1763,65 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(tree, WorkerResult::AccessibilityStructure(_)));
+    }
+
+    #[test]
+    fn get_metadata_reads_all_six_fields_including_creator_and_producer() {
+        use lopdf::dictionary;
+        let Ok(pdfium) = crate::pdf_engine::get_pdfium() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("metadata-fields.pdf");
+        write_a4_text_pdf(&path);
+
+        let mut document = lopdf::Document::load(&path).unwrap();
+        let info_id = document.add_object(dictionary! {
+            "Title" => lopdf::text_string("Yıllık Rapor"),
+            "Author" => lopdf::text_string("Şule Ağaoğlu"),
+            "Subject" => lopdf::text_string("Finans Özeti"),
+            "Keywords" => lopdf::text_string("rapor, İzmir"),
+            "Creator" => lopdf::text_string("Antigravity Editör"),
+            "Producer" => lopdf::text_string("Antigravity PDF Motoru"),
+        });
+        document.trailer.set("Info", info_id);
+        document.save(&path).unwrap();
+
+        let pdfium_state = Ok(pdfium);
+        let mut documents = HashMap::new();
+        let mut next_document_id = 1u64;
+
+        let opened = handle_command(
+            &WorkerCommand::OpenDocument {
+                path: path.to_string_lossy().into_owned(),
+                credential: None,
+            },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        let WorkerResult::DocumentOpened { document_id, .. } = opened else {
+            panic!("expected DocumentOpened");
+        };
+
+        let metadata = handle_command(
+            &WorkerCommand::GetMetadata { document_id },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        let WorkerResult::Metadata(meta) = metadata else {
+            panic!("expected Metadata");
+        };
+        assert_eq!(meta.title, "Yıllık Rapor");
+        assert_eq!(meta.author, "Şule Ağaoğlu");
+        assert_eq!(meta.subject, "Finans Özeti");
+        assert_eq!(meta.keywords, "rapor, İzmir");
+        assert_eq!(meta.creator, "Antigravity Editör");
+        assert_eq!(meta.producer, "Antigravity PDF Motoru");
     }
 }
