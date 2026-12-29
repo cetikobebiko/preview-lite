@@ -7,8 +7,9 @@
 // `MAX_WORD_CHARS`) removed, since the scan panel names the patterns and has no word lists.
 
 //! Search & Redact patterns (Acrobat's Find Text ▸ Patterns): phone numbers, email addresses,
-//! credit card numbers, US Social Security numbers and dates. Each matcher works on a page's
-//! text as characters and returns character ranges; callers map them to glyphs and areas.
+//! credit card numbers, US Social Security numbers, dates, Turkish ID numbers (TC Kimlik) and
+//! IBANs. Each matcher works on a page's text as characters and returns character ranges;
+//! callers map them to glyphs and areas.
 
 use std::ops::Range;
 
@@ -19,14 +20,18 @@ pub enum Pattern {
     CreditCard,
     Ssn,
     Date,
+    TcKimlik,
+    Iban,
 }
 
-pub const PATTERNS: [Pattern; 5] = [
+pub const PATTERNS: [Pattern; 7] = [
     Pattern::Phone,
     Pattern::Email,
     Pattern::CreditCard,
     Pattern::Ssn,
     Pattern::Date,
+    Pattern::TcKimlik,
+    Pattern::Iban,
 ];
 
 impl Pattern {
@@ -37,6 +42,8 @@ impl Pattern {
             Pattern::CreditCard => "credit-card",
             Pattern::Ssn => "ssn",
             Pattern::Date => "date",
+            Pattern::TcKimlik => "tc-kimlik",
+            Pattern::Iban => "iban",
         }
     }
 
@@ -513,6 +520,211 @@ fn date(s: &[char], i: usize) -> Option<usize> {
     Some(k2 + y - i)
 }
 
+fn joined_digit_separator(s: &[char], sep_idx: usize, adjacent_idx: Option<usize>) -> bool {
+    matches!(s.get(sep_idx), Some('-' | '.' | '/')) && digit(adjacent_idx.and_then(|k| s.get(k)))
+}
+
+/// Turkish Republic identification number (T.C. Kimlik Numarası): 11 contiguous ASCII digits on
+/// strict boundaries, non-zero leading digit, and both standard modulo-10 check digits.
+fn tc_kimlik(s: &[char], i: usize) -> Option<usize> {
+    if i + 11 > s.len() {
+        return None;
+    }
+    let prev = i.checked_sub(1).and_then(|p| s.get(p));
+    let next = s.get(i + 11);
+    if word(prev) || word(next) || prev == Some(&'+') {
+        return None;
+    }
+    // Reject digit sub-runs directly joined by numeric separators (e.g. "123-10000000146",
+    // "10000000146-123", "10000000146.50", "0426/10000000146") so phone/card/IBAN fragments
+    // never match.
+    if i > 0 && joined_digit_separator(s, i - 1, i.checked_sub(2)) {
+        return None;
+    }
+    if joined_digit_separator(s, i + 11, Some(i + 12)) {
+        return None;
+    }
+
+    let mut d = [0_i32; 11];
+    for (k, ch) in s[i..i + 11].iter().enumerate() {
+        d[k] = ch.to_digit(10)? as i32;
+    }
+    if d[0] == 0 {
+        return None;
+    }
+    let odd = d[0] + d[2] + d[4] + d[6] + d[8];
+    let even = d[1] + d[3] + d[5] + d[7];
+    if (odd * 7 - even).rem_euclid(10) != d[9] {
+        return None;
+    }
+    let sum_first_10: i32 = d[..10].iter().sum();
+    if sum_first_10 % 10 != d[10] {
+        return None;
+    }
+    Some(11)
+}
+
+/// Official ISO 13616 IBAN lengths by two-letter uppercase country code.
+fn iban_country_length(c0: char, c1: char) -> Option<usize> {
+    match (c0, c1) {
+        ('A', 'D') => Some(24),
+        ('A', 'E') => Some(23),
+        ('A', 'L') => Some(28),
+        ('A', 'T') => Some(20),
+        ('A', 'Z') => Some(28),
+        ('B', 'A') => Some(20),
+        ('B', 'E') => Some(16),
+        ('B', 'G') => Some(22),
+        ('B', 'H') => Some(22),
+        ('B', 'I') => Some(27),
+        ('B', 'R') => Some(29),
+        ('B', 'Y') => Some(28),
+        ('C', 'H') => Some(21),
+        ('C', 'R') => Some(22),
+        ('C', 'Y') => Some(28),
+        ('C', 'Z') => Some(24),
+        ('D', 'E') => Some(22),
+        ('D', 'J') => Some(27),
+        ('D', 'K') => Some(18),
+        ('D', 'O') => Some(28),
+        ('E', 'E') => Some(20),
+        ('E', 'G') => Some(29),
+        ('E', 'S') => Some(24),
+        ('F', 'I') => Some(18),
+        ('F', 'K') => Some(18),
+        ('F', 'O') => Some(18),
+        ('F', 'R') => Some(27),
+        ('G', 'B') => Some(22),
+        ('G', 'E') => Some(22),
+        ('G', 'I') => Some(23),
+        ('G', 'L') => Some(18),
+        ('G', 'R') => Some(27),
+        ('G', 'T') => Some(28),
+        ('H', 'R') => Some(21),
+        ('H', 'U') => Some(28),
+        ('I', 'E') => Some(22),
+        ('I', 'L') => Some(23),
+        ('I', 'Q') => Some(23),
+        ('I', 'S') => Some(26),
+        ('I', 'T') => Some(27),
+        ('J', 'O') => Some(30),
+        ('K', 'W') => Some(30),
+        ('K', 'Z') => Some(20),
+        ('L', 'B') => Some(28),
+        ('L', 'C') => Some(32),
+        ('L', 'I') => Some(21),
+        ('L', 'T') => Some(20),
+        ('L', 'U') => Some(20),
+        ('L', 'V') => Some(21),
+        ('L', 'Y') => Some(25),
+        ('M', 'C') => Some(27),
+        ('M', 'D') => Some(24),
+        ('M', 'E') => Some(22),
+        ('M', 'K') => Some(19),
+        ('M', 'N') => Some(20),
+        ('M', 'R') => Some(27),
+        ('M', 'T') => Some(31),
+        ('M', 'U') => Some(30),
+        ('N', 'I') => Some(28),
+        ('N', 'L') => Some(18),
+        ('N', 'O') => Some(15),
+        ('O', 'M') => Some(23),
+        ('P', 'K') => Some(24),
+        ('P', 'L') => Some(28),
+        ('P', 'S') => Some(29),
+        ('P', 'T') => Some(25),
+        ('Q', 'A') => Some(29),
+        ('R', 'O') => Some(24),
+        ('R', 'S') => Some(22),
+        ('R', 'U') => Some(33),
+        ('S', 'A') => Some(24),
+        ('S', 'C') => Some(31),
+        ('S', 'D') => Some(18),
+        ('S', 'E') => Some(24),
+        ('S', 'I') => Some(19),
+        ('S', 'K') => Some(24),
+        ('S', 'M') => Some(27),
+        ('S', 'O') => Some(23),
+        ('S', 'T') => Some(25),
+        ('S', 'V') => Some(28),
+        ('T', 'L') => Some(23),
+        ('T', 'N') => Some(24),
+        ('T', 'R') => Some(26),
+        ('U', 'A') => Some(29),
+        ('V', 'A') => Some(22),
+        ('V', 'G') => Some(24),
+        ('X', 'K') => Some(20),
+        ('Y', 'E') => Some(30),
+        _ => None,
+    }
+}
+
+/// ISO 7064 Mod-97-10 IBAN checksum: move the first four characters to the end, expand letters
+/// `A..=Z` to `10..=35`, and require remainder `1` modulo 97.
+fn iban_mod97_valid(iban: &[char]) -> bool {
+    let mut acc: u32 = 0;
+    for &c in iban[4..].iter().chain(&iban[..4]) {
+        if c.is_ascii_digit() {
+            acc = (acc * 10 + (c as u32 - '0' as u32)) % 97;
+        } else if c.is_ascii_uppercase() {
+            acc = (acc * 100 + 10 + (c as u32 - 'A' as u32)) % 97;
+        } else {
+            return false;
+        }
+    }
+    acc == 1
+}
+
+/// International Bank Account Number (ISO 13616) with country-specific length and ISO 7064
+/// Mod-97-10 checksum validation.
+fn iban(s: &[char], i: usize) -> Option<usize> {
+    if word(i.checked_sub(1).and_then(|p| s.get(p))) {
+        return None;
+    }
+    let c0 = *s.get(i)?;
+    let c1 = *s.get(i + 1)?;
+    let expected_len = iban_country_length(c0, c1)?;
+    let k0 = *s.get(i + 2)?;
+    let k1 = *s.get(i + 3)?;
+    if !k0.is_ascii_digit() || !k1.is_ascii_digit() {
+        return None;
+    }
+    // ISO 13616 check digits are computed as 98 - (n mod 97), so 00, 01, and 99 are invalid.
+    if matches!((k0, k1), ('0', '0') | ('0', '1') | ('9', '9')) {
+        return None;
+    }
+
+    let mut buf = ['\0'; 34];
+    buf[0] = c0;
+    buf[1] = c1;
+    buf[2] = k0;
+    buf[3] = k1;
+    let mut count = 4;
+    let mut j = i + 4;
+    let mut prev_sep = false;
+
+    while count < expected_len && j < s.len() {
+        let c = s[j];
+        if c.is_ascii_uppercase() || c.is_ascii_digit() {
+            buf[count] = c;
+            count += 1;
+            prev_sep = false;
+            j += 1;
+        } else if matches!(c, ' ' | '-') && !prev_sep {
+            prev_sep = true;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+
+    if count != expected_len || word(s.get(j)) {
+        return None;
+    }
+
+    iban_mod97_valid(&buf[..count]).then_some(j - i)
+}
+
 /// Character ranges of `text` matching `pattern`.
 pub fn find(pattern: Pattern, text: &[char]) -> Vec<Range<usize>> {
     let f: fn(&[char], usize) -> Option<usize> = match pattern {
@@ -521,6 +733,8 @@ pub fn find(pattern: Pattern, text: &[char]) -> Vec<Range<usize>> {
         Pattern::CreditCard => credit_card,
         Pattern::Ssn => ssn,
         Pattern::Date => date,
+        Pattern::TcKimlik => tc_kimlik,
+        Pattern::Iban => iban,
     };
     let mut out = Vec::new();
     let mut i = 0;
@@ -831,5 +1045,147 @@ mod tests {
             s.iter().copied().map(fold).collect::<String>(),
             "iii\u{15F}"
         );
+    }
+
+    #[test]
+    fn tc_kimlik_valid_numbers_and_negative_mod_case() {
+        // 19090909018 exercises 7 * odd < even: (1 * 7 - 36).rem_euclid(10) == (-29).rem_euclid(10) == 1.
+        assert_eq!(
+            found(
+                Pattern::TcKimlik,
+                "T.C.: 10000000146, (19090909018); 28374651994.\n98765432150"
+            ),
+            ["10000000146", "19090909018", "28374651994", "98765432150"]
+        );
+    }
+
+    #[test]
+    fn tc_kimlik_rejects_invalid_checksums_and_boundaries() {
+        for invalid in [
+            // Invalid 10th digit
+            "10000000156",
+            // Invalid 11th digit
+            "10000000147",
+            // All ones (passes 10th digit rule, fails 11th digit rule)
+            "11111111111",
+            // Leading zero
+            "01000000146",
+            "00000000000",
+            // Embedded in 12+ digits or letters
+            "110000000146",
+            "100000001461",
+            "A10000000146",
+            "10000000146Z",
+            "Ş10000000146",
+            // Separator-joined digit runs (phone / card / IBAN / decimal fragments)
+            "123-10000000146",
+            "10000000146-123",
+            "10000000146.50",
+            "0426/10000000146",
+            "+10000000146",
+        ] {
+            assert!(
+                found(Pattern::TcKimlik, invalid).is_empty(),
+                "expected no match for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn iban_valid_tr_and_international_formats() {
+        assert_eq!(
+            found(
+                Pattern::Iban,
+                "Unspaced TR330006100519786457841326, spaced TR33 0006 1005 1978 6457 8413 26, \
+                 hyphenated TR33-0006-1005-1978-6457-8413-26, alpha TR65000610051978645784ABCD."
+            ),
+            [
+                "TR330006100519786457841326",
+                "TR33 0006 1005 1978 6457 8413 26",
+                "TR33-0006-1005-1978-6457-8413-26",
+                "TR65000610051978645784ABCD",
+            ]
+        );
+        // Trailing uppercase word is not consumed into the IBAN span.
+        assert_eq!(
+            found(Pattern::Iban, "TR33 0006 1005 1978 6457 8413 26 TUTAR"),
+            ["TR33 0006 1005 1978 6457 8413 26"]
+        );
+        // International ISO 13616 IBANs (DE, FR, GB, NL, CH, AT, ES, IT, BE).
+        assert_eq!(
+            found(
+                Pattern::Iban,
+                "DE89 3704 0044 0532 0130 00 | FR76 3000 6000 0112 3456 7890 189 | \
+                 GB29 NWBK 6016 1331 9268 19 | NL91 ABNA 0417 1643 00 | \
+                 CH93 0076 2011 6238 5295 7 | AT61 1904 3002 3457 3201 | \
+                 ES91 2100 0418 4502 0005 1332 | IT60 X054 2811 1010 0000 0123 456 | \
+                 BE68 5390 0754 7034"
+            ),
+            [
+                "DE89 3704 0044 0532 0130 00",
+                "FR76 3000 6000 0112 3456 7890 189",
+                "GB29 NWBK 6016 1331 9268 19",
+                "NL91 ABNA 0417 1643 00",
+                "CH93 0076 2011 6238 5295 7",
+                "AT61 1904 3002 3457 3201",
+                "ES91 2100 0418 4502 0005 1332",
+                "IT60 X054 2811 1010 0000 0123 456",
+                "BE68 5390 0754 7034",
+            ]
+        );
+    }
+
+    #[test]
+    fn iban_rejects_invalid_checksums_check_digits_lengths_and_prefixes() {
+        // Construct BBANs whose ISO 7064 mod-97 remainder is 1 with forbidden check digits 00, 01, 99.
+        // Using TR330006100519786457841326 as base, verify mod-97==1 holds for these forbidden check
+        // digits while the matcher still rejects them per ISO 13616.
+        let mut forbidden_mod97_valid = Vec::new();
+        for check in ["00", "01", "99"] {
+            let candidate = (0..100)
+                .map(|tail| format!("TR{check}00061005197864578413{tail:02}"))
+                .find(|s| {
+                    let chars: Vec<char> = s.chars().collect();
+                    iban_mod97_valid(&chars)
+                })
+                .expect("mod-97==1 candidate exists within 100 consecutive tails");
+            forbidden_mod97_valid.push(candidate);
+        }
+
+        let mut invalid_cases: Vec<&str> = vec![
+            // Invalid mod-97 checksum (changed check digit & changed BBAN digit)
+            "TR340006100519786457841326",
+            "TR33 0006 1005 1978 6457 8413 27",
+            "DE88 3704 0044 0532 0130 00",
+            // Wrong length for country (too short / too long / extra trailing char)
+            "TR33000610051978645784132",
+            "TR3300061005197864578413269",
+            "TR330006100519786457841326X",
+            "TR33 0006 1005 1978 6457 8413 269",
+            "DE89 3704 0044 0532 0130 0",
+            "DE89 3704 0044 0532 0130 001",
+            // Unknown country prefix
+            "XX330006100519786457841326",
+            "ZZ89370400440532013000",
+            // Lowercase prose
+            "tr330006100519786457841326",
+            "Tr33 0006 1005 1978 6457 8413 26",
+            "TR33000610051978645784abcd",
+            // Embedded without word boundary
+            "IBANTR330006100519786457841326",
+            // Double separator
+            "TR33  0006 1005 1978 6457 8413 26",
+            "TR33--0006-1005-1978-6457-8413-26",
+        ];
+        for s in &forbidden_mod97_valid {
+            invalid_cases.push(s.as_str());
+        }
+
+        for invalid in invalid_cases {
+            assert!(
+                found(Pattern::Iban, invalid).is_empty(),
+                "expected no match for {invalid}"
+            );
+        }
     }
 }

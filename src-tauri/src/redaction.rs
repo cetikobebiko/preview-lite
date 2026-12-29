@@ -215,8 +215,9 @@ pub(crate) struct ExtractedPageData {
 }
 
 /// One pattern of a sensitive-data scan: a regular expression, or one of the built-in
-/// matchers of [`patterns`] by id (`phone`, `email`, `credit-card`, `ssn`, `date`). The
-/// built-in ones check what a regex cannot: card checksums, real dates, phone grouping.
+/// matchers of [`patterns`] by id (`phone`, `email`, `credit-card`, `ssn`, `date`,
+/// `tc-kimlik`, `iban`). The built-in ones check what a regex cannot: card, TC Kimlik and
+/// IBAN checksums, real dates, phone grouping.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ScanPatternSpec {
@@ -2222,6 +2223,32 @@ mod tests {
     }
 
     #[test]
+    fn builtin_tc_kimlik_and_iban_filter_invalid_checksums_with_geometry() {
+        let f = build_geometry_fixture_pdf(
+            (0.0, 0.0, 900.0, 400.0),
+            None,
+            0,
+            "TC 10000000146 / 10000000147 / 11111111111 | IBAN TR33 0006 1005 1978 6457 8413 26 TUTAR / TR34 0006 1005 1978 6457 8413 26",
+        );
+        let builtin = |id: &str| ScanPatternSpec::Builtin(id.to_string());
+        let report =
+            scan_sensitive_file(f.path(), None, &[builtin("tc-kimlik"), builtin("iban")]).unwrap();
+        let found: Vec<_> = report
+            .items
+            .iter()
+            .map(|item| (item.pattern_index, item.text_preview.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [(0, "10000000146"), (1, "TR33 0006 1005 1978 6457 8413 26")]
+        );
+        for item in &report.items {
+            assert_eq!(item.geometry_status, GeometryStatus::Resolved);
+            assert!(!item.source_rects_pdf_points.is_empty());
+        }
+    }
+
+    #[test]
     fn builtin_patterns_are_named_by_id_on_the_wire() {
         let spec: ScanPatternSpec =
             serde_json::from_value(serde_json::json!({ "kind": "builtin", "value": "phone" }))
@@ -2231,18 +2258,27 @@ mod tests {
             serde_json::to_value(ScanPatternSpec::Regex("a+".to_string())).unwrap(),
             serde_json::json!({ "kind": "regex", "value": "a+" })
         );
-        for id in ["phone", "email", "credit-card", "ssn", "date"] {
+        for id in [
+            "phone",
+            "email",
+            "credit-card",
+            "ssn",
+            "date",
+            "tc-kimlik",
+            "iban",
+        ] {
             assert!(validate_patterns(&[ScanPatternSpec::Builtin(id.to_string())]).is_ok());
         }
         let SessionJobOperationError::Failed(failure) =
-            validate_patterns(&[ScanPatternSpec::Builtin("iban".to_string())]).unwrap_err()
+            validate_patterns(&[ScanPatternSpec::Builtin("unknown-pattern".to_string())])
+                .unwrap_err()
         else {
             panic!("expected a failure");
         };
         assert_eq!(failure.code, "SENSITIVE_SCAN_INVALID_PATTERN");
         assert_eq!(
             failure.message,
-            "Pattern index 0 bilinmeyen yerleşik kalıp: iban"
+            "Pattern index 0 bilinmeyen yerleşik kalıp: unknown-pattern"
         );
     }
 
