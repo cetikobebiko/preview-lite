@@ -80,7 +80,7 @@ impl<'b> RawDocument<'b> {
         Ok(document)
     }
 
-    #[allow(dead_code)] // Wave 2 PDFium mutasyon modülleri tarafından kullanılacak
+    #[cfg(test)]
     pub(crate) fn security_handler_revision(&self) -> i32 {
         self.bindings.FPDF_GetSecurityHandlerRevision(self.handle)
     }
