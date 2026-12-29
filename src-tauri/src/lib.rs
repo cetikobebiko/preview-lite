@@ -99,6 +99,8 @@ pub struct PdfMetadata {
     pub subject: String,
     pub keywords: String,
     pub creator: String,
+    #[serde(default)]
+    pub producer: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
