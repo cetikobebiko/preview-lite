@@ -412,16 +412,24 @@ describe("backend service boundaries", () => {
     expect(prepressStateSource).not.toMatch(/\bactivePdfDisplayPath\b|\bfilePath\b/);
   });
 
-  it("registers existing session-native OCR names and separate external-file share", () => {
+  it("registers existing session-native OCR names and separate external-file share and image OCR", () => {
     const handlerRegistry = readSource(rustLibPath);
-    expect(handlerRegistry).toMatch(/ocr::detect_scanned_pages\b/);
-    expect(handlerRegistry).not.toMatch(/ocr::detect_scanned_page\b/);
-    expect(handlerRegistry).toMatch(/ocr::run_ocr_on_page/);
-    expect(handlerRegistry).toMatch(/\bperform_ocr_on_page\b/);
-    expect(handlerRegistry).toMatch(/\bshare_file_macos\b/);
-    expect(handlerRegistry).toMatch(/\bshare_external_file_macos\b/);
+    const handlerBlock = handlerRegistry.match(/generate_handler!\[([\s\S]*?)\]/)?.[1] ?? "";
+    expect(handlerBlock).toMatch(/ocr::detect_scanned_pages\b/);
+    expect(handlerBlock).not.toMatch(/ocr::detect_scanned_page\b/);
+    expect(handlerBlock).toMatch(/ocr::run_ocr_on_page\b/);
+    expect(handlerBlock).toMatch(/\bperform_ocr_on_page\b/);
+    expect(handlerBlock).toMatch(/\bperform_ocr_on_image\b/);
+    expect(handlerBlock).toMatch(/\bshare_file_macos\b/);
+    expect(handlerBlock).toMatch(/\bshare_external_file_macos\b/);
     expect(handlerRegistry).not.toMatch(/\bperform_session_ocr_on_page\b/);
     expect(handlerRegistry).not.toMatch(/\bshare_session_macos\b/);
+    expect(handlerRegistry).toMatch(
+      /#\[cfg\(target_os = "macos"\)\]\s*#\[tauri::command\]\s*async fn perform_ocr_on_image\(/,
+    );
+    expect(handlerRegistry).toMatch(
+      /#\[cfg\(not\(target_os = "macos"\)\)\]\s*#\[tauri::command\]\s*async fn perform_ocr_on_image\(/,
+    );
   });
 
   it("replaces the path-based Continuity Camera stub with a session job command", () => {
@@ -496,6 +504,18 @@ describe("backend service boundaries", () => {
     expect(externalShare).toHaveLength(2);
     expect(externalShare.every((command) => command.isAsync)).toBe(true);
     expect(externalShare.some((command) => /spawn_blocking/.test(command.body))).toBe(true);
+
+    const imageVisionOcr = commands.filter(
+      (command) => command.name === "perform_ocr_on_image",
+    );
+    expect(imageVisionOcr).toHaveLength(2);
+    expect(imageVisionOcr.every((command) => command.isAsync)).toBe(true);
+    expect(imageVisionOcr.some((command) => /spawn_blocking/.test(command.body))).toBe(true);
+    expect(
+      imageVisionOcr.some((command) =>
+        /FEATURE_UNAVAILABLE|non_macos_vision_ocr_unavailable_error/.test(command.body),
+      ),
+    ).toBe(true);
   });
 
   it("routes document structure writes through isolated session mutations and removes accessibility write bypasses", () => {
