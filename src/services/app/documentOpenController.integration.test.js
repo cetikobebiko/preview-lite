@@ -232,6 +232,60 @@ describe("createDocumentOpenController integration boundary", () => {
     expect(harness.onToast).not.toHaveBeenCalled();
   });
 
+  it("shows a non-blocking info toast when an encrypted PDF opens with partial edit restrictions", async () => {
+    const harness = createHarness();
+    harness.backend.openDocumentSession.mockImplementationOnce(async (path) => {
+      const candidate = snapshot("partial-enc", "candidate_ready", {
+        displayPath: path,
+        encrypted: true,
+        editable: true,
+        readOnlyReason: null,
+        permissions: {
+          modify: false,
+          annotate: false,
+          fillForms: true,
+          assemble: false,
+          authorForms: false,
+          print: true,
+          copy: false,
+        },
+      });
+      harness.candidates.set(candidate.id, candidate);
+      return { status: "candidate_ready", sessionId: candidate.id, snapshot: candidate };
+    });
+
+    await expect(harness.controller.requestFile("/partial-enc.pdf")).resolves.toMatchObject({ status: "committed" });
+
+    expect(harness.onToast).toHaveBeenCalledWith("Şifreli belge kısmi düzenleme izinleriyle açıldı.");
+  });
+
+  it("does not toast when an encrypted PDF opens with full mutation permissions", async () => {
+    const harness = createHarness();
+    harness.backend.openDocumentSession.mockImplementationOnce(async (path) => {
+      const candidate = snapshot("full-enc", "candidate_ready", {
+        displayPath: path,
+        encrypted: true,
+        editable: true,
+        readOnlyReason: null,
+        permissions: {
+          modify: true,
+          annotate: true,
+          fillForms: true,
+          assemble: true,
+          authorForms: true,
+          print: true,
+          copy: true,
+        },
+      });
+      harness.candidates.set(candidate.id, candidate);
+      return { status: "candidate_ready", sessionId: candidate.id, snapshot: candidate };
+    });
+
+    await expect(harness.controller.requestFile("/full-enc.pdf")).resolves.toMatchObject({ status: "committed" });
+
+    expect(harness.onToast).not.toHaveBeenCalled();
+  });
+
   it("hands the committed document identity and page count to the plugin hook, once", async () => {
     const harness = createHarness();
     await expect(harness.controller.requestFile("/plain.pdf")).resolves.toMatchObject({ status: "committed" });

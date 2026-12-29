@@ -688,3 +688,50 @@ describe("PageOrganizer importPages (duplicate, insert, replace)", () => {
     await waitFor(() => expect(document.querySelectorAll(".page-card")).toHaveLength(3));
   });
 });
+
+describe("PageOrganizer encrypted PDF permissions (Madde 29)", () => {
+  it("disables all page-assembly mutations and displays a warning banner when canAssemble is false", async () => {
+    const { getByRole, getByText, getAllByTitle, getByLabelText } = renderOrganizer({
+      props: {
+        sessionId: "restricted-doc",
+        contentGeneration: 1,
+        pageCount: 2,
+        canAssemble: false,
+        encrypted: true,
+      },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(2));
+
+    expect(getByRole("status").textContent).toContain("sayfa düzenleme");
+    expect(getByText(/sayfa ayıklama desteklenmiyor/)).toBeTruthy();
+    expect(getByRole("button", { name: "Dosyadan sayfa ekle / değiştir…" }).disabled).toBe(true);
+    expect(getByRole("button", { name: "Başa boş sayfa ekle" }).disabled).toBe(true);
+    expect(getByRole("button", { name: "Sıralamayı Kaydet" }).disabled).toBe(true);
+    expect(getByLabelText("Sayfa 2 önceye taşı").disabled).toBe(true);
+    expect(getAllByTitle("Sağa Döndür")[0].disabled).toBe(true);
+    expect(getAllByTitle("Sayfayı Sil")[0].disabled).toBe(true);
+
+    await fireEvent.click(getAllByTitle("Sağa Döndür")[0]);
+    await fireEvent.click(getByRole("button", { name: "Sıralamayı Kaydet" }));
+    expect(rotatePage).not.toHaveBeenCalled();
+    expect(reorderPages).not.toHaveBeenCalled();
+  });
+
+  it("shows the ExtractPages note on permitted encrypted PDFs while keeping assembly controls enabled", async () => {
+    const { getByRole, getByText, queryByRole, getAllByTitle } = renderOrganizer({
+      props: {
+        sessionId: "enc-allowed-doc",
+        contentGeneration: 1,
+        pageCount: 2,
+        canAssemble: true,
+        encrypted: true,
+      },
+    });
+    await waitFor(() => expect(renderThumbnail).toHaveBeenCalledTimes(2));
+
+    expect(queryByRole("status")).toBeNull();
+    expect(getByText(/sayfa ayıklama desteklenmiyor/)).toBeTruthy();
+    expect(getByRole("button", { name: "Sıralamayı Kaydet" }).disabled).toBe(false);
+    expect(getAllByTitle("Sağa Döndür")[0].disabled).toBe(false);
+  });
+});

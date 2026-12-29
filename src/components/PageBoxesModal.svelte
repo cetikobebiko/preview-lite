@@ -25,6 +25,7 @@
     pageOrder = [],
     currentPageIndex = 0,
     editable = true,
+    readOnlyMessage = "",
     onsaved,
     onclose,
   } = $props();
@@ -203,7 +204,7 @@
 
     <div class="grid content-start gap-3">
       {#if !editable}
-        <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; sayfa kutuları değiştirilemez.</p>
+        <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">{readOnlyMessage || "Belge salt okunur açıldı; sayfa kutuları değiştirilemez."}</p>
       {:else if layout && !layout.editable}
         <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">{layout.reason}</p>
       {/if}

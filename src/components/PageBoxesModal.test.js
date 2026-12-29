@@ -129,6 +129,25 @@ describe("PageBoxesModal", () => {
     expect(screen.getByRole("button", { name: "Uygula" }).disabled).toBe(true);
   });
 
+  it("shows granular permission reason and disables planning when editable=false is passed by host", async () => {
+    respond({ base: layout({ editable: true }) });
+    const reason = "Bu belgenin güvenlik izinleri belge içeriğini değiştirmeye izin vermiyor.";
+    render(PageBoxesModal, {
+      props: {
+        sessionId: "s",
+        contentGeneration: 1,
+        pageCount: 3,
+        currentPageIndex: 0,
+        editable: false,
+        readOnlyMessage: reason,
+      },
+    });
+    expect(await screen.findByText(reason)).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(lastPlanRequest()).toBeUndefined();
+    expect(screen.getByRole("button", { name: "Uygula" }).disabled).toBe(true);
+  });
+
   it("shows load errors without scheduling a plan request", async () => {
     sessionMocks.getSessionPageBoxes.mockRejectedValueOnce(new Error("worker unavailable"));
     render(PageBoxesModal, { props: { sessionId: "s", contentGeneration: 1, pageCount: 3, currentPageIndex: 0 } });

@@ -1,5 +1,5 @@
 <script>
-  import { onDestroy, untrack } from "svelte";
+  import { getContext, onDestroy, untrack } from "svelte";
   import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
   import {
     getPageAnnotations,
@@ -26,6 +26,8 @@
     partitionPageAnnotations,
   } from "../utils/annotationThreading.js";
   import AnnotationThreadPopover from "./AnnotationThreadPopover.svelte";
+  import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
+  import { getDocumentPermissions } from "../services/documentPermissions.js";
 
   // Koordinat sözleşmesi: bu katmanın yerel kutusu sayfanın görüntü uzayıdır (page
   // /Rotate uygulanmış, viewer rotation kaldırılmış). Çizim, önizleme ve backend'e
@@ -49,6 +51,7 @@
     stampName = "Approved",
     arrowStyle = "ClosedArrow",
     author = "",
+    canAnnotate = null,
     onsessionSnapshot,
   } = $props();
 
@@ -84,7 +87,11 @@
     freetext: "FreeText",
     stamp: "Stamp",
   };
-  const drawing = $derived(Object.hasOwn(ANNOT_TYPES, activeTool));
+  const documentSession = getContext(DOCUMENT_SESSION_CONTEXT);
+  const effectiveCanAnnotate = $derived(
+    canAnnotate ?? getDocumentPermissions(documentSession?.active).annotate,
+  );
+  const drawing = $derived(effectiveCanAnnotate && Object.hasOwn(ANNOT_TYPES, activeTool));
   const MIN_DRAG_PX = 5;
   const POLYGON_CLOSE_RADIUS_PX = 10;
   const POLYGON_DUPLICATE_EPS_PX = 4;
@@ -314,6 +321,7 @@
   }
 
   async function commitPolygon(identity) {
+    if (!effectiveCanAnnotate) return;
     const rawPoints = polygonPoints.slice();
     polygonPoints = [];
     polygonHoverPoint = null;
@@ -719,6 +727,7 @@
   }
 
   async function handleAddReply({ parentAnnotId, contents, author: replyAuthor }) {
+    if (!effectiveCanAnnotate) return false;
     const identity = snapshotIdentity();
     if (!identity.sessionId) return false;
     popoverBusy = true;
@@ -747,6 +756,7 @@
   }
 
   async function handleDeleteAnnotation({ annotId, isParent, replyCount }) {
+    if (!effectiveCanAnnotate) return;
     const identity = snapshotIdentity();
     if (!identity.sessionId) return;
     const message =
@@ -973,8 +983,8 @@
       defaultAuthor={author}
       busy={popoverBusy}
       errorMessage={popoverError}
-      onAddReply={handleAddReply}
-      onDeleteAnnotation={handleDeleteAnnotation}
+      onAddReply={effectiveCanAnnotate ? handleAddReply : null}
+      onDeleteAnnotation={effectiveCanAnnotate ? handleDeleteAnnotation : null}
       onClose={() => {
         selectedAnnotRef = null;
         popoverError = "";

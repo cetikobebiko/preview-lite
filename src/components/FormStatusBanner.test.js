@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import { createFormDraftState } from "../stores/formDraftState.svelte.js";
+import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
 import FormStatusBanner from "./FormStatusBanner.svelte";
 
 afterEach(() => cleanup());
@@ -70,5 +71,38 @@ describe("FormStatusBanner", () => {
     ]);
     await Promise.resolve();
     expect(getByTestId("glyph-loss-banner").textContent).toContain("Ğ");
+  });
+
+  it("shows a dismissible banner when fillForms permission is denied on an AcroForm document", async () => {
+    const drafts = createFormDraftState();
+    drafts.bindSession("enc-form");
+    drafts.setFormInfo({ form_type: "AcroForm", signature_count: 0, signatures_forbid_changes: false });
+    const documentSession = {
+      activeSessionId: "enc-form",
+      active: {
+        id: "enc-form",
+        encrypted: true,
+        editable: true,
+        permissions: {
+          modify: true,
+          annotate: true,
+          fillForms: false,
+          assemble: true,
+          authorForms: false,
+          print: true,
+          copy: true,
+        },
+      },
+    };
+    const { getByTestId, getByLabelText, queryByTestId } = render(FormStatusBanner, {
+      props: { formDrafts: drafts },
+      context: new Map([[DOCUMENT_SESSION_CONTEXT, documentSession]]),
+    });
+
+    const banner = getByTestId("form-permission-banner");
+    expect(banner.textContent).toContain("Form doldurma kapalı");
+
+    await fireEvent.click(getByLabelText("Form izin bildirimini kapat"));
+    expect(queryByTestId("form-permission-banner")).toBeNull();
   });
 });

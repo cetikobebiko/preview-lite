@@ -252,4 +252,24 @@ describe("formActionsController", () => {
     await Promise.resolve();
     expect(env.formDrafts.formType).toBe("AcroForm");
   });
+
+  it("maps DOCUMENT_SESSION_PERMISSION_DENIED and DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED to clear toasts", async () => {
+    const resetDenied = Object.assign(new Error(""), { code: "DOCUMENT_SESSION_PERMISSION_DENIED" });
+    const envReset = setup({ resetForm: vi.fn(async () => { throw resetDenied; }) });
+    await envReset.controller.resetForm();
+    expect(envReset.onToast).toHaveBeenCalledWith(expect.stringContaining("form doldurma"));
+    expect(envReset.onError).not.toHaveBeenCalled();
+
+    const flattenEncrypted = Object.assign(new Error(""), { code: "DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED" });
+    const envFlattenEnc = setup({ flattenForm: vi.fn(async () => { throw flattenEncrypted; }) });
+    await envFlattenEnc.controller.flattenForm();
+    expect(envFlattenEnc.onToast).toHaveBeenCalledWith(expect.stringContaining("form düzleştirme desteklenmiyor"));
+    expect(envFlattenEnc.onError).not.toHaveBeenCalled();
+
+    const flattenDenied = Object.assign(new Error("İzin kapalı"), { code: "DOCUMENT_SESSION_PERMISSION_DENIED" });
+    const envFlattenDenied = setup({ flattenForm: vi.fn(async () => { throw flattenDenied; }) });
+    await envFlattenDenied.controller.flattenForm();
+    expect(envFlattenDenied.onToast).toHaveBeenCalledWith("İzin kapalı");
+    expect(envFlattenDenied.onError).not.toHaveBeenCalled();
+  });
 });

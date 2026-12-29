@@ -5,6 +5,7 @@ import {
   createFormDraftState,
   FORM_DRAFTS_CONTEXT,
 } from "../stores/formDraftState.svelte.js";
+import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
 import FormLayer from "./FormLayer.svelte";
 
 vi.mock("../pdfState.js", () => ({
@@ -372,5 +373,46 @@ describe("FormLayer", () => {
     await waitFor(() => expect(errorSpy).toHaveBeenCalled());
     expect(container.querySelectorAll(".form-field")).toHaveLength(0);
     errorSpy.mockRestore();
+  });
+
+  it("disables all interactive fields and skips drafts when session fillForms permission is denied", async () => {
+    getPageFormFields.mockResolvedValue(PAGE_WIDGETS);
+    const drafts = createFormDraftState();
+    const documentSession = {
+      active: {
+        id: "form-session",
+        encrypted: true,
+        editable: true,
+        permissions: {
+          modify: true,
+          annotate: true,
+          fillForms: false,
+          assemble: true,
+          authorForms: false,
+          print: true,
+          copy: true,
+        },
+      },
+    };
+    const { getByLabelText, container } = render(FormLayer, {
+      props: { sessionId: "form-session", contentGeneration: 3, pageIndex: 1 },
+      context: new Map([
+        [FORM_DRAFTS_CONTEXT, drafts],
+        [DOCUMENT_SESSION_CONTEXT, documentSession],
+      ]),
+    });
+
+    const input = await waitFor(() => getByLabelText("name"));
+    expect(container.querySelector(".form-layer").dataset.readOnly).toBe("true");
+    expect(input.disabled).toBe(true);
+    expect(getByLabelText("agree").disabled).toBe(true);
+    expect(getByLabelText("country").disabled).toBe(true);
+    expect(fieldOf(input).classList.contains("read-only")).toBe(true);
+    expect(fieldOf(input).getAttribute("title")).toContain("form doldurma");
+
+    await fireEvent.input(input, { target: { value: "Blocked" } });
+    await fireEvent.blur(input);
+    expect(drafts.count).toBe(0);
+    expect(fillFormFields).not.toHaveBeenCalled();
   });
 });

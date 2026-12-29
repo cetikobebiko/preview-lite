@@ -5,6 +5,7 @@ import {
   resetFormFields as defaultResetFormFields,
 } from "../../pdfState.js";
 import { isSignatureLossDeclined } from "../signatureLossGuard.js";
+import { permissionDeniedReason } from "../documentPermissions.js";
 
 function errorCodeOf(error) {
   return error?.code || error?.cause?.code || null;
@@ -194,6 +195,10 @@ export function createFormActionsController({
         onToast("Bu belgede sıfırlanabilecek etkileşimli form alanı yok.");
         return;
       }
+      if (code === "DOCUMENT_SESSION_PERMISSION_DENIED") {
+        onToast(error?.message || permissionDeniedReason("fillForms"));
+        return;
+      }
       onError("Form sıfırlanamadı: " + (error?.message ?? String(error)));
     }
   }
@@ -273,6 +278,14 @@ export function createFormActionsController({
       }
       if (code === "SESSION_FORM_FLATTEN_INVALID") {
         onToast("Bu belgede düzleştirilebilecek etkileşimli form alanı yok.");
+        return;
+      }
+      if (code === "DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED") {
+        onToast(error?.message || permissionDeniedReason("flattenForms"));
+        return;
+      }
+      if (code === "DOCUMENT_SESSION_PERMISSION_DENIED") {
+        onToast(error?.message || permissionDeniedReason("modify"));
         return;
       }
       onError("Form düzleştirilemedi: " + (error?.message ?? String(error)));

@@ -39,6 +39,12 @@
     pageFailureRegistry,
   } from "../services/pageFailureRegistry.svelte.js";
   import { pageMappingAfterDelete, pageMappingAfterImport, pageMappingAfterReorder } from "../services/app/pageIndexMapping.js";
+  import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
+  import {
+    getDocumentPermissions,
+    isEncryptedSession,
+    permissionDeniedReason,
+  } from "../services/documentPermissions.js";
   import FeatureNotice from "./FeatureNotice.svelte";
 
   const LOAD_MARGIN = "200px";
@@ -48,6 +54,8 @@
     sessionId = "",
     contentGeneration = 0,
     pageCount = 0,
+    canAssemble = null,
+    encrypted = null,
     onclose,
     onpageMutated,
     onorderSaved,
@@ -102,6 +110,11 @@
   let loadObserver = null;
   let releaseObserver = null;
   const renderSession = getContext(RENDER_SESSION_CONTEXT);
+  const documentSession = getContext(DOCUMENT_SESSION_CONTEXT);
+  const sessionPermissions = $derived(getDocumentPermissions(documentSession?.active));
+  const effectiveCanAssemble = $derived(canAssemble ?? sessionPermissions.assemble);
+  const effectiveEncrypted = $derived(encrypted ?? isEncryptedSession(documentSession?.active));
+  const mutationsDisabled = $derived(isSaving || !effectiveCanAssemble);
 
   function applyLocalSessionUpdate(sourceSessionId, baseGeneration, nextGeneration, nextPageCount) {
     if (Number.isSafeInteger(nextGeneration)) {
@@ -513,19 +526,19 @@
   });
 
   function handleDragStart(e, index) {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     draggedIndex = index;
     e.dataTransfer.effectAllowed = "move";
   }
 
   function handleDragOver(e, index) {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
   }
 
   function handleDrop(e, index) {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     e.preventDefault();
     if (draggedIndex !== null && draggedIndex !== index) {
       const newPages = [...pages];
@@ -537,7 +550,7 @@
   }
 
   function movePage(index, delta) {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     const targetIndex = index + delta;
     if (targetIndex < 0 || targetIndex >= pages.length) return;
     importError = "";
@@ -548,7 +561,7 @@
   }
 
   async function handleRotate(index, degrees) {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     const page = pages[index];
     if (!page) return;
 
@@ -603,7 +616,7 @@
   }
 
   async function handleDelete(index) {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     const page = pages[index];
     if (!page) return;
 
@@ -732,14 +745,14 @@
 
   async function handleDuplicate(index) {
     const page = pages[index];
-    if (!page || orderDirty || isSaving) return;
+    if (!page || orderDirty || mutationsDisabled) return;
     importError = "";
     await applyImport({ sourcePages: [page.index], atIndex: page.index + 1, replaceCount: 0 });
   }
 
   // Inserts a blank page at `atIndex`, sized like the page at `neighborIndex` (see blankPageSize.js).
   async function handleInsertBlank(atIndex, neighborIndex) {
-    if (orderDirty || isSaving || !blankPagePresentation.runnable) return;
+    if (orderDirty || mutationsDisabled || !blankPagePresentation.runnable) return;
     importError = "";
     await applyPageInsertion(
       async (sourceSessionId, sourceContentGeneration) => {
@@ -751,7 +764,7 @@
   }
 
   async function chooseImportFile() {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     const selected = await openDialog({ multiple: false, filters: [{ name: "PDF", extensions: ["pdf"] }] });
     if (!isMounted) return;
     const path = Array.isArray(selected) ? selected[0] : selected;
@@ -789,7 +802,7 @@
   }
 
   async function runImport() {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     importError = "";
     const sourceSessionId = sessionId;
     const sourceContentGeneration = activeGeneration;
@@ -827,7 +840,7 @@
   }
 
   async function handleSaveOrder() {
-    if (isSaving) return;
+    if (mutationsDisabled) return;
     const sourceSessionId = sessionId;
     const sourceContentGeneration = activeGeneration;
     const baseGeneration = contentGeneration;
@@ -879,11 +892,22 @@
 >
   <FeatureNotice featureId="page_manipulation" compact />
 
+  {#if !effectiveCanAssemble}
+    <p class="mb-2 rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground" role="status">
+      {permissionDeniedReason("assemble")}
+    </p>
+  {/if}
+  {#if effectiveEncrypted}
+    <p class="mb-2 rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground" role="note">
+      {permissionDeniedReason("extractPages")}
+    </p>
+  {/if}
+
   <div class="mb-2 grid gap-2 text-xs">
     <div class="flex flex-wrap items-center gap-2">
-      <Button variant="outline" size="sm" onclick={chooseImportFile} disabled={isSaving || orderDirty}>Dosyadan sayfa ekle / değiştir…</Button>
+      <Button variant="outline" size="sm" onclick={chooseImportFile} disabled={mutationsDisabled || orderDirty}>Dosyadan sayfa ekle / değiştir…</Button>
       {#if blankPagePresentation.runnable && pages.length > 0}
-        <Button variant="outline" size="sm" onclick={() => handleInsertBlank(0, 0)} disabled={isSaving || orderDirty} title="İlk sayfanın boyutunda boş sayfa ekler">
+        <Button variant="outline" size="sm" onclick={() => handleInsertBlank(0, 0)} disabled={mutationsDisabled || orderDirty} title="İlk sayfanın boyutunda boş sayfa ekler">
           <FilePlusIcon class="size-3.5" />Başa boş sayfa ekle
         </Button>
       {/if}
@@ -933,7 +957,7 @@
         class="page-card"
         role="listitem"
         {@attach observeCard(page)}
-        draggable={!isSaving}
+        draggable={!mutationsDisabled}
         ondragstart={(e) => handleDragStart(e, i)}
         ondragover={(e) => handleDragOver(e, i)}
         ondrop={(e) => handleDrop(e, i)}
@@ -957,15 +981,15 @@
         <div class="card-footer">
           <span class="card-number">{i + 1}</span>
           <div class="card-actions">
-            <button type="button" class="icon-btn" onclick={() => movePage(i, -1)} disabled={isSaving || i === 0} title="Önceye Taşı" aria-label="Sayfa {i + 1} önceye taşı"><ChevronLeftIcon class="size-3.5" /></button>
-            <button type="button" class="icon-btn" onclick={() => movePage(i, 1)} disabled={isSaving || i === pages.length - 1} title="Sonraya Taşı" aria-label="Sayfa {i + 1} sonraya taşı"><ChevronRightIcon class="size-3.5" /></button>
-            <button type="button" class="icon-btn" onclick={() => handleRotate(i, -90)} disabled={isSaving} title="Sola Döndür" aria-label="Sola Döndür"><RotateCcwIcon class="size-3.5" /></button>
-            <button type="button" class="icon-btn" onclick={() => handleRotate(i, 90)} disabled={isSaving} title="Sağa Döndür" aria-label="Sağa Döndür"><RotateCwIcon class="size-3.5" /></button>
-            <button type="button" class="icon-btn" onclick={() => handleDuplicate(i)} disabled={isSaving || orderDirty} title="Sayfayı Çoğalt" aria-label="Sayfayı Çoğalt"><CopyPlusIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => movePage(i, -1)} disabled={mutationsDisabled || i === 0} title="Önceye Taşı" aria-label="Sayfa {i + 1} önceye taşı"><ChevronLeftIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => movePage(i, 1)} disabled={mutationsDisabled || i === pages.length - 1} title="Sonraya Taşı" aria-label="Sayfa {i + 1} sonraya taşı"><ChevronRightIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => handleRotate(i, -90)} disabled={mutationsDisabled} title="Sola Döndür" aria-label="Sola Döndür"><RotateCcwIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => handleRotate(i, 90)} disabled={mutationsDisabled} title="Sağa Döndür" aria-label="Sağa Döndür"><RotateCwIcon class="size-3.5" /></button>
+            <button type="button" class="icon-btn" onclick={() => handleDuplicate(i)} disabled={mutationsDisabled || orderDirty} title="Sayfayı Çoğalt" aria-label="Sayfayı Çoğalt"><CopyPlusIcon class="size-3.5" /></button>
             {#if blankPagePresentation.runnable}
-              <button type="button" class="icon-btn" onclick={() => handleInsertBlank(page.index + 1, page.index)} disabled={isSaving || orderDirty} title="Sonrasına boş sayfa ekle" aria-label="Sayfa {i + 1} sonrasına boş sayfa ekle"><FilePlusIcon class="size-3.5" /></button>
+              <button type="button" class="icon-btn" onclick={() => handleInsertBlank(page.index + 1, page.index)} disabled={mutationsDisabled || orderDirty} title="Sonrasına boş sayfa ekle" aria-label="Sayfa {i + 1} sonrasına boş sayfa ekle"><FilePlusIcon class="size-3.5" /></button>
             {/if}
-            <button type="button" class="icon-btn delete-btn" onclick={() => handleDelete(i)} disabled={isSaving} title="Sayfayı Sil" aria-label="Sayfayı Sil"><Trash2Icon class="size-3.5" /></button>
+            <button type="button" class="icon-btn delete-btn" onclick={() => handleDelete(i)} disabled={mutationsDisabled} title="Sayfayı Sil" aria-label="Sayfayı Sil"><Trash2Icon class="size-3.5" /></button>
           </div>
         </div>
       </div>
@@ -974,7 +998,7 @@
 
   {#snippet footer()}
     <Button variant="outline" size="sm" onclick={() => onclose?.()} disabled={isSaving}>Kapat</Button>
-    <Button size="sm" onclick={handleSaveOrder} disabled={isSaving}>
+    <Button size="sm" onclick={handleSaveOrder} disabled={mutationsDisabled}>
       {isSaving ? 'Kaydediliyor...' : 'Sıralamayı Kaydet'}
     </Button>
   {/snippet}

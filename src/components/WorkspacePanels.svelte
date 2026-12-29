@@ -9,6 +9,7 @@
   import PrepressPanel from "./PrepressPanel.svelte";
   import SignatureVerificationPanel from "./SignatureVerificationPanel.svelte";
   import AiSidebar from "./AiSidebar.svelte";
+  import { getDocumentPermissions } from "../services/documentPermissions.js";
 
   let {
     isPdf, ui, viewer, documentSession, sensitiveScanState, documentCompareState, secureRedactionState, secureRedaction, featureUi, physicalPageIndex, isLoadedPdfDocument,
@@ -36,6 +37,9 @@
   function closePanel(id) {
     ui.setPanel(id, false);
   }
+
+  const permissions = $derived(getDocumentPermissions(documentSession?.active));
+  const canModify = $derived(permissions.modify);
 
   const toDisplayIndex = (pageIndex) => viewer.pageOrder.indexOf(pageIndex);
 </script>
@@ -114,7 +118,7 @@
       onOpenFile={onOpenFile}
     />
   {:else if id === "a11y"}
-    <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onrequestautotag={featureUi("pdf_auto_tag").visible && documentSession.active?.editable !== false ? () => ui.openModal("auto_tag") : null} readingOrderEnabled={featureUi("reading_order_editing").visible} editable={documentSession.active?.editable !== false} currentPageIndex={physicalPageIndex} onsessionmutation={onSessionMutation} />
+    <A11yPanel sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onrequestautotag={featureUi("pdf_auto_tag").visible && canModify ? () => ui.openModal("auto_tag") : null} readingOrderEnabled={featureUi("reading_order_editing").visible} editable={canModify} currentPageIndex={physicalPageIndex} onsessionmutation={onSessionMutation} />
   {:else if id === "prepress"}
     <PrepressPanel scale={viewer.scale} sessionId={documentSession.activeSessionId ?? ""} pageIndex={physicalPageIndex} contentGeneration={documentSession.contentGeneration} isDocumentReady={isLoadedPdfDocument} onprocessPreviewReady={(detail) => onProcessPreview({ detail })} oncoveragePreviewReady={(detail) => onCoveragePreview({ detail })} onchannelsChanged={(detail) => onChannels({ detail })} />
   {:else if id === "aiAssistant"}

@@ -8,7 +8,7 @@
   import { isSignatureLossDeclined } from "../services/signatureLossGuard.js";
   import { PAGE_LABEL_STYLES, formatPageLabel, pageLabelRangesError } from "../services/documentStructure.js";
 
-  let { sessionId = "", contentGeneration = 0, pageCount = 0, editable = true, onsaved, onclose } = $props();
+  let { sessionId = "", contentGeneration = 0, pageCount = 0, editable = true, readOnlyMessage = "", onsaved, onclose } = $props();
 
   const selectClass = "h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50";
 
@@ -95,7 +95,7 @@
 <AppDialog title="Sayfa Etiketleri" description="Sayfa numaralandırmasını aralıklarla tanımlayın (ör. ön sözler i, ii; gövde 1, 2)." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-3">
     {#if !editable}
-      <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; sayfa etiketleri değiştirilemez.</p>
+      <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">{readOnlyMessage || "Belge salt okunur açıldı; sayfa etiketleri değiştirilemez."}</p>
     {/if}
     {#if loading}
       <p class="text-xs text-muted-foreground">Yükleniyor…</p>

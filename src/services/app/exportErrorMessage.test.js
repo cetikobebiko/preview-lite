@@ -77,6 +77,28 @@ describe("exportErrorMessage", () => {
     expect(exportErrorMessage(new Error(""))).toBe("Dışa aktarma başarısız oldu.");
   });
 
+  it("maps DOCUMENT_SESSION_PERMISSION_DENIED and DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED cleanly", () => {
+    expect(
+      exportErrorMessage(
+        jobError("DOCUMENT_SESSION_PERMISSION_DENIED", "Belge açıklama eklemeye kapalı."),
+      ),
+    ).toBe("Belge izinleri bu işleme izin vermiyor. Belge açıklama eklemeye kapalı.");
+    expect(exportErrorMessage(jobError("DOCUMENT_SESSION_PERMISSION_DENIED", ""))).toBe(
+      "Belge izinleri bu işleme izin vermiyor.",
+    );
+    expect(
+      exportErrorMessage(
+        jobError(
+          "DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED",
+          "Önce korumasız bir kopya oluşturun.",
+        ),
+      ),
+    ).toBe("Bu işlem şifreli PDF belgelerinde desteklenmiyor. Önce korumasız bir kopya oluşturun.");
+    expect(exportErrorMessage(jobError("DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED", ""))).toBe(
+      "Bu işlem şifreli PDF belgelerinde desteklenmiyor.",
+    );
+  });
+
   it("keeps the worker-safety prefix of backend command errors", () => {
     const error = new BackendCommandError("exportSessionPagesAsImages", "Worker çöktü", {
       code: "PDFIUM_WORKER_CRASHED",

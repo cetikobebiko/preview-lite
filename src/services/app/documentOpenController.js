@@ -1,4 +1,5 @@
 import { createDocumentOpenCoordinator } from "../documentOpenCoordinator.js";
+import { hasPartialEditRestrictions } from "../documentPermissions.js";
 
 export function isCurrentDocumentSnapshot(documentSession, snapshot) {
   return documentSession.activeSessionId === snapshot.id
@@ -87,9 +88,11 @@ export function createDocumentOpenController({
           }
         })
         .catch((error) => onWarning("PDF metadata yüklenemedi:", error));
-      // An encrypted PDF opens read-only; say so instead of letting edits fail later.
+      // An encrypted PDF may open read-only or with partial edit restrictions; inform the user upfront.
       if (snapshot.editable === false) {
         onToast(`Belge salt okunur açıldı: ${snapshot.readOnlyReason || "düzenleme desteklenmiyor"}.`);
+      } else if (hasPartialEditRestrictions(snapshot)) {
+        onToast("Şifreli belge kısmi düzenleme izinleriyle açıldı.");
       }
       restoreDocumentPosition(snapshot.displayPath);
       await addRecentFile(snapshot.displayPath);

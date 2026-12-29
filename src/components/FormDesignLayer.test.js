@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { getPageFormFields, getPageTabOrder } from "../pdfState.js";
 import { createFormDesignState, FORM_DESIGN_CONTEXT } from "../stores/formDesignState.svelte.js";
+import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
 import FormDesignLayer from "./FormDesignLayer.svelte";
 
 vi.mock("../pdfState.js", () => ({
@@ -240,5 +241,53 @@ describe("FormDesignLayer", () => {
     expect(container.querySelector('[data-annot-index="1"]')).toBeNull();
     expect(design.activePage?.widgets.map((item) => item.annot_index)).toEqual([0, 1, 2]);
     expect(design.activePage?.tabOrder).toBe("C");
+  });
+
+  it("blocks form authoring pointer and keyboard mutations when session authorForms permission is denied", async () => {
+    getPageFormFields.mockResolvedValue(WIDGETS);
+    getPageTabOrder.mockResolvedValue(null);
+    const author = vi.fn(async () => ({ contentGeneration: 6 }));
+    const design = createFormDesignState({ author, ensureSigned: vi.fn(async () => {}) });
+    const documentSession = {
+      active: {
+        id: "s",
+        encrypted: true,
+        editable: true,
+        permissions: {
+          modify: false,
+          annotate: true,
+          fillForms: true,
+          assemble: false,
+          authorForms: false,
+          print: true,
+          copy: true,
+        },
+      },
+    };
+    const view = render(FormDesignLayer, {
+      props: {
+        sessionId: "s",
+        contentGeneration: 5,
+        pageIndex: 0,
+        pageWidth: 600,
+        pageHeight: 800,
+        activeTool: "form-text",
+      },
+      context: new Map([
+        [FORM_DESIGN_CONTEXT, design],
+        [DOCUMENT_SESSION_CONTEXT, documentSession],
+      ]),
+    });
+    const layer = view.container.querySelector(".form-design-layer");
+    stubLayer(layer);
+    await waitFor(() => expect(getPageFormFields).toHaveBeenCalled());
+
+    expect(layer.dataset.readOnly).toBe("true");
+    expect(layer.getAttribute("title")).toContain("form alanı");
+    await fireEvent.pointerDown(layer, at(0.5, 0.5));
+    await fireEvent.pointerMove(layer, at(0.8, 0.55));
+    await fireEvent.pointerUp(layer, at(0.8, 0.55));
+    await fireEvent.keyDown(window, { key: "Delete" });
+    expect(author).not.toHaveBeenCalled();
   });
 });

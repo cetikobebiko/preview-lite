@@ -6,6 +6,8 @@
     FORM_DRAFTS_CONTEXT,
   } from "../stores/formDraftState.svelte.js";
   import { formCommitControllerFor } from "../stores/formCommitController.svelte.js";
+  import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
+  import { getDocumentPermissions, permissionDeniedReason } from "../services/documentPermissions.js";
 
   // Koordinat sözleşmesi AnnotationLayer ile aynıdır: katmanın yerel kutusu sayfanın
   // görüntü uzayıdır ve widget dikdörtgenleri sol-üst kökenli normalize [0..1]
@@ -24,6 +26,7 @@
     sessionId = "",
     contentGeneration = 0,
     pageIndex = 0,
+    canFillForms = null,
     onsessionSnapshot,
     onAppearanceWarnings = null,
   } = $props();
@@ -37,6 +40,10 @@
 
   const drafts = getContext(FORM_DRAFTS_CONTEXT) ?? createFormDraftState();
   const commits = formCommitControllerFor(drafts);
+  const documentSession = getContext(DOCUMENT_SESSION_CONTEXT);
+  const effectiveCanFillForms = $derived(
+    canFillForms ?? getDocumentPermissions(documentSession?.active).fillForms,
+  );
 
   let widgets = $state([]);
 
@@ -89,7 +96,7 @@
   }
 
   function requestCommit() {
-    if (drafts.count === 0) return;
+    if (!effectiveCanFillForms || drafts.count === 0) return;
     commits.request({
       sessionId,
       contentGeneration,
@@ -113,6 +120,7 @@
   }
 
   function fieldTitle(widget, dirty, warning) {
+    if (!effectiveCanFillForms) return permissionDeniedReason("fillForms");
     if (dirty && commits.status === "error") return commits.error;
     if (warning) {
       return `Bazı karakterler (${warning.undrawnChars.join(", ")}) PDF görünüm katmanına çizilemedi; gerçek değer belgede (/V) saklandı ve uygulama içinde gösteriliyor.`;
@@ -152,17 +160,20 @@
   }
 
   function setText(widget, value) {
+    if (!effectiveCanFillForms) return;
     if (value === (widget.value ?? "")) drafts.discard(widget.field_name);
     else drafts.set(widget.field_name, { kind: "text", value, target: targetOf(widget) });
   }
 
   function setCheckbox(widget, checked) {
+    if (!effectiveCanFillForms) return;
     if (checked === Boolean(widget.checked)) drafts.discard(widget.field_name);
     else drafts.set(widget.field_name, { kind: "checkbox", checked, target: targetOf(widget) });
     requestCommit();
   }
 
   function selectRadio(widget) {
+    if (!effectiveCanFillForms) return;
     // Grubun belgede seçili düğmesine geri dönmek taslağı kaldırır.
     if (widget.checked) drafts.discard(widget.field_name);
     else drafts.set(widget.field_name, { kind: "radio", target: targetOf(widget) });
@@ -170,6 +181,7 @@
   }
 
   function setSelection(widget, selected) {
+    if (!effectiveCanFillForms) return;
     if (sameSelection(selected, originalSelection(widget))) drafts.discard(widget.field_name);
     else drafts.set(widget.field_name, { kind: "choice", selected, target: targetOf(widget) });
     requestCommit();
@@ -186,12 +198,13 @@
   }
 </script>
 
-<div class="form-layer" role="group" aria-label="PDF form alanları">
+<div class="form-layer" role="group" aria-label="PDF form alanları" data-read-only={!effectiveCanFillForms ? "true" : undefined}>
   {#each fields as widget (widget.annot_index)}
     {@const dirty = drafts.has(widget.field_name)}
     {@const warning = warningFor(widget)}
     {@const hasGlyphFallback = Boolean(warning)}
     {@const label = widget.field_name || "Form alanı"}
+    {@const fieldReadOnly = widget.read_only || !effectiveCanFillForms}
     <div
       class="form-field kind-{widget.kind.toLowerCase()}"
       class:kind-date={widget.kind === "Text" && Boolean(widget.date_format)}
@@ -199,7 +212,7 @@
       class:glyph-fallback={hasGlyphFallback}
       class:saving={dirty && commits.status === "saving"}
       class:commit-failed={dirty && commits.status === "error"}
-      class:read-only={widget.read_only}
+      class:read-only={fieldReadOnly}
       style={fieldStyle(widget)}
       title={fieldTitle(widget, dirty, warning)}
       data-annot-index={widget.annot_index}
@@ -210,7 +223,7 @@
         <textarea
           aria-label={label}
           aria-required={widget.required}
-          disabled={widget.read_only}
+          disabled={fieldReadOnly}
           value={textValue(widget, warning)}
           oninput={(event) => setText(widget, event.currentTarget.value)}
           onblur={requestCommit}
@@ -220,7 +233,7 @@
           type={widget.password ? "password" : "text"}
           aria-label={label}
           aria-required={widget.required}
-          disabled={widget.read_only}
+          disabled={fieldReadOnly}
           placeholder={widget.date_format || undefined}
           value={textValue(widget, warning)}
           oninput={(event) => setText(widget, event.currentTarget.value)}
@@ -232,7 +245,7 @@
           type="checkbox"
           aria-label={label}
           aria-required={widget.required}
-          disabled={widget.read_only}
+          disabled={fieldReadOnly}
           checked={isChecked(widget)}
           onchange={(event) => setCheckbox(widget, event.currentTarget.checked)}
         />
@@ -241,7 +254,7 @@
           type="radio"
           name={`form:${pageIndex}:${widget.field_name}`}
           aria-label={label}
-          disabled={widget.read_only}
+          disabled={fieldReadOnly}
           checked={isChecked(widget)}
           onchange={() => selectRadio(widget)}
         />
@@ -251,7 +264,7 @@
         <select
           aria-label={label}
           aria-required={widget.required}
-          disabled={widget.read_only}
+          disabled={fieldReadOnly}
           multiple={multiple}
           size={widget.kind === "ListBox" ? Math.max(2, widget.options.length) : undefined}
           onchange={(event) => setSelection(widget, selectedIndices(event.currentTarget))}
