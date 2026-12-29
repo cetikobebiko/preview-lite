@@ -79,11 +79,11 @@ pub(crate) struct StructureWriter {
 }
 
 impl StructureWriter {
-    /// `source`'u artımlı düzenleme için açar (yalnız şifresiz belgeler; mevcut çağrıcılar için).
+    /// `source`'u artımlı düzenleme için açar (yalnız şifresiz belgeler; test yardımcısı).
+    #[cfg(test)]
     pub(crate) fn load(source: &Path, what: &str) -> Result<Self, DocumentIoFailure> {
         let writer = Self::load_with_credential(source, None, what)?;
-        // lopdf decrypts empty-user-password files on load; legacy `load` keeps rejecting
-        // encrypted PDFs until Wave 2 callers migrate to `load_with_credential`.
+        // lopdf decrypts empty-user-password files on load; keep rejecting encrypted PDFs here.
         if crate::lopdf_compat::was_encrypted(writer.previous()) {
             return Err(DocumentIoFailure::preflight(format!(
                 "Şifreli PDF'lerde {what} desteklenmiyor"
@@ -285,16 +285,8 @@ impl StructureWriter {
     }
 }
 
-/// PDFium ile kaynak belgenin sayfa sayısı; lopdf'in sayfa ağacıyla aynı olmalıdır.
-pub(crate) fn check_page_count(
-    pdfium: &pdfium_render::prelude::Pdfium,
-    source: &Path,
-    writer: &StructureWriter,
-) -> Result<usize, DocumentIoFailure> {
-    check_page_count_with_credential(pdfium, source, None, writer)
-}
-
-/// [`check_page_count`]'ın şifreli belge parolası alan sürümü.
+/// PDFium ile kaynak belgenin sayfa sayısı (isteğe bağlı şifreli belge parolası ile);
+/// lopdf'in sayfa ağacıyla aynı olmalıdır.
 pub(crate) fn check_page_count_with_credential(
     pdfium: &pdfium_render::prelude::Pdfium,
     source: &Path,
@@ -315,7 +307,6 @@ pub(crate) fn check_page_count_with_credential(
 }
 
 /// [`check_page_count_with_credential`] + ham PDFium izin doğrulaması (`required`).
-#[allow(dead_code)] // Wave 2 yapı mutasyon modülleri tarafından kullanılacak
 pub(crate) fn check_page_count_with_permission(
     pdfium: &pdfium_render::prelude::Pdfium,
     source: &Path,
