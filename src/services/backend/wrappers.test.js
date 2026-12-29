@@ -157,7 +157,7 @@ const cases = [
   ["revealBatchOutputDir", () => batch.revealBatchOutputDir("batch-1"), "reveal_batch_output_dir", { batchId: "batch-1" }],
 
 
-  ["scanSensitiveData", () => redaction.scanSensitiveData("sid", 1, [{ kind: "regex", value: "secret" }, { kind: "builtin", value: "credit-card" }]), "scan_sensitive_data", { sessionId: "sid", expectedContentGeneration: 1, patterns: [{ kind: "regex", value: "secret" }, { kind: "builtin", value: "credit-card" }] }],
+  ["scanSensitiveData", () => redaction.scanSensitiveData("sid", 1, [{ kind: "builtin", value: "tc-kimlik" }, { kind: "builtin", value: "iban" }, { kind: "builtin", value: "credit-card" }, { kind: "regex", value: "secret" }]), "scan_sensitive_data", { sessionId: "sid", expectedContentGeneration: 1, patterns: [{ kind: "builtin", value: "tc-kimlik" }, { kind: "builtin", value: "iban" }, { kind: "builtin", value: "credit-card" }, { kind: "regex", value: "secret" }] }],
 
   ["getSignatureSettings", () => signatures.getSignatureSettings(), "get_signature_settings"],
   ["saveSignatureSettings", () => signatures.saveSignatureSettings({ trust: { use_platform_trust_store: true, custom_trust_anchors_pem: [] }, ltv: { tsa_endpoints: [], default_tsa_id: null, offline_only: true, allow_revocation_network: false, allow_http_for_ocsp_crl: true } }), "save_signature_settings", { settings: { trust: { use_platform_trust_store: true, custom_trust_anchors_pem: [] }, ltv: { tsa_endpoints: [], default_tsa_id: null, offline_only: true, allow_revocation_network: false, allow_http_for_ocsp_crl: true } } }],

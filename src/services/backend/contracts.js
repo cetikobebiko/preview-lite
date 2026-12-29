@@ -73,6 +73,15 @@ const scanPatternKindType = Object.freeze({
   type: "string",
   enum: Object.freeze(["regex", "builtin"]),
 });
+export const SCAN_BUILTIN_PATTERN_IDS = Object.freeze([
+  "tc-kimlik",
+  "iban",
+  "credit-card",
+  "email",
+  "phone",
+  "date",
+  "ssn",
+]);
 const nullable = (schema) => Object.freeze({ ...schema, nullable: true });
 const arrayOf = (items) => Object.freeze({ type: "array", items });
 const tupleOf = (...items) => Object.freeze({ type: "tuple", items });
@@ -84,6 +93,16 @@ const objectOf = (required = {}, optional = {}, validate = null) =>
     unknownKeys: "reject",
     validate,
   });
+const scanPatternSpec = objectOf(
+  { kind: scanPatternKindType, value: stringType },
+  {},
+  (spec) => {
+    if (spec.kind === "builtin" && !SCAN_BUILTIN_PATTERN_IDS.includes(spec.value)) {
+      return `builtin pattern value must be one of: ${SCAN_BUILTIN_PATTERN_IDS.join(", ")}`;
+    }
+    return null;
+  },
+);
 
 const chatMessage = objectOf({
   role: stringType,
@@ -1856,13 +1875,14 @@ export const CONTRACTS = Object.freeze({
     policy: sanitizationPolicyWire,
     targetPath: stringType,
   }),
-  // A pattern is a regex, or a built-in Rust matcher by id (redaction::patterns: card numbers
-  // with a Luhn check, e-mail, phone, date, US SSN).
+  // A pattern is a regex, or a built-in Rust matcher by id (redaction::patterns: TC Kimlik
+  // 10th/11th digit checksum, IBAN ISO 13616 + ISO 7064 Mod-97-10 checksum, card numbers with
+  // a Luhn check, e-mail, phone, date, US SSN).
   scanSensitiveData: command("scan_sensitive_data", {
     jobId: renderIdentifierType,
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
-    patterns: arrayOf(objectOf({ kind: scanPatternKindType, value: stringType })),
+    patterns: arrayOf(scanPatternSpec),
   }),
   planSecureRedaction: command("plan_secure_redaction", {
     jobId: renderIdentifierType,
