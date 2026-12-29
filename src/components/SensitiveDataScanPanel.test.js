@@ -46,7 +46,7 @@ describe("SensitiveDataScanPanel", () => {
     expect(onScanMock).toHaveBeenCalled();
   });
 
-  it("offers the built-in matchers next to the regex patterns", async () => {
+  it("offers built-in Rust matchers including TC Kimlik and IBAN checksum patterns", async () => {
     const { getByText } = render(SensitiveDataScanPanel, {
       props: { scanState: state, onScan: onScanMock },
     });
@@ -54,14 +54,21 @@ describe("SensitiveDataScanPanel", () => {
     await fireEvent.click(getByText("Belgeyi Tara"));
 
     const patterns = onScanMock.mock.calls[0][0];
-    expect(patterns.map(({ label, builtin, active }) => [label, builtin ?? null, active])).toEqual([
-      ["TC Kimlik Numarası", null, true],
-      ["Kredi Kartı", "credit-card", true],
-      ["E-Posta", "email", true],
-      ["IBAN", null, true],
-      ["Telefon Numarası", "phone", true],
-      ["Tarih", "date", false],
-      ["ABD Sosyal Güvenlik Numarası (SSN)", "ssn", false],
+    expect(
+      patterns.map(({ label, builtin, regex, active }) => [
+        label,
+        builtin ?? null,
+        regex ?? null,
+        active,
+      ]),
+    ).toEqual([
+      ["TC Kimlik Numarası", "tc-kimlik", null, true],
+      ["Kredi Kartı", "credit-card", null, true],
+      ["E-Posta", "email", null, true],
+      ["IBAN", "iban", null, true],
+      ["Telefon Numarası", "phone", null, true],
+      ["Tarih", "date", null, false],
+      ["ABD Sosyal Güvenlik Numarası (SSN)", "ssn", null, false],
     ]);
   });
 

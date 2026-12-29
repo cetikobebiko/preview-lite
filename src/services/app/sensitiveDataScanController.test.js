@@ -29,20 +29,29 @@ describe("sensitiveDataScanController", () => {
     expect(startScanMock).not.toHaveBeenCalled();
   });
 
-  it("sends regex and built-in patterns as typed specs in panel order", () => {
+  it("sends regex and built-in patterns (including tc-kimlik and iban) as typed specs in panel order", () => {
     controller.start();
     getContextMock.mockReturnValue({ panelOpen: true, isPdf: true, sessionId: "s1", contentGeneration: 2 });
     startScanMock.mockReturnValue({ jobId: "job-1", promise: new Promise(() => {}), cancel: vi.fn() });
     controller.scan([
-      { label: "TC", regex: "\\d{11}", active: true },
-      { label: "Kart", builtin: "credit-card", active: true },
+      { label: "TC Kimlik Numarası", builtin: "tc-kimlik", active: true },
+      { label: "Kredi Kartı", builtin: "credit-card", active: true },
+      { label: "IBAN", builtin: "iban", active: true },
+      { label: "Özel Kalıp", regex: "SECRET-\\d+", active: true },
       { label: "Tarih", builtin: "date", active: false },
     ]);
     expect(startScanMock).toHaveBeenCalledWith("s1", 2, [
-      { kind: "regex", value: "\\d{11}" },
+      { kind: "builtin", value: "tc-kimlik" },
       { kind: "builtin", value: "credit-card" },
+      { kind: "builtin", value: "iban" },
+      { kind: "regex", value: "SECRET-\\d+" },
     ]);
-    expect(state.capturedPatternLabels).toEqual(["TC", "Kart"]);
+    expect(state.capturedPatternLabels).toEqual([
+      "TC Kimlik Numarası",
+      "Kredi Kartı",
+      "IBAN",
+      "Özel Kalıp",
+    ]);
   });
 
   it("fails scan when zero active patterns are provided and cancels active job", () => {

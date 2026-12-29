@@ -1218,3 +1218,85 @@ describe("compareSessionPdf mode contract", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 });
+
+describe("scanSensitiveData pattern contract", () => {
+  const basePayload = {
+    jobId: JOB_ID,
+    sessionId: "sid",
+    expectedContentGeneration: 1,
+  };
+
+  it.each([
+    "tc-kimlik",
+    "iban",
+    "credit-card",
+    "email",
+    "phone",
+    "date",
+    "ssn",
+  ])("accepts supported built-in matcher id %j", async (builtinId) => {
+    invokeMock.mockResolvedValueOnce({ status: "completed" });
+    const patterns = [{ kind: "builtin", value: builtinId }];
+    await callBackend("scanSensitiveData", { ...basePayload, patterns });
+    expect(invokeMock).toHaveBeenLastCalledWith("scan_sensitive_data", {
+      ...basePayload,
+      patterns,
+    });
+  });
+
+  it("accepts regex pattern specs alongside tc-kimlik and iban built-ins", async () => {
+    invokeMock.mockResolvedValueOnce({ status: "completed" });
+    const patterns = [
+      { kind: "builtin", value: "tc-kimlik" },
+      { kind: "builtin", value: "iban" },
+      { kind: "regex", value: "SECRET-\\d+" },
+    ];
+    await callBackend("scanSensitiveData", { ...basePayload, patterns });
+    expect(invokeMock).toHaveBeenLastCalledWith("scan_sensitive_data", {
+      ...basePayload,
+      patterns,
+    });
+  });
+
+  it.each(["passport", "TC-KIMLIK", "IBAN", ""])(
+    "rejects unsupported built-in matcher id %j before invoke",
+    async (builtinId) => {
+      await expect(
+        callBackend("scanSensitiveData", {
+          ...basePayload,
+          patterns: [{ kind: "builtin", value: builtinId }],
+        }),
+      ).rejects.toMatchObject({
+        command: "scan_sensitive_data",
+        message: expect.stringContaining("builtin pattern value must be one of"),
+        cause: expect.any(TypeError),
+      });
+      expect(invokeMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects invalid pattern kind and unknown pattern fields before invoke", async () => {
+    await expect(
+      callBackend("scanSensitiveData", {
+        ...basePayload,
+        patterns: [{ kind: "checksum", value: "tc-kimlik" }],
+      }),
+    ).rejects.toMatchObject({
+      command: "scan_sensitive_data",
+      message: expect.stringContaining("expected one of: regex, builtin"),
+      cause: expect.any(TypeError),
+    });
+
+    await expect(
+      callBackend("scanSensitiveData", {
+        ...basePayload,
+        patterns: [{ kind: "builtin", value: "iban", extra: true }],
+      }),
+    ).rejects.toMatchObject({
+      command: "scan_sensitive_data",
+      message: expect.stringContaining("extra: unknown field"),
+      cause: expect.any(TypeError),
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+});

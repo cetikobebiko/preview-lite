@@ -7,13 +7,15 @@
   const featureContext = getRuntimeFeatureContext();
   const scanPresentation = getFeaturePresentation("sensitive_data_scan", featureContext);
 
-  // `builtin` patterns run Rust matchers (redaction::patterns): card numbers must pass the
-  // Luhn check, phone numbers need grouping or a label, dates must be real dates.
+  // `builtin` patterns run Rust matchers (redaction::patterns): TC Kimlik numbers must pass
+  // the 10th/11th digit checksum (`tc-kimlik`), IBANs must pass ISO 13616 country lengths and
+  // ISO 7064 Mod-97-10 checksum (`iban`), card numbers must pass the Luhn check, phone numbers
+  // need grouping or a label, dates must be real dates.
   let patterns = $state([
-    { label: "TC Kimlik Numarası", regex: "\\b[1-9][0-9]{10}\\b", active: true },
+    { label: "TC Kimlik Numarası", builtin: "tc-kimlik", active: true },
     { label: "Kredi Kartı", builtin: "credit-card", active: true },
     { label: "E-Posta", builtin: "email", active: true },
-    { label: "IBAN", regex: "\\bTR\\d{2}\\s?(?:\\d{4}\\s?){5}\\d{2}\\b", active: true },
+    { label: "IBAN", builtin: "iban", active: true },
     { label: "Telefon Numarası", builtin: "phone", active: true },
     { label: "Tarih", builtin: "date", active: false },
     { label: "ABD Sosyal Güvenlik Numarası (SSN)", builtin: "ssn", active: false },
