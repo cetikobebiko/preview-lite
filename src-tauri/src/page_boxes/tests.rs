@@ -529,36 +529,190 @@ fn a_malformed_box_must_be_replaced_or_cleared() {
 }
 
 #[test]
-fn encrypted_documents_are_refused() {
-    let (_dir, path) = copy(&fixture("encrypted.pdf"));
-    let original = std::fs::read(&path).unwrap();
+fn encrypted_documents_respect_permissions_and_preserve_encryption() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let encrypt = |base: &[u8], kind: &str, owner: &str, user: &str, perms: Permissions| {
+        let mut doc = Document::load_mem(base).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("page-boxes-enc-id"),
+                Object::string_literal("page-boxes-enc-id"),
+            ]),
+        );
+        let key = [0x71u8; 32];
+        let version = match kind {
+            "rc4" => EncryptionVersion::V2 {
+                document: &doc,
+                owner_password: owner,
+                user_password: user,
+                key_length: 128,
+                permissions: perms,
+            },
+            "aes128" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+            _ => EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let base = std::fs::read(fixture("page-boxes.pdf")).unwrap();
     let request = edit(
         vec![0],
         vec![(PageBoxKind::Crop, margins(5.0, 5.0, 5.0, 5.0))],
     );
-    let with_password = set_page_boxes_report(
-        path.to_string_lossy().to_string(),
-        request.clone(),
-        Some("fixture-password".to_string()),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(with_password.contains("Şifreli"), "{with_password}");
+
+    // 1. Restricted-permission encrypted PDF (no MODIFIABLE): inspect reports editable=false and
+    //    mutation is refused unchanged.
+    let restricted = encrypt(
+        &base,
+        "aes128",
+        "owner-pw",
+        "user-pw",
+        Permissions::PRINTABLE | Permissions::ANNOTABLE,
+    );
+    let (_dir, restricted_path) = crate::document_structure::test_support::write_temp(&restricted);
     let layout = crate::pdf_engine::with_pdfium(|pdfium| {
         inspect_snapshot(
             pdfium,
-            &path,
-            Some("fixture-password"),
+            &restricted_path,
+            Some("user-pw"),
             &PageBoxInspectRequest {
                 pages: vec![0],
-                edit: Some(request),
+                edit: Some(request.clone()),
             },
         )
     })
     .unwrap();
     assert!(!layout.editable);
+    assert!(
+        layout
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("izin vermiyor")),
+        "{:?}",
+        layout.reason
+    );
     assert!(layout.plan.is_none());
-    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let denied = set_page_boxes_report(
+        restricted_path.to_string_lossy().to_string(),
+        request.clone(),
+        Some("user-pw".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(denied.stage, DocumentIoStage::Preflight, "{denied}");
+    assert!(denied.detail.contains("izin vermiyor"), "{denied}");
+    assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted);
+
+    // 2. Permitted encrypted PDFs (RC4-128, AES-128, AES-256): inspect reports editable=true with
+    //    plan, and Margins + ContentBounds mutations succeed preserving encryption & readback.
+    for (kind, expected_rev, owner, user) in [
+        ("rc4", 3, "rc4-owner", "rc4-user"),
+        ("aes128", 4, "aes128-owner", "aes128-user"),
+        ("aes256", 6, "Sahip-ç", "Kullanıcı-ğ"),
+    ] {
+        let enc = encrypt(&base, kind, owner, user, Permissions::MODIFIABLE);
+        let (_dir, path) = crate::document_structure::test_support::write_temp(&enc);
+
+        // Missing password fails at Preflight unchanged.
+        let missing = set_page_boxes_report(
+            path.to_string_lossy().to_string(),
+            request.clone(),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(missing.stage, DocumentIoStage::Preflight, "{kind}: {missing}");
+        assert_eq!(std::fs::read(&path).unwrap(), enc);
+
+        let content_req = edit(
+            vec![0],
+            vec![(PageBoxKind::Crop, BoxSpec::ContentBounds { margin: 2.0 })],
+        );
+        let layout = crate::pdf_engine::with_pdfium(|pdfium| {
+            inspect_snapshot(
+                pdfium,
+                &path,
+                Some(user),
+                &PageBoxInspectRequest {
+                    pages: vec![0],
+                    edit: Some(content_req.clone()),
+                },
+            )
+        })
+        .unwrap();
+        assert!(layout.editable, "{kind}");
+        assert!(layout.reason.is_none(), "{kind}: {:?}", layout.reason);
+        let planned = layout.plan.expect("permitted encrypted doc must return plan");
+        assert!(planned.accepted, "{kind}: {:?}", planned.errors);
+        let expected_crop = planned.pages[0].crop.rect.unwrap();
+
+        set_page_boxes_report(
+            path.to_string_lossy().to_string(),
+            content_req,
+            Some(user.to_string()),
+        )
+        .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&enc), "{kind}");
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some(user),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some(owner),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&path, None).is_err());
+            let doc = pdfium
+                .load_pdf_from_file(&path, Some(user))
+                .map_err(|e| e.to_string())?;
+            let page = doc.pages().get(0).map_err(|e| e.to_string())?;
+            let read = read_pdfium_boxes(
+                pdfium.bindings(),
+                pdfium.bindings().get_handle_from_page(&page),
+            );
+            assert_rect(read.bbox, expected_crop);
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]

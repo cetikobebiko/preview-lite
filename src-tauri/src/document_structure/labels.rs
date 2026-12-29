@@ -12,11 +12,12 @@
 //! Labels are a number tree of ranges: from page `start` on, use a numbering `style`, a `prefix`
 //! and a first number. The tree is written back as one flat `/Nums` array.
 
-use super::{check_page_count, StructureWriter};
+use super::{check_page_count_with_permission, StructureWriter};
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
+use crate::pdf_permissions::RequiredPermission;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -224,19 +225,16 @@ pub(crate) fn set_page_labels_report(
         )
     };
     validate_request(&ranges).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(format!(
-            "Şifreli PDF'lerde {WHAT} desteklenmiyor"
-        )));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
     let expected = ranges.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| write_labels(pdfium, &source, &ranges, temp),
+        password.as_deref(),
+        move |pdfium, temp| write_labels(pdfium, &source, write_password.as_deref(), &ranges, temp),
         move |document, &page_count| verify_saved(document, &expected, page_count),
     )
 }
@@ -244,11 +242,18 @@ pub(crate) fn set_page_labels_report(
 fn write_labels(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     ranges: &[PageLabelRange],
     temp: &Path,
 ) -> Result<u32, DocumentIoFailure> {
-    let mut writer = StructureWriter::load(source, WHAT)?;
-    let page_count = check_page_count(pdfium, source, &writer)?;
+    let mut writer = StructureWriter::load_with_credential(source, password, WHAT)?;
+    let page_count = check_page_count_with_permission(
+        pdfium,
+        source,
+        password,
+        RequiredPermission::Modify,
+        &writer,
+    )?;
     if let Some(range) = ranges
         .iter()
         .find(|range| range.start_page as usize >= page_count)
@@ -623,5 +628,132 @@ mod tests {
         });
         let document = Document::load_mem(&cyclic).unwrap();
         assert!(read_ranges(&document).is_err());
+    }
+
+    #[test]
+    fn encrypted_page_labels_preserve_encryption_and_respect_permissions() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let encrypt = |base: &[u8], kind: &str, owner: &str, user: &str, perms: Permissions| {
+            let mut doc = Document::load_mem(base).unwrap();
+            doc.trailer.set(
+                "ID",
+                Object::Array(vec![
+                    Object::string_literal("labels-enc-id"),
+                    Object::string_literal("labels-enc-id"),
+                ]),
+            );
+            let key = [0x51u8; 32];
+            let version = match kind {
+                "rc4" => EncryptionVersion::V2 {
+                    document: &doc,
+                    owner_password: owner,
+                    user_password: user,
+                    key_length: 128,
+                    permissions: perms,
+                },
+                "aes128" => EncryptionVersion::V4 {
+                    document: &doc,
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner,
+                    user_password: user,
+                    permissions: perms,
+                },
+                _ => EncryptionVersion::V5 {
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    file_encryption_key: &key,
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner,
+                    user_password: user,
+                    permissions: perms,
+                },
+            };
+            let state = EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+
+        let base = pdf_with(4, |_, _, _| {});
+        let ranges = vec![
+            range(0, PageLabelStyle::LowerRoman, "", 1),
+            range(2, PageLabelStyle::Decimal, "Ek-", 1),
+        ];
+
+        for (kind, expected_rev, owner, user) in [
+            ("rc4", 3, "rc4-owner", "rc4-user"),
+            ("aes128", 4, "aes128-owner", "aes128-user"),
+            ("aes256", 6, "Sahip-ğ", "Kullanıcı-ş"),
+        ] {
+            let enc = encrypt(&base, kind, owner, user, Permissions::MODIFIABLE);
+            let (_dir, path) = write_temp(&enc);
+
+            set_page_labels_report(
+                path.to_string_lossy().to_string(),
+                ranges.clone(),
+                Some(user.to_string()),
+            )
+            .unwrap();
+            let updated = std::fs::read(&path).unwrap();
+            assert!(updated.starts_with(&enc), "{kind}");
+            assert_eq!(inspect_snapshot(&path, Some(user)).unwrap(), ranges);
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &path,
+                    Some(user),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &path,
+                    Some(owner),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&path, Some(user))
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(doc.pages().get(0).unwrap().label(), Some("i"));
+                assert_eq!(doc.pages().get(2).unwrap().label(), Some("Ek-1"));
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Restricted (ASSEMBLE only, no MODIFIABLE): refused unchanged.
+        let restricted = encrypt(
+            &base,
+            "aes128",
+            "owner-pw",
+            "user-pw",
+            Permissions::ASSEMBLABLE | Permissions::PRINTABLE,
+        );
+        let (_dir, path) = write_temp(&restricted);
+        let denied = set_page_labels_report(
+            path.to_string_lossy().to_string(),
+            ranges,
+            Some("user-pw".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(denied.stage, DocumentIoStage::Preflight, "{denied}");
+        assert!(denied.detail.contains("izin vermiyor"), "{denied}");
+        assert_eq!(std::fs::read(&path).unwrap(), restricted);
     }
 }

@@ -528,17 +528,134 @@ fn tagged_partially_tagged_and_encrypted_documents_are_refused_unchanged() {
     assert_refused(&struct_parents, "StructParents");
 
     let (_dir, encrypted) = copy(&fixture("encrypted.pdf"));
-    assert_refused(&encrypted, "Şifreli");
+    assert_refused(&encrypted, "parola");
     let before = std::fs::read(&encrypted).unwrap();
     let error = auto_tag_report(
         encrypted.to_string_lossy().to_string(),
         AutoTagRequest::default(),
-        Some("fixture-password".to_string()),
+        Some("wrong-password".to_string()),
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("Şifreli"), "{error}");
+    assert!(error.contains("parola"), "{error}");
     assert_eq!(std::fs::read(&encrypted).unwrap(), before);
+}
+
+#[test]
+fn encrypted_documents_auto_tag_when_permitted_and_refuse_when_restricted() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let encrypt = |base: &[u8], kind: &str, owner: &str, user: &str, perms: Permissions| {
+        let mut doc = Document::load_mem(base).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("autotag-enc-id"),
+                Object::string_literal("autotag-enc-id"),
+            ]),
+        );
+        let key = [0xA1u8; 32];
+        let version = match kind {
+            "aes128" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+            _ => EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let base = std::fs::read(fixture("a11y-untagged-mixed.pdf")).unwrap();
+
+    // 1. Restricted encrypted PDF (no MODIFIABLE): refused at Preflight unchanged.
+    let restricted = encrypt(
+        &base,
+        "aes128",
+        "owner-pw",
+        "user-pw",
+        Permissions::PRINTABLE | Permissions::ANNOTABLE,
+    );
+    let (_dir, restricted_path) = write_temp(&restricted);
+    let denied = auto_tag_report(
+        restricted_path.to_string_lossy().to_string(),
+        AutoTagRequest::default(),
+        Some("user-pw".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(denied.stage, DocumentIoStage::Preflight, "{denied}");
+    assert!(denied.detail.contains("izin vermiyor"), "{denied}");
+    assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted);
+
+    // 2. Permitted encrypted PDFs (AES-128 & AES-256 with MODIFIABLE): auto-tagging succeeds,
+    //    passes verify (objects, ParentTree, pixel-identical appearance), and preserves encryption.
+    for (kind, expected_rev, owner, user) in [
+        ("aes128", 4, "aes128-owner", "aes128-user"),
+        ("aes256", 6, "Sahip-ğ", "Kullanıcı-ş"),
+    ] {
+        let enc = encrypt(&base, kind, owner, user, Permissions::MODIFIABLE);
+        let (_dir, path) = write_temp(&enc);
+        auto_tag_report(
+            path.to_string_lossy().to_string(),
+            AutoTagRequest {
+                language: Some("tr".to_string()),
+            },
+            Some(user.to_string()),
+        )
+        .unwrap();
+        let updated = std::fs::read(&path).unwrap();
+        assert!(updated.starts_with(&enc), "{kind}");
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some(user),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some(owner),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&path, None).is_err());
+            Ok(())
+        })
+        .unwrap();
+
+        let loaded = crate::lopdf_compat::load_mem_with_credential(&updated, Some(user)).unwrap();
+        let inspection = crate::a11y::inspect_structure_tree_from_document(&loaded).unwrap();
+        assert!(inspection.root.is_some(), "{kind}");
+        assert!(inspection.findings.is_empty(), "{kind}: {:?}", inspection.findings);
+    }
 }
 
 #[test]
@@ -631,14 +748,14 @@ fn verification_rejects_an_output_whose_mcids_differ_from_the_plan() {
         .collect();
     crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
         // The real plan verifies.
-        verify::verify(pdfium, &source, &path, &expected).map_err(|e| e.detail)?;
+        verify::verify(pdfium, &source, &path, None, &expected).map_err(|e| e.detail)?;
         // A different plan does not.
         expected[0].mcids.swap(0, 1);
-        let error = verify::verify(pdfium, &source, &path, &expected).unwrap_err();
+        let error = verify::verify(pdfium, &source, &path, None, &expected).unwrap_err();
         assert!(error.detail.contains("MCID"), "{}", error.detail);
         // An untagged file is not a tagged one.
         expected[0].mcids.swap(0, 1);
-        let error = verify::verify(pdfium, &source, &source, &expected).unwrap_err();
+        let error = verify::verify(pdfium, &source, &source, None, &expected).unwrap_err();
         assert!(error.detail.contains("MCID"), "{}", error.detail);
         Ok(())
     })

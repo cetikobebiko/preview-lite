@@ -23,10 +23,11 @@
 //! olur. Değerler kullanıcı birimindedir (`/UserUnit` ile çarpılmamış).
 
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
-use crate::document_structure::{check_page_count, StructureWriter};
+use crate::document_structure::{check_page_count_with_permission, StructureWriter};
+use crate::pdf_permissions::{read_file_security, RequiredPermission};
 use crate::page_geometry::PageFrame;
 use lopdf::{Document, Object, ObjectId};
 use pdfium_render::prelude::*;
@@ -1022,6 +1023,13 @@ pub(crate) fn inspect_snapshot(
     let document = crate::lopdf_compat::load_mem_with_credential(&bytes, credential)
         .map_err(|error| format!("PDF yapısı ayrıştırılamadı: {error:?}"))?;
     let encrypted = crate::lopdf_compat::was_encrypted(&document);
+    let unsupported_encrypt_dict = encrypted
+        && document
+            .encryption_state
+            .as_ref()
+            .and_then(|state| state.encrypt_object_id())
+            .is_none();
+    let (_, _, permissions) = read_file_security(pdfium.bindings(), snapshot, credential)?;
     let high = crate::pdf_engine::open_pdfium_doc(pdfium, &snapshot.to_string_lossy(), credential)?;
     let page_ids: Vec<ObjectId> = document.get_pages().into_values().collect();
     if usize::from(high.pages().len()) != page_ids.len() {
@@ -1055,10 +1063,17 @@ pub(crate) fn inspect_snapshot(
             art: box_value(frame, effective.rects[3], effective.sources[3]),
         });
     }
-    let (editable, reason) = if encrypted {
+    let (editable, reason) = if !permissions.modify {
         (
             false,
-            Some("Şifreli PDF'lerde sayfa kutusu düzenleme desteklenmiyor".to_string()),
+            Some(RequiredPermission::Modify.denied_message(Some(WHAT))),
+        )
+    } else if unsupported_encrypt_dict {
+        (
+            false,
+            Some(format!(
+                "Şifreli PDF'nin güvenlik sözlüğü artımlı {WHAT} için desteklenmiyor"
+            )),
         )
     } else {
         (true, None)
@@ -1126,18 +1141,15 @@ pub(crate) fn set_page_boxes_report(
         )
     };
     validate_edit(&edit).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(format!(
-            "Şifreli PDF'lerde {WHAT} desteklenmiyor"
-        )));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| write(pdfium, &source, temp, &edit),
+        password.as_deref(),
+        move |pdfium, temp| write(pdfium, &source, write_password.as_deref(), temp, &edit),
         |document, expected| verify_saved(document, expected),
     )
 }
@@ -1145,14 +1157,24 @@ pub(crate) fn set_page_boxes_report(
 fn write(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     temp: &Path,
     edit: &PageBoxEdit,
 ) -> Result<Vec<ExpectedPage>, DocumentIoFailure> {
-    let mut writer = StructureWriter::load(source, WHAT)?;
-    check_page_count(pdfium, source, &writer)?;
-    let document = pdfium
-        .load_pdf_from_file(source, None)
-        .map_err(|error| DocumentIoFailure::preflight(format!("PDF açılamadı: {error}")))?;
+    let mut writer = StructureWriter::load_with_credential(source, password, WHAT)?;
+    check_page_count_with_permission(
+        pdfium,
+        source,
+        password,
+        RequiredPermission::Modify,
+        &writer,
+    )?;
+    let document = crate::pdf_engine::open_pdfium_doc(
+        pdfium,
+        source.to_string_lossy().as_ref(),
+        password,
+    )
+    .map_err(DocumentIoFailure::preflight)?;
     let bindings = pdfium.bindings();
     let view = PdfiumView {
         document: &document,

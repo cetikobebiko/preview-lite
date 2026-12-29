@@ -8,11 +8,12 @@
 //! `/Count`), değişen başlık ve yeni hedef yazılır. Ağaçtan çıkarılan yer imleri artık
 //! referanslanmaz. Sonuç PDFium'un yer imi okumasıyla doğrulanır.
 
-use super::{check_page_count, text_of, StructureWriter};
+use super::{check_page_count_with_permission, text_of, StructureWriter};
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
+use crate::pdf_permissions::RequiredPermission;
 use lopdf::{Dictionary, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -122,19 +123,16 @@ pub(crate) fn set_outline_report(
         )
     };
     validate_request(&tree).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(format!(
-            "Şifreli PDF'lerde {WHAT} desteklenmiyor"
-        )));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
     let expected = tree.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| write_outline(pdfium, &source, &tree, temp),
+        password.as_deref(),
+        move |pdfium, temp| write_outline(pdfium, &source, write_password.as_deref(), &tree, temp),
         move |document, ()| verify_saved(document, &expected),
     )
 }
@@ -149,11 +147,18 @@ struct ExistingItem {
 fn write_outline(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     tree: &[OutlineEditNode],
     temp: &Path,
 ) -> Result<(), DocumentIoFailure> {
-    let mut writer = StructureWriter::load(source, WHAT)?;
-    let page_count = check_page_count(pdfium, source, &writer)?;
+    let mut writer = StructureWriter::load_with_credential(source, password, WHAT)?;
+    let page_count = check_page_count_with_permission(
+        pdfium,
+        source,
+        password,
+        RequiredPermission::Assemble,
+        &writer,
+    )?;
     let pages = writer.page_ids();
     let catalog = writer.catalog_id()?;
     let root = match writer.dict(catalog)?.get(b"Outlines") {
@@ -679,5 +684,161 @@ mod tests {
         }
         assert!(validate_request(&[deep]).is_err());
         assert!(validate_request(&[node("Tamam", Some(0), vec![])]).is_ok());
+    }
+
+    #[test]
+    fn encrypted_outline_edits_preserve_encryption_and_respect_permissions() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Permissions};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let encrypt = |base: &[u8], kind: &str, owner: &str, user: &str, perms: Permissions| {
+            let mut doc = Document::load_mem(base).unwrap();
+            doc.trailer.set(
+                "ID",
+                Object::Array(vec![
+                    Object::string_literal("outline-enc-id"),
+                    Object::string_literal("outline-enc-id"),
+                ]),
+            );
+            let key = [0x61u8; 32];
+            let version = match kind {
+                "rc4" => EncryptionVersion::V2 {
+                    document: &doc,
+                    owner_password: owner,
+                    user_password: user,
+                    key_length: 128,
+                    permissions: perms,
+                },
+                "aes128" => EncryptionVersion::V4 {
+                    document: &doc,
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner,
+                    user_password: user,
+                    permissions: perms,
+                },
+                _ => EncryptionVersion::V5 {
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    file_encryption_key: &key,
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner,
+                    user_password: user,
+                    permissions: perms,
+                },
+            };
+            let state = EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+
+        let read_with = |path: &Path, password: Option<&str>| -> Vec<(usize, String, Option<u16>)> {
+            fn walk(
+                bookmark: Option<PdfBookmark<'_>>,
+                depth: usize,
+                out: &mut Vec<(usize, String, Option<u16>)>,
+            ) {
+                let mut current = bookmark;
+                while let Some(bookmark) = current {
+                    out.push((
+                        depth,
+                        bookmark.title().unwrap_or_default(),
+                        bookmark.destination().and_then(|d| d.page_index().ok()),
+                    ));
+                    walk(bookmark.first_child(), depth + 1, out);
+                    current = bookmark.next_sibling();
+                }
+            }
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+                let document = pdfium
+                    .load_pdf_from_file(path, password)
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                walk(document.bookmarks().root(), 0, &mut out);
+                Ok(out)
+            })
+            .unwrap()
+        };
+
+        let base = pdf_with(3, |_, _, _| {});
+        let tree = vec![
+            node("Önsöz", Some(0), vec![node("Alt", Some(1), vec![])]),
+            node("Sonuç", Some(2), vec![]),
+        ];
+
+        // ASSEMBLE alone (without MODIFIABLE) suffices for SetOutline.
+        for (kind, expected_rev, owner, user) in [
+            ("rc4", 3, "rc4-owner", "rc4-user"),
+            ("aes128", 4, "aes128-owner", "aes128-user"),
+            ("aes256", 6, "Sahip-ö", "Kullanıcı-ü"),
+        ] {
+            let enc = encrypt(&base, kind, owner, user, Permissions::ASSEMBLABLE);
+            let (_dir, path) = write_temp(&enc);
+
+            set_outline_report(
+                path.to_string_lossy().to_string(),
+                tree.clone(),
+                Some(user.to_string()),
+            )
+            .unwrap();
+            assert!(std::fs::read(&path).unwrap().starts_with(&enc), "{kind}");
+            assert_eq!(
+                read_with(&path, Some(user)),
+                vec![
+                    (0, "Önsöz".to_string(), Some(0)),
+                    (1, "Alt".to_string(), Some(1)),
+                    (0, "Sonuç".to_string(), Some(2)),
+                ]
+            );
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &path,
+                    Some(user),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &path,
+                    Some(owner),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&path, None).is_err());
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // Restricted (ANNOTATABLE only, lacking ASSEMBLE and MODIFIABLE): refused unchanged.
+        let restricted = encrypt(
+            &base,
+            "aes128",
+            "owner-pw",
+            "user-pw",
+            Permissions::ANNOTABLE | Permissions::PRINTABLE,
+        );
+        let (_dir, path) = write_temp(&restricted);
+        let denied = set_outline_report(
+            path.to_string_lossy().to_string(),
+            tree,
+            Some("user-pw".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(denied.stage, DocumentIoStage::Preflight, "{denied}");
+        assert!(denied.detail.contains("izin vermiyor"), "{denied}");
+        assert_eq!(std::fs::read(&path).unwrap(), restricted);
     }
 }

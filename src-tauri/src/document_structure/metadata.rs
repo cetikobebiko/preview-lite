@@ -9,9 +9,10 @@
 
 use super::{text_of, xmp, StructureWriter};
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
+use crate::pdf_permissions::{check_file_permission, RequiredPermission};
 use lopdf::{dictionary, Dictionary, Object, Stream};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -106,29 +107,35 @@ pub(crate) fn set_metadata_report(
         )
     };
     validate_request(&edit).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(format!(
-            "Şifreli PDF'lerde {WHAT} desteklenmiyor"
-        )));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
     let expected = edit.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |_, temp| write_metadata(&source, &edit, temp),
+        password.as_deref(),
+        move |pdfium, temp| write_metadata(pdfium, &source, write_password.as_deref(), &edit, temp),
         move |document, ()| verify_saved(document, &expected),
     )
 }
 
 fn write_metadata(
+    pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     edit: &DocumentMetadataEdit,
     temp: &Path,
 ) -> Result<(), DocumentIoFailure> {
-    let mut writer = StructureWriter::load(source, WHAT)?;
+    let mut writer = StructureWriter::load_with_credential(source, password, WHAT)?;
+    check_file_permission(
+        pdfium.bindings(),
+        source,
+        password,
+        RequiredPermission::Modify,
+    )
+    .map_err(DocumentIoFailure::preflight)?;
     let (info_id, mut info) = match writer.trailer().get(b"Info").ok().cloned() {
         Some(Object::Reference(id)) => (Some(id), writer.dict(id)?.clone()),
         Some(Object::Dictionary(dict)) => (None, dict),
@@ -716,5 +723,258 @@ mod tests {
         assert!(validate_request(&edit_all("", "", "", "", &long, "")).is_err());
         assert!(validate_request(&edit_all("", "", "", "", "", "a\0b")).is_err());
         assert!(validate_request(&edit_all("ok", "", "", "", "app", "prod")).is_ok());
+    }
+
+    fn encrypt_bytes(
+        base: &[u8],
+        kind: &str,
+        owner_pw: &str,
+        user_pw: &str,
+        permissions: lopdf::Permissions,
+    ) -> Vec<u8> {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut doc = Document::load_mem(base).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("meta-enc-test-id"),
+                Object::string_literal("meta-enc-test-id"),
+            ]),
+        );
+        let key = [0x42u8; 32];
+        let version = match kind {
+            "rc4" => EncryptionVersion::V2 {
+                document: &doc,
+                owner_password: owner_pw,
+                user_password: user_pw,
+                key_length: 128,
+                permissions,
+            },
+            "aes128" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner_pw,
+                user_password: user_pw,
+                permissions,
+            },
+            "aes128_plain_meta" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: false,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner_pw,
+                user_password: user_pw,
+                permissions,
+            },
+            "aes256" => EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner_pw,
+                user_password: user_pw,
+                permissions,
+            },
+            other => panic!("unexpected kind {other}"),
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn encrypted_metadata_edits_preserve_encryption_and_respect_permissions() {
+        let base = pdf_with(1, |_, _, _| {});
+        let cases = [
+            ("rc4", 3, "rc4-owner", "rc4-user"),
+            ("aes128", 4, "aes128-owner", "aes128-user"),
+            ("aes128_plain_meta", 4, "plainm-owner", "plainm-user"),
+            ("aes256", 6, "Sahip-ığüöç", "Kullanıcı-ığüöç"),
+        ];
+
+        for (kind, expected_rev, owner_pw, user_pw) in cases {
+            let enc = encrypt_bytes(
+                &base,
+                kind,
+                owner_pw,
+                user_pw,
+                lopdf::Permissions::MODIFIABLE,
+            );
+            let (_dir, path) = write_temp(&enc);
+
+            // Missing and wrong passwords fail at Preflight without changing bytes.
+            let missing = set_metadata_report(
+                path.to_string_lossy().to_string(),
+                edit("Başlık", "", "", ""),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(missing.stage, DocumentIoStage::Preflight, "{kind}: {missing}");
+            assert_eq!(std::fs::read(&path).unwrap(), enc);
+
+            let wrong = set_metadata_report(
+                path.to_string_lossy().to_string(),
+                edit("Başlık", "", "", ""),
+                Some("wrong-pw".to_string()),
+            )
+            .unwrap_err();
+            assert_eq!(wrong.stage, DocumentIoStage::Preflight, "{kind}: {wrong}");
+            assert_eq!(std::fs::read(&path).unwrap(), enc);
+
+            // First edit: creates XMP and writes all 6 fields.
+            let first_edit = edit_all(
+                "Şifreli Başlık",
+                "Şule Ağaoğlu",
+                "Güvenlik & Plan",
+                "k1, k2",
+                "Editör v1",
+                "Üretici v1",
+            );
+            set_metadata_report(
+                path.to_string_lossy().to_string(),
+                first_edit.clone(),
+                Some(user_pw.to_string()),
+            )
+            .unwrap();
+            let after_first = std::fs::read(&path).unwrap();
+            assert!(after_first.starts_with(&enc), "{kind}: incremental prefix lost");
+
+            // For EncryptMetadata: false, newly attached XMP stream stays plaintext in raw bytes.
+            if kind == "aes128_plain_meta" {
+                let raw_text = String::from_utf8_lossy(&after_first);
+                assert!(
+                    raw_text.contains("<xmp:CreatorTool>Editör v1</xmp:CreatorTool>"),
+                    "EncryptMetadata: false must keep XMP plaintext in output"
+                );
+            }
+
+            // Second edit: syncs existing XMP and updates fields.
+            let second_edit = edit_all(
+                "Güncel Başlık",
+                "Şule Ağaoğlu",
+                "Güncel Konu",
+                "k3",
+                "Editör v2",
+                "Üretici v2",
+            );
+            set_metadata_report(
+                path.to_string_lossy().to_string(),
+                second_edit.clone(),
+                Some(user_pw.to_string()),
+            )
+            .unwrap();
+            let after_second = std::fs::read(&path).unwrap();
+            assert!(after_second.starts_with(&after_first));
+
+            // Verify encryption revision, passwords, and PDFium readback of all 6 fields.
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &path,
+                    Some(user_pw),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &path,
+                    Some(owner_pw),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&path, None).is_err());
+                let opened = pdfium
+                    .load_pdf_from_file(&path, Some(user_pw))
+                    .map_err(|e| e.to_string())?;
+                for (key, tag, expected_val) in second_edit.entries() {
+                    let actual = opened
+                        .metadata()
+                        .get(tag)
+                        .map(|t| t.value().to_string())
+                        .unwrap_or_default();
+                    assert_eq!(actual, expected_val, "{kind} field {key}");
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            // Verify decrypted XMP packet contains synced entries.
+            let loaded = crate::lopdf_compat::load_mem_with_credential(&after_second, Some(user_pw))
+                .unwrap();
+            let catalog_id = loaded.trailer.get(b"Root").unwrap().as_reference().unwrap();
+            let meta_ref = loaded
+                .get_dictionary(catalog_id)
+                .unwrap()
+                .get(b"Metadata")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let stream = loaded.get_object(meta_ref).unwrap().as_stream().unwrap();
+            let xml = String::from_utf8(stream.content.clone()).unwrap();
+            assert!(xml.contains("Güncel Başlık"), "{kind}: {xml}");
+            assert!(
+                xml.contains("<xmp:CreatorTool>Editör v2</xmp:CreatorTool>"),
+                "{kind}: {xml}"
+            );
+            assert!(
+                xml.contains("<pdf:Producer>Üretici v2</pdf:Producer>"),
+                "{kind}: {xml}"
+            );
+        }
+
+        // Restricted-permission PDF (lacking Modify) is refused unchanged for user password,
+        // while owner password succeeds.
+        let restricted = encrypt_bytes(
+            &base,
+            "aes128",
+            "owner-pw",
+            "user-pw",
+            lopdf::Permissions::PRINTABLE | lopdf::Permissions::ANNOTABLE,
+        );
+        let (_dir, path) = write_temp(&restricted);
+        let denied = set_metadata_report(
+            path.to_string_lossy().to_string(),
+            edit("Yasak", "", "", ""),
+            Some("user-pw".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(denied.stage, DocumentIoStage::Preflight, "{denied}");
+        assert!(denied.detail.contains("izin vermiyor"), "{denied}");
+        assert_eq!(std::fs::read(&path).unwrap(), restricted);
+
+        // Owner password unlocks full permissions and preserves encryption.
+        set_metadata_report(
+            path.to_string_lossy().to_string(),
+            edit("Sahip İzni", "", "", ""),
+            Some("owner-pw".to_string()),
+        )
+        .unwrap();
+        crate::pdf_engine::with_pdfium(|pdfium| {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some("user-pw"),
+                4,
+            )
+        })
+        .unwrap();
     }
 }

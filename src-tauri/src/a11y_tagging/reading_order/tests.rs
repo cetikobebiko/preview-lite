@@ -50,7 +50,7 @@ fn renders(path: &Path) -> Vec<Vec<u8>> {
 }
 
 fn mcids(path: &Path) -> Vec<Vec<i32>> {
-    crate::pdf_engine::with_pdfium(|pdfium| object_mcids(pdfium, path).map_err(|e| e.detail))
+    crate::pdf_engine::with_pdfium(|pdfium| object_mcids(pdfium, path, None).map_err(|e| e.detail))
         .unwrap()
 }
 
@@ -283,8 +283,174 @@ fn invalid_stale_and_unsupported_edits_are_refused_unchanged() {
                 order: TabOrder::R,
             }],
         },
-        "Şifreli",
+        "parola",
     );
+}
+
+#[test]
+fn encrypted_reading_order_respects_permissions_and_preserves_encryption() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let encrypt = |base: &[u8], kind: &str, owner: &str, user: &str, perms: Permissions| {
+        let mut doc = Document::load_mem(base).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("ro-enc-id"),
+                Object::string_literal("ro-enc-id"),
+            ]),
+        );
+        let key = [0xB1u8; 32];
+        let version = match kind {
+            "aes128" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+            _ => EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let base = std::fs::read(fixture("a11y-tagged-simple.pdf")).unwrap();
+
+    // 1. Restricted encrypted PDF (no MODIFIABLE): inspect reports editable=false and edit is
+    //    refused unchanged.
+    let restricted = encrypt(
+        &base,
+        "aes128",
+        "owner-pw",
+        "user-pw",
+        Permissions::PRINTABLE | Permissions::ANNOTABLE,
+    );
+    let (_dir, restricted_path) = crate::document_structure::test_support::write_temp(&restricted);
+    let restricted_layout = crate::pdf_engine::with_pdfium(|pdfium| {
+        inspect_snapshot(pdfium, &restricted_path, Some("user-pw"))
+    })
+    .unwrap();
+    assert!(!restricted_layout.editable);
+    assert!(
+        restricted_layout
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("izin vermiyor")),
+        "{:?}",
+        restricted_layout.reason
+    );
+
+    let denied = set_reading_order_report(
+        restricted_path.to_string_lossy().to_string(),
+        ReadingOrderEdit {
+            moves: vec![],
+            tabs: vec![TabsEdit {
+                page_index: 0,
+                order: TabOrder::R,
+            }],
+        },
+        Some("user-pw".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(denied.stage, DocumentIoStage::Preflight, "{denied}");
+    assert!(denied.detail.contains("izin vermiyor"), "{denied}");
+    assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted);
+
+    // 2. Permitted encrypted PDFs (AES-128 & AES-256 with MODIFIABLE): inspect reports
+    //    editable=true, and swapping siblings + changing /Tabs succeeds preserving encryption.
+    for (kind, expected_rev, owner, user) in [
+        ("aes128", 4, "aes128-owner", "aes128-user"),
+        ("aes256", 6, "Sahip-ğ", "Kullanıcı-ş"),
+    ] {
+        let enc = encrypt(&base, kind, owner, user, Permissions::MODIFIABLE);
+        let (_dir, path) = crate::document_structure::test_support::write_temp(&enc);
+
+        let before = crate::pdf_engine::with_pdfium(|pdfium| {
+            inspect_snapshot(pdfium, &path, Some(user))
+        })
+        .unwrap();
+        assert!(before.editable, "{kind}: {:?}", before.reason);
+        assert!(before.reason.is_none());
+
+        let page0 = &before.pages[0];
+        let first = page0
+            .items
+            .iter()
+            .find(|item| item.next_sibling.is_some())
+            .expect("fixture should have adjacent siblings");
+        let parent = first.parent_id.clone().unwrap();
+        let first_id = first.id.clone().unwrap();
+        let second_id = first.next_sibling.clone().unwrap();
+
+        set_reading_order_report(
+            path.to_string_lossy().to_string(),
+            ReadingOrderEdit {
+                moves: vec![swap(&parent, &first_id, &second_id)],
+                tabs: vec![TabsEdit {
+                    page_index: 0,
+                    order: TabOrder::R,
+                }],
+            },
+            Some(user.to_string()),
+        )
+        .unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&enc), "{kind}");
+
+        let after = crate::pdf_engine::with_pdfium(|pdfium| {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some(user),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &path,
+                Some(owner),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&path, None).is_err());
+            inspect_snapshot(pdfium, &path, Some(user))
+        })
+        .unwrap();
+        assert_eq!(after.pages[0].tabs.as_deref(), Some("R"), "{kind}");
+        let pos_first = after.pages[0]
+            .items
+            .iter()
+            .position(|i| i.id.as_deref() == Some(first_id.as_str()))
+            .unwrap();
+        let pos_second = after.pages[0]
+            .items
+            .iter()
+            .position(|i| i.id.as_deref() == Some(second_id.as_str()))
+            .unwrap();
+        assert!(pos_second < pos_first, "{kind}: siblings should have swapped");
+    }
 }
 
 #[test]
