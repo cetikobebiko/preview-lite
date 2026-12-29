@@ -29,10 +29,11 @@
 
 use crate::annotations::PageDisplayTransform;
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
-use crate::incremental_save::{save_mutation_for_pages, RawDocument, RawPage};
+use crate::incremental_save::{save_mutation_for_pages_with_credential, RawDocument, RawPage};
+use crate::pdf_permissions::RequiredPermission;
 use lopdf::Object;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -410,18 +411,24 @@ pub(crate) fn add_page_marks_report(
         )
     };
     validate_request(&op, &pages).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(
-            "Şifreli PDF'lerde sayfa işaretleri desteklenmiyor".to_string(),
-        ));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| write_marks(pdfium, &source, &op, &pages, temp),
+        password.as_deref(),
+        move |pdfium, temp| {
+            write_marks(
+                pdfium,
+                &source,
+                password_for_write.as_deref(),
+                &op,
+                &pages,
+                temp,
+            )
+        },
         |_, ()| Ok(()),
     )
 }
@@ -819,16 +826,18 @@ type Expected = BTreeMap<u32, BTreeMap<PageMarkKind, usize>>;
 fn write_marks(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     op: &PageMarkOp,
     pages: &[u32],
     temp: &Path,
 ) -> Result<(), DocumentIoFailure> {
-    write_marks_with_subset_mode(pdfium, source, op, pages, temp, true)
+    write_marks_with_subset_mode(pdfium, source, password, op, pages, temp, true)
 }
 
 fn write_marks_with_subset_mode(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     op: &PageMarkOp,
     pages: &[u32],
     temp: &Path,
@@ -837,7 +846,7 @@ fn write_marks_with_subset_mode(
     // Okumalar (sayfa sayısı, görüntü dönüşümleri) pdfium-render ile; düzenleme ham PDFium ile.
     let (page_count, frames) = {
         let reader = pdfium
-            .load_pdf_from_file(source, None)
+            .load_pdf_from_file(source, password)
             .map_err(|error| DocumentIoFailure::preflight(format!("PDF açılamadı: {error}")))?;
         let page_count = u32::from(reader.pages().len());
         let targets: Vec<u32> = if pages.is_empty() {
@@ -865,7 +874,12 @@ fn write_marks_with_subset_mode(
 
     let rendered_chars = collect_rendered_chars(op, frames.len(), page_count)?;
     let bindings = pdfium.bindings();
-    let document = RawDocument::open_for_mutation(bindings, source, None)?;
+    let document = RawDocument::open_for_mutation_with_permission(
+        bindings,
+        source,
+        password,
+        RequiredPermission::Modify,
+    )?;
     let font = match rendered_chars.as_ref() {
         Some(chars) => Some(LoadedFont::load_with_mode(&document, chars, allow_subset)?),
         None => None,
@@ -931,14 +945,14 @@ fn write_marks_with_subset_mode(
     }
     drop(font);
     let affected_pages: Vec<u32> = frames.iter().map(|(page, _)| *page).collect();
-    save_mutation_for_pages(&document, source, temp, &affected_pages)?;
+    save_mutation_for_pages_with_credential(&document, source, temp, &affected_pages, password)?;
     drop(document);
 
     if op.behind() {
         let above_backgrounds = !matches!(op, PageMarkOp::Background { .. });
-        move_last_stream_behind_content(temp, &affected_pages, above_backgrounds)?;
+        move_last_stream_behind_content(temp, password, &affected_pages, above_backgrounds)?;
     }
-    verify_marks(pdfium, temp, &expected)
+    verify_marks(pdfium, temp, password, &expected)
 }
 
 /// Bir sayfanın üstbilgi/altbilgi numaraları.
@@ -1114,10 +1128,15 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// arka planın üstünde, içeriğin altında kalır.
 fn move_last_stream_behind_content(
     temp: &Path,
+    password: Option<&str>,
     pages: &[u32],
     above_backgrounds: bool,
 ) -> Result<(), DocumentIoFailure> {
-    let mut writer = crate::document_structure::StructureWriter::load(temp, "sayfa işareti")?;
+    let mut writer = crate::document_structure::StructureWriter::load_with_credential(
+        temp,
+        password,
+        "sayfa işareti",
+    )?;
     let page_ids = writer.page_ids();
     for &page_index in pages {
         let page_id = *page_ids
@@ -1175,9 +1194,15 @@ fn move_last_stream_behind_content(
 fn verify_marks(
     pdfium: &Pdfium,
     temp: &Path,
+    password: Option<&str>,
     expected: &Expected,
 ) -> Result<(), DocumentIoFailure> {
-    let document = RawDocument::open_for_mutation(pdfium.bindings(), temp, None)?;
+    let document = RawDocument::open_for_mutation_with_permission(
+        pdfium.bindings(),
+        temp,
+        password,
+        RequiredPermission::Modify,
+    )?;
     for (&page_index, counts) in expected {
         let page = RawPage::load(&document, page_index)?;
         let actual = count_marks(&page);
@@ -1500,12 +1525,13 @@ mod tests {
     fn apply_with_full_font(path: &Path, op: PageMarkOp, pages: Vec<u32>) {
         let target = path.to_path_buf();
         let source = target.clone();
-        atomic_write_pdf(
+        atomic_write_pdf_with_credential(
             OPERATION,
             std::slice::from_ref(&target),
             &target,
+            None,
             move |pdfium, temp| {
-                write_marks_with_subset_mode(pdfium, &source, &op, &pages, temp, false)
+                write_marks_with_subset_mode(pdfium, &source, None, &op, &pages, temp, false)
             },
             |_, ()| Ok(()),
         )
@@ -1822,5 +1848,174 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn encrypted_page_marks_front_and_behind_enforce_modify_and_preserve_encryption() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Rc4_128,
+            Aes128,
+            Aes256,
+        }
+
+        let base_bytes = std::fs::read(fixture("minimal.pdf")).unwrap();
+        let encrypt = |kind: Kind, owner: &str, user: &str, perms: Permissions| -> (Vec<u8>, i32) {
+            let mut doc = Document::load_mem(&base_bytes).unwrap();
+            if !doc.trailer.has(b"ID") {
+                doc.trailer.set(
+                    "ID",
+                    Object::Array(vec![
+                        Object::string_literal("marks-enc-id"),
+                        Object::string_literal("marks-enc-id"),
+                    ]),
+                );
+            }
+            let key = [0x63u8; 32];
+            let (version, rev) = match kind {
+                Kind::Rc4_128 => (
+                    EncryptionVersion::V2 {
+                        document: &doc,
+                        owner_password: owner,
+                        user_password: user,
+                        key_length: 128,
+                        permissions: perms,
+                    },
+                    3,
+                ),
+                Kind::Aes128 => (
+                    EncryptionVersion::V4 {
+                        document: &doc,
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    4,
+                ),
+                Kind::Aes256 => (
+                    EncryptionVersion::V5 {
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        file_encryption_key: &key,
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    6,
+                ),
+            };
+            let state = EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            (out, rev)
+        };
+
+        for (kind, owner_pw, user_pw) in [
+            (Kind::Rc4_128, "pm-rc4-owner", "pm-rc4-user"),
+            (Kind::Aes128, "pm-aes128-owner", "pm-aes128-user"),
+            (Kind::Aes256, "Sahip-Marka", "Parola-ığü"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+
+            // 1. Restricted (ANNOTABLE | FILLABLE, no MODIFIABLE): refused unchanged.
+            let (restricted_bytes, expected_rev) = encrypt(
+                kind,
+                owner_pw,
+                user_pw,
+                Permissions::ANNOTABLE | Permissions::FILLABLE,
+            );
+            let restricted_path = dir.path().join("restricted.pdf");
+            std::fs::write(&restricted_path, &restricted_bytes).unwrap();
+            let err = add_page_marks_report(
+                restricted_path.to_string_lossy().into_owned(),
+                watermark("YASAK", true),
+                Vec::new(),
+                Some(user_pw.into()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("güvenlik izinleri"), "{err}");
+            assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // Wrong password refused unchanged.
+            assert!(add_page_marks_report(
+                restricted_path.to_string_lossy().into_owned(),
+                watermark("YASAK", false),
+                Vec::new(),
+                Some("wrong".into()),
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // 2. Permitted (MODIFIABLE): front header + behind watermark (exercises
+            //    StructureWriter::load_with_credential!) both succeed and preserve encryption.
+            let (permitted_bytes, _) = encrypt(kind, owner_pw, user_pw, Permissions::MODIFIABLE);
+            let permitted_path = dir.path().join("permitted.pdf");
+            std::fs::write(&permitted_path, &permitted_bytes).unwrap();
+
+            add_page_marks_report(
+                permitted_path.to_string_lossy().into_owned(),
+                header(["GIZLI", "", "", "", "Sayfa <<1>>", ""], false),
+                Vec::new(),
+                Some(user_pw.into()),
+            )
+            .unwrap();
+            // Behind watermark exercises `move_last_stream_behind_content` -> StructureWriter::load_with_credential
+            add_page_marks_report(
+                permitted_path.to_string_lossy().into_owned(),
+                watermark("ARKA FILIGRAN", true),
+                Vec::new(),
+                Some(user_pw.into()),
+            )
+            .unwrap();
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(user_pw),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(owner_pw),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&permitted_path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&permitted_path, Some(user_pw))
+                    .map_err(|e| e.to_string())?;
+                let text = crate::worker::pdfium::full_page_text(
+                    &doc.pages()
+                        .get(0)
+                        .map_err(|e| e.to_string())?
+                        .text()
+                        .map_err(|e| e.to_string())?,
+                );
+                assert!(text.contains("GIZLI"), "{text}");
+                assert!(text.contains("ARKA FILIGRAN"), "{text}");
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }

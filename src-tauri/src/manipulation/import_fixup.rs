@@ -82,6 +82,8 @@ pub(crate) struct ImportFixupParams<'a> {
     pub temp_path: &'a Path,
     pub orig_dest_path: &'a Path,
     pub source_path: &'a Path,
+    pub dest_password: Option<&'a str>,
+    pub source_password: Option<&'a str>,
     pub same_document: bool,
     pub source_indices: &'a [u32],
     pub at_index: u32,
@@ -446,18 +448,34 @@ pub(crate) fn apply_post_import_fixup(
         )));
     }
 
-    let prev_doc = Document::load_mem_with_options(
+    let prev_doc = crate::lopdf_compat::load_mem_with_options_and_credential(
         &temp_bytes,
         LoadOptions::with_max_decompressed_size(MAX_DECOMPRESSED_STREAM_BYTES),
+        params.dest_password,
     )
-    .map_err(|error| {
-        DocumentIoFailure::write(format!("Sayfa ekleme çıktısı ayrıştırılamadı: {error}"))
+    .map_err(|error| match error {
+        crate::lopdf_compat::CredentialedLoadError::Parse => {
+            DocumentIoFailure::write("Sayfa ekleme çıktısı ayrıştırılamadı")
+        }
+        crate::lopdf_compat::CredentialedLoadError::CredentialRequired => {
+            DocumentIoFailure::preflight("Şifreli PDF sayfa ekleme onarımı için parola gerekiyor")
+        }
+        crate::lopdf_compat::CredentialedLoadError::CredentialRejected => {
+            DocumentIoFailure::preflight("Şifreli PDF sayfa ekleme onarımı için parola doğrulanamadı")
+        }
     })?;
 
     if crate::lopdf_compat::was_encrypted(&prev_doc) {
-        return Err(DocumentIoFailure::preflight(
-            "Şifreli PDF mutasyonları desteklenmiyor",
-        ));
+        let has_indirect_encrypt = prev_doc
+            .encryption_state
+            .as_ref()
+            .and_then(|state| state.encrypt_object_id())
+            .is_some();
+        if !has_indirect_encrypt {
+            return Err(DocumentIoFailure::preflight(
+                "Şifreli PDF'nin güvenlik sözlüğü artımlı sayfa ekleme onarımı için desteklenmiyor",
+            ));
+        }
     }
 
     let temp_pages = collect_page_ids(&prev_doc).map_err(DocumentIoFailure::write)?;
@@ -496,11 +514,22 @@ pub(crate) fn apply_post_import_fixup(
         "Kaynak PDF 256 MiB sınırını aşıyor".to_string()
     })
     .map_err(DocumentIoFailure::preflight)?;
-    let source_doc = Document::load_mem_with_options(
+    let source_doc = crate::lopdf_compat::load_mem_with_options_and_credential(
         &source_bytes,
         LoadOptions::with_max_decompressed_size(MAX_DECOMPRESSED_STREAM_BYTES),
+        params.source_password,
     )
-    .map_err(|error| DocumentIoFailure::preflight(format!("Kaynak PDF ayrıştırılamadı: {error}")))?;
+    .map_err(|error| match error {
+        crate::lopdf_compat::CredentialedLoadError::Parse => {
+            DocumentIoFailure::preflight("Kaynak PDF ayrıştırılamadı")
+        }
+        crate::lopdf_compat::CredentialedLoadError::CredentialRequired => {
+            DocumentIoFailure::preflight("Parolalı kaynak PDF'lerden sayfa eklenemez")
+        }
+        crate::lopdf_compat::CredentialedLoadError::CredentialRejected => {
+            DocumentIoFailure::preflight("Kaynak PDF parolası doğrulanamadı")
+        }
+    })?;
     drop(source_bytes);
 
     let src_pages = collect_page_ids(&source_doc).map_err(DocumentIoFailure::preflight)?;
@@ -524,16 +553,29 @@ pub(crate) fn apply_post_import_fixup(
                     "Orijinal hedef PDF 256 MiB sınırını aşıyor".to_string()
                 })
                 .map_err(DocumentIoFailure::preflight)?;
-            let orig_doc = Document::load_mem_with_options(
+            let orig_may_be_encrypted = params.dest_password.is_some()
+                || orig_bytes.windows(b"/Encrypt".len()).any(|w| w == b"/Encrypt");
+            let orig_doc = crate::lopdf_compat::load_mem_with_options_and_credential(
                 &orig_bytes,
                 LoadOptions {
-                    filter: Some(non_stream_filter),
+                    filter: (!orig_may_be_encrypted).then_some(non_stream_filter),
                     max_decompressed_size: Some(MAX_DECOMPRESSED_STREAM_BYTES),
                     ..Default::default()
                 },
+                params.dest_password,
             )
-            .map_err(|error| {
-                DocumentIoFailure::preflight(format!("Orijinal hedef PDF ayrıştırılamadı: {error}"))
+            .map_err(|error| match error {
+                crate::lopdf_compat::CredentialedLoadError::Parse => {
+                    DocumentIoFailure::preflight("Orijinal hedef PDF ayrıştırılamadı")
+                }
+                crate::lopdf_compat::CredentialedLoadError::CredentialRequired => {
+                    DocumentIoFailure::preflight(
+                        "Şifreli hedef PDF'yi okumak için parola gerekiyor",
+                    )
+                }
+                crate::lopdf_compat::CredentialedLoadError::CredentialRejected => {
+                    DocumentIoFailure::preflight("Şifreli hedef PDF parolası doğrulanamadı")
+                }
             })?;
             collect_page_ids(&orig_doc).map_err(DocumentIoFailure::preflight)?
         };

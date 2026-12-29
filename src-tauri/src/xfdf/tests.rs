@@ -1234,3 +1234,246 @@ fn signed_pdf_preserves_original_bytes_and_signature_validity_on_fdf_and_xfdf_im
         "{sig:#?}"
     );
 }
+
+#[test]
+fn encrypted_xfdf_import_enforces_granular_fill_vs_annotate_permissions_and_preserves_encryption() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Rc4_128,
+        Aes128,
+        Aes256,
+    }
+
+    let base_dir = tempfile::tempdir().unwrap();
+    let base_form = standard_form(base_dir.path());
+    let base_bytes = std::fs::read(&base_form).unwrap();
+
+    let encrypt = |kind: Kind, owner: &str, user: &str, perms: Permissions| -> (Vec<u8>, i32) {
+        let mut doc = Document::load_mem(&base_bytes).unwrap();
+        if !doc.trailer.has(b"ID") {
+            doc.trailer.set(
+                "ID",
+                Object::Array(vec![
+                    Object::string_literal("xfdf-enc-id"),
+                    Object::string_literal("xfdf-enc-id"),
+                ]),
+            );
+        }
+        let key = [0x94u8; 32];
+        let (version, rev) = match kind {
+            Kind::Rc4_128 => (
+                EncryptionVersion::V2 {
+                    document: &doc,
+                    owner_password: owner,
+                    user_password: user,
+                    key_length: 128,
+                    permissions: perms,
+                },
+                3,
+            ),
+            Kind::Aes128 => (
+                EncryptionVersion::V4 {
+                    document: &doc,
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner,
+                    user_password: user,
+                    permissions: perms,
+                },
+                4,
+            ),
+            Kind::Aes256 => (
+                EncryptionVersion::V5 {
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    file_encryption_key: &key,
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner,
+                    user_password: user,
+                    permissions: perms,
+                },
+                6,
+            ),
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        (out, rev)
+    };
+
+    // Field-only XFDF with rich value (/RV) to also exercise `persist_field_rich_values_report`.
+    let field_only_xfdf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/">
+  <fields>
+    <field name="name">
+      <value>Grace Hopper</value>
+      <value-richtext><body xmlns="http://www.w3.org/1999/xhtml"><p><b>Grace</b> Hopper</p></body></value-richtext>
+    </field>
+    <field name="newsletter"><value>On</value></field>
+  </fields>
+</xfdf>"#;
+
+    // Mixed field + classic annotation XFDF.
+    let mixed_xfdf = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/">
+  <fields>
+    <field name="name"><value>Alan Turing</value></field>
+  </fields>
+  <annots>
+    <text page="0" rect="50,500,74,524" color="#ffcc00" name="xfdf-enc-note" title="Reviewer">
+      <contents>Şifreli XFDF notu</contents>
+    </text>
+  </annots>
+</xfdf>"##;
+
+    // Annotation-only XFDF.
+    let annot_only_xfdf = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/">
+  <annots>
+    <highlight page="0" rect="50,450,180,470" color="#ffeb3b" name="xfdf-enc-hl">
+      <contents>Yalnız açıklama</contents>
+    </highlight>
+  </annots>
+</xfdf>"##;
+
+    for (kind, owner_pw, user_pw) in [
+        (Kind::Rc4_128, "xf-rc4-owner", "xf-rc4-user"),
+        (Kind::Aes128, "xf-aes128-owner", "xf-aes128-user"),
+        (Kind::Aes256, "Sahip-Xfdf", "Parola-Xfdf-ğş"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case A: View-only (PRINTABLE) -> both field-only and annotation XFDF rejected unchanged.
+        let (view_only_bytes, expected_rev) =
+            encrypt(kind, owner_pw, user_pw, Permissions::PRINTABLE);
+        let view_only_path = dir.path().join("view-only.pdf");
+        std::fs::write(&view_only_path, &view_only_bytes).unwrap();
+        for payload in [field_only_xfdf, annot_only_xfdf, mixed_xfdf] {
+            let err = import_report(
+                view_only_path.to_string_lossy().into_owned(),
+                payload.to_string(),
+                Some(user_pw.into()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("güvenlik izinleri"), "{err}");
+            assert_eq!(std::fs::read(&view_only_path).unwrap(), view_only_bytes);
+        }
+
+        // Case B (CRITICAL per #95): FILLABLE only (`fill_forms && !annotate`):
+        // - Mixed (fields + annotations) and annotation-only MUST be rejected upfront with zero partial mutation!
+        // - Field-only (including /RV) MUST succeed and preserve encryption!
+        let (fill_only_bytes, _) = encrypt(kind, owner_pw, user_pw, Permissions::FILLABLE);
+        let fill_only_path = dir.path().join("fill-only.pdf");
+        std::fs::write(&fill_only_path, &fill_only_bytes).unwrap();
+
+        for payload in [mixed_xfdf, annot_only_xfdf] {
+            let err = import_report(
+                fill_only_path.to_string_lossy().into_owned(),
+                payload.to_string(),
+                Some(user_pw.into()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("güvenlik izinleri"), "{err}");
+            assert_eq!(
+                std::fs::read(&fill_only_path).unwrap(),
+                fill_only_bytes,
+                "mixed/annot XFDF must not partially mutate fields when Annotate is denied"
+            );
+        }
+
+        import_report(
+            fill_only_path.to_string_lossy().into_owned(),
+            field_only_xfdf.to_string(),
+            Some(user_pw.into()),
+        )
+        .unwrap();
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &fill_only_path,
+                Some(user_pw),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &fill_only_path,
+                Some(owner_pw),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&fill_only_path, None).is_err());
+            Ok(())
+        })
+        .unwrap();
+        let exported =
+            parse(&export_snapshot(&fill_only_path, Some(user_pw), false, true, "form.pdf").unwrap())
+                .unwrap();
+        let name_field = exported.fields.iter().find(|f| f.name == "name").unwrap();
+        assert_eq!(name_field.values, vec!["Grace Hopper".to_string()]);
+        assert!(name_field.rich_value.is_some());
+
+        // Case C: ANNOTABLE (implies both FillForms & Annotate): mixed XFDF succeeds and preserves encryption.
+        let (annot_bytes, _) = encrypt(kind, owner_pw, user_pw, Permissions::ANNOTABLE);
+        let annot_path = dir.path().join("annot-allowed.pdf");
+        std::fs::write(&annot_path, &annot_bytes).unwrap();
+
+        import_report(
+            annot_path.to_string_lossy().into_owned(),
+            mixed_xfdf.to_string(),
+            Some(user_pw.into()),
+        )
+        .unwrap();
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &annot_path,
+                Some(user_pw),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &annot_path,
+                Some(owner_pw),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&annot_path, None).is_err());
+            let doc = pdfium
+                .load_pdf_from_file(&annot_path, Some(user_pw))
+                .map_err(|e| e.to_string())?;
+            let widgets =
+                crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
+            let name = widgets.iter().find(|w| w.field_name == "name").unwrap();
+            assert_eq!(name.value.as_deref(), Some("Alan Turing"));
+            let page = doc.pages().get(0).map_err(|e| e.to_string())?;
+            let contents: Vec<String> = page
+                .annotations()
+                .iter()
+                .filter_map(|a| a.contents())
+                .collect();
+            assert!(
+                contents.iter().any(|c| c == "Şifreli XFDF notu"),
+                "{contents:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}

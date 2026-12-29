@@ -36,10 +36,11 @@ use super::{
     SESSION_FORM_RESET_NO_FIELDS,
 };
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
 use crate::incremental_save::{self, RawDocument};
+use crate::pdf_permissions::{RequiredPermission, DOCUMENT_SESSION_PERMISSION_DENIED};
 use lopdf::{Dictionary, Document, IncrementalDocument, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -143,10 +144,11 @@ pub(crate) fn reset_form_fields_report(
     let source = path.clone();
     let typed_error: Cell<Option<&'static str>> = Cell::new(None);
     let summary_slot: RefCell<Option<FormResetSummary>> = RefCell::new(None);
-    let result = atomic_write_pdf(
+    let result = atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         |pdfium, temp| {
             let (expected, summary) = reset_and_save(
                 pdfium.bindings(),
@@ -186,17 +188,21 @@ fn reset_and_save(
     temp: &Path,
     error_code: &Cell<Option<&'static str>>,
 ) -> Result<(Vec<ExpectedResetWidget>, FormResetSummary), DocumentIoFailure> {
-    // 1. PDFium preflight: şifreleme, XFA / AcroForm türü, sayfa sınırları (lopdf'ten ÖNCE).
+    // 1. PDFium preflight: şifreleme izinleri, XFA / AcroForm türü, sayfa sınırları (lopdf'ten ÖNCE).
     let source_str = source
         .to_str()
         .ok_or_else(|| DocumentIoFailure::preflight("PDF yolu UTF-8 değil"))?;
-    let document = RawDocument::open(bindings, source_str, password)
-        .ok_or_else(|| DocumentIoFailure::preflight("PDF form sıfırlama için açılamadı"))?;
-    if bindings.FPDF_GetSecurityHandlerRevision(document.handle) != -1 {
-        return Err(DocumentIoFailure::preflight(
-            "Şifreli PDF mutasyonları henüz desteklenmiyor",
-        ));
-    }
+    let document = RawDocument::open_for_mutation_with_permission(
+        bindings,
+        source,
+        password,
+        RequiredPermission::FillForms,
+    )
+    .inspect_err(|failure| {
+        if failure.detail.contains("güvenlik izinleri") {
+            error_code.set(Some(DOCUMENT_SESSION_PERMISSION_DENIED));
+        }
+    })?;
     check_form_type_for_mutation(
         bindings.FPDF_GetFormType(document.handle),
         SESSION_FORM_RESET_INVALID,
@@ -206,7 +212,7 @@ fn reset_and_save(
     let target_pages = resolve_target_pages(requested_pages, page_count)?;
 
     // 2. Sınırlı salt-okunur lopdf `/DV`, `/Opt` ve `/AP /N` incelemesi.
-    let defaults_map = read_widget_defaults_bounded(source, &target_pages)?;
+    let defaults_map = read_widget_defaults_bounded(source, password, &target_pages)?;
 
     // 3. PDFium FORM_* ortamı ile hedef sayfalardaki alanları sıfırla.
     let form = FormEnvironment::init(bindings, &document)?;
@@ -529,11 +535,12 @@ fn reset_and_save(
 
     let affected_pages: Vec<u32> = expected.iter().map(|item| item.page_index).collect();
     let mode = if pdfium_mutated || structural_clears.is_empty() {
-        incremental_save::save_mutation_for_pages(
+        incremental_save::save_mutation_for_pages_with_credential(
             &document,
-            Path::new(source_str),
+            source,
             temp,
             &affected_pages,
+            password,
         )?
     } else {
         let source_bytes =
@@ -547,11 +554,12 @@ fn reset_and_save(
                     "İmzalı belge artımlı (incremental) kaydedilemedi; imzaları korumak için tam yeniden yazıma geçilmedi: Belgenin xref zinciri onarım gerektiriyor: {reason}"
                 )));
             }
-            incremental_save::save_mutation_for_pages(
+            incremental_save::save_mutation_for_pages_with_credential(
                 &document,
-                Path::new(source_str),
+                source,
                 temp,
                 &affected_pages,
+                password,
             )?
         } else {
             std::fs::copy(source, temp).map_err(|error| {
@@ -561,7 +569,7 @@ fn reset_and_save(
         }
     };
     if !structural_clears.is_empty() {
-        apply_incremental_structural_clears(temp, &structural_clears)?;
+        apply_incremental_structural_clears(temp, password, &structural_clears)?;
     }
     let summary = FormResetSummary {
         reset_count: u32::try_from(reset_fields.len()).unwrap_or(u32::MAX),
@@ -913,8 +921,24 @@ fn apply_choice_indices(
 // Sınırlı artımlı lopdf temizliği (yalnız NoToggleToOff radio & non-editable combo)
 // ---------------------------------------------------------------------------
 
+const MAX_DECOMPRESSED_RESET_STREAM_BYTES: usize = 64 * 1024 * 1024;
+const STALE_RESET_TRAILER_KEYS: &[&[u8]] = &[
+    b"XRefStm",
+    b"Type",
+    b"W",
+    b"Index",
+    b"Length",
+    b"Filter",
+    b"DecodeParms",
+    b"DL",
+    b"F",
+    b"FFilter",
+    b"FDecodeParms",
+];
+
 fn apply_incremental_structural_clears(
     temp: &Path,
+    password: Option<&str>,
     clears: &[IncrementalStructuralClear],
 ) -> Result<(), DocumentIoFailure> {
     let bytes = std::fs::read(temp)
@@ -924,13 +948,41 @@ fn apply_incremental_structural_clears(
             "PDF boyutu artımlı sıfırlama sınırını aşıyor",
         ));
     }
-    let previous = Document::load_mem(&bytes).map_err(|error| {
-        DocumentIoFailure::write(format!(
-            "Temp PDF artımlı güncelleme için açılamadı: {error}"
-        ))
+    let previous = crate::lopdf_compat::load_mem_with_options_and_credential(
+        &bytes,
+        lopdf::LoadOptions::with_max_decompressed_size(MAX_DECOMPRESSED_RESET_STREAM_BYTES),
+        password,
+    )
+    .map_err(|error| match error {
+        crate::lopdf_compat::CredentialedLoadError::Parse => {
+            DocumentIoFailure::write("Temp PDF artımlı güncelleme için açılamadı")
+        }
+        crate::lopdf_compat::CredentialedLoadError::CredentialRequired => {
+            DocumentIoFailure::preflight("Şifreli PDF artımlı sıfırlama için parola gerekiyor")
+        }
+        crate::lopdf_compat::CredentialedLoadError::CredentialRejected => {
+            DocumentIoFailure::preflight("Şifreli PDF artımlı sıfırlama parolası doğrulanamadı")
+        }
     })?;
+    if crate::lopdf_compat::was_encrypted(&previous) {
+        let has_indirect_encrypt = previous
+            .encryption_state
+            .as_ref()
+            .and_then(|state| state.encrypt_object_id())
+            .is_some();
+        if !has_indirect_encrypt {
+            return Err(DocumentIoFailure::preflight(
+                "Şifreli PDF'nin güvenlik sözlüğü artımlı form sıfırlama için desteklenmiyor",
+            ));
+        }
+    }
+    let version = previous.version.clone();
     let pages = previous.get_pages();
     let mut inc = IncrementalDocument::create_from(bytes, previous);
+    inc.new_document.version = version;
+    for key in STALE_RESET_TRAILER_KEYS {
+        inc.new_document.trailer.remove(key);
+    }
 
     let lookup_annot_id = |doc: &Document, page_index: u32, annot_index: u32| -> Option<ObjectId> {
         let page_num = page_index.checked_add(1)?;
@@ -1053,6 +1105,7 @@ fn collect_ancestor_field_ids(doc: &Document, start_id: ObjectId) -> Vec<ObjectI
 
 fn read_widget_defaults_bounded(
     source: &Path,
+    password: Option<&str>,
     target_pages: &[u32],
 ) -> Result<HashMap<(u32, u32), WidgetDefaults>, DocumentIoFailure> {
     let meta = std::fs::metadata(source)
@@ -1065,7 +1118,11 @@ fn read_widget_defaults_bounded(
     }
     let bytes = std::fs::read(source)
         .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?;
-    let Ok(doc) = Document::load_mem(&bytes) else {
+    let Ok(doc) = crate::lopdf_compat::load_mem_with_options_and_credential(
+        &bytes,
+        lopdf::LoadOptions::with_max_decompressed_size(MAX_DECOMPRESSED_RESET_STREAM_BYTES),
+        password,
+    ) else {
         // Bozuk/alışılmadık xref'te lopdf ayrıştıramazsa `/DV` yok sayılarak devam edilir;
         // PDFium kanonik yazma yoludur.
         tracing::warn!(
@@ -1764,5 +1821,176 @@ mod tests {
             err.detail
         );
         assert_eq!(std::fs::read(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn encrypted_form_reset_including_structural_clears_enforces_fill_forms_and_preserves_encryption()
+    {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Rc4_128,
+            Aes128,
+            Aes256,
+        }
+
+        // Build a form with:
+        // - text field with `/DV` ("DefaultName") and current `/V` ("EditedName")
+        // - NoToggleToOff radio group (exercises `apply_incremental_structural_clears`!)
+        let base_dir = tempfile::tempdir().unwrap();
+        let base_path = base_dir.path().join("base-reset.pdf");
+        let mut f = FormFixture::new();
+        f.widget(
+            dictionary! {
+                "FT" => "Tx",
+                "T" => string("customer"),
+                "DV" => string("DefaultName"),
+                "V" => string("EditedName"),
+            },
+            [50.0, 700.0, 250.0, 725.0],
+        );
+        f.radio(
+            "color",
+            &[
+                ("Red", [50.0, 620.0, 66.0, 636.0]),
+                ("Blue", [100.0, 620.0, 116.0, 636.0]),
+            ],
+            "Blue",
+        );
+        f.save(&base_path, true);
+        let base_bytes = std::fs::read(&base_path).unwrap();
+
+        let encrypt = |kind: Kind, owner: &str, user: &str, perms: Permissions| -> (Vec<u8>, i32) {
+            let mut doc = Document::load_mem(&base_bytes).unwrap();
+            if !doc.trailer.has(b"ID") {
+                doc.trailer.set(
+                    "ID",
+                    Object::Array(vec![
+                        Object::string_literal("reset-enc-id"),
+                        Object::string_literal("reset-enc-id"),
+                    ]),
+                );
+            }
+            let key = [0x82u8; 32];
+            let (version, rev) = match kind {
+                Kind::Rc4_128 => (
+                    EncryptionVersion::V2 {
+                        document: &doc,
+                        owner_password: owner,
+                        user_password: user,
+                        key_length: 128,
+                        permissions: perms,
+                    },
+                    3,
+                ),
+                Kind::Aes128 => (
+                    EncryptionVersion::V4 {
+                        document: &doc,
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    4,
+                ),
+                Kind::Aes256 => (
+                    EncryptionVersion::V5 {
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        file_encryption_key: &key,
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    6,
+                ),
+            };
+            let state = EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            (out, rev)
+        };
+
+        for (kind, owner_pw, user_pw) in [
+            (Kind::Rc4_128, "fr-rc4-owner", "fr-rc4-user"),
+            (Kind::Aes128, "fr-aes128-owner", "fr-aes128-user"),
+            (Kind::Aes256, "Sahip-Sıfırla", "Kullanıcı-Sıfırla-çö"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+
+            // 1. Restricted (PRINTABLE only -> FillForms denied): refused with DOCUMENT_SESSION_PERMISSION_DENIED, bytes unchanged.
+            let (restricted_bytes, expected_rev) =
+                encrypt(kind, owner_pw, user_pw, Permissions::PRINTABLE);
+            let restricted_path = dir.path().join("restricted.pdf");
+            std::fs::write(&restricted_path, &restricted_bytes).unwrap();
+            let err = reset_form_fields_report(
+                restricted_path.to_string_lossy().into_owned(),
+                vec![],
+                Some(user_pw.into()),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, DOCUMENT_SESSION_PERMISSION_DENIED);
+            assert!(err.detail.contains("güvenlik izinleri"), "{}", err.detail);
+            assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // 2. Permitted (FILLABLE only): resets `/DV` text AND structurally clears NoToggleToOff radio,
+            //    preserving encryption revision and both passwords.
+            let (permitted_bytes, _) = encrypt(kind, owner_pw, user_pw, Permissions::FILLABLE);
+            let permitted_path = dir.path().join("permitted.pdf");
+            std::fs::write(&permitted_path, &permitted_bytes).unwrap();
+
+            let (_, summary) = reset_form_fields_report(
+                permitted_path.to_string_lossy().into_owned(),
+                vec![],
+                Some(user_pw.into()),
+            )
+            .unwrap();
+            assert_eq!(summary.reset_count, 2);
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(user_pw),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(owner_pw),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&permitted_path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&permitted_path, Some(user_pw))
+                    .map_err(|e| e.to_string())?;
+                let widgets = crate::forms::read_page_form_fields(&doc, 0)
+                    .map_err(|e| format!("{e:?}"))?;
+                let customer = by_name(&widgets, "customer")[0];
+                assert_eq!(customer.value.as_deref(), Some("DefaultName"));
+                let radios = by_name(&widgets, "color");
+                assert_eq!(
+                    radios.iter().map(|r| r.checked).collect::<Vec<_>>(),
+                    vec![Some(false), Some(false)]
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }
