@@ -136,4 +136,32 @@ describe("document structure contracts", () => {
     await callBackend("addSessionAnnotationReply", reply);
     expect(invokeMock).toHaveBeenLastCalledWith("add_session_annotation_reply", reply);
   });
+
+  it("checks metadata edits require all 6 fields including creator and producer", async () => {
+    const metadata = {
+      title: "Rapor",
+      author: "Yazar",
+      subject: "Konu",
+      keywords: "k1, k2",
+      creator: "Oluşturan",
+      producer: "Üretici",
+    };
+    await callBackend("updateSessionMetadata", { ...base, metadata });
+    expect(invokeMock).toHaveBeenCalledWith("update_session_metadata", { ...base, metadata });
+    invokeMock.mockClear();
+
+    await expect(
+      callBackend("updateSessionMetadata", {
+        ...base,
+        metadata: { title: "Rapor", author: "Yazar", subject: "Konu", keywords: "", creator: "Oluşturan" },
+      }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("metadata.producer") });
+    await expect(
+      callBackend("updateSessionMetadata", {
+        ...base,
+        metadata: { ...metadata, extra: "nope" },
+      }),
+    ).rejects.toMatchObject({ message: expect.stringContaining("extra") });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
 });

@@ -604,12 +604,14 @@ const formFieldPropsPatch = objectOf(
     return null;
   },
 );
-// Mirrors `document_structure::metadata::DocumentMetadataEdit`; Creator stays read-only.
+// Mirrors `document_structure::metadata::DocumentMetadataEdit`.
 const documentMetadataEdit = objectOf({
   title: stringType,
   author: stringType,
   subject: stringType,
   keywords: stringType,
+  creator: stringType,
+  producer: stringType,
 });
 // Mirrors `document_structure::labels::PageLabelRange`.
 const pageLabelRange = objectOf({

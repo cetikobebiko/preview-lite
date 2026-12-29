@@ -764,6 +764,41 @@ describe("validated backend client", () => {
           author: "Author",
           subject: "Subject",
           keywords: "keywords",
+        },
+      }),
+    ).rejects.toMatchObject({
+      command: "update_session_metadata",
+      message: expect.stringContaining("metadata.creator"),
+    });
+
+    await expect(
+      callBackend("updateSessionMetadata", {
+        sessionId: "sid",
+        expectedContentGeneration: 1,
+        metadata: {
+          title: "Title",
+          author: "Author",
+          subject: "Subject",
+          keywords: "keywords",
+          creator: "Creator",
+        },
+      }),
+    ).rejects.toMatchObject({
+      command: "update_session_metadata",
+      message: expect.stringContaining("metadata.producer"),
+    });
+
+    await expect(
+      callBackend("updateSessionMetadata", {
+        sessionId: "sid",
+        expectedContentGeneration: 1,
+        metadata: {
+          title: "Title",
+          author: "Author",
+          subject: "Subject",
+          keywords: "keywords",
+          creator: "Creator",
+          producer: "Producer",
           unsupported: true,
         },
       }),
@@ -772,6 +807,28 @@ describe("validated backend client", () => {
       message: expect.stringContaining("unsupported"),
     });
     expect(invokeMock).not.toHaveBeenCalled();
+
+    const validMetadata = {
+      title: "Title",
+      author: "Author",
+      subject: "Subject",
+      keywords: "keywords",
+      creator: "Creator",
+      producer: "Producer",
+    };
+    invokeMock.mockResolvedValueOnce({ id: "sid", contentGeneration: 2 });
+    await expect(
+      callBackend("updateSessionMetadata", {
+        sessionId: "sid",
+        expectedContentGeneration: 1,
+        metadata: validMetadata,
+      }),
+    ).resolves.toEqual({ id: "sid", contentGeneration: 2 });
+    expect(invokeMock).toHaveBeenCalledWith("update_session_metadata", {
+      sessionId: "sid",
+      expectedContentGeneration: 1,
+      metadata: validMetadata,
+    });
   });
 
   it.each([

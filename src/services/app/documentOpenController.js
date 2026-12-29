@@ -61,7 +61,7 @@ export function createDocumentOpenController({
       annotation.activeTool = "pointer";
       viewer.outlineList = [];
       viewer.pageLabels = [];
-      viewer.pdfMetadata = { title: "", author: "", subject: "", keywords: "", creator: "" };
+      viewer.pdfMetadata = { title: "", author: "", subject: "", keywords: "", creator: "", producer: "" };
       try {
         onDocumentOpened({ sessionId: snapshot.id, contentGeneration: snapshot.contentGeneration, pageCount });
       } catch (error) {
@@ -74,7 +74,18 @@ export function createDocumentOpenController({
         .then((outline) => { if (getIsMounted() && isCurrentDocumentSnapshot(documentSession, snapshot)) viewer.outlineList = Array.isArray(outline) ? outline : []; })
         .catch((error) => onWarning("PDF outline yüklenemedi:", error));
       void getMetadata(snapshot.id, snapshot.contentGeneration)
-        .then((metadata) => { if (getIsMounted() && isCurrentDocumentSnapshot(documentSession, snapshot)) viewer.pdfMetadata = metadata; })
+        .then((metadata) => {
+          if (getIsMounted() && isCurrentDocumentSnapshot(documentSession, snapshot)) {
+            viewer.pdfMetadata = {
+              title: metadata?.title ?? "",
+              author: metadata?.author ?? "",
+              subject: metadata?.subject ?? "",
+              keywords: metadata?.keywords ?? "",
+              creator: metadata?.creator ?? "",
+              producer: metadata?.producer ?? "",
+            };
+          }
+        })
         .catch((error) => onWarning("PDF metadata yüklenemedi:", error));
       // An encrypted PDF opens read-only; say so instead of letting edits fail later.
       if (snapshot.editable === false) {

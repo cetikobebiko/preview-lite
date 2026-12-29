@@ -31,7 +31,7 @@ export function createViewerState() {
     zoomOriginY: null,
     historyStack: [],
     forwardStack: [],
-    pdfMetadata: { title: "", author: "", subject: "", keywords: "", creator: "" },
+    pdfMetadata: { title: "", author: "", subject: "", keywords: "", creator: "", producer: "" },
     outlineList: [],
     // Physical page index → PDF page label ("i", "A-1"…); empty when the document has none.
     pageLabels: [],
@@ -103,7 +103,7 @@ export function createViewerState() {
       state.flipV = false;
       state.outlineList = [];
       state.pageLabels = [];
-      state.pdfMetadata = { title: "", author: "", subject: "", keywords: "", creator: "" };
+      state.pdfMetadata = { title: "", author: "", subject: "", keywords: "", creator: "", producer: "" };
     },
   };
 }
