@@ -5746,7 +5746,7 @@ mod tests {
     fn validate_mutation_output_uses_credential_and_rejects_stripped_encryption() {
         let dir = tempfile::tempdir().unwrap();
         let encrypted_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/sanitization/encrypted.pdf");
+            .join("tests/fixtures/pdf/encrypted.pdf");
         let plain_src =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/minimal.pdf");
         let snapshot = dir.path().join("snapshot.pdf");
@@ -5794,7 +5794,7 @@ mod tests {
     fn encrypted_extract_pages_and_flatten_form_fields_fail_closed_in_job_worker() {
         let dir = tempfile::tempdir().unwrap();
         let encrypted_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/sanitization/encrypted.pdf");
+            .join("tests/fixtures/pdf/encrypted.pdf");
         let snapshot = dir.path().join("snapshot.pdf");
         fs::copy(&encrypted_src, &snapshot).unwrap();
 

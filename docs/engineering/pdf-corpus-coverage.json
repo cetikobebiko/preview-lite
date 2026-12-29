@@ -220,8 +220,8 @@
     },
     {
       "featureId": "page_manipulation",
-      "fixtureId": "core-encrypted",
-      "testId": "rust_unit:manipulation::document_io_rejects_encrypted_mutation_without_changing_bytes",
+      "fixtureId": "core-three-distinct-pages",
+      "testId": "rust_unit:manipulation::document_io_encrypted_mutations_enforce_permissions_and_preserve_encryption",
       "relation": "direct",
       "dimensions": [
         "negative",
@@ -230,7 +230,7 @@
       "evidence": {
         "sourcePath": "src-tauri/src/manipulation.rs",
         "verificationType": "unit_assertion",
-        "notes": "Direct encrypted mutation rejection on encrypted.pdf"
+        "notes": "Direct encrypted mutation permission enforcement and encryption preservation on encrypted variants of three-distinct-pages.pdf"
       }
     },
     {
@@ -4478,8 +4478,8 @@
     },
     {
       "featureId": "page_box_editing",
-      "fixtureId": "core-encrypted",
-      "testId": "rust_unit:page_boxes::tests::encrypted_documents_are_refused",
+      "fixtureId": "page-boxes",
+      "testId": "rust_unit:page_boxes::tests::encrypted_documents_respect_permissions_and_preserve_encryption",
       "relation": "direct",
       "dimensions": [
         "encrypted"
@@ -4487,7 +4487,7 @@
       "evidence": {
         "sourcePath": "src-tauri/src/page_boxes/tests.rs",
         "verificationType": "structural_assertion",
-        "notes": "Encrypted fixture refused unchanged; inspection lists it read-only without a plan"
+        "notes": "Encrypted variants of page-boxes.pdf enforce modify permissions and preserve encryption across page box edits"
       }
     },
     {
@@ -4782,7 +4782,6 @@
       "name": "Page Manipulation",
       "statusObservation": "experimental",
       "fixtureIds": [
-        "core-encrypted",
         "core-minimal",
         "core-reorder-rich",
         "core-reorder-with-form",
@@ -4796,9 +4795,9 @@
         "rust:document_io_pdfium::reorder_full_and_subset_preserve_text_rotation_and_annotations",
         "rust:document_io_pdfium::reorder_keeps_document_features_that_extract_cannot_preserve",
         "rust_unit:manipulation::document_io_delete_pages_preflights_and_preserves_invalid_source",
+        "rust_unit:manipulation::document_io_encrypted_mutations_enforce_permissions_and_preserve_encryption",
         "rust_unit:manipulation::document_io_insert_blank_page_validates_media_box",
         "rust_unit:manipulation::document_io_merge_validates_total_page_count",
-        "rust_unit:manipulation::document_io_rejects_encrypted_mutation_without_changing_bytes",
         "rust_unit:manipulation::document_io_reorder_modes_preserve_full_and_subset_contracts",
         "rust_unit:manipulation::document_io_reorder_keeps_document_features_and_extract_still_rejects_them",
         "rust_unit:manipulation::document_io_rotate_page_commits_valid_pdf"
@@ -5925,7 +5924,6 @@
       "name": "Page Box Editing",
       "statusObservation": "experimental",
       "fixtureIds": [
-        "core-encrypted",
         "page-boxes"
       ],
       "testIds": [
@@ -5936,7 +5934,7 @@
         "rust_unit:page_boxes::tests::clearing_a_page_crop_box_restores_the_inherited_value",
         "rust_unit:page_boxes::tests::content_bounds_trim_whitespace_without_annotations",
         "rust_unit:page_boxes::tests::crop_is_written_only_on_the_selected_page_and_the_inherited_value_stays",
-        "rust_unit:page_boxes::tests::encrypted_documents_are_refused",
+        "rust_unit:page_boxes::tests::encrypted_documents_respect_permissions_and_preserve_encryption",
         "rust_unit:page_boxes::tests::inspection_reports_inherited_inverted_rotated_and_user_unit_boxes",
         "rust_unit:page_boxes::tests::invalid_box_relations_are_rejected_and_the_file_is_unchanged",
         "rust_unit:page_boxes::tests::print_box_relations_produce_warnings_not_rejections",
@@ -6069,7 +6067,7 @@
       "sourcePath": "src-tauri/src/manipulation.rs"
     },
     {
-      "id": "rust_unit:manipulation::document_io_rejects_encrypted_mutation_without_changing_bytes",
+      "id": "rust_unit:manipulation::document_io_encrypted_mutations_enforce_permissions_and_preserve_encryption",
       "kind": "unit_test",
       "state": "current",
       "sourcePath": "src-tauri/src/manipulation.rs"
@@ -7599,7 +7597,7 @@
       "sourcePath": "src-tauri/src/print_imposition.rs"
     },
     {
-      "id": "rust_unit:page_boxes::tests::encrypted_documents_are_refused",
+      "id": "rust_unit:page_boxes::tests::encrypted_documents_respect_permissions_and_preserve_encryption",
       "kind": "unit_test",
       "state": "current",
       "sourcePath": "src-tauri/src/page_boxes/tests.rs"
