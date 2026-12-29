@@ -1,4 +1,5 @@
 import { parsePageRanges, toPhysicalPages } from "../../utils/pageRanges.js";
+import { exportErrorMessage } from "./exportErrorMessage.js";
 
 /** Coordinates output-file dialogs, native exports, and stale session-result protection. */
 export function createDocumentExportController({
@@ -65,7 +66,7 @@ export function createDocumentExportController({
       if (isCurrent(context)) onToast("Yeni PDF belgesi başarıyla dışa aktarıldı!");
     } catch (error) {
       console.error("Dışa aktarma hatası:", error);
-      if (isCurrent(context)) onError("Dışa aktarma başarısız: " + error.toString());
+      if (isCurrent(context)) onError("Dışa aktarma başarısız: " + exportErrorMessage(error));
     }
   }
 
@@ -109,7 +110,7 @@ export function createDocumentExportController({
       if (isCurrent(context)) onToast(`${pageIndices.length} sayfa yeni PDF belgesine bölündü!`);
     } catch (error) {
       console.error("Bölme hatası:", error);
-      if (isCurrent(context)) onError("Sayfa bölme başarısız: " + error.toString());
+      if (isCurrent(context)) onError("Sayfa bölme başarısız: " + exportErrorMessage(error));
     }
   }
 

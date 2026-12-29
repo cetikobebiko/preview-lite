@@ -121,3 +121,52 @@ describe("WorkspacePanels physical->display navigation", () => {
     expect(onJumpMock).not.toHaveBeenCalled();
   });
 });
+
+describe("WorkspacePanels granular encrypted permissions", () => {
+  it("gates A11yPanel auto-tag action on permissions.modify rather than session.editable alone", async () => {
+    const view = render(WorkspacePanels, {
+      props: {
+        isPdf: true,
+        ui: {
+          panels: { sensitiveDataScan: false, sidebar: false, a11y: true, prepress: false },
+          isModalOpen: () => false,
+          openModal: vi.fn(),
+          setPanel: vi.fn(),
+        },
+        viewer: { pageOrder: [0], currentPageIndex: 0, scale: 1 },
+        documentSession: {
+          activeSessionId: "",
+          contentGeneration: 1,
+          active: {
+            id: "enc-partial",
+            encrypted: true,
+            editable: true,
+            permissions: {
+              modify: false,
+              annotate: true,
+              fillForms: true,
+              assemble: false,
+              authorForms: false,
+              print: true,
+              copy: true,
+            },
+          },
+        },
+        sensitiveScanState: createSensitiveDataScanState(),
+        featureUi: () => ({ visible: true, runnable: true }),
+        physicalPageIndex: 0,
+        isLoadedPdfDocument: true,
+        onJump: vi.fn(),
+        onJumpPhysical: vi.fn(),
+        onScanSensitiveData: vi.fn(),
+        onSessionSnapshot: vi.fn(),
+        onProcessPreview: vi.fn(),
+        onCoveragePreview: vi.fn(),
+        onChannels: vi.fn(),
+      },
+    });
+
+    expect(view.getByRole("heading", { name: "Basic accessibility audit" })).toBeTruthy();
+    expect(view.queryByText("Add structure tags…")).toBeNull();
+  });
+});

@@ -11,7 +11,17 @@
     fdf: Object.freeze({ label: "FDF", extension: "fdf", filterName: "FDF" }),
   });
 
-  let { sessionId = "", contentGeneration = 0, fileName = "", editable = true, onimported, onexported, onclose } = $props();
+  let {
+    sessionId = "",
+    contentGeneration = 0,
+    fileName = "",
+    editable = true,
+    canAnnotate = null,
+    canFillForms = null,
+    onimported,
+    onexported,
+    onclose,
+  } = $props();
 
   let exportFormat = $state("xfdf");
   let includeComments = $state(true);
@@ -20,6 +30,21 @@
   let error = $state("");
 
   const selectedFormat = $derived(FORMAT_META[exportFormat] ?? FORMAT_META.xfdf);
+  const effectiveCanAnnotate = $derived(canAnnotate ?? editable);
+  const effectiveCanFillForms = $derived(canFillForms ?? editable);
+  const canImport = $derived(editable && (effectiveCanAnnotate || effectiveCanFillForms));
+  const importRestrictionNotice = $derived.by(() => {
+    if (!editable || (!effectiveCanAnnotate && !effectiveCanFillForms)) {
+      return "Belge salt okunur açıldı; içe aktarılamaz.";
+    }
+    if (!effectiveCanAnnotate && effectiveCanFillForms) {
+      return "Bu belgenin güvenlik izinleri açıklama eklemeye kapalı; yalnızca form alanı değerleri içe aktarılabilir.";
+    }
+    if (effectiveCanAnnotate && !effectiveCanFillForms) {
+      return "Bu belgenin güvenlik izinleri form doldurmaya kapalı; yalnızca açıklamalar içe aktarılabilir.";
+    }
+    return "";
+  });
 
   function resolveImportFormatLabel(sourcePath, summary) {
     const rawFormat = typeof summary?.format === "string" ? summary.format.trim().toLowerCase() : "";
@@ -71,7 +96,7 @@
   }
 
   async function runImport() {
-    if (busy || !editable) return;
+    if (busy || !canImport) return;
     error = "";
     const selected = await open({
       multiple: false,
@@ -125,10 +150,10 @@
     <section class="grid gap-2">
       <h3 class="text-sm font-medium">İçe aktar</h3>
       <p class="text-muted-foreground">XFDF ve FDF dosyaları içerikten otomatik algılanır. Alan değerleri aynı adlı alanlara yazılır; not, metin işaretlemeleri (vurgu, altı/üstü çizili, dalgalı), kare, daire, mürekkep, çizgi/ok, çokgen, serbest metin ve damga açıklamaları yanıt zincirleri (IRT) ve zengin metin içerikleriyle birlikte belgeye eklenir. Desteklenmeyen veya geçersiz açıklamalar atlanır.</p>
-      {#if !editable}
-        <p class="rounded-md bg-warning px-3 py-2 text-warning-foreground">Belge salt okunur açıldı; içe aktarılamaz.</p>
+      {#if importRestrictionNotice}
+        <p class="rounded-md bg-warning px-3 py-2 text-warning-foreground" role="status">{importRestrictionNotice}</p>
       {/if}
-      <Button variant="outline" size="sm" class="justify-self-start" onclick={runImport} disabled={busy || !editable}>XFDF / FDF dosyası seç…</Button>
+      <Button variant="outline" size="sm" class="justify-self-start" onclick={runImport} disabled={busy || !canImport}>XFDF / FDF dosyası seç…</Button>
     </section>
     {#if error}
       <p class="rounded-md bg-destructive/10 px-3 py-2 text-destructive" role="alert">{error}</p>

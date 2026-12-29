@@ -1,5 +1,6 @@
 import { confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
 import { fillFormFields, getFormInfo } from "../pdfState.js";
+import { permissionDeniedReason } from "../services/documentPermissions.js";
 
 // Form taslaklarını belgeye yazan paylaşılan denetleyici (form-filling-plan.md, Faz 3).
 //
@@ -178,7 +179,9 @@ export function createFormCommitController(drafts, dependencies = defaultDepende
       state.error =
         code === "FORM_XFA_UNSUPPORTED"
           ? "Dinamik XFA formları düzenlenemez."
-          : error?.message || String(error || "Form alanları kaydedilemedi.");
+          : code === "DOCUMENT_SESSION_PERMISSION_DENIED"
+            ? error?.message || permissionDeniedReason("fillForms")
+            : error?.message || String(error || "Form alanları kaydedilemedi.");
       console.error("Form alanları kaydedilemedi", error);
     } finally {
       running = false;

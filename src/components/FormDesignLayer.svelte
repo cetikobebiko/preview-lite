@@ -12,6 +12,8 @@
     translateWidgetsInsidePage,
   } from "../utils/formAlignment.js";
   import { clientPointToLayerNormalized, normalizedRectBetween } from "../utils/pdfGeometry.js";
+  import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
+  import { getDocumentPermissions, permissionDeniedReason } from "../services/documentPermissions.js";
 
   // Form tasarım katmanı (docs/engineering/form-authoring-plan.md, Faz B & C). Koordinat
   // sözleşmesi AnnotationLayer ile aynıdır: katmanın yerel kutusu sayfanın görüntü uzayıdır,
@@ -27,6 +29,7 @@
     pageWidth = 0,
     pageHeight = 0,
     activeTool = "form-select",
+    canAuthorForms = null,
     onsessionSnapshot,
   } = $props();
 
@@ -47,6 +50,10 @@
   const DEFAULT_BUTTON_CAPTION = "Düğme";
 
   const design = getContext(FORM_DESIGN_CONTEXT) ?? createFormDesignState();
+  const documentSession = getContext(DOCUMENT_SESSION_CONTEXT);
+  const effectiveCanAuthorForms = $derived(
+    canAuthorForms ?? getDocumentPermissions(documentSession?.active).authorForms,
+  );
 
   let widgets = $state([]);
   let layerRef = $state();
@@ -237,7 +244,7 @@
   }
 
   function handlePointerDown(event) {
-    if (event.button !== 0 || design.busy) return;
+    if (!effectiveCanAuthorForms || event.button !== 0 || design.busy) return;
     design.setActivePageIndex?.(pageIndex);
     const point = localPoint(event);
     if (!point) return;
@@ -375,6 +382,7 @@
   }
 
   function handleKeyDown(event) {
+    if (!effectiveCanAuthorForms) return;
     if (event.key !== "Delete" && event.key !== "Backspace") return;
     if (activeTool !== "form-select" || !design.selection || design.busy) return;
     const editing = event.target?.closest?.("input, textarea, select, [contenteditable='true']");
@@ -423,10 +431,13 @@
 <div
   bind:this={layerRef}
   class="form-design-layer"
-  class:creating={activeTool !== "form-select"}
+  class:creating={effectiveCanAuthorForms && activeTool !== "form-select"}
+  class:read-only={!effectiveCanAuthorForms}
   class:busy={design.busy}
   role="application"
   aria-label="Form tasarım katmanı"
+  data-read-only={!effectiveCanAuthorForms ? "true" : undefined}
+  title={!effectiveCanAuthorForms ? permissionDeniedReason("authorForms") : undefined}
   onpointerdown={handlePointerDown}
   onpointermove={handlePointerMove}
   onpointerup={handlePointerUp}
@@ -460,7 +471,7 @@
       {:else if widget.kind === "Text" && widget.date_format}
         <span class="design-preview-date">{widget.date_format}</span>
       {/if}
-      {#if singleSelected && activeTool === "form-select"}
+      {#if effectiveCanAuthorForms && singleSelected && activeTool === "form-select"}
         <span class="resize-handle" data-handle="resize" aria-label="Boyutlandır"></span>
       {/if}
     </div>

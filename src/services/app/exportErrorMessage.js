@@ -10,6 +10,8 @@ const EXPORT_ERROR_TITLES = Object.freeze({
   SESSION_JOB_WORKER_MEMORY_LIMIT: "İşlem PDF motorunun bellek sınırını aştığı için durduruldu.",
   SESSION_JOB_MERGE_TARGET_CONFLICT: "Birleştirme hedefi kaynak dosyalardan biri olamaz.",
   SESSION_JOB_INVALID_SPLIT_SIZE: "Geçersiz hedef dosya boyutu.",
+  DOCUMENT_SESSION_PERMISSION_DENIED: "Belge izinleri bu işleme izin vermiyor.",
+  DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED: "Bu işlem şifreli PDF belgelerinde desteklenmiyor.",
 });
 
 const FALLBACK_MESSAGE = "Dışa aktarma başarısız oldu.";

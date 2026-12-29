@@ -8,6 +8,7 @@ import {
   getPageAnnotations,
 } from "../pdfState.js";
 import { requireAsyncPromptCoordinator } from "../services/asyncPrompt.svelte.js";
+import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
 import AnnotationLayer from "./AnnotationLayer.svelte";
 
 const promptRequestMock = vi.hoisted(() => vi.fn());
@@ -758,5 +759,55 @@ describe("AnnotationLayer Madde 17 tools & IRT threading", () => {
     await waitFor(() =>
       expect(addAnnotationReply).toHaveBeenLastCalledWith("s1", 1, 0, "3", "r3", undefined),
     );
+  });
+
+  it("disables drawing and hides reply/delete controls when session annotate permission is denied", async () => {
+    getPageAnnotations.mockResolvedValue([
+      {
+        id: "0",
+        nm: "ann-1",
+        annot_type: "Highlight",
+        color: "#facc15",
+        normalized_rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.05 },
+        contents: "Salt okunur açıklama",
+      },
+    ]);
+    const documentSession = {
+      active: {
+        id: "s1",
+        encrypted: true,
+        editable: true,
+        permissions: {
+          modify: false,
+          annotate: false,
+          fillForms: true,
+          assemble: false,
+          authorForms: false,
+          print: true,
+          copy: false,
+        },
+      },
+    };
+    const view = render(AnnotationLayer, {
+      props: {
+        sessionId: "s1",
+        contentGeneration: 1,
+        pageIndex: 0,
+        pageWidth: 300,
+        pageHeight: 500,
+        activeTool: "highlight",
+      },
+      context: new Map([[DOCUMENT_SESSION_CONTEXT, documentSession]]),
+    });
+
+    const layer = view.container.querySelector(".annotation-layer");
+    expect(layer.classList.contains("drawing")).toBe(false);
+
+    // Existing annotation can still be opened for reading, without reply or delete buttons.
+    const annotBtn = await view.findByTitle("Salt okunur açıklama");
+    await fireEvent.click(annotBtn);
+    expect(view.getByText("Salt okunur açıklama")).toBeTruthy();
+    expect(view.queryByLabelText("Yanıt metni")).toBeNull();
+    expect(view.queryByRole("button", { name: "Açıklamayı sil" })).toBeNull();
   });
 });

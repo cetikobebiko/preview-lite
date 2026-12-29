@@ -9,7 +9,7 @@
   // Adds a structure tree to an untagged document through one session mutation (undoable).
   // The roles are heuristic: the copy never claims accessibility or PDF/UA conformance, and
   // figures get no alternative text (the audit lists them for human review).
-  let { sessionId, contentGeneration, editable = true, onsaved, onclose } = $props();
+  let { sessionId, contentGeneration, editable = true, readOnlyMessage = "", onsaved, onclose } = $props();
 
   let language = $state("");
   let running = $state(false);
@@ -45,14 +45,14 @@
   <div class="grid gap-3 text-[13px]">
     <FeatureNotice featureId="pdf_auto_tag" compact />
     {#if !editable}
-      <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; etiketlenemez.</p>
+      <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">{readOnlyMessage || "Belge salt okunur açıldı; etiketlenemez."}</p>
     {/if}
     <ul class="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
       <li>Başlıklar, paragraflar, listeler, tablolar ve görseller sezgisel olarak etiketlenir; tekrarlanan üst/alt bilgi ve çizimler dekoratif (Artifact) sayılır.</li>
       <li>Okuma sırası içerik akışı sırasıdır; çok sütunlu sayfaları ve tabloları gözden geçirin.</li>
       <li>Görsellere alt metin yazılmaz; denetim bunları "insan incelemesi gerekli" olarak gösterir.</li>
       <li>Her sayfanın görünümü önce ve sonra karşılaştırılır; fark olursa belge değiştirilmez. İşlem tek adımda geri alınabilir.</li>
-      <li>Zaten etiketli, kısmen etiketli ve şifreli belgeler etiketlenmez.</li>
+      <li>Zaten etiketli, kısmen etiketli ve düzenleme izni kapalı belgeler etiketlenmez.</li>
     </ul>
     <label class="grid gap-1 text-xs" for="auto-tag-language">
       <span class="font-medium">Belge dili (isteğe bağlı)</span>

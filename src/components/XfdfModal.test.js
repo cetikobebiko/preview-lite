@@ -219,6 +219,40 @@ describe("XfdfModal", () => {
     expect(dialogMocks.open).not.toHaveBeenCalled();
   });
 
+  it("reflects granular canAnnotate and canFillForms permissions on import", async () => {
+    const view = render(XfdfModal, {
+      props: {
+        sessionId: "sess-1",
+        contentGeneration: 1,
+        editable: true,
+        canAnnotate: false,
+        canFillForms: true,
+      },
+    });
+    expect(screen.getByRole("status").textContent).toContain("yalnızca form alanı değerleri");
+    expect(screen.getByRole("button", { name: "XFDF / FDF dosyası seç…" }).disabled).toBe(false);
+
+    await view.rerender({
+      sessionId: "sess-1",
+      contentGeneration: 1,
+      editable: true,
+      canAnnotate: true,
+      canFillForms: false,
+    });
+    expect(screen.getByRole("status").textContent).toContain("yalnızca açıklamalar");
+    expect(screen.getByRole("button", { name: "XFDF / FDF dosyası seç…" }).disabled).toBe(false);
+
+    await view.rerender({
+      sessionId: "sess-1",
+      contentGeneration: 1,
+      editable: true,
+      canAnnotate: false,
+      canFillForms: false,
+    });
+    expect(screen.getByText("Belge salt okunur açıldı; içe aktarılamaz.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "XFDF / FDF dosyası seç…" }).disabled).toBe(true);
+  });
+
   it("disables controls and blocks closing while an export is in progress", async () => {
     let resolveExport;
     dialogMocks.save.mockResolvedValueOnce("/tmp/out.xfdf");

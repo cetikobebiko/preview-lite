@@ -19,6 +19,7 @@
     sessionId = "",
     contentGeneration = 0,
     editable = true,
+    readOnlyMessage = "",
     onsaved,
     onclose,
   } = $props();
@@ -99,7 +100,7 @@
   >
     <div class="grid gap-3">
       {#if !editable}
-        <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; meta veri değiştirilemez.</p>
+        <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">{readOnlyMessage || "Belge salt okunur açıldı; meta veri değiştirilemez."}</p>
       {/if}
       {#each FIELDS as field (field.key)}
         <div class="grid gap-1.5">

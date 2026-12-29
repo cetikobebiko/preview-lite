@@ -7,7 +7,7 @@
   import { isSignatureLossDeclined } from "../services/signatureLossGuard.js";
   import { parsePageRanges } from "../utils/pageRanges.js";
 
-  let { sessionId = "", contentGeneration = 0, pageCount = 0, pageOrder = [], editable = true, onsaved, onclose } = $props();
+  let { sessionId = "", contentGeneration = 0, pageCount = 0, pageOrder = [], editable = true, readOnlyMessage = "", onsaved, onclose } = $props();
 
   const segmentClass = "rounded-[5px] py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs";
   const MODES = [
@@ -145,7 +145,7 @@
 <AppDialog title="Sayfa İşaretleri" description="Üstbilgi, altbilgi, Bates numarası, filigran ve arka plan; belgeye artımlı olarak yazılır." size="lg" dismissible={!saving} onclose={close}>
   <div class="grid gap-4">
     {#if !editable}
-      <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">Belge salt okunur açıldı; sayfa işaretleri eklenemez.</p>
+      <p class="rounded-md bg-warning px-3 py-2 text-xs text-warning-foreground">{readOnlyMessage || "Belge salt okunur açıldı; sayfa işaretleri eklenemez."}</p>
     {/if}
     <div class="grid grid-cols-4 gap-0.5 rounded-md bg-black/5 p-0.5 dark:bg-white/10" role="group" aria-label="İşaret türü">
       {#each MODES as item (item.value)}

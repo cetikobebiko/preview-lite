@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render } from "@testing-library/svelte";
 import AppToolbar from "./AppToolbar.svelte";
 import MarkupToolbar from "./MarkupToolbar.svelte";
 import { createUiState } from "../stores/uiState.svelte.js";
+import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
 
 afterEach(() => cleanup());
 
@@ -256,5 +257,87 @@ describe("MarkupToolbar", () => {
     await fireEvent.click(view.getByRole("radio", { name: "Damga" }));
     await view.rerender({ annotation: { ...annotation, activeTool: "stamp" } });
     expect(view.getByRole("combobox", { name: "Damga türü" })).toBeTruthy();
+  });
+
+  it("enforces granular encrypted PDF permissions and disables FlattenFormFields on encrypted documents", () => {
+    const annotation = { activeTool: "pointer", activeColor: "#ffcc00", strokeColor: "#ffffff", strokeSize: 2 };
+    const documentSession = {
+      active: {
+        id: "enc-1",
+        encrypted: true,
+        editable: true,
+        permissions: {
+          modify: false,
+          annotate: false,
+          fillForms: true,
+          assemble: false,
+          authorForms: false,
+          print: true,
+          copy: false,
+        },
+      },
+    };
+    const view = render(MarkupToolbar, {
+      props: {
+        isPdf: true,
+        annotation,
+        ui: createUiState(),
+        featureUi: feature(["annotation", "form_authoring", "form_editing"]),
+        colorPalette: ["#ffffff"],
+        formDesign: { selection: null, activePage: null, busy: false, error: "" },
+        formInfo: { form_type: "AcroForm", signature_count: 0 },
+        onDetectFormFields: vi.fn(),
+        onResetForm: vi.fn(),
+        onFlattenForm: vi.fn(),
+      },
+      context: new Map([[DOCUMENT_SESSION_CONTEXT, documentSession]]),
+    });
+
+    expect(view.getByRole("radio", { name: "Seçim" }).disabled).toBe(false);
+    expect(view.getByRole("radio", { name: "Vurgula" }).disabled).toBe(true);
+    expect(view.getByRole("radio", { name: "Metin alanı ekle" }).disabled).toBe(true);
+    expect(view.getByRole("button", { name: "Alanları otomatik algıla" }).disabled).toBe(true);
+    // fillForms is true, so Formu sıfırla remains enabled; encrypted disables Formu düzleştir.
+    expect(view.getByRole("button", { name: "Formu sıfırla" }).disabled).toBe(false);
+    const flattenBtn = view.getByRole("button", { name: "Formu düzleştir" });
+    expect(flattenBtn.disabled).toBe(true);
+    expect(flattenBtn.getAttribute("title")).toContain("Şifreli PDF belgelerinde form düzleştirme desteklenmiyor");
+
+    cleanup();
+    // Even with full permissions on an encrypted PDF, FlattenFormFields stays disabled with a clear note.
+    const fullEncSession = {
+      active: {
+        id: "enc-2",
+        encrypted: true,
+        editable: true,
+        permissions: {
+          modify: true,
+          annotate: true,
+          fillForms: true,
+          assemble: true,
+          authorForms: true,
+          print: true,
+          copy: true,
+        },
+      },
+    };
+    const fullView = render(MarkupToolbar, {
+      props: {
+        isPdf: true,
+        annotation,
+        ui: createUiState(),
+        featureUi: feature(["annotation", "form_authoring", "form_editing"]),
+        colorPalette: ["#ffffff"],
+        formDesign: { selection: null, activePage: null, busy: false, error: "" },
+        formInfo: { form_type: "AcroForm", signature_count: 0 },
+        onResetForm: vi.fn(),
+        onFlattenForm: vi.fn(),
+      },
+      context: new Map([[DOCUMENT_SESSION_CONTEXT, fullEncSession]]),
+    });
+    expect(fullView.getByRole("radio", { name: "Vurgula" }).disabled).toBe(false);
+    expect(fullView.getByRole("radio", { name: "Metin alanı ekle" }).disabled).toBe(false);
+    expect(fullView.getByRole("button", { name: "Formu sıfırla" }).disabled).toBe(false);
+    expect(fullView.getByRole("button", { name: "Formu düzleştir" }).disabled).toBe(true);
   });
 });

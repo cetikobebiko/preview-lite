@@ -1,4 +1,5 @@
 <script>
+  import { getContext } from "svelte";
   import MousePointerIcon from "@lucide/svelte/icons/mouse-pointer-2";
   import HighlighterIcon from "@lucide/svelte/icons/highlighter";
   import UnderlineIcon from "@lucide/svelte/icons/underline";
@@ -33,6 +34,12 @@
   import { buttonVariants } from "$lib/components/ui/button";
   import { cn } from "$lib/utils";
   import { badgeLabel } from "../services/app/toolbarMenu.js";
+  import { DOCUMENT_SESSION_CONTEXT } from "../stores/documentSession.svelte.js";
+  import {
+    getDocumentPermissions,
+    isEncryptedSession,
+    permissionDeniedReason,
+  } from "../services/documentPermissions.js";
 
   let {
     isPdf = true,
@@ -42,6 +49,11 @@
     colorPalette,
     formDesign = null,
     formInfo = null,
+    canAnnotate = null,
+    canFillForms = null,
+    canAuthorForms = null,
+    canModify = null,
+    encrypted = null,
     onDetectFormFields = null,
     onResetForm = null,
     onFlattenForm = null,
@@ -50,16 +62,53 @@
     currentPageIndex = 0,
   } = $props();
 
+  const documentSession = getContext(DOCUMENT_SESSION_CONTEXT);
+  const sessionPermissions = $derived(getDocumentPermissions(documentSession?.active));
+  const effectiveEncrypted = $derived(encrypted ?? (isPdf && isEncryptedSession(documentSession?.active)));
+  const effectiveCanAnnotate = $derived(canAnnotate ?? (!isPdf || sessionPermissions.annotate));
+  const effectiveCanFillForms = $derived(canFillForms ?? (!isPdf || sessionPermissions.fillForms));
+  const effectiveCanAuthorForms = $derived(canAuthorForms ?? (!isPdf || sessionPermissions.authorForms));
+  const effectiveCanModify = $derived(canModify ?? (!isPdf || sessionPermissions.modify));
+
   const annotationState = $derived(featureUi("annotation"));
   const formAuthoringState = $derived(featureUi("form_authoring"));
   const formEditingState = $derived(featureUi("form_editing"));
-  const formActionsDisabled = $derived(
+  const canRunAnnotations = $derived(annotationState.runnable && effectiveCanAnnotate);
+  const annotationDisabledHint = $derived.by(() => {
+    if (!annotationState.runnable) return annotationState.warning;
+    if (!effectiveCanAnnotate) return permissionDeniedReason("annotate");
+    return "";
+  });
+  const canRunFormAuthoring = $derived(formAuthoringState.runnable && effectiveCanAuthorForms);
+  const formAuthoringHint = $derived.by(() => {
+    if (!formAuthoringState.runnable) return formAuthoringState.warning;
+    if (!effectiveCanAuthorForms) return permissionDeniedReason("authorForms");
+    return "";
+  });
+  const resetFormDisabled = $derived(
     !formEditingState.runnable ||
+      !effectiveCanFillForms ||
       formInfo?.form_type === "XfaFull" ||
       formInfo?.form_type === "None",
   );
-  const formActionsHint = $derived.by(() => {
+  const resetFormHint = $derived.by(() => {
     if (!formEditingState.runnable) return formEditingState.warning;
+    if (!effectiveCanFillForms) return permissionDeniedReason("fillForms");
+    if (formInfo?.form_type === "XfaFull") return "Dinamik XFA formları desteklenmez.";
+    if (formInfo?.form_type === "None") return "Bu belgede etkileşimli form alanı yok.";
+    return "";
+  });
+  const flattenFormDisabled = $derived(
+    !formEditingState.runnable ||
+      effectiveEncrypted ||
+      !effectiveCanModify ||
+      formInfo?.form_type === "XfaFull" ||
+      formInfo?.form_type === "None",
+  );
+  const flattenFormHint = $derived.by(() => {
+    if (!formEditingState.runnable) return formEditingState.warning;
+    if (effectiveEncrypted) return permissionDeniedReason("flattenForms");
+    if (!effectiveCanModify) return permissionDeniedReason("modify");
     if (formInfo?.form_type === "XfaFull") return "Dinamik XFA formları desteklenmez.";
     if (formInfo?.form_type === "None") return "Bu belgede etkileşimli form alanı yok.";
     return "";
@@ -105,7 +154,7 @@
       bind:value={() => annotation.activeTool, (tool) => { if (tool) annotation.activeTool = tool; }}
     >
       {#each visibleTools as tool (tool.value)}
-        {@const disabled = tool.gated && !annotationState.runnable}
+        {@const disabled = tool.gated && !canRunAnnotations}
         <Tooltip.Root>
           <Tooltip.Trigger>
             {#snippet child({ props })}
@@ -114,7 +163,7 @@
               </ToggleGroup.Item>
             {/snippet}
           </Tooltip.Trigger>
-          <Tooltip.Content side="bottom" sideOffset={6}>{tool.gated && annotationState.warning ? annotationState.warning : tool.label}</Tooltip.Content>
+          <Tooltip.Content side="bottom" sideOffset={6}>{tool.gated && annotationDisabledHint ? annotationDisabledHint : tool.label}</Tooltip.Content>
         </Tooltip.Root>
       {/each}
     </ToggleGroup.Root>
@@ -132,12 +181,12 @@
           <Tooltip.Root>
             <Tooltip.Trigger>
               {#snippet child({ props })}
-                <ToggleGroup.Item {...props} value={tool.value} aria-label={tool.label} disabled={!formAuthoringState.runnable} class="text-foreground/75 data-[state=on]:bg-accent data-[state=on]:text-foreground">
+                <ToggleGroup.Item {...props} value={tool.value} aria-label={tool.label} disabled={!canRunFormAuthoring} class="text-foreground/75 data-[state=on]:bg-accent data-[state=on]:text-foreground">
                   <tool.icon />
                 </ToggleGroup.Item>
               {/snippet}
             </Tooltip.Trigger>
-            <Tooltip.Content side="bottom" sideOffset={6}>{formAuthoringState.runnable ? tool.label : formAuthoringState.warning}</Tooltip.Content>
+            <Tooltip.Content side="bottom" sideOffset={6}>{canRunFormAuthoring ? tool.label : formAuthoringHint}</Tooltip.Content>
           </Tooltip.Root>
         {/each}
       </ToggleGroup.Root>
@@ -146,12 +195,13 @@
           <Tooltip.Trigger
             class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
             aria-label="Alanları otomatik algıla"
-            disabled={!formAuthoringState.runnable || formDesign.busy}
+            title={canRunFormAuthoring ? "Alanları otomatik algıla" : formAuthoringHint}
+            disabled={!canRunFormAuthoring || formDesign.busy}
             onclick={() => onDetectFormFields()}
           >
             <WandSparklesIcon />
           </Tooltip.Trigger>
-          <Tooltip.Content side="bottom" sideOffset={6}>{formAuthoringState.runnable ? "Alanları otomatik algıla" : formAuthoringState.warning}</Tooltip.Content>
+          <Tooltip.Content side="bottom" sideOffset={6}>{canRunFormAuthoring ? "Alanları otomatik algıla" : formAuthoringHint}</Tooltip.Content>
         </Tooltip.Root>
       {/if}
       {#if isFormTool(annotation.activeTool)}
@@ -166,12 +216,13 @@
           <Tooltip.Trigger
             class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
             aria-label="Formu sıfırla"
-            disabled={formActionsDisabled}
+            title={resetFormHint || "Formu sıfırla"}
+            disabled={resetFormDisabled}
             onclick={() => onResetForm()}
           >
             <RotateCcwIcon />
           </Tooltip.Trigger>
-          <Tooltip.Content side="bottom" sideOffset={6}>{formActionsHint || "Formu sıfırla"}</Tooltip.Content>
+          <Tooltip.Content side="bottom" sideOffset={6}>{resetFormHint || "Formu sıfırla"}</Tooltip.Content>
         </Tooltip.Root>
       {/if}
       {#if onFlattenForm}
@@ -179,12 +230,13 @@
           <Tooltip.Trigger
             class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
             aria-label="Formu düzleştir"
-            disabled={formActionsDisabled}
+            title={flattenFormHint || "Formu düzleştir"}
+            disabled={flattenFormDisabled}
             onclick={() => onFlattenForm()}
           >
             <LayersIcon />
           </Tooltip.Trigger>
-          <Tooltip.Content side="bottom" sideOffset={6}>{formActionsHint || "Formu düzleştir"}</Tooltip.Content>
+          <Tooltip.Content side="bottom" sideOffset={6}>{flattenFormHint || "Formu düzleştir"}</Tooltip.Content>
         </Tooltip.Root>
       {/if}
     {/if}
@@ -196,7 +248,7 @@
         {isPdf}
         {annotation}
         {ui}
-        runnable={annotationState.runnable}
+        runnable={canRunAnnotations}
         {colorPalette}
       />
 

@@ -27,6 +27,23 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-29, Item 29 (Encrypted PDF Mutation Support & Granular Permissions):
+> `DocumentSessionSnapshot` now exposes `encrypted: boolean` (default `false` when unprotected) and
+> `permissions: { modify, annotate, fillForms, assemble, authorForms, print, copy }` (camelCase,
+> derived from raw PDFium `FPDF_GetSecurityHandlerRevision` / `FPDF_GetDocPermissions` across RC4,
+> AES-128, and AES-256 R5/R6; all `true` when unprotected) alongside `editable: boolean`
+> (`!encrypted || any mutation permission`) and `readOnlyReason: string | null`.
+> All 20 incremental session mutations (`RotatePage`, `DeletePages`, `ReorderPages`, `InsertBlankPage`,
+> `ImportPages`, `AddAnnotation`, `AddAnnotationReply`, `DeleteAnnotation`, `FillFormFields`,
+> `ResetFormFields`, `AuthorFormFields`, `DetectFormFields`, `SetMetadata`, `SetPageLabels`,
+> `SetOutline`, `PageMarks`, `SetPageBoxes`, `AutoTag`, `SetReadingOrder`, `ImportXfdf`) now support
+> permitted encrypted PDFs while preserving the document's original encryption and security handler
+> revision. Attempting a mutation forbidden by the PDF `/P` permissions fails closed with
+> `DOCUMENT_SESSION_PERMISSION_DENIED`. The two full-rewrite mutations (`ExtractPages` and
+> `FlattenFormFields`) remain fail-closed on encrypted sessions with
+> `DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED` to prevent silent decryption. Persistent undo history
+> remains disabled for all encrypted PDFs (`state.encrypted == true`).
+
 > Current-state note — 2026-12-29, Item 28 (Metadata: Editable Creator & Producer + XMP Creation):
 > `get_session_pdf_metadata` (`getSessionPdfMetadata`) returns all 6 string fields
 > `{ title, author, subject, keywords, creator, producer }` from PDFium (frontend normalizes
