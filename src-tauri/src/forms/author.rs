@@ -22,10 +22,12 @@ use crate::annotations::{
     validate_normalized_rect, NormalizedPageRect, PageDisplayTransform, RectData,
 };
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
-use lopdf::{dictionary, Dictionary, IncrementalDocument, Object, ObjectId, Stream, StringFormat};
+use crate::document_structure::StructureWriter;
+use crate::pdf_permissions::{check_file_permission, RequiredPermission};
+use lopdf::{dictionary, Dictionary, Object, ObjectId, Stream, StringFormat};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -602,18 +604,15 @@ pub(crate) fn author_form_fields_report(
         )
     };
     validate_request(&ops).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(
-            "Şifreli PDF'lerde form tasarımı desteklenmiyor".to_string(),
-        ));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| author_and_save(pdfium, &source, &ops, temp),
+        password.as_deref(),
+        move |pdfium, temp| author_and_save(pdfium, &source, write_password.as_deref(), &ops, temp),
         verify_saved,
     )
 }
@@ -653,13 +652,12 @@ fn page_rotation_degrees(page: &PdfPage<'_>) -> u16 {
 fn author_and_save(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     ops: &[FormAuthorOp],
     temp: &Path,
 ) -> Result<Expected, DocumentIoFailure> {
-    let bytes = read_input(source)?;
-
-    // PDFium: geometri, sayfa döndürmesi, imza sayısı ve mevcut widget'lar.
-    let geometry = open_geometry(pdfium, source)?;
+    // PDFium: izin, geometri, sayfa döndürmesi, imza sayısı ve mevcut widget'lar.
+    let geometry = open_geometry(pdfium, source, password)?;
     let page_count = u32::from(geometry.pages().len());
     let signature_count = super::read_form_info(&geometry).signature_count;
     let mut widget_counts = BTreeMap::new();
@@ -700,7 +698,7 @@ fn author_and_save(
     drop(geometry);
 
     // lopdf: yapı.
-    let (mut writer, input) = open_writer(bytes)?;
+    let mut writer = open_writer(source, password)?;
     let pages = writer.page_ids();
 
     // Hedefler istekteki tüm işlemlerden önce, orijinal annotation sırasına göre çözülür.
@@ -915,11 +913,21 @@ fn author_and_save(
         }
     }
 
-    save_incremental(writer, temp, &input)?;
+    writer.finish(temp)?;
     if !tab_order_checks.is_empty() {
-        let saved_doc = lopdf::Document::load(temp).map_err(|error| {
+        let saved_bytes = std::fs::read(temp).map_err(|error| {
             DocumentIoFailure::invariant(format!(
-                "Kaydedilen PDF /Tabs doğrulaması için açılamadı: {error}"
+                "Kaydedilen PDF /Tabs doğrulaması için okunamadı: {error}"
+            ))
+        })?;
+        let saved_doc = crate::lopdf_compat::load_mem_with_options_and_credential(
+            &saved_bytes,
+            lopdf::LoadOptions::default(),
+            password,
+        )
+        .map_err(|error| {
+            DocumentIoFailure::invariant(format!(
+                "Kaydedilen PDF /Tabs doğrulaması için açılamadı: {error:?}"
             ))
         })?;
         for (&page_index, &expected_order) in &tab_order_checks {
@@ -939,102 +947,27 @@ fn author_and_save(
     })
 }
 
-fn read_input(source: &Path) -> Result<Vec<u8>, DocumentIoFailure> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(source)
-        .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?;
-    let meta_len = file
-        .metadata()
-        .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?
-        .len();
-    let max_u64 = MAX_AUTHOR_INPUT_BYTES as u64;
-    if meta_len > max_u64 {
-        return Err(DocumentIoFailure::preflight(
-            "PDF form tasarımı için çok büyük (256 MiB sınırı)",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(
-        usize::try_from(meta_len)
-            .unwrap_or(0)
-            .min(MAX_AUTHOR_INPUT_BYTES),
-    );
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| DocumentIoFailure::preflight(format!("PDF okunamadı: {error}")))?;
-    if bytes.len() > MAX_AUTHOR_INPUT_BYTES {
-        return Err(DocumentIoFailure::preflight(
-            "PDF form tasarımı için çok büyük (256 MiB sınırı)",
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Geometri ve okuma için PDFium belgesi; şifreli belgeler reddedilir.
+/// Geometri ve okuma için PDFium belgesi; `AuthorForms` iznini ham PDFium üzerinden doğrular.
 fn open_geometry<'a>(
     pdfium: &'a Pdfium,
     source: &Path,
+    password: Option<&'a str>,
 ) -> Result<PdfDocument<'a>, DocumentIoFailure> {
-    let geometry = pdfium
-        .load_pdf_from_file(source, None)
-        .map_err(|error| DocumentIoFailure::preflight(format!("PDF açılamadı: {error}")))?;
-    if !matches!(
-        geometry.permissions().security_handler_revision(),
-        Ok(PdfSecurityHandlerRevision::Unprotected)
-    ) {
-        return Err(DocumentIoFailure::preflight(
-            "Şifreli PDF'lerde form tasarımı desteklenmiyor",
-        ));
-    }
-    Ok(geometry)
+    check_file_permission(
+        pdfium.bindings(),
+        source,
+        password,
+        RequiredPermission::AuthorForms,
+    )
+    .map_err(DocumentIoFailure::preflight)?;
+    pdfium
+        .load_pdf_from_file(source, password)
+        .map_err(|error| DocumentIoFailure::preflight(format!("PDF açılamadı: {error}")))
 }
 
-fn open_writer(
-    bytes: Vec<u8>,
-) -> Result<(Writer, crate::incremental_save::InputFingerprint), DocumentIoFailure> {
-    let previous = lopdf::Document::load_mem(&bytes).map_err(|error| {
-        DocumentIoFailure::preflight(format!("PDF yapısı ayrıştırılamadı: {error}"))
-    })?;
-    // lopdf 0.45 decrypts empty-user-password files on load; the bytes on disk are still
-    // encrypted, so plain incremental objects would corrupt them.
-    if crate::lopdf_compat::was_encrypted(&previous) {
-        return Err(DocumentIoFailure::preflight(
-            "Şifreli PDF'lerde form tasarımı desteklenmiyor",
-        ));
-    }
-    // The writer owns the only copy of the input; the output goes straight to `temp` and its
-    // prefix is checked from disk, so the document is not held three times.
-    let input = crate::incremental_save::InputFingerprint::of(&bytes);
-    Ok((
-        Writer::new(IncrementalDocument::create_from(bytes, previous)),
-        input,
-    ))
-}
-
-fn save_incremental(
-    mut writer: Writer,
-    temp: &Path,
-    input: &crate::incremental_save::InputFingerprint,
-) -> Result<(), DocumentIoFailure> {
-    let file = std::fs::File::create(temp)
-        .map_err(|error| DocumentIoFailure::write(format!("Temp PDF açılamadı: {error}")))?;
-    let mut output = std::io::BufWriter::new(file);
-    writer.incremental.save_to(&mut output).map_err(|error| {
-        DocumentIoFailure::write(format!("Artımlı güncelleme yazılamadı: {error}"))
-    })?;
-    output
-        .into_inner()
-        .map_err(|error| error.into_error())
-        .and_then(|file| file.sync_all())
-        .map_err(|error| DocumentIoFailure::write(format!("Temp PDF yazılamadı: {error}")))?;
-    drop(writer);
-    let prefixed = crate::incremental_save::read_appended_section(temp, input)
-        .map_err(|error| DocumentIoFailure::write(format!("Temp PDF okunamadı: {error}")))?;
-    if prefixed.is_err() {
-        return Err(DocumentIoFailure::invariant(
-            "Artımlı güncelleme orijinal baytları korumadı",
-        ));
-    }
-    Ok(())
+fn open_writer(source: &Path, password: Option<&str>) -> Result<Writer, DocumentIoFailure> {
+    let structure = StructureWriter::load_with_credential(source, password, "form tasarımı")?;
+    Ok(Writer::new(structure))
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,18 +994,15 @@ pub(crate) fn detect_form_fields_report(
         )
     };
     validate_detect_pages(&pages).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(
-            "Şifreli PDF'lerde form tasarımı desteklenmiyor".to_string(),
-        ));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         DETECT_OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| detect_and_save(pdfium, &source, &pages, temp),
+        password.as_deref(),
+        move |pdfium, temp| detect_and_save(pdfium, &source, write_password.as_deref(), &pages, temp),
         verify_saved,
     )
 }
@@ -1093,13 +1023,12 @@ pub fn validate_detect_pages(pages: &[u32]) -> Result<(), String> {
 fn detect_and_save(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     pages: &[u32],
     temp: &Path,
 ) -> Result<Expected, DocumentIoFailure> {
-    let bytes = read_input(source)?;
-
-    // PDFium: her sayfanın kelimeleri, şekilleri, widget'ları, döndürmesi ve geometrisi.
-    let geometry = open_geometry(pdfium, source)?;
+    // PDFium: izin ve her sayfanın kelimeleri, şekilleri, widget'ları, döndürmesi ve geometrisi.
+    let geometry = open_geometry(pdfium, source, password)?;
     let page_count = u32::from(geometry.pages().len());
     let signature_count = super::read_form_info(&geometry).signature_count;
     let list: Vec<u32> = if pages.is_empty() {
@@ -1133,7 +1062,7 @@ fn detect_and_save(
     drop(geometry);
 
     // lopdf: adlar yapıdaki alanlara karşı tekil olur.
-    let (mut writer, input) = open_writer(bytes)?;
+    let mut writer = open_writer(source, password)?;
     let page_ids = writer.page_ids();
     let mut names = writer.field_names()?;
     let mut widget_counts = BTreeMap::new();
@@ -1206,7 +1135,7 @@ fn detect_and_save(
             "Seçilen sayfalarda eklenecek form alanı bulunamadı",
         ));
     }
-    save_incremental(writer, temp, &input)?;
+    writer.finish(temp)?;
     Ok(Expected {
         signature_count,
         widget_counts,
@@ -1328,27 +1257,21 @@ struct Target {
 }
 
 struct Writer {
-    incremental: IncrementalDocument,
+    structure: StructureWriter,
 }
 
 impl Writer {
-    fn new(incremental: IncrementalDocument) -> Self {
-        Self { incremental }
+    fn new(structure: StructureWriter) -> Self {
+        Self { structure }
     }
 
     fn page_ids(&self) -> BTreeMap<u32, ObjectId> {
-        self.incremental.get_prev_documents().get_pages()
+        self.structure.previous().get_pages()
     }
 
     /// Nesnenin güncel hali: yeni revizyonda değiştirildiyse o, değilse önceki.
     fn object(&self, id: ObjectId) -> Result<&Object, DocumentIoFailure> {
-        self.incremental
-            .new_document
-            .get_object(id)
-            .or_else(|_| self.incremental.get_prev_documents().get_object(id))
-            .map_err(|_| {
-                DocumentIoFailure::preflight(format!("Nesne {} {} bulunamadı", id.0, id.1))
-            })
+        self.structure.object(id)
     }
 
     fn dict(&self, id: ObjectId) -> Result<Dictionary, DocumentIoFailure> {
@@ -1369,7 +1292,7 @@ impl Writer {
     }
 
     fn add(&mut self, object: impl Into<Object>) -> ObjectId {
-        self.incremental.new_document.add_object(object)
+        self.structure.add(object)
     }
 
     /// Nesneyi yeni revizyona kopyalayıp sözlük olarak düzenler.
@@ -1378,18 +1301,11 @@ impl Writer {
         id: ObjectId,
         f: impl FnOnce(&mut Dictionary) -> Result<R, DocumentIoFailure>,
     ) -> Result<R, DocumentIoFailure> {
-        self.incremental
-            .opt_clone_object_to_new_document(id)
-            .map_err(|error| DocumentIoFailure::write(format!("Nesne kopyalanamadı: {error}")))?;
-        let dict = self
-            .incremental
-            .new_document
-            .get_object_mut(id)
-            .and_then(Object::as_dict_mut)
-            .map_err(|_| {
-                DocumentIoFailure::write(format!("Nesne {} {} sözlük değil", id.0, id.1))
-            })?;
-        f(dict)
+        self.structure.edit(id, f)?
+    }
+
+    fn finish(self, temp: &Path) -> Result<(), DocumentIoFailure> {
+        self.structure.finish(temp)
     }
 
     /// `id` nesnesinden başlayıp `path` anahtarlarını izleyen sözlüğü düzenler. Yolda bir
@@ -1463,18 +1379,14 @@ impl Writer {
         }
         if let Ok(Object::Reference(array_id)) = cursor.get(key) {
             let array_id = *array_id;
-            self.incremental
-                .opt_clone_object_to_new_document(array_id)
-                .map_err(|error| {
-                    DocumentIoFailure::write(format!("Dizi kopyalanamadı: {error}"))
-                })?;
-            let array = self
-                .incremental
-                .new_document
-                .get_object_mut(array_id)
-                .and_then(Object::as_array_mut)
-                .map_err(|_| DocumentIoFailure::write("Dizi nesnesi düzenlenemedi"))?;
-            f(array);
+            let mut array = self
+                .structure
+                .object(array_id)?
+                .as_array()
+                .map_err(|_| DocumentIoFailure::write("Dizi nesnesi düzenlenemedi"))?
+                .clone();
+            f(&mut array);
+            self.structure.set(array_id, Object::Array(array));
             return Ok(());
         }
         let inline_path: Vec<&[u8]> = if holder == owner {
@@ -1496,12 +1408,7 @@ impl Writer {
     }
 
     fn catalog_id(&self) -> Result<ObjectId, DocumentIoFailure> {
-        self.incremental
-            .get_prev_documents()
-            .trailer
-            .get(b"Root")
-            .and_then(Object::as_reference)
-            .map_err(|_| DocumentIoFailure::preflight("Belge kataloğu bulunamadı"))
+        self.structure.catalog_id()
     }
 
     /// AcroForm sözlüğünün güncel hali (yoksa boş).
@@ -3492,21 +3399,134 @@ mod tests {
         (directory, path)
     }
 
-    #[test]
-    fn owner_only_encrypted_input_is_refused() {
-        // lopdf 0.45 decrypts it on load; appending plain form objects would corrupt it.
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("owner-only.pdf");
-        std::fs::write(&path, crate::lopdf_compat::owner_only_encrypted_pdf(1)).unwrap();
-        let error = rejected(
-            &path,
-            vec![add(
-                NewField::Text { multiline: false },
-                Some("name"),
-                rect(0.1, 0.1, 0.4, 0.1),
-            )],
+    fn encrypt_form_bytes(
+        base: &[u8],
+        kind: &str,
+        owner: &str,
+        user: &str,
+        perms: lopdf::Permissions,
+    ) -> Vec<u8> {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion};
+        use std::sync::Arc;
+
+        let mut doc = Document::load_mem(base).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("form-author-enc-id"),
+                Object::string_literal("form-author-enc-id"),
+            ]),
         );
-        assert!(format!("{error:?}").contains("Şifreli PDF"), "{error:?}");
+        let key = [0x91u8; 32];
+        let version = match kind {
+            "rc4" => EncryptionVersion::V2 {
+                document: &doc,
+                owner_password: owner,
+                user_password: user,
+                key_length: 128,
+                permissions: perms,
+            },
+            "aes128" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+            _ => EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn owner_only_encrypted_input_respects_author_forms_permission() {
+        // Permitted owner-only PDF (Permissions::all()) authors incrementally and preserves encryption.
+        let directory = tempfile::tempdir().unwrap();
+        let permitted_path = directory.path().join("owner-only-permitted.pdf");
+        let permitted_bytes = crate::lopdf_compat::owner_only_encrypted_pdf(1);
+        std::fs::write(&permitted_path, &permitted_bytes).unwrap();
+        author(
+            &permitted_path,
+            vec![
+                add(
+                    NewField::Text { multiline: false },
+                    Some("name"),
+                    rect(0.1, 0.1, 0.4, 0.1),
+                ),
+                FormAuthorOp::SetPageTabOrder {
+                    page_index: 0,
+                    tab_order: Some(PageTabOrder::R),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(std::fs::read(&permitted_path)
+            .unwrap()
+            .starts_with(&permitted_bytes));
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &permitted_path,
+                None,
+                3,
+            )?;
+            let doc = pdfium
+                .load_pdf_from_file(&permitted_path, None)
+                .map_err(|e| e.to_string())?;
+            let widgets = crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
+            assert_eq!(widgets.len(), 1);
+            assert_eq!(widgets[0].field_name, "name");
+            Ok(())
+        })
+        .unwrap();
+
+        // Restricted owner-only PDFs lacking EITHER Modify OR Annotate are refused unchanged
+        // (AuthorForms requires BOTH modify && annotate).
+        let base = page_pdf("", None);
+        for (label, perms) in [
+            ("modify-only", lopdf::Permissions::MODIFIABLE),
+            ("annotate-only", lopdf::Permissions::ANNOTABLE),
+        ] {
+            let restricted_path = directory.path().join(format!("owner-only-{label}.pdf"));
+            std::fs::write(
+                &restricted_path,
+                encrypt_form_bytes(&base, "rc4", "owner", "", perms),
+            )
+            .unwrap();
+            let error = rejected(
+                &restricted_path,
+                vec![add(
+                    NewField::Text { multiline: false },
+                    Some("name"),
+                    rect(0.1, 0.1, 0.4, 0.1),
+                )],
+            );
+            assert_eq!(error.stage, DocumentIoStage::Preflight, "{label}: {error}");
+            assert!(error.detail.contains("izin vermiyor"), "{label}: {error}");
+        }
     }
 
     fn author(path: &Path, ops: Vec<FormAuthorOp>) -> Result<AtomicWriteReport, DocumentIoError> {
@@ -4179,17 +4199,110 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_input_and_cyclic_field_trees_are_rejected() {
-        let (_directory, path) = fixture();
-        let error = author_form_fields_report(
-            path.to_string_lossy().to_string(),
-            vec![add(NewField::Checkbox {}, None, rect(0.1, 0.1, 0.03, 0.02))],
-            Some("secret".into()),
+    fn encrypted_authoring_detection_and_cyclic_field_trees_work_as_specified() {
+        // 1. Permitted AES-128 & AES-256 PDFs (MODIFIABLE | ANNOTATABLE) support both authoring
+        //    (including /Tabs check) and field detection while preserving encryption & passwords.
+        let directory = tempfile::tempdir().unwrap();
+        let printed = std::fs::read(printed_form(&directory)).unwrap();
+
+        for (kind, expected_rev, owner, user) in [
+            ("aes128", 4, "aes128-owner", "aes128-user"),
+            ("aes256", 6, "Sahip-ğ", "Kullanıcı-ş"),
+        ] {
+            let enc = encrypt_form_bytes(
+                &printed,
+                kind,
+                owner,
+                user,
+                lopdf::Permissions::MODIFIABLE | lopdf::Permissions::ANNOTABLE,
+            );
+            let detect_path = directory.path().join(format!("detect-{kind}.pdf"));
+            std::fs::write(&detect_path, &enc).unwrap();
+
+            // Missing password is refused unchanged.
+            let missing = detect_form_fields_report(
+                detect_path.to_string_lossy().to_string(),
+                Vec::new(),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(missing.stage, DocumentIoStage::Preflight, "{kind}: {missing}");
+            assert_eq!(std::fs::read(&detect_path).unwrap(), enc);
+
+            // Detect fields on encrypted PDF.
+            detect_form_fields_report(
+                detect_path.to_string_lossy().to_string(),
+                Vec::new(),
+                Some(user.to_string()),
+            )
+            .unwrap();
+            assert!(std::fs::read(&detect_path).unwrap().starts_with(&enc), "{kind}");
+
+            // Author an extra field + tab order on the same encrypted PDF.
+            author_form_fields_report(
+                detect_path.to_string_lossy().to_string(),
+                vec![
+                    add(
+                        NewField::Checkbox {},
+                        Some("ExtraCheck"),
+                        rect(0.1, 0.05, 0.04, 0.03),
+                    ),
+                    FormAuthorOp::SetPageTabOrder {
+                        page_index: 0,
+                        tab_order: Some(PageTabOrder::S),
+                    },
+                ],
+                Some(user.to_string()),
+            )
+            .unwrap();
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &detect_path,
+                    Some(user),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &detect_path,
+                    Some(owner),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&detect_path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&detect_path, Some(user))
+                    .map_err(|e| e.to_string())?;
+                let widgets = crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
+                assert!(widgets.iter().any(|w| w.field_name == "Name"), "{kind}");
+                assert!(widgets.iter().any(|w| w.field_name == "ExtraCheck"), "{kind}");
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        // 2. Restricted encrypted PDF (MODIFIABLE without ANNOTATABLE) rejects both author & detect.
+        let restricted = encrypt_form_bytes(
+            &printed,
+            "aes128",
+            "owner-pw",
+            "user-pw",
+            lopdf::Permissions::MODIFIABLE,
+        );
+        let restricted_path = directory.path().join("restricted-detect.pdf");
+        std::fs::write(&restricted_path, &restricted).unwrap();
+        let denied_detect = detect_form_fields_report(
+            restricted_path.to_string_lossy().to_string(),
+            Vec::new(),
+            Some("user-pw".to_string()),
         )
         .unwrap_err();
-        assert!(error.detail.contains("Şifreli"), "{}", error.detail);
+        assert_eq!(denied_detect.stage, DocumentIoStage::Preflight, "{denied_detect}");
+        assert!(denied_detect.detail.contains("izin vermiyor"), "{denied_detect}");
+        assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted);
 
-        // Point the "name" widget's /Parent at itself.
+        // 3. Cyclic field tree is still rejected unchanged.
+        let (_directory, path) = fixture();
         let mut document = lopdf::Document::load(&path).unwrap();
         let page_id = *document.get_pages().get(&1).unwrap();
         let annots = document

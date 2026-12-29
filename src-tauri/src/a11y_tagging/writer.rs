@@ -11,6 +11,7 @@ use super::verify::{verify, ExpectedPage};
 use super::{AutoTagRequest, MAX_TAG_PAGES, WHAT};
 use crate::document_io::DocumentIoFailure;
 use crate::document_structure::{text_of, StructureWriter};
+use crate::pdf_permissions::{check_file_permission, RequiredPermission};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use pdfium_render::prelude::*;
 use std::path::Path;
@@ -263,11 +264,15 @@ fn read_pages(writer: &StructureWriter) -> Result<Vec<PageWork>, DocumentIoFailu
 fn read_objects(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     pages: &[PageWork],
 ) -> Result<Vec<PageInfo>, DocumentIoFailure> {
-    let document = pdfium
-        .load_pdf_from_file(source, None)
-        .map_err(|error| preflight(format!("PDF PDFium ile açılamadı: {error}")))?;
+    let document = crate::pdf_engine::open_pdfium_doc(
+        pdfium,
+        source.to_string_lossy().as_ref(),
+        password,
+    )
+    .map_err(preflight)?;
     if usize::from(document.pages().len()) != pages.len() {
         return Err(DocumentIoFailure::invariant(
             "PDFium ve yapı okuyucusu farklı sayıda sayfa görüyor",
@@ -310,12 +315,20 @@ fn reference(id: ObjectId) -> Object {
 pub(crate) fn write(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     temp: &Path,
     request: &AutoTagRequest,
 ) -> Result<Summary, DocumentIoFailure> {
-    let mut writer = StructureWriter::load(source, WHAT)?;
+    let mut writer = StructureWriter::load_with_credential(source, password, WHAT)?;
+    check_file_permission(
+        pdfium.bindings(),
+        source,
+        password,
+        RequiredPermission::Modify,
+    )
+    .map_err(preflight)?;
     let pages = read_pages(&writer)?;
-    let infos = read_objects(pdfium, source, &pages)?;
+    let infos = read_objects(pdfium, source, password, &pages)?;
     let in_artifact: Vec<Vec<bool>> = pages
         .iter()
         .map(|page| {
@@ -574,7 +587,7 @@ pub(crate) fn write(
     })?;
     writer.finish(temp)?;
 
-    verify(pdfium, source, temp, &expected)?;
+    verify(pdfium, source, temp, password, &expected)?;
     tracing::info!(
         code = "AUTO_TAG_WRITTEN",
         tags = ?summary.tags,

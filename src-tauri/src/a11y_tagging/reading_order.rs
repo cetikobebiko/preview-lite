@@ -11,11 +11,14 @@
 
 use crate::annotations::{NormalizedPageRect, PageDisplayTransform, RectData};
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
 use crate::document_structure::StructureWriter;
 use crate::incremental_save::{RawDocument, RawPage};
+use crate::pdf_permissions::{
+    check_file_permission, read_raw_document_security, RequiredPermission,
+};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -595,10 +598,22 @@ fn layout(
         return Err("PDFium ve yapı okuyucusu farklı sayıda sayfa görüyor".to_string());
     }
     let inspection = crate::a11y::inspect_structure_tree_from_document(document)?;
+    let (_, _, permissions) = read_raw_document_security(pdfium.bindings(), raw.handle);
+    let unsupported_encrypt_dict = crate::lopdf_compat::was_encrypted(document)
+        && document
+            .encryption_state
+            .as_ref()
+            .and_then(|state| state.encrypt_object_id())
+            .is_none();
     let (mut editable, mut reason) = (true, None);
-    if crate::lopdf_compat::was_encrypted(document) {
+    if !permissions.modify {
         editable = false;
-        reason = Some("Şifreli belgelerde okuma sırası düzenlenemez".to_string());
+        reason = Some(RequiredPermission::Modify.denied_message(Some(WHAT)));
+    } else if unsupported_encrypt_dict {
+        editable = false;
+        reason = Some(format!(
+            "Şifreli PDF'nin güvenlik sözlüğü artımlı {WHAT} için desteklenmiyor"
+        ));
     } else if !inspection.findings.is_empty() {
         editable = false;
         reason = Some(format!(
@@ -919,9 +934,13 @@ fn parent_tree_fingerprint(document: &Document) -> Option<String> {
     Some(out)
 }
 
-fn object_mcids(pdfium: &Pdfium, path: &Path) -> Result<Vec<Vec<i32>>, DocumentIoFailure> {
+fn object_mcids(
+    pdfium: &Pdfium,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<Vec<Vec<i32>>, DocumentIoFailure> {
     let bindings = pdfium.bindings();
-    let document = RawDocument::open(bindings, &path.to_string_lossy(), None)
+    let document = RawDocument::open(bindings, &path.to_string_lossy(), password)
         .ok_or_else(|| DocumentIoFailure::invariant("PDF doğrulama için açılamadı"))?;
     let mut pages = Vec::new();
     for index in 0..u32::from(document.page_count()?) {
@@ -944,13 +963,36 @@ fn multiset(objects: &[Object]) -> Vec<String> {
     out
 }
 
+fn load_for_verify(
+    path: &Path,
+    password: Option<&str>,
+    label: &str,
+) -> Result<Document, DocumentIoFailure> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| DocumentIoFailure::invariant(format!("{label} okunamadı: {error}")))?;
+    crate::lopdf_compat::load_mem_with_options_and_credential(
+        &bytes,
+        lopdf::LoadOptions::default(),
+        password,
+    )
+    .map_err(|error| DocumentIoFailure::invariant(format!("{label} okunamadı: {error:?}")))
+}
+
 fn write(
     pdfium: &Pdfium,
     source: &Path,
+    password: Option<&str>,
     temp: &Path,
     edit: &ReadingOrderEdit,
 ) -> Result<(), DocumentIoFailure> {
-    let mut writer = StructureWriter::load(source, WHAT)?;
+    let mut writer = StructureWriter::load_with_credential(source, password, WHAT)?;
+    check_file_permission(
+        pdfium.bindings(),
+        source,
+        password,
+        RequiredPermission::Modify,
+    )
+    .map_err(DocumentIoFailure::preflight)?;
     let root = {
         let catalog = writer.dict(writer.catalog_id()?)?;
         match catalog.get(b"StructTreeRoot") {
@@ -1008,10 +1050,8 @@ fn write(
     writer.finish(temp)?;
 
     // Verify: content streams, MCIDs and ParentTree unchanged; only the requested /K and /Tabs.
-    let before = Document::load(source)
-        .map_err(|error| DocumentIoFailure::invariant(format!("Kaynak okunamadı: {error}")))?;
-    let after = Document::load(temp)
-        .map_err(|error| DocumentIoFailure::invariant(format!("Çıktı okunamadı: {error}")))?;
+    let before = load_for_verify(source, password, "Kaynak")?;
+    let after = load_for_verify(temp, password, "Çıktı")?;
     if decoded_contents(&before) != decoded_contents(&after) {
         return Err(DocumentIoFailure::invariant(
             "Okuma sırası düzenleme içerik akışını değiştirdi",
@@ -1022,7 +1062,7 @@ fn write(
             "Okuma sırası düzenleme ParentTree'yi değiştirdi",
         ));
     }
-    if object_mcids(pdfium, source)? != object_mcids(pdfium, temp)? {
+    if object_mcids(pdfium, source, password)? != object_mcids(pdfium, temp, password)? {
         return Err(DocumentIoFailure::invariant(
             "Okuma sırası düzenleme MCID'leri değiştirdi",
         ));
@@ -1085,18 +1125,15 @@ pub(crate) fn set_reading_order_report(
         )
     };
     validate_request(&edit).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(format!(
-            "Şifreli PDF'lerde {WHAT} desteklenmiyor"
-        )));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| write(pdfium, &source, temp, &edit),
+        password.as_deref(),
+        move |pdfium, temp| write(pdfium, &source, write_password.as_deref(), temp, &edit),
         |_, ()| Ok(()),
     )
 }

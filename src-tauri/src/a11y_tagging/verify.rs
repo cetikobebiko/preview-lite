@@ -107,6 +107,7 @@ fn verify_objects(
     pdfium: &Pdfium,
     source: &Path,
     temp: &Path,
+    password: Option<&str>,
     expected: &[ExpectedPage],
 ) -> Result<(), DocumentIoFailure> {
     let bindings = pdfium.bindings();
@@ -115,9 +116,9 @@ fn verify_objects(
             .map(str::to_string)
             .ok_or_else(|| invariant("PDF yolu UTF-8 değil"))
     };
-    let before = RawDocument::open(bindings, &path(source)?, None)
+    let before = RawDocument::open(bindings, &path(source)?, password)
         .ok_or_else(|| invariant("Kaynak PDF doğrulama için açılamadı"))?;
-    let after = RawDocument::open(bindings, &path(temp)?, None)
+    let after = RawDocument::open(bindings, &path(temp)?, password)
         .ok_or_else(|| invariant("Etiketlenen PDF PDFium ile açılamadı"))?;
     if before.page_count()? != after.page_count()?
         || usize::from(after.page_count()?) != expected.len()
@@ -187,9 +188,14 @@ fn verify_objects(
     Ok(())
 }
 
-fn render(pdfium: &Pdfium, path: &Path, index: u16) -> Result<Vec<u8>, DocumentIoFailure> {
+fn render(
+    pdfium: &Pdfium,
+    path: &Path,
+    password: Option<&str>,
+    index: u16,
+) -> Result<Vec<u8>, DocumentIoFailure> {
     let document = pdfium
-        .load_pdf_from_file(path, None)
+        .load_pdf_from_file(path, password)
         .map_err(|error| invariant(format!("Render için PDF açılamadı: {error}")))?;
     let page = document
         .pages()
@@ -211,11 +217,12 @@ fn verify_appearance(
     pdfium: &Pdfium,
     source: &Path,
     temp: &Path,
+    password: Option<&str>,
     pages: usize,
 ) -> Result<(), DocumentIoFailure> {
     for index in 0..pages {
         let page = u16::try_from(index).map_err(|_| invariant("Sayfa sırası aralık dışında"))?;
-        if render(pdfium, source, page)? != render(pdfium, temp, page)? {
+        if render(pdfium, source, password, page)? != render(pdfium, temp, password, page)? {
             return Err(invariant(format!(
                 "Sayfa {}: etiketleme görünümü değiştirdi; belge değiştirilmedi",
                 index + 1
@@ -239,9 +246,19 @@ fn number_tree_lookup(document: &Document, tree: &lopdf::Dictionary, key: i64) -
 }
 
 /// ParentTree: her sayfa MCID'si, `K`'sında o MCID'yi ve `Pg`'sinde sayfayı taşıyan öğeye gider.
-fn verify_parent_tree(temp: &Path, expected: &[ExpectedPage]) -> Result<(), DocumentIoFailure> {
-    let document = Document::load(temp)
-        .map_err(|error| invariant(format!("Çıktı lopdf ile açılamadı: {error}")))?;
+fn verify_parent_tree(
+    temp: &Path,
+    password: Option<&str>,
+    expected: &[ExpectedPage],
+) -> Result<(), DocumentIoFailure> {
+    let bytes = std::fs::read(temp)
+        .map_err(|error| invariant(format!("Çıktı lopdf doğrulaması için okunamadı: {error}")))?;
+    let document = crate::lopdf_compat::load_mem_with_options_and_credential(
+        &bytes,
+        lopdf::LoadOptions::default(),
+        password,
+    )
+    .map_err(|error| invariant(format!("Çıktı lopdf ile açılamadı: {error:?}")))?;
     let catalog = document
         .catalog()
         .map_err(|_| invariant("Çıktının kataloğu yok"))?;
@@ -317,9 +334,10 @@ pub(crate) fn verify(
     pdfium: &Pdfium,
     source: &Path,
     temp: &Path,
+    password: Option<&str>,
     expected: &[ExpectedPage],
 ) -> Result<(), DocumentIoFailure> {
-    verify_objects(pdfium, source, temp, expected)?;
-    verify_parent_tree(temp, expected)?;
-    verify_appearance(pdfium, source, temp, expected.len())
+    verify_objects(pdfium, source, temp, password, expected)?;
+    verify_parent_tree(temp, password, expected)?;
+    verify_appearance(pdfium, source, temp, password, expected.len())
 }

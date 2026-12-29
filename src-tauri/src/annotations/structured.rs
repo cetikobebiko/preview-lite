@@ -13,14 +13,15 @@ use super::{
     MAX_ANNOT_ID_CHARS, MIN_LINE_LENGTH_PT,
 };
 use crate::document_io::{
-    atomic_write_pdf, ensure_unprotected, AtomicWriteReport, CommitState, DocumentIoError,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
     DocumentIoFailure, DocumentIoStage,
 };
-use crate::document_structure::{check_page_count, StructureWriter};
+use crate::document_structure::{check_page_count_with_permission, StructureWriter};
 use crate::forms::author::visual_dims_and_matrix;
 use crate::forms::{decode_pdf_text, parse_hex_color, resolve_obj, MAX_STRUCTURAL_DEPTH};
 use crate::incremental_save::FPDF_FULL_REWRITE;
 use crate::page_marks::{win_ansi, SYSTEM_FONT_CANDIDATES};
+use crate::pdf_permissions::{check_file_permission, RequiredPermission};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use pdfium_render::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1220,23 +1221,35 @@ pub(crate) fn add_structured_annotation_report(
         }
     };
 
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         "add_annotation",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
-            // 1. Yapısal artımlı yazıcı (şifreli / xref-tutarsız dosyaları preflight'ta reddeder).
-            let mut writer = StructureWriter::load(&source, "annotation ekleme")?;
+            // 1. Yapısal artımlı yazıcı (şifreli belgelerde parolayla açar; xref-tutarsız dosyaları reddeder).
+            let mut writer = StructureWriter::load_with_credential(
+                &source,
+                write_password.as_deref(),
+                "annotation ekleme",
+            )?;
+            check_file_permission(
+                pdfium.bindings(),
+                &source,
+                write_password.as_deref(),
+                RequiredPermission::Annotate,
+            )
+            .map_err(DocumentIoFailure::preflight)?;
 
-            // 2. PDFium ile sayfa sayısı, güvenlik, görüntü dönüşümü ve /Rotate oku.
+            // 2. PDFium ile sayfa sayısı, görüntü dönüşümü ve /Rotate oku.
             let (page_count, previous_count, display, page_rotation) = {
                 let reader = open_pdfium_doc(
                     pdfium,
                     source.to_string_lossy().as_ref(),
-                    password.as_deref(),
+                    write_password.as_deref(),
                 )
                 .map_err(DocumentIoFailure::preflight)?;
-                ensure_unprotected(&reader)?;
                 let pdfium_pages = usize::from(validate_page_index(&reader, page_index)?);
                 let lopdf_pages = writer.page_ids().len();
                 if pdfium_pages != lopdf_pages {
@@ -1485,6 +1498,7 @@ pub(crate) fn add_structured_annotation_report(
             // Yapısal doğrulama: /NM, /Name, /LE yazılan temp dosyasında aynen duruyor mu?
             verify_structured_temp(
                 temp,
+                write_password.as_deref(),
                 page_index,
                 &nm,
                 expected_stamp_name.as_deref(),
@@ -1558,16 +1572,30 @@ pub(crate) fn add_structured_annotation_report(
     )
 }
 
+fn load_temp_for_verify(
+    temp: &Path,
+    password: Option<&str>,
+    context: &str,
+) -> Result<Document, DocumentIoFailure> {
+    let bytes = std::fs::read(temp)
+        .map_err(|error| DocumentIoFailure::invariant(format!("{context} okunamadı: {error}")))?;
+    crate::lopdf_compat::load_mem_with_options_and_credential(
+        &bytes,
+        lopdf::LoadOptions::default(),
+        password,
+    )
+    .map_err(|error| DocumentIoFailure::invariant(format!("{context} ayrıştırılamadı: {error:?}")))
+}
+
 fn verify_structured_temp(
     temp: &Path,
+    password: Option<&str>,
     page_index: u32,
     expected_nm: &str,
     expected_stamp_name: Option<&str>,
     expected_line_endings: Option<&[String; 2]>,
 ) -> Result<(), DocumentIoFailure> {
-    let doc = Document::load(temp).map_err(|error| {
-        DocumentIoFailure::invariant(format!("Çıktı PDF yapısal doğrulanamadı: {error}"))
-    })?;
+    let doc = load_temp_for_verify(temp, password, "Çıktı PDF yapısal doğrulanamadı")?;
     let page_id = *doc
         .get_pages()
         .get(&(page_index + 1))
@@ -1671,13 +1699,25 @@ pub(crate) fn add_annotation_reply_report(
     let path = PathBuf::from(&file_path);
     let source = path.clone();
 
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         "add_annotation_reply",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
-            let mut writer = StructureWriter::load(&source, "yanıt ekleme")?;
-            let page_count = check_page_count(pdfium, &source, &writer)?;
+            let mut writer = StructureWriter::load_with_credential(
+                &source,
+                write_password.as_deref(),
+                "yanıt ekleme",
+            )?;
+            let page_count = check_page_count_with_permission(
+                pdfium,
+                &source,
+                write_password.as_deref(),
+                RequiredPermission::Annotate,
+                &writer,
+            )?;
             if page_index as usize >= page_count {
                 return Err(DocumentIoFailure::preflight(format!(
                     "Sayfa indeksi aralık dışında: {page_index} >= {page_count}"
@@ -1687,10 +1727,9 @@ pub(crate) fn add_annotation_reply_report(
                 let reader = open_pdfium_doc(
                     pdfium,
                     source.to_string_lossy().as_ref(),
-                    password.as_deref(),
+                    write_password.as_deref(),
                 )
                 .map_err(DocumentIoFailure::preflight)?;
-                ensure_unprotected(&reader)?;
                 page_annotation_fingerprints(&reader, page_index as u16)?.len()
             };
 
@@ -1792,7 +1831,14 @@ pub(crate) fn add_annotation_reply_report(
             writer.finish(temp)?;
 
             // Yapısal doğrulama: /IRT indirect ref, /RT /R, /NM, ebeveyn /NM.
-            verify_reply_temp(temp, page_index, parent_obj_id, &parent_nm, &reply_nm)?;
+            verify_reply_temp(
+                temp,
+                write_password.as_deref(),
+                page_index,
+                parent_obj_id,
+                &parent_nm,
+                &reply_nm,
+            )?;
 
             Ok((page_count, previous_count, reply_nm, contents.clone()))
         },
@@ -1840,14 +1886,13 @@ pub(crate) fn add_annotation_reply_report(
 
 fn verify_reply_temp(
     temp: &Path,
+    password: Option<&str>,
     page_index: u32,
     expected_parent_id: ObjectId,
     expected_parent_nm: &str,
     expected_reply_nm: &str,
 ) -> Result<(), DocumentIoFailure> {
-    let doc = Document::load(temp).map_err(|error| {
-        DocumentIoFailure::invariant(format!("Yanıt çıktısı ayrıştırılamadı: {error}"))
-    })?;
+    let doc = load_temp_for_verify(temp, password, "Yanıt çıktısı")?;
     let page_id = *doc
         .get_pages()
         .get(&(page_index + 1))
@@ -1928,13 +1973,25 @@ pub(crate) fn delete_annotation_structured_report(
     let path = PathBuf::from(&file_path);
     let source = path.clone();
 
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         "delete_annotation",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
-            let mut writer = StructureWriter::load(&source, "annotation silme")?;
-            let page_count = check_page_count(pdfium, &source, &writer)?;
+            let mut writer = StructureWriter::load_with_credential(
+                &source,
+                write_password.as_deref(),
+                "annotation silme",
+            )?;
+            let page_count = check_page_count_with_permission(
+                pdfium,
+                &source,
+                write_password.as_deref(),
+                RequiredPermission::Annotate,
+                &writer,
+            )?;
             if page_index as usize >= page_count {
                 return Err(DocumentIoFailure::preflight(format!(
                     "Sayfa indeksi aralık dışında: {page_index} >= {page_count}"
@@ -1944,10 +2001,9 @@ pub(crate) fn delete_annotation_structured_report(
                 let reader = open_pdfium_doc(
                     pdfium,
                     source.to_string_lossy().as_ref(),
-                    password.as_deref(),
+                    write_password.as_deref(),
                 )
                 .map_err(DocumentIoFailure::preflight)?;
-                ensure_unprotected(&reader)?;
                 page_annotation_fingerprints(&reader, page_index as u16)?.len()
             };
 
@@ -2048,7 +2104,7 @@ pub(crate) fn delete_annotation_structured_report(
             writer.finish(temp)?;
 
             // Yapısal doğrulama: silinen herhangi bir ObjectId'ye işaret eden sarkan /IRT kalmamalı.
-            verify_no_dangling_irt(temp, page_index, &to_delete_ids)?;
+            verify_no_dangling_irt(temp, write_password.as_deref(), page_index, &to_delete_ids)?;
 
             Ok((page_count, previous_count, deleted_count))
         },
@@ -2072,15 +2128,14 @@ pub(crate) fn delete_annotation_structured_report(
 
 fn verify_no_dangling_irt(
     temp: &Path,
+    password: Option<&str>,
     page_index: u32,
     deleted_ids: &HashSet<ObjectId>,
 ) -> Result<(), DocumentIoFailure> {
     if deleted_ids.is_empty() {
         return Ok(());
     }
-    let doc = Document::load(temp).map_err(|error| {
-        DocumentIoFailure::invariant(format!("Silme çıktısı ayrıştırılamadı: {error}"))
-    })?;
+    let doc = load_temp_for_verify(temp, password, "Silme çıktısı")?;
     let page_id = *doc
         .get_pages()
         .get(&(page_index + 1))
@@ -2271,7 +2326,15 @@ pub(crate) fn import_annotations_structured_pass(
 ) -> Result<(), DocumentIoFailure> {
     use crate::xfdf::{AnnotKind, ReplyType};
 
-    let mut writer = StructureWriter::load(source, "XFDF/FDF açıklama içe aktarma")?;
+    let mut writer =
+        StructureWriter::load_with_credential(source, password, "XFDF/FDF açıklama içe aktarma")?;
+    check_file_permission(
+        pdfium.bindings(),
+        source,
+        password,
+        RequiredPermission::Annotate,
+    )
+    .map_err(DocumentIoFailure::preflight)?;
     let page_rotations: HashMap<u32, u16> = {
         let reader = open_pdfium_doc(pdfium, source.to_string_lossy().as_ref(), password)
             .map_err(DocumentIoFailure::preflight)?;

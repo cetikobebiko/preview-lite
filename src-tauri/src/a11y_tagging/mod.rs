@@ -21,7 +21,8 @@ mod verify;
 mod writer;
 
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoStage,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -74,18 +75,17 @@ pub(crate) fn auto_tag_report(
         )
     };
     validate_request(&request).map_err(preflight)?;
-    if password.is_some() {
-        return Err(preflight(format!(
-            "Şifreli PDF'lerde {WHAT} desteklenmiyor"
-        )));
-    }
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let write_password = password.clone();
+    atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
-        move |pdfium, temp| writer::write(pdfium, &source, temp, &request).map(|_| ()),
+        password.as_deref(),
+        move |pdfium, temp| {
+            writer::write(pdfium, &source, write_password.as_deref(), temp, &request).map(|_| ())
+        },
         |_, ()| Ok(()),
     )
 }

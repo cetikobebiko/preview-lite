@@ -1101,7 +1101,13 @@ fn signed_pdf_preserves_original_bytes_across_all_five_types_reply_and_cascade_d
 }
 
 #[test]
-fn encrypted_pdf_refuses_structured_add_reply_and_delete() {
+fn encrypted_pdf_structured_add_reply_delete_and_import_respect_permissions() {
+    use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 1. Missing password on password-required fixture is refused at Preflight unchanged.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("encrypted.pdf");
     fs::copy(sanitization_fixture("encrypted.pdf"), &path).unwrap();
@@ -1139,8 +1145,295 @@ fn encrypted_pdf_refuses_structured_add_reply_and_delete() {
         delete_annotation_report(path.to_string_lossy().to_string(), 0, "0".to_string(), None)
             .unwrap_err();
     assert_eq!(err_del.stage, DocumentIoStage::Preflight, "{err_del}");
-
     assert_eq!(fs::read(&path).unwrap(), original);
+
+    let encrypt = |base: &[u8], kind: &str, owner: &str, user: &str, perms: Permissions| {
+        let mut doc = Document::load_mem(base).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("annot-struct-enc-id"),
+                Object::string_literal("annot-struct-enc-id"),
+            ]),
+        );
+        let key = [0x81u8; 32];
+        let version = match kind {
+            "rc4" => EncryptionVersion::V2 {
+                document: &doc,
+                owner_password: owner,
+                user_password: user,
+                key_length: 128,
+                permissions: perms,
+            },
+            "aes128" => EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+            _ => EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: BTreeMap::from([(
+                    b"StdCF".to_vec(),
+                    Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                )]),
+                file_encryption_key: &key,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner,
+                user_password: user,
+                permissions: perms,
+            },
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    let base = fs::read(pdf_fixture("annotations.pdf")).unwrap();
+
+    // 2. Restricted encrypted PDF (MODIFIABLE only, lacking ANNOTATABLE): add, reply, delete, and
+    //    structured import pass are all refused unchanged.
+    let restricted = encrypt(
+        &base,
+        "aes128",
+        "owner-pw",
+        "user-pw",
+        Permissions::MODIFIABLE | Permissions::PRINTABLE,
+    );
+    let restricted_path = dir.path().join("restricted.pdf");
+    fs::write(&restricted_path, &restricted).unwrap();
+
+    let err_add = add_annotation_with_options_report(
+        restricted_path.to_string_lossy().to_string(),
+        0,
+        "Stamp".to_string(),
+        norm_rect(0.1, 0.1, 0.3, 0.1),
+        None,
+        "#CC0000".to_string(),
+        None,
+        Some(AnnotationOptions {
+            stamp_name: Some("Draft".to_string()),
+            ..Default::default()
+        }),
+        Some("user-pw".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(err_add.stage, DocumentIoStage::Preflight, "{err_add}");
+    assert!(err_add.detail.contains("izin vermiyor"), "{err_add}");
+
+    let err_reply = add_annotation_reply_report(
+        restricted_path.to_string_lossy().to_string(),
+        0,
+        "0".to_string(),
+        "Yanıt".to_string(),
+        None,
+        Some("user-pw".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(err_reply.stage, DocumentIoStage::Preflight, "{err_reply}");
+    assert!(err_reply.detail.contains("izin vermiyor"), "{err_reply}");
+
+    let err_del = delete_annotation_report(
+        restricted_path.to_string_lossy().to_string(),
+        0,
+        "0".to_string(),
+        Some("user-pw".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(err_del.stage, DocumentIoStage::Preflight, "{err_del}");
+    assert!(err_del.detail.contains("izin vermiyor"), "{err_del}");
+
+    let import_temp = dir.path().join("restricted-import.pdf");
+    let err_import = crate::pdf_engine::with_pdfium(|pdfium| {
+        structured::import_annotations_structured_pass(
+            pdfium,
+            &restricted_path,
+            &import_temp,
+            Some("user-pw"),
+            &[],
+            &[],
+        )
+    })
+    .unwrap_err();
+    assert_eq!(err_import.stage, DocumentIoStage::Preflight, "{err_import:?}");
+    assert!(err_import.detail.contains("izin vermiyor"), "{err_import:?}");
+    assert_eq!(fs::read(&restricted_path).unwrap(), restricted);
+
+    // 3. Permitted encrypted PDFs (RC4-128, AES-128, AES-256 with ANNOTATABLE): structured add
+    //    (Stamp + FreeText + Arrow), reply, cascade delete, and structured import pass all succeed,
+    //    preserve encryption revision & both passwords, and pass PDFium readback.
+    for (kind, expected_rev, owner, user) in [
+        ("rc4", 3, "rc4-owner", "rc4-user"),
+        ("aes128", 4, "aes128-owner", "aes128-user"),
+        ("aes256", 6, "Sahip-ğ", "Kullanıcı-ş"),
+    ] {
+        let enc = encrypt(&base, kind, owner, user, Permissions::ANNOTABLE);
+        let enc_path = dir.path().join(format!("permitted-{kind}.pdf"));
+        fs::write(&enc_path, &enc).unwrap();
+
+        let count_before = crate::pdf_engine::with_pdfium(|pdfium| -> Result<usize, String> {
+            let doc = pdfium
+                .load_pdf_from_file(&enc_path, Some(user))
+                .map_err(|e| e.to_string())?;
+            Ok(read_page_annotations(&doc, 0)?.len())
+        })
+        .unwrap();
+
+        // Add Stamp
+        add_annotation_with_options_report(
+            enc_path.to_string_lossy().to_string(),
+            0,
+            "Stamp".to_string(),
+            norm_rect(0.1, 0.1, 0.25, 0.1),
+            None,
+            "#CC0000".to_string(),
+            Some("Onaylandı".to_string()),
+            Some(AnnotationOptions {
+                stamp_name: Some("Approved".to_string()),
+                ..Default::default()
+            }),
+            Some(user.to_string()),
+        )
+        .unwrap();
+        assert!(fs::read(&enc_path).unwrap().starts_with(&enc), "{kind}");
+
+        // Add FreeText
+        add_annotation_with_options_report(
+            enc_path.to_string_lossy().to_string(),
+            0,
+            "FreeText".to_string(),
+            norm_rect(0.4, 0.2, 0.35, 0.12),
+            None,
+            "#112233".to_string(),
+            Some("Şifreli metin notu".to_string()),
+            None,
+            Some(user.to_string()),
+        )
+        .unwrap();
+
+        // Add Reply to the newly added Stamp
+        let stamp_index = count_before.to_string();
+        add_annotation_reply_report(
+            enc_path.to_string_lossy().to_string(),
+            0,
+            stamp_index.clone(),
+            "Şifreli yanıt".to_string(),
+            Some("İnceleyen".to_string()),
+            Some(user.to_string()),
+        )
+        .unwrap();
+
+        // Verify encryption + readback before cascade delete
+        let after_reply = crate::pdf_engine::with_pdfium(|pdfium| -> Result<Vec<AnnotationData>, String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &enc_path,
+                Some(user),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &enc_path,
+                Some(owner),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&enc_path, None).is_err());
+            let doc = pdfium
+                .load_pdf_from_file(&enc_path, Some(user))
+                .map_err(|e| e.to_string())?;
+            read_page_annotations(&doc, 0)
+        })
+        .unwrap();
+        assert_eq!(after_reply.len(), count_before + 3, "{kind}");
+
+        // Delete Stamp: cascades to its reply (-2 annotations, leaving FreeText).
+        delete_annotation_report(
+            enc_path.to_string_lossy().to_string(),
+            0,
+            stamp_index,
+            Some(user.to_string()),
+        )
+        .unwrap();
+
+        let after_delete = crate::pdf_engine::with_pdfium(|pdfium| -> Result<usize, String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &enc_path,
+                Some(user),
+                expected_rev,
+            )?;
+            let doc = pdfium
+                .load_pdf_from_file(&enc_path, Some(user))
+                .map_err(|e| e.to_string())?;
+            Ok(read_page_annotations(&doc, 0)?.len())
+        })
+        .unwrap();
+        assert_eq!(after_delete, count_before + 1, "{kind}");
+
+        // Structured import pass on permitted encrypted PDF preserves encryption.
+        let imported_out = dir.path().join(format!("imported-{kind}.pdf"));
+        let imported_annot = crate::xfdf::XfdfAnnotation {
+            kind: crate::xfdf::AnnotKind::Stamp,
+            page: 0,
+            rect: [50.0, 50.0, 180.0, 90.0],
+            color: Some([220, 38, 38]),
+            interior_color: None,
+            opacity: None,
+            contents: Some("İçe aktarılan damga".to_string()),
+            rich_text: None,
+            default_style: None,
+            default_appearance: None,
+            title: None,
+            subject: None,
+            name: Some("enc-import-stamp".to_string()),
+            creation_date: None,
+            date: None,
+            in_reply_to: None,
+            reply_type: None,
+            coords: Vec::new(),
+            ink: Vec::new(),
+            width: None,
+            line: None,
+            line_endings: None,
+            vertices: Vec::new(),
+            stamp_name: Some("Confidential".to_string()),
+        };
+        crate::pdf_engine::with_pdfium(|pdfium| {
+            structured::import_annotations_structured_pass(
+                pdfium,
+                &enc_path,
+                &imported_out,
+                Some(user),
+                &[],
+                &[imported_annot],
+            )
+        })
+        .unwrap();
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &imported_out,
+                Some(user),
+                expected_rev,
+            )?;
+            let doc = pdfium
+                .load_pdf_from_file(&imported_out, Some(user))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(read_page_annotations(&doc, 0)?.len(), count_before + 2);
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]
