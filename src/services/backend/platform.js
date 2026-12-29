@@ -52,3 +52,13 @@ export const performOcrOnPage = (
       pageIndex,
     }),
   ).promise;
+
+export const performOcrOnImage = (path, options = null) => {
+  const payload = { path };
+  if (options && typeof options === "object") {
+    if (options.rotation !== undefined) payload.rotation = options.rotation;
+    if (options.flipH !== undefined) payload.flipH = options.flipH;
+    if (options.flipV !== undefined) payload.flipV = options.flipV;
+  }
+  return callBackend("performOcrOnImage", payload);
+};

@@ -126,7 +126,8 @@ const cases = [
   ["splitSessionPdfBySize", () => manipulation.splitSessionPdfBySize("sid", 1, 10 * 1024 * 1024, "/tmp"), "split_session_pdf_by_size", { sessionId: "sid", expectedContentGeneration: 1, maxBytes: 10 * 1024 * 1024, outputDir: "/tmp", overwrite: false }],
   ["splitSessionPdfBySize overwrite", () => manipulation.splitSessionPdfBySize("sid", 1, 512 * 1024, "/tmp", true), "split_session_pdf_by_size", { sessionId: "sid", expectedContentGeneration: 1, maxBytes: 512 * 1024, outputDir: "/tmp", overwrite: true }],
   ["detectScannedPages", () => ocr.detectScannedPages("sid", 1), "detect_scanned_pages", { sessionId: "sid", expectedContentGeneration: 1 }],
-  ["getAvailableOcrLanguages", () => ocr.getAvailableOcrLanguages(), "get_available_ocr_languages"],
+  ["getAvailableOcrLanguages", () => ocr.getAvailableOcrLanguages(), "get_available_ocr_languages", {}],
+  ["getAvailableOcrLanguages forceRefresh", () => ocr.getAvailableOcrLanguages(true), "get_available_ocr_languages", { forceRefresh: true }],
   ["runOcrOnPage", () => ocr.runOcrOnPage("sid", 1, 1, "tur"), "run_ocr_on_page", { sessionId: "sid", expectedContentGeneration: 1, pageIndex: 1, lang: "tur" }],
   ["startSearchablePdfExport", () => ocr.startSearchablePdfExport("sid", 1, "/b.pdf", "tur").promise, "export_as_searchable_pdf", { sessionId: "sid", expectedContentGeneration: 1, outputPath: "/b.pdf", lang: "tur", pages: null }],
   ["startSearchablePdfExport pages", () => ocr.startSearchablePdfExport("sid", 1, "/b.pdf", "tur+eng", [0, 3]).promise, "export_as_searchable_pdf", { sessionId: "sid", expectedContentGeneration: 1, outputPath: "/b.pdf", lang: "tur+eng", pages: [0, 3] }],
@@ -172,6 +173,8 @@ const cases = [
   ["scanWithContinuityCamera", () => platform.startContinuityCameraScan("sid", 1, 2, { width: 595, height: 842 }).promise, "scan_with_continuity_camera_into_session", { sessionId: "sid", expectedContentGeneration: 1, atIndex: 2, pageFit: { width: 595, height: 842 } }],
   ["shareExternalFileMacos", () => platform.shareExternalFileMacos("/a.png"), "share_external_file_macos", { path: "/a.png" }],
   ["performOcrOnPage", () => platform.performOcrOnPage("sid", 1, 2), "perform_ocr_on_page", { sessionId: "sid", expectedContentGeneration: 1, pageIndex: 2 }],
+  ["performOcrOnImage", () => platform.performOcrOnImage("/a.png"), "perform_ocr_on_image", { path: "/a.png" }],
+  ["performOcrOnImage transform", () => platform.performOcrOnImage("/a.png", { rotation: 90, flipH: true, flipV: false }), "perform_ocr_on_image", { path: "/a.png", rotation: 90, flipH: true, flipV: false }],
 ];
 
 beforeEach(() => {

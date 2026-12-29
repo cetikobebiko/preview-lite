@@ -1,7 +1,17 @@
 <script>
   import { onDestroy, untrack } from "svelte";
   import { runOcrOnPage } from "../pdfState.js";
-  import { getOcrLanguages, isPageScanned } from "../ocrDocumentState.js";
+  import {
+    getOcrLanguages,
+    isPageScanned,
+    refreshOcrLanguages,
+  } from "../ocrDocumentState.js";
+  import {
+    TESSERACT_INSTALL_HINT,
+    preferredOcrLanguage,
+    resolveOcrLanguageSelection,
+    selectableOcrLanguages,
+  } from "../services/searchablePdf.js";
   import { fade } from "svelte/transition";
 
   let {
@@ -18,12 +28,17 @@
   let scanStatus = $state("idle");
   let ocrData = $state(null);
   let isProcessing = $state(false);
+  let isRefreshingLangs = $state(false);
   let ocrError = $state("");
+  let langRefreshStatus = $state("");
   let isDismissed = $state(false);
   let availableLangs = $state(["eng", "tur"]);
   let selectedLang = $state("eng");
   let inspectSequence = 0;
   let ocrSequence = 0;
+  let langRefreshSequence = 0;
+  let userSelectedLang = false;
+  let hasLoadedLanguages = false;
   let lastIdentityKey = "";
   let destroyed = false;
 
@@ -31,8 +46,8 @@
   const bannerMessage = $derived(
     scanStatus === "scanned"
       ? "Bu sayfa muhtemelen taranmış bir görsel. Metin seçimi için OCR çalıştırabilirsiniz."
-      : scanStatus === "text"
-        ? "Bu sayfada gömülü metin algılandı; yine de görsel alanlar için OCR çalıştırabilirsiniz."
+      : scanStatus === "not_scanned"
+        ? "Bu sayfa taranmış görsel olarak algılanmadı (gömülü metin, vektör veya boş sayfa olabilir); yine de OCR çalıştırabilirsiniz."
         : "Bu sayfada metin seçimi için OCR çalıştırabilirsiniz.",
   );
 
@@ -40,6 +55,7 @@
     destroyed = true;
     inspectSequence += 1;
     ocrSequence += 1;
+    langRefreshSequence += 1;
   });
 
   function identityMatches(
@@ -88,6 +104,7 @@
     ocrSequence += 1;
     ocrData = null;
     ocrError = "";
+    langRefreshStatus = "";
     scanStatus = "idle";
     isProcessing = false;
     isDismissed = false;
@@ -107,6 +124,7 @@
     }
     isDismissed = false;
     ocrError = "";
+    langRefreshStatus = "";
     const hasOcrResult = untrack(() => Boolean(ocrData));
     if (requestSessionId && !hasOcrResult) {
       scanStatus = "checking";
@@ -128,6 +146,7 @@
     requestPageIndex,
     sequence,
   ) {
+    const langSeq = langRefreshSequence;
     try {
       // Tespit belge başına tek job, dil listesi uygulama düzeyinde cache'lenir;
       // sayfa mount/unmount döngüsü yeni job veya tesseract süreci başlatmaz.
@@ -145,11 +164,17 @@
         requestGeneration,
         requestPageIndex,
       )) return;
-      scanStatus = scanned ? "scanned" : "text";
-      if (langs && langs.length > 0) {
-        availableLangs = langs;
-        if (langs.includes("tur")) selectedLang = "tur"; // Türkçe öncelikli
-        else if (!langs.includes(selectedLang)) selectedLang = langs[0];
+      scanStatus = scanned ? "scanned" : "not_scanned";
+      if (langSeq === langRefreshSequence && langs && langs.length > 0) {
+        const selectable = selectableOcrLanguages(langs);
+        const nextLangs = selectable.length > 0 ? selectable : langs;
+        availableLangs = nextLangs;
+        if (userSelectedLang || hasLoadedLanguages) {
+          selectedLang = resolveOcrLanguageSelection(nextLangs, selectedLang);
+        } else {
+          selectedLang = preferredOcrLanguage(nextLangs) || nextLangs[0];
+        }
+        hasLoadedLanguages = true;
       }
     } catch (e) {
       if (inspectIsCurrent(
@@ -160,6 +185,35 @@
       )) {
         scanStatus = "unknown";
         console.warn("OCR kontrol hatası:", e);
+      }
+    }
+  }
+
+  async function handleRefreshLanguages() {
+    if (isProcessing || isRefreshingLangs) return;
+    const sequence = ++langRefreshSequence;
+    isRefreshingLangs = true;
+    ocrError = "";
+    langRefreshStatus = "";
+    try {
+      const langs = await refreshOcrLanguages();
+      if (destroyed || sequence !== langRefreshSequence) return;
+      const selectable = selectableOcrLanguages(langs);
+      if (selectable.length === 0) {
+        ocrError = `Tesseract için kurulu dil verisi bulunamadı. ${TESSERACT_INSTALL_HINT}`;
+        return;
+      }
+      availableLangs = selectable;
+      selectedLang = resolveOcrLanguageSelection(selectable, selectedLang);
+      hasLoadedLanguages = true;
+      langRefreshStatus = `Diller güncellendi (${selectable.length}).`;
+    } catch (e) {
+      if (destroyed || sequence !== langRefreshSequence) return;
+      const detail = e?.message || String(e || "");
+      ocrError = `OCR dilleri yenilenemedi: ${detail} ${TESSERACT_INSTALL_HINT}`;
+    } finally {
+      if (!destroyed && sequence === langRefreshSequence) {
+        isRefreshingLangs = false;
       }
     }
   }
@@ -176,6 +230,7 @@
     const requestPageIndex = pageIndex;
     const sequence = ++ocrSequence;
     ocrError = "";
+    langRefreshStatus = "";
     isProcessing = true;
     try {
       const result = await runOcrOnPage(
@@ -230,18 +285,37 @@
       </button>
     </div>
     <div class="ocr-banner-actions">
-      <select bind:value={selectedLang} class="lang-select" aria-label="OCR dili">
+      <select
+        bind:value={selectedLang}
+        onchange={() => { userSelectedLang = true; }}
+        class="lang-select"
+        aria-label="OCR dili"
+        disabled={isProcessing || isRefreshingLangs}
+      >
         {#each availableLangs as lang (lang)}
           <option value={lang}>{lang}</option>
         {/each}
       </select>
-      <button type="button" class="tech-button primary" onclick={handleRunOcr} disabled={isProcessing}>
+      <button
+        type="button"
+        class="tech-button"
+        onclick={handleRefreshLanguages}
+        disabled={isProcessing || isRefreshingLangs}
+        aria-label="OCR dillerini yenile"
+        title="Kurulu Tesseract dil paketlerini yeniden tara"
+      >
+        {isRefreshingLangs ? "Yenileniyor…" : "Dilleri yenile"}
+      </button>
+      <button type="button" class="tech-button primary" onclick={handleRunOcr} disabled={isProcessing || isRefreshingLangs}>
         {isProcessing ? 'Taranıyor...' : 'OCR Başlat'}
       </button>
       {#if onOpenSearchablePdf}
         <button type="button" class="tech-button" onclick={() => onOpenSearchablePdf()} disabled={isProcessing}>Aranabilir PDF olarak kaydet…</button>
       {/if}
     </div>
+    {#if langRefreshStatus && !ocrError}
+      <p class="ocr-status" role="status">{langRefreshStatus}</p>
+    {/if}
     {#if ocrError}
       <p class="ocr-error" role="alert">{ocrError}</p>
     {/if}
@@ -337,6 +411,13 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 8px;
+  }
+
+  .ocr-status {
+    margin: 0;
+    color: var(--muted-foreground);
+    font-size: 12px;
+    line-height: 1.4;
   }
 
   .ocr-error {

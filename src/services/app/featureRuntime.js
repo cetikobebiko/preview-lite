@@ -11,6 +11,7 @@ import { stopSpeaking } from "../../ttsActions.js";
 import { insertBlankPage, mergeSessionPdfs } from "../../pdfState.js";
 import { ensureSignedIncrementalEditAccepted, isSignatureLossDeclined } from "../signatureLossGuard.js";
 import {
+  performOcrOnImageAction,
   performOcrOnPageAction,
   shareExternalFileMacosAction,
   shareFileMacosAction,
@@ -214,6 +215,10 @@ export function createFeatureRuntime({
     pageIndex: toPhysicalPageIndex(viewer.pageOrder, viewer.currentPageIndex),
     displayPageIndex: viewer.currentPageIndex,
     imagePath: viewer.activeImageSourcePath,
+    rotation: viewer.rotation,
+    flipH: viewer.flipH,
+    flipV: viewer.flipV,
+    fileName: documentRuntime.fileName,
     viewer,
     ui,
   });
@@ -221,15 +226,19 @@ export function createFeatureRuntime({
   const ocr = createOcrActionController({
     getContext: featureRequestContext,
     runOcr: performOcrOnPageAction,
+    runImageOcr: performOcrOnImageAction,
     guard: guardFeatureAction,
     featureContext,
     reportUnavailable,
     onToast,
-    present: (displayPageIndex, text) => {
+    present: (displayPageIndex, text, target = null) => {
       const normalized = typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+      const label = target?.isPdf === false || displayPageIndex === null
+        ? "Görsel"
+        : `Sayfa ${displayPageIndex + 1}`;
       const message = normalized
-        ? `Sayfa ${displayPageIndex + 1} OCR sonucu: ${normalized.length > 140 ? `${normalized.slice(0, 140)}…` : normalized}`
-        : `Sayfa ${displayPageIndex + 1} OCR tamamlandı: metin bulunamadı.`;
+        ? `${label} OCR sonucu: ${normalized.length > 140 ? `${normalized.slice(0, 140)}…` : normalized}`
+        : `${label} OCR tamamlandı: metin bulunamadı.`;
       if (typeof onToast === "function") onToast(message);
       else ui?.showToast?.(message);
     },
@@ -264,6 +273,7 @@ export function createFeatureRuntime({
     getContext: featureRequestContext,
     extractText: exportSessionTextContent,
     performOcr: performOcrOnPageAction,
+    performImageOcr: performOcrOnImageAction,
     speak: speakTextAction,
     stop: stopSpeaking,
     guard: guardFeatureAction,
@@ -276,7 +286,9 @@ export function createFeatureRuntime({
     getContext: featureRequestContext,
     extractText: exportSessionTextContent,
     performOcr: performOcrOnPageAction,
+    performImageOcr: performOcrOnImageAction,
     featureContext,
+    reportUnavailable,
     onToast,
   });
   const transform = createDocumentTransformController({

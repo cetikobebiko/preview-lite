@@ -165,4 +165,21 @@ describe("Command Palette policy", () => {
       runnable: false,
     });
   });
+
+  it("allows Apple Vision OCR (run-ocr-page) in standalone image mode on macOS while keeping platform gating", () => {
+    const visionCmd = getCommandById("run-ocr-page");
+    expect(visionCmd).toMatchObject({ id: "run-ocr-page", featureId: "macos_vision_ocr" });
+    expect(visionCmd.requiresPdf).toBeUndefined();
+    expect(visionCmd.title).toContain("Apple Vision");
+    expect(visionCmd.title).toContain("OCR");
+
+    expect(getCommandPresentation(visionCmd, { ...productionMac, isPdf: false })).toMatchObject({
+      visible: true,
+      runnable: true,
+    });
+    expect(getCommandPresentation(visionCmd, { build: "production", platform: "windows", isPdf: false })).toMatchObject({
+      visible: false,
+      runnable: false,
+    });
+  });
 });

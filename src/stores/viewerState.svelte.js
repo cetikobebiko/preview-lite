@@ -36,11 +36,13 @@ export function createViewerState() {
     // Physical page index → PDF page label ("i", "A-1"…); empty when the document has none.
     pageLabels: [],
     documentTextContext: "",
-    // Physical page whose text documentTextContext holds; -1 when empty.
+    // Physical page whose text documentTextContext holds; -1 when empty or image.
     documentTextPageIndex: -1,
+    // Standalone image identity (path + orientation) whose text documentTextContext holds; "" when empty or PDF.
+    documentTextImageKey: "",
     readingTimeSeconds: 0,
     bionicText: "",
-    // { pageNumber, method: "pdf" | "ocr" } describing where bionicText came from.
+    // { pageNumber: number | null, scope?: "pdf" | "image", method: "pdf" | "ocr" } describing where bionicText came from.
     bionicSource: null,
     isSpeaking: false,
   });
@@ -86,6 +88,7 @@ export function createViewerState() {
     get pageLabels() { return state.pageLabels; }, set pageLabels(value) { state.pageLabels = value; },
     get documentTextContext() { return state.documentTextContext; }, set documentTextContext(value) { state.documentTextContext = value; },
     get documentTextPageIndex() { return state.documentTextPageIndex; }, set documentTextPageIndex(value) { state.documentTextPageIndex = value; },
+    get documentTextImageKey() { return state.documentTextImageKey; }, set documentTextImageKey(value) { state.documentTextImageKey = value; },
     get readingTimeSeconds() { return state.readingTimeSeconds; }, set readingTimeSeconds(value) { state.readingTimeSeconds = value; },
     get bionicText() { return state.bionicText; }, set bionicText(value) { state.bionicText = value; },
     get bionicSource() { return state.bionicSource; }, set bionicSource(value) { state.bionicSource = value; },

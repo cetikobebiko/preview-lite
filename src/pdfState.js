@@ -109,9 +109,9 @@ export async function detectScannedPages(sessionId, expectedContentGeneration) {
   return await ocrBackend.detectScannedPages(sessionId, expectedContentGeneration);
 }
 
-// Hata yutulmaz; fallback ve yeniden deneme politikası ocrDocumentState.js içindedir.
-export async function getAvailableOcrLanguages() {
-  return await ocrBackend.getAvailableOcrLanguages();
+// Hata yutulmaz; fallback, TTL ve yenileme politikası ocrDocumentState.js içindedir.
+export async function getAvailableOcrLanguages(forceRefresh = false) {
+  return await ocrBackend.getAvailableOcrLanguages(forceRefresh);
 }
 
 export async function runOcrOnPage(

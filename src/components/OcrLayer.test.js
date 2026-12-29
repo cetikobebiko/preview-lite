@@ -226,7 +226,7 @@ describe("OcrLayer session identity", () => {
     resolveOld([true]);
     await flushAsync();
     expect(view.queryByText(/muhtemelen taranmış bir görsel/i)).toBeNull();
-    expect(view.getByText(/gömülü metin algılandı/i)).toBeTruthy();
+    expect(view.getByText(/taranmış görsel olarak algılanmadı/i)).toBeTruthy();
   });
 
   it("ignores stale OCR success after identity changes", async () => {
@@ -455,7 +455,7 @@ describe("OcrLayer document-level detection", () => {
     newGeneration.resolve([false]);
     await flushAsync();
     expect(isScannedMessageShown(view)).toBe(false);
-    expect(view.getByText(/gömülü metin algılandı/i)).toBeTruthy();
+    expect(view.getByText(/taranmış görsel olarak algılanmadı/i)).toBeTruthy();
   });
 
   it("caches detection failures until the retry window elapses", async () => {
@@ -499,5 +499,72 @@ describe("OcrLayer searchable PDF entry", () => {
     await flushAsync();
     expect(within(without.container).getByRole("button", { name: "OCR Başlat" })).toBeTruthy();
     expect(within(without.container).queryByRole("button", { name: "Aranabilir PDF olarak kaydet…" })).toBeNull();
+  });
+});
+
+describe("OcrLayer language refresh", () => {
+  it("refreshes installed languages without restarting and preserves user selection", async () => {
+    const refreshDeferred = createDeferred();
+    getAvailableOcrLanguages
+      .mockResolvedValueOnce(["eng", "deu"])
+      .mockReturnValueOnce(refreshDeferred.promise);
+
+    const view = render(OcrLayer, {
+      props: { sessionId: "session-refresh", contentGeneration: 1, pageIndex: 0, bannerVisible: true },
+    });
+
+    const select = await waitFor(() => view.getByRole("combobox", { name: "OCR dili" }));
+    await waitFor(() => expect([...select.options].map((o) => o.value)).toEqual(["eng", "deu"]));
+    await fireEvent.change(select, { target: { value: "deu" } });
+    expect(select.value).toBe("deu");
+
+    await fireEvent.click(view.getByRole("button", { name: "OCR dillerini yenile" }));
+    expect(getAvailableOcrLanguages).toHaveBeenLastCalledWith(true);
+    expect(view.getByRole("button", { name: "OCR dillerini yenile" }).textContent).toContain("Yenileniyor");
+
+    refreshDeferred.resolve(["deu", "eng", "osd", "tur"]);
+    await waitFor(() => {
+      expect([...select.options].map((o) => o.value)).toEqual(["deu", "eng", "tur"]);
+    });
+    expect(select.value).toBe("deu");
+    expect(view.getByRole("status").textContent).toContain("Diller güncellendi (3)");
+  });
+
+  it("reports refresh errors inline while preserving existing language options", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    getAvailableOcrLanguages
+      .mockResolvedValueOnce(["eng", "tur"])
+      .mockRejectedValueOnce(new Error("Tesseract erişilemedi"));
+
+    const view = render(OcrLayer, {
+      props: { sessionId: "session-refresh-err", contentGeneration: 1, pageIndex: 0, bannerVisible: true },
+    });
+
+    const select = await waitFor(() => view.getByRole("combobox", { name: "OCR dili" }));
+    await waitFor(() => expect(select.value).toBe("tur"));
+
+    await fireEvent.click(view.getByRole("button", { name: "OCR dillerini yenile" }));
+    const alertEl = await waitFor(() => view.getByRole("alert"));
+    expect(alertEl.textContent).toContain("Tesseract erişilemedi");
+    expect([...select.options].map((o) => o.value)).toEqual(["eng", "tur"]);
+    expect(select.value).toBe("tur");
+    consoleError.mockRestore();
+  });
+
+  it("ignores a late language refresh resolution after unmount", async () => {
+    const refreshDeferred = createDeferred();
+    getAvailableOcrLanguages
+      .mockResolvedValueOnce(["eng"])
+      .mockReturnValueOnce(refreshDeferred.promise);
+
+    const view = render(OcrLayer, {
+      props: { sessionId: "session-refresh-unmount", contentGeneration: 1, pageIndex: 0, bannerVisible: true },
+    });
+    await waitFor(() => expect(getAvailableOcrLanguages).toHaveBeenCalledTimes(1));
+
+    await fireEvent.click(view.getByRole("button", { name: "OCR dillerini yenile" }));
+    view.unmount();
+    refreshDeferred.resolve(["eng", "tur"]);
+    await flushAsync();
   });
 });

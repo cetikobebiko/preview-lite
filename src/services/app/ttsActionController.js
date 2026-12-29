@@ -1,4 +1,8 @@
-import { readPageText } from "./pageTextSource.js";
+import {
+  imageOcrIdentityKey,
+  isSameDocumentContext,
+  readPageText,
+} from "./pageTextSource.js";
 
 /** Backend `tts::SPEECH_FINISHED_EVENT`; payload: `{ generation, status: "completed" | "failed", message }`. */
 export const TTS_FINISHED_EVENT = "tts://finished";
@@ -12,6 +16,7 @@ export function createTtsActionController({
   getContext,
   extractText,
   performOcr,
+  performImageOcr = null,
   speak,
   stop,
   guard,
@@ -29,11 +34,6 @@ export function createTtsActionController({
   let listenerEpoch = 0;
   let listening = false;
   let unlistenFinished = null;
-
-  function isCurrent(context) {
-    const current = getContext();
-    return current.sessionId === context.sessionId && current.contentGeneration === context.contentGeneration;
-  }
 
   function release(request) {
     if (activeRequest !== request) return;
@@ -98,17 +98,34 @@ export function createTtsActionController({
     try {
       onToast("Sayfa metni seslendiriliyor...");
       viewer.isSpeaking = true;
-      if (!context.isPdf || !context.sessionId || context.pageIndex < 0) {
+      const isPdfTarget = Boolean(context.isPdf && context.sessionId && context.pageIndex >= 0);
+      const isImageTarget = Boolean(!context.isPdf && context.imagePath);
+      if (!isPdfTarget && !isImageTarget) {
         release(request);
-        onToast("Bağımsız görseller için OCR bu sürümde desteklenmiyor.");
+        onToast("Sesli okuma için açık bir PDF sayfası veya görsel gerekir.");
         return;
       }
-      const { text: textToRead } = await readPageText(context, { extractText, performOcr, featureContext });
-      if (!isCurrent(context)) {
+      const { text: textToRead } = await readPageText(context, {
+        extractText,
+        performOcr,
+        performImageOcr,
+        featureContext,
+      });
+      if (!isSameDocumentContext(context, getContext())) {
         release(request);
         return;
       }
       if (activeRequest !== request) return;
+      if (!isPdfTarget && textToRead) {
+        viewer.documentTextContext = textToRead;
+        viewer.documentTextPageIndex = -1;
+        viewer.documentTextImageKey = imageOcrIdentityKey(context);
+      }
+      if (!isPdfTarget && !textToRead.trim()) {
+        release(request);
+        onToast("Görselde okunacak metin bulunamadı.");
+        return;
+      }
       const started = await speak(textToRead, DEFAULT_TTS_VOICE, featureContext);
       // Başlatma sürerken durdurulan veya yenisiyle değiştirilen istek durumu değiştirmez.
       if (activeRequest !== request) return;
@@ -129,7 +146,8 @@ export function createTtsActionController({
       // Durdurulmuş veya yenisiyle değiştirilmiş isteğin hatası kullanıcıya gösterilmez.
       if (activeRequest !== request) return;
       release(request);
-      onToast("Seslendirme hatası: " + error.toString());
+      if (reportUnavailable?.(error)) return;
+      onToast("Seslendirme hatası: " + (error?.message ?? error.toString()));
     }
   }
 
