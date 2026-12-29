@@ -1518,7 +1518,14 @@ fn execute_command(
             })?;
             Ok(JobResult::File(output_path))
         }
-        JobCommand::DetectScannedPages => with_document(snapshot_path, credential, |document| {
+        JobCommand::DetectScannedPages => {
+            let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+            let document = crate::pdf_engine::open_pdfium_doc(
+                &pdfium,
+                &snapshot_path.to_string_lossy(),
+                credential,
+            )
+            .map_err(pdf_open_failed)?;
             let page_count = usize::from(document.pages().len());
             if page_count > MAX_JOB_PAGES {
                 return Err(job_failed(
@@ -1526,18 +1533,14 @@ fn execute_command(
                     "Taranmış sayfa tespiti sayfa limiti aşıldı",
                 ));
             }
+            let bindings = pdfium.bindings();
             let mut flags = Vec::with_capacity(page_count);
             for page in document.pages().iter() {
-                // Metni okunamayan sayfa, eski sayfa başına akıştaki frontend
-                // fallback'i gibi "taranmamış" sayılır; tek sayfa tüm belgeyi düşürmez.
-                let scanned = page
-                    .text()
-                    .map(|text| is_scanned_page_text(&crate::worker::pdfium::full_page_text(&text)))
-                    .unwrap_or(false);
-                flags.push(scanned);
+                let handle = bindings.get_handle_from_page(&page);
+                flags.push(crate::ocr_detection::classify_page(bindings, handle).is_scanned());
             }
             Ok(JobResult::ScannedPages(flags))
-        }),
+        }
         JobCommand::PlanSearchableCopy { pages } => {
             let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
             crate::searchable_pdf::plan(
@@ -2923,10 +2926,6 @@ fn with_document<T>(
     operation(&document)
 }
 
-fn is_scanned_page_text(text: &str) -> bool {
-    text.trim().len() < 20
-}
-
 fn get_page<'a>(document: &'a PdfDocument<'_>, page_index: u32) -> Result<PdfPage<'a>, JobFailure> {
     let page_index = u16::try_from(page_index)
         .map_err(|_| job_failed("SESSION_JOB_INVALID_PAGE", "Sayfa numarası sınır dışında"))?;
@@ -3663,8 +3662,33 @@ mod tests {
         let JobResult::ScannedPages(flags) = result else {
             panic!("unexpected result");
         };
-        // Pages 0-4 now carry the OCR text layer (rotate 0/90/180/270, CropBox); 5 has text; 6 is blank.
-        assert_eq!(flags, vec![false, false, false, false, false, false, true]);
+        // Pages 0-4 now carry the OCR text layer (rotate 0/90/180/270, CropBox); 5 has text; 6 is blank (not scanned).
+        assert_eq!(flags, vec![false, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn scanned_page_detection_distinguishes_scanned_text_and_blank_pages_in_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let snapshot = directory.path().join("snapshot.pdf");
+        fs::copy(
+            crate::searchable_pdf::tests::fixture("scanned-turkish.pdf"),
+            &snapshot,
+        )
+        .unwrap();
+        let result = execute_command(
+            directory.path(),
+            &snapshot,
+            None,
+            "scan-detection-before-ocr",
+            "scan-detection-session",
+            JobCommand::DetectScannedPages,
+        )
+        .unwrap();
+        let JobResult::ScannedPages(flags) = result else {
+            panic!("unexpected result");
+        };
+        // Pages 0-4 are scanned (rotate 0/90/180/270, CropBox); 5 has born-digital text; 6 is blank.
+        assert_eq!(flags, vec![true, true, true, true, true, false, false]);
     }
 
     #[test]
@@ -3689,17 +3713,6 @@ mod tests {
         assert_eq!(source_path, None);
         assert_eq!(input_name.as_deref(), Some("import-input.pdf"));
         assert_eq!(recipe.operation_name(), "insert_pages");
-    }
-
-    #[test]
-    fn scanned_page_heuristic_matches_previous_per_page_threshold() {
-        assert!(is_scanned_page_text(""));
-        assert!(is_scanned_page_text("   \n\t  "));
-        assert!(is_scanned_page_text("  nineteen characters "));
-        assert!(!is_scanned_page_text("twenty characters!!!"));
-        assert!(!is_scanned_page_text(
-            "Bu sayfa gerçek bir metin katmanı içerir."
-        ));
     }
 
     #[test]

@@ -63,6 +63,7 @@ pub(crate) async fn detect_scanned_pages_for_session(
 }
 
 const DETECT_SCANNED_PAGES_TIMEOUT: Duration = Duration::from_secs(120);
+const OCR_LANGUAGE_CACHE_TTL: Duration = Duration::from_secs(300);
 const OCR_LANGUAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sorgu kendi zaman aşımında süreci öldürür; cache'in dış zaman aşımı yalnız
 /// öldürme/reap takılırsa devreye giren yedektir.
@@ -71,27 +72,113 @@ const OCR_LANGUAGE_FAILURE_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 static OCR_LANGUAGE_CACHE: OcrLanguageCache = OcrLanguageCache::new();
 
+#[derive(Clone)]
 enum CachedOcrLanguages {
-    Ready(Vec<String>),
+    Ready { langs: Vec<String>, at: Instant },
     Failed { message: String, at: Instant },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OcrLanguageSource {
+    Cached,
+    FreshProbe,
+}
+
+type OcrLanguageProbeResult = Result<Vec<String>, String>;
+type OcrLanguageProbeSender = tokio::sync::watch::Sender<Option<OcrLanguageProbeResult>>;
+type OcrLanguageProbeReceiver = tokio::sync::watch::Receiver<Option<OcrLanguageProbeResult>>;
+
+struct InFlightProbe {
+    epoch: u64,
+    rx: OcrLanguageProbeReceiver,
+}
+
+#[derive(Default)]
+struct OcrLanguageCacheState {
+    epoch: u64,
+    entry: Option<CachedOcrLanguages>,
+    in_flight: Option<InFlightProbe>,
+}
+
+#[derive(Default)]
+struct OcrLanguageCacheInner {
+    state: parking_lot::Mutex<OcrLanguageCacheState>,
+}
+
+struct InFlightProbeGuard {
+    inner: std::sync::Arc<OcrLanguageCacheInner>,
+    epoch: u64,
+    tx: Option<OcrLanguageProbeSender>,
+}
+
+impl InFlightProbeGuard {
+    fn complete(mut self, result: OcrLanguageProbeResult) {
+        self.finish(result);
+    }
+
+    fn finish(&mut self, result: OcrLanguageProbeResult) {
+        let mut state = self.inner.state.lock();
+        if state.epoch == self.epoch {
+            state.entry = Some(match &result {
+                Ok(langs) => CachedOcrLanguages::Ready {
+                    langs: langs.clone(),
+                    at: Instant::now(),
+                },
+                Err(message) => CachedOcrLanguages::Failed {
+                    message: message.clone(),
+                    at: Instant::now(),
+                },
+            });
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|flight| flight.epoch == self.epoch)
+            {
+                state.in_flight = None;
+            }
+        }
+        drop(state);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for InFlightProbeGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.finish(Err(
+                "Tesseract dil sorgusu beklenmedik biçimde sonlandı".to_string()
+            ));
+        }
+    }
 }
 
 /// Uygulama düzeyi Tesseract dil listesi cache'i.
 ///
-/// Başarılı sonuç süreç ömrü boyunca tutulur. Hata (zaman aşımı dahil) da
-/// cache'lenir ve `retry_after` dolana kadar tekrar denenmez. Kilit sorgu
-/// boyunca tutulur; eşzamanlı çağrılar tek tesseract sürecini paylaşır.
+/// Başarılı sonuç sınırlı `ready_ttl` süresince tutulur. Hata (zaman aşımı dahil)
+/// da cache'lenir ve `retry_after` dolana kadar tekrar denenmez. `force_refresh`
+/// her iki süreyi de atlayıp yeni bir epoch ile taze sorgu başlatır. Durum kilidi
+/// yalnız kısa bellek işlemleri sırasında tutulur (hiçbir zaman `.await` veya
+/// blocking alt süreç boyunca tutulmaz); eşzamanlı normal çağrılar tek tesseract
+/// sürecini paylaşır, eski epoch sonuçları yeni bir `force_refresh` sonucunu ezemez.
 pub(crate) struct OcrLanguageCache {
-    state: tokio::sync::Mutex<Option<CachedOcrLanguages>>,
+    inner: std::sync::OnceLock<std::sync::Arc<OcrLanguageCacheInner>>,
 }
 
 impl OcrLanguageCache {
     pub(crate) const fn new() -> Self {
         Self {
-            state: tokio::sync::Mutex::const_new(None),
+            inner: std::sync::OnceLock::new(),
         }
     }
 
+    fn inner(&self) -> &std::sync::Arc<OcrLanguageCacheInner> {
+        self.inner
+            .get_or_init(|| std::sync::Arc::new(OcrLanguageCacheInner::default()))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn get_or_probe<F>(
         &self,
         probe: F,
@@ -101,50 +188,136 @@ impl OcrLanguageCache {
     where
         F: FnOnce() -> Result<Vec<String>, String> + Send + 'static,
     {
-        let mut state = self.state.lock().await;
-        match state.as_ref() {
-            Some(CachedOcrLanguages::Ready(langs)) => return Ok(langs.clone()),
-            Some(CachedOcrLanguages::Failed { message, at }) if at.elapsed() < retry_after => {
-                return Err(message.clone())
+        self.get_or_probe_with_options(probe, timeout, OCR_LANGUAGE_CACHE_TTL, retry_after, false)
+            .await
+            .map(|(langs, _)| langs)
+    }
+
+    pub(crate) async fn get_or_probe_with_options<F>(
+        &self,
+        probe: F,
+        timeout: Duration,
+        ready_ttl: Duration,
+        retry_after: Duration,
+        force_refresh: bool,
+    ) -> Result<(Vec<String>, OcrLanguageSource), String>
+    where
+        F: FnOnce() -> Result<Vec<String>, String> + Send + 'static,
+    {
+        let inner = std::sync::Arc::clone(self.inner());
+        let mut rx = {
+            let mut state = inner.state.lock();
+            if !force_refresh {
+                match state.entry.as_ref() {
+                    Some(CachedOcrLanguages::Ready { langs, at }) if at.elapsed() < ready_ttl => {
+                        return Ok((langs.clone(), OcrLanguageSource::Cached));
+                    }
+                    Some(CachedOcrLanguages::Failed { message, at })
+                        if at.elapsed() < retry_after =>
+                    {
+                        return Err(message.clone());
+                    }
+                    _ => {}
+                }
+                if let Some(flight) = state.in_flight.as_ref() {
+                    flight.rx.clone()
+                } else {
+                    Self::spawn_probe(&inner, &mut state, probe, timeout)
+                }
+            } else {
+                Self::spawn_probe(&inner, &mut state, probe, timeout)
             }
-            _ => {}
+        };
+
+        loop {
+            if let Some(result) = rx.borrow().clone() {
+                return result.map(|langs| (langs, OcrLanguageSource::FreshProbe));
+            }
+            if rx.changed().await.is_err() {
+                return Err("Tesseract dil sorgusu beklenmedik biçimde sonlandı".to_string());
+            }
         }
+    }
+
+    fn spawn_probe<F>(
+        inner: &std::sync::Arc<OcrLanguageCacheInner>,
+        state: &mut OcrLanguageCacheState,
+        probe: F,
+        timeout: Duration,
+    ) -> OcrLanguageProbeReceiver
+    where
+        F: FnOnce() -> OcrLanguageProbeResult + Send + 'static,
+    {
+        state.epoch = state.epoch.wrapping_add(1).max(1);
+        let epoch = state.epoch;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state.in_flight = Some(InFlightProbe {
+            epoch,
+            rx: rx.clone(),
+        });
+        let guard = InFlightProbeGuard {
+            inner: std::sync::Arc::clone(inner),
+            epoch,
+            tx: Some(tx),
+        };
         // Tesseract sürecini sorgunun kendi zaman aşımı öldürür. Bu dış zaman
         // aşımı yedektir: dolarsa blocking thread arka planda tamamlanır,
         // sonucu cache'e yazılmaz, hata cache'lenir.
-        let result = match tokio::time::timeout(
-            timeout,
-            tauri::async_runtime::spawn_blocking(probe),
-        )
-        .await
-        {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("Tesseract dil sorgusu beklenmedik biçimde sonlandı".to_string()),
-            Err(_) => Err(format!(
-                "Tesseract dil sorgusu {} sn içinde tamamlanmadı",
-                timeout.as_secs()
-            )),
-        };
-        *state = Some(match &result {
-            Ok(langs) => CachedOcrLanguages::Ready(langs.clone()),
-            Err(message) => CachedOcrLanguages::Failed {
-                message: message.clone(),
-                at: Instant::now(),
-            },
+        tauri::async_runtime::spawn(async move {
+            let result = match tokio::time::timeout(
+                timeout,
+                tauri::async_runtime::spawn_blocking(probe),
+            )
+            .await
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("Tesseract dil sorgusu beklenmedik biçimde sonlandı".to_string()),
+                Err(_) => Err(format!(
+                    "Tesseract dil sorgusu {} sn içinde tamamlanmadı",
+                    timeout.as_secs()
+                )),
+            };
+            guard.complete(result);
         });
-        result
+        rx
     }
 
-    /// Başarılı bir sorgu cache'lendiyse dil listesini döner; sorgu başlatmaz.
-    async fn ready_languages(&self) -> Option<Vec<String>> {
-        match self.state.lock().await.as_ref() {
-            Some(CachedOcrLanguages::Ready(langs)) => Some(langs.clone()),
+    /// Başarılı bir sorgu cache'lendiyse dil listesini döner; sorgu başlatmaz ve
+    /// devam eden bir sorguyu beklemez.
+    fn ready_languages(&self) -> Option<Vec<String>> {
+        let state = self.inner().state.lock();
+        match state.entry.as_ref() {
+            Some(CachedOcrLanguages::Ready { langs, .. }) => Some(langs.clone()),
             _ => None,
         }
     }
 }
 
 const MAX_OCR_LANG_LEN: usize = 128;
+
+/// Yapısal beyaz liste: boşluk, kontrol karakteri, seçenek (`-`), yol geçişi (`..`)
+/// veya baş/son/çift `/` içermez; yalnızca `[A-Za-z0-9_/]` ve `+` ayırıcısı taşır.
+fn is_structurally_safe_ocr_lang(lang: &str) -> bool {
+    if lang.is_empty() || lang.len() > MAX_OCR_LANG_LEN {
+        return false;
+    }
+    lang.split('+').all(|component| {
+        if component.is_empty()
+            || component.starts_with('/')
+            || component.ends_with('/')
+            || component.contains("//")
+        {
+            return false;
+        }
+        component
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'/')
+    })
+}
+
+fn is_refreshable_script_ocr_lang(lang: &str) -> bool {
+    is_structurally_safe_ocr_lang(lang) && lang.contains('/')
+}
 
 /// `lang` tesseract'a `-l` değeri olarak geçer. Her `+` bileşeni ya
 /// `[A-Za-z0-9_]+` desenine uymalı ya da `--list-langs` çıktısında (ör.
@@ -226,14 +399,50 @@ fn parse_tesseract_langs(output: &str) -> Vec<String> {
 }
 
 #[tauri::command]
-pub async fn get_available_ocr_languages() -> Result<Vec<String>, String> {
+pub async fn get_available_ocr_languages(
+    force_refresh: Option<bool>,
+) -> Result<Vec<String>, String> {
     OCR_LANGUAGE_CACHE
-        .get_or_probe(
+        .get_or_probe_with_options(
             || probe_tesseract_languages(&tesseract_program(), OCR_LANGUAGE_PROBE_TIMEOUT),
             OCR_LANGUAGE_PROBE_TIMEOUT + OCR_LANGUAGE_PROBE_GRACE,
+            OCR_LANGUAGE_CACHE_TTL,
             OCR_LANGUAGE_FAILURE_RETRY_AFTER,
+            force_refresh.unwrap_or(false),
         )
         .await
+        .map(|(langs, _)| langs)
+}
+
+async fn validate_ocr_page_lang<F>(
+    cache: &OcrLanguageCache,
+    lang: &str,
+    probe: F,
+    timeout: Duration,
+    ready_ttl: Duration,
+    retry_after: Duration,
+) -> Result<(), DocumentSessionError>
+where
+    F: FnOnce() -> Result<Vec<String>, String> + Send + 'static,
+{
+    let installed = cache.ready_languages();
+    if is_valid_ocr_lang(lang, installed.as_deref()) {
+        return Ok(());
+    }
+    if is_refreshable_script_ocr_lang(lang) {
+        if let Ok((refreshed, _)) = cache
+            .get_or_probe_with_options(probe, timeout, ready_ttl, retry_after, true)
+            .await
+        {
+            if is_valid_ocr_lang(lang, Some(&refreshed)) {
+                return Ok(());
+            }
+        }
+    }
+    Err(DocumentSessionError::new(
+        "OCR_LANGUAGE_INVALID",
+        "OCR dili geçersiz",
+    ))
 }
 
 #[tauri::command]
@@ -264,13 +473,15 @@ pub(crate) async fn run_ocr_on_page_for_session(
     page_index: u32,
     lang: String,
 ) -> Result<SessionJobOutcome<OcrPageResult>, DocumentSessionError> {
-    let installed = OCR_LANGUAGE_CACHE.ready_languages().await;
-    if !is_valid_ocr_lang(&lang, installed.as_deref()) {
-        return Err(DocumentSessionError::new(
-            "OCR_LANGUAGE_INVALID",
-            "OCR dili geçersiz",
-        ));
-    }
+    validate_ocr_page_lang(
+        &OCR_LANGUAGE_CACHE,
+        &lang,
+        || probe_tesseract_languages(&tesseract_program(), OCR_LANGUAGE_PROBE_TIMEOUT),
+        OCR_LANGUAGE_PROBE_TIMEOUT + OCR_LANGUAGE_PROBE_GRACE,
+        OCR_LANGUAGE_CACHE_TTL,
+        OCR_LANGUAGE_FAILURE_RETRY_AFTER,
+    )
+    .await?;
     store
         .run_snapshot_job(
             job_id,
@@ -734,22 +945,19 @@ pub async fn export_as_searchable_pdf(
     store.reject_private_path(&target)?;
     let source = store.session_snapshot(&session_id).await?.display_path;
     reject_source_target(Path::new(&source), &target)?;
-    let installed = OCR_LANGUAGE_CACHE
-        .get_or_probe(
-            || probe_tesseract_languages(&tesseract_program(), OCR_LANGUAGE_PROBE_TIMEOUT),
-            OCR_LANGUAGE_PROBE_TIMEOUT + OCR_LANGUAGE_PROBE_GRACE,
-            OCR_LANGUAGE_FAILURE_RETRY_AFTER,
-        )
-        .await
-        .map_err(|message| {
-            let code = if message.starts_with("Tesseract bulunamadı") {
-                "OCR_ENGINE_NOT_FOUND"
-            } else {
-                "OCR_ENGINE_FAILED"
-            };
-            DocumentSessionError::new(code, message)
-        })?;
-    check_installed_ocr_language(&lang, &installed)?;
+    ensure_installed_ocr_language(
+        &OCR_LANGUAGE_CACHE,
+        &lang,
+        || {
+            Box::new(|| {
+                probe_tesseract_languages(&tesseract_program(), OCR_LANGUAGE_PROBE_TIMEOUT)
+            })
+        },
+        OCR_LANGUAGE_PROBE_TIMEOUT + OCR_LANGUAGE_PROBE_GRACE,
+        OCR_LANGUAGE_CACHE_TTL,
+        OCR_LANGUAGE_FAILURE_RETRY_AFTER,
+    )
+    .await?;
     store
         .run_snapshot_job(
             &job_id,
@@ -784,6 +992,54 @@ fn reject_source_target(source: &Path, target: &Path) -> Result<(), DocumentSess
     }
 }
 
+async fn ensure_installed_ocr_language<F>(
+    cache: &OcrLanguageCache,
+    lang: &str,
+    mut probe_factory: F,
+    timeout: Duration,
+    ready_ttl: Duration,
+    retry_after: Duration,
+) -> Result<(), DocumentSessionError>
+where
+    F: FnMut() -> Box<dyn FnOnce() -> OcrLanguageProbeResult + Send>,
+{
+    if !is_structurally_safe_ocr_lang(lang) {
+        return Err(DocumentSessionError::new(
+            "OCR_LANGUAGE_INVALID",
+            "OCR dili geçersiz",
+        ));
+    }
+    let map_probe_error = |message: String| {
+        let code = if message.starts_with("Tesseract bulunamadı") {
+            "OCR_ENGINE_NOT_FOUND"
+        } else {
+            "OCR_ENGINE_FAILED"
+        };
+        DocumentSessionError::new(code, message)
+    };
+    let (installed, source) = cache
+        .get_or_probe_with_options(probe_factory(), timeout, ready_ttl, retry_after, false)
+        .await
+        .map_err(map_probe_error)?;
+    match check_installed_ocr_language(lang, &installed) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if source == OcrLanguageSource::Cached
+                && matches!(
+                    error.code.as_str(),
+                    "OCR_LANGUAGE_MISSING" | "OCR_LANGUAGE_INVALID"
+                ) =>
+        {
+            let (refreshed, _) = cache
+                .get_or_probe_with_options(probe_factory(), timeout, ready_ttl, retry_after, true)
+                .await
+                .map_err(map_probe_error)?;
+            check_installed_ocr_language(lang, &refreshed)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// `lang` güvenli olmalı ve her bileşeni kurulu olmalı.
 fn check_installed_ocr_language(
     lang: &str,
@@ -805,7 +1061,7 @@ fn check_installed_ocr_language(
         Err(DocumentSessionError::new(
             "OCR_LANGUAGE_MISSING",
             format!(
-                "Tesseract dil verisi kurulu değil: {}. Dil paketini kurduysanız uygulamayı yeniden başlatın.",
+                "Tesseract dil verisi kurulu değil: {}. Dil paketini yeni kurduysanız dil listesini yenileyip tekrar deneyin.",
                 missing.join(", ")
             ),
         ))
@@ -1116,22 +1372,393 @@ mod tests {
     fn language_command_is_async() {
         fn assert_future<F: std::future::Future<Output = Result<Vec<String>, String>>>(_: F) {}
         // Future poll edilmeden düşürülür; tesseract çalıştırılmaz.
-        assert_future(get_available_ocr_languages());
+        assert_future(get_available_ocr_languages(None));
+        assert_future(get_available_ocr_languages(Some(true)));
     }
 
     #[tokio::test]
-    async fn language_probe_success_is_cached_for_the_process() {
+    async fn language_probe_success_is_cached_within_ttl_and_refreshes_after_ttl() {
         let cache = OcrLanguageCache::new();
         let calls = Arc::new(AtomicUsize::new(0));
         let langs = vec!["eng".to_string(), "tur".to_string()];
 
-        for _ in 0..3 {
+        for expected_source in [
+            OcrLanguageSource::FreshProbe,
+            OcrLanguageSource::Cached,
+            OcrLanguageSource::Cached,
+        ] {
             let result = cache
-                .get_or_probe(counting_probe(&calls, Ok(langs.clone())), LONG, LONG)
+                .get_or_probe_with_options(
+                    counting_probe(&calls, Ok(langs.clone())),
+                    LONG,
+                    LONG,
+                    LONG,
+                    false,
+                )
                 .await;
-            assert_eq!(result, Ok(langs.clone()));
+            assert_eq!(result, Ok((langs.clone(), expected_source)));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // TTL dolduğunda taze sorgu yapılır ve yeni kurulan dil görünür.
+        let updated = vec!["eng".to_string(), "tur".to_string(), "deu".to_string()];
+        let refreshed = cache
+            .get_or_probe_with_options(
+                counting_probe(&calls, Ok(updated.clone())),
+                LONG,
+                Duration::ZERO,
+                LONG,
+                false,
+            )
+            .await;
+        assert_eq!(refreshed, Ok((updated, OcrLanguageSource::FreshProbe)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn force_refresh_bypasses_ready_ttl_and_failure_backoff() {
+        let cache = OcrLanguageCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Başarılı önbellek kaydı `force_refresh = true` ile hemen yenilenir.
+        assert_eq!(
+            cache
+                .get_or_probe_with_options(
+                    counting_probe(&calls, Ok(vec!["eng".into()])),
+                    LONG,
+                    LONG,
+                    LONG,
+                    false,
+                )
+                .await,
+            Ok((vec!["eng".into()], OcrLanguageSource::FreshProbe))
+        );
+        assert_eq!(
+            cache
+                .get_or_probe_with_options(
+                    counting_probe(&calls, Ok(vec!["eng".into(), "tur".into()])),
+                    LONG,
+                    LONG,
+                    LONG,
+                    true,
+                )
+                .await,
+            Ok((
+                vec!["eng".into(), "tur".into()],
+                OcrLanguageSource::FreshProbe
+            ))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. Hata backoff'u içindeyken `force_refresh = true` hemen yeniden dener.
+        let fail_cache = OcrLanguageCache::new();
+        assert!(fail_cache
+            .get_or_probe_with_options(
+                counting_probe(&calls, Err("Tesseract bulunamadı: missing".into())),
+                LONG,
+                LONG,
+                LONG,
+                false,
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            fail_cache
+                .get_or_probe_with_options(
+                    counting_probe(&calls, Ok(vec!["eng".into(), "tur".into()])),
+                    LONG,
+                    LONG,
+                    LONG,
+                    true,
+                )
+                .await,
+            Ok((
+                vec!["eng".into(), "tur".into()],
+                OcrLanguageSource::FreshProbe
+            ))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn stale_probe_cannot_overwrite_newer_force_refresh_and_ready_languages_never_blocks() {
+        let cache = Arc::new(OcrLanguageCache::new());
+        let first_started = Arc::new(std::sync::Barrier::new(2));
+        let release_first = Arc::new(std::sync::Barrier::new(2));
+
+        // Önceki hazır listeyi doldur.
+        assert_eq!(
+            cache
+                .get_or_probe_with_options(
+                    || Ok(vec!["eng".into()]),
+                    LONG,
+                    LONG,
+                    LONG,
+                    false,
+                )
+                .await
+                .unwrap()
+                .0,
+            vec!["eng".to_string()]
+        );
+
+        // Yavaş bir yenileme sorgusu başlat.
+        let c1 = Arc::clone(&cache);
+        let b_start = Arc::clone(&first_started);
+        let b_release = Arc::clone(&release_first);
+        let slow_task = tokio::spawn(async move {
+            c1.get_or_probe_with_options(
+                move || {
+                    b_start.wait();
+                    b_release.wait();
+                    Ok(vec!["eng".into(), "stale".into()])
+                },
+                LONG,
+                LONG,
+                LONG,
+                true,
+            )
+            .await
+        });
+
+        // İlk yavaş sorgunun blocking thread'de başladığını doğrula.
+        tokio::task::spawn_blocking(move || first_started.wait())
+            .await
+            .unwrap();
+
+        // Yavaş sorgu çalışırken `ready_languages()` bloke olmadan son hazır listeyi döner.
+        assert_eq!(cache.ready_languages(), Some(vec!["eng".to_string()]));
+
+        // Daha yeni bir `force_refresh` hemen tamamlanır ve `["eng", "tur"]` yazar.
+        let fresh = cache
+            .get_or_probe_with_options(
+                || Ok(vec!["eng".into(), "tur".into()]),
+                LONG,
+                LONG,
+                LONG,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh.0, vec!["eng".to_string(), "tur".to_string()]);
+
+        // Eski yavaş sorguyu serbest bırak: kendi çağırıcısına dönse bile cache'i ezemez!
+        tokio::task::spawn_blocking(move || release_first.wait())
+            .await
+            .unwrap();
+        let _ = slow_task.await.unwrap();
+
+        assert_eq!(
+            cache.ready_languages(),
+            Some(vec!["eng".to_string(), "tur".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_caller_and_panicking_probe_do_not_wedge_cache() {
+        let cache = Arc::new(OcrLanguageCache::new());
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+
+        let c1 = Arc::clone(&cache);
+        let b_start = Arc::clone(&started);
+        let b_release = Arc::clone(&release);
+        let caller_a = tokio::spawn(async move {
+            c1.get_or_probe_with_options(
+                move || {
+                    b_start.wait();
+                    b_release.wait();
+                    Ok(vec!["eng".into(), "tur".into()])
+                },
+                LONG,
+                LONG,
+                LONG,
+                false,
+            )
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || started.wait())
+            .await
+            .unwrap();
+
+        // İkinci çağırıcı aynı in-flight sorguya katılırken ilk çağırıcı iptal edilir.
+        let c2 = Arc::clone(&cache);
+        let caller_b = tokio::spawn(async move {
+            c2.get_or_probe_with_options(
+                || Ok(vec!["should-not-run".into()]),
+                LONG,
+                LONG,
+                LONG,
+                false,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        caller_a.abort();
+        let _ = caller_a.await;
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        assert_eq!(
+            caller_b.await.unwrap().unwrap().0,
+            vec!["eng".to_string(), "tur".to_string()]
+        );
+
+        // Panikleyen sorgu in-flight'ı temizler ve sonraki `force_refresh` çalışır.
+        let panic_cache = OcrLanguageCache::new();
+        let err = panic_cache
+            .get_or_probe_with_options(
+                || panic!("simulated probe panic"),
+                LONG,
+                LONG,
+                LONG,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("beklenmedik"), "{err}");
+        let recovered = panic_cache
+            .get_or_probe_with_options(
+                || Ok(vec!["eng".into()]),
+                LONG,
+                LONG,
+                LONG,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.0, vec!["eng".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn searchable_export_auto_refreshes_once_on_cached_missing_language() {
+        let cache = OcrLanguageCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        // Önbelleği yalnız "eng" ile ısıt.
+        let _ = cache
+            .get_or_probe_with_options(
+                counting_probe(&calls, Ok(vec!["eng".into()])),
+                LONG,
+                LONG,
+                LONG,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Güvensiz sözdizimi hiç sorgu başlatmadan hemen reddedilir.
+        let calls_ref = Arc::clone(&calls);
+        let invalid = ensure_installed_ocr_language(
+            &cache,
+            "-c x",
+            || Box::new(counting_probe(&calls_ref, Ok(vec!["eng".into()]))),
+            LONG,
+            LONG,
+            LONG,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invalid.code, "OCR_LANGUAGE_INVALID");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Kullanıcı "tur" kurdu: önbellekte yoktu → tek force_refresh ile bulur ve geçer.
+        let calls_ref = Arc::clone(&calls);
+        ensure_installed_ocr_language(
+            &cache,
+            "tur",
+            || {
+                Box::new(counting_probe(
+                    &calls_ref,
+                    Ok(vec!["eng".into(), "tur".into()]),
+                ))
+            },
+            LONG,
+            LONG,
+            LONG,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Boş önbellekte ilk sorgu zaten taze ise eksik dilde ikinci kez sorgu yapılmaz.
+        let fresh_cache = OcrLanguageCache::new();
+        let fresh_calls = Arc::new(AtomicUsize::new(0));
+        let fresh_ref = Arc::clone(&fresh_calls);
+        let missing = ensure_installed_ocr_language(
+            &fresh_cache,
+            "deu",
+            || Box::new(counting_probe(&fresh_ref, Ok(vec!["eng".into()]))),
+            LONG,
+            LONG,
+            LONG,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, "OCR_LANGUAGE_MISSING");
+        assert!(missing.message.contains("yenileyip"), "{}", missing.message);
+        assert_eq!(fresh_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn run_ocr_page_lang_refreshes_only_structurally_safe_script_languages() {
+        let cache = OcrLanguageCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _ = cache
+            .get_or_probe_with_options(
+                counting_probe(&calls, Ok(vec!["eng".into()])),
+                LONG,
+                LONG,
+                LONG,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Basit dil kodu yeniden sorgu başlatmaz.
+        validate_ocr_page_lang(
+            &cache,
+            "tur",
+            counting_probe(&calls, Ok(vec!["eng".into()])),
+            LONG,
+            LONG,
+            LONG,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Yol geçişi / seçenek hiç sorgu başlatmadan reddedilir.
+        for bad in ["../script/Latin", "-l", "script//Latin", "/script/Latin"] {
+            let err = validate_ocr_page_lang(
+                &cache,
+                bad,
+                counting_probe(&calls, Ok(vec!["script/Latin".into()])),
+                LONG,
+                LONG,
+                LONG,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, "OCR_LANGUAGE_INVALID", "{bad}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Yeni kurulan `script/Latin` tek force_refresh ile doğrulanır.
+        validate_ocr_page_lang(
+            &cache,
+            "script/Latin",
+            counting_probe(&calls, Ok(vec!["eng".into(), "script/Latin".into()])),
+            LONG,
+            LONG,
+            LONG,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
