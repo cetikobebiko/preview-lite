@@ -217,6 +217,54 @@ impl MutationRecipe {
             Self::SetPageBoxes { .. } => "set_page_boxes",
         }
     }
+
+    /// Bu mutasyonun şifreli bir belgede çalışabilmesi için gereken ISO 32000 izin kategorisi.
+    pub fn required_permission(&self) -> crate::pdf_permissions::RequiredPermission {
+        use crate::pdf_permissions::RequiredPermission;
+        match self {
+            Self::RotatePage { .. }
+            | Self::DeletePages { .. }
+            | Self::ReorderPages { .. }
+            | Self::InsertBlankPage { .. }
+            | Self::ImportPages { .. }
+            | Self::SetOutline { .. } => RequiredPermission::Assemble,
+            Self::AddAnnotation { .. }
+            | Self::AddAnnotationReply { .. }
+            | Self::DeleteAnnotation { .. } => RequiredPermission::Annotate,
+            Self::FillFormFields { .. }
+            | Self::ResetFormFields { .. }
+            | Self::ImportXfdf { .. } => RequiredPermission::FillForms,
+            Self::AuthorFormFields { .. } | Self::DetectFormFields { .. } => {
+                RequiredPermission::AuthorForms
+            }
+            Self::ExtractPages { .. }
+            | Self::FlattenFormFields { .. }
+            | Self::SetMetadata { .. }
+            | Self::SetPageLabels { .. }
+            | Self::PageMarks { .. }
+            | Self::AutoTag { .. }
+            | Self::SetReadingOrder { .. }
+            | Self::SetPageBoxes { .. } => RequiredPermission::Modify,
+        }
+    }
+
+    /// Tam yeniden yazım gerektiren mutasyonlar (sessiz şifre çözme riski nedeniyle) şifreli
+    /// belgelerde desteklenmez.
+    pub fn supports_encrypted_documents(&self) -> bool {
+        self.encrypted_unsupported_message().is_none()
+    }
+
+    pub fn encrypted_unsupported_message(&self) -> Option<&'static str> {
+        match self {
+            Self::ExtractPages { .. } => Some(
+                "Şifreli PDF'lerde sayfa ayıklama işlemi desteklenmiyor; önce güvenlik ayarlarından korumasız bir kopya oluşturun",
+            ),
+            Self::FlattenFormFields { .. } => Some(
+                "Şifreli PDF'lerde form düzleştirme işlemi desteklenmiyor; önce güvenlik ayarlarından korumasız bir kopya oluşturun",
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -237,6 +285,11 @@ pub enum JobCommand {
         output_name: String,
     },
     ValidateMutationOutput {
+        output_name: String,
+    },
+    /// Validates a newly generated copy/export PDF (split, merge, etc.) that is intentionally
+    /// unprotected even when the source session snapshot was encrypted.
+    ValidateCopyOutput {
         output_name: String,
     },
     SplitPdf {
@@ -1181,8 +1234,28 @@ fn execute_command(
         JobCommand::ValidateMutationOutput { output_name } => {
             let output_path = checked_existing_output_path(job_dir, &output_name)?;
             let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+            let expected_revision = crate::pdf_permissions::read_file_security_revision(
+                pdfium.bindings(),
+                snapshot_path,
+                credential,
+            )
+            .map_err(|detail| {
+                JobFailure::new(
+                    "SESSION_MUTATION_VALIDATION_OPEN_FAILED",
+                    format!("Kaynak snapshot güvenlik durumu okunamadı: {detail}"),
+                )
+            })?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &output_path,
+                credential,
+                expected_revision,
+            )
+            .map_err(|detail| {
+                JobFailure::new("SESSION_MUTATION_VALIDATION_INVARIANT_FAILED", detail)
+            })?;
             let document = pdfium
-                .load_pdf_from_file(&output_path, None)
+                .load_pdf_from_file(&output_path, credential)
                 .map_err(|error| {
                     JobFailure::new(
                         "SESSION_MUTATION_VALIDATION_OPEN_FAILED",
@@ -1193,6 +1266,25 @@ fn execute_command(
                 return Err(JobFailure::new(
                     "SESSION_MUTATION_VALIDATION_INVARIANT_FAILED",
                     "Mutation çıktısı en az bir sayfa içermelidir",
+                ));
+            }
+            Ok(JobResult::MutationValidated)
+        }
+        JobCommand::ValidateCopyOutput { output_name } => {
+            let output_path = checked_existing_output_path(job_dir, &output_name)?;
+            let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+            let document = pdfium
+                .load_pdf_from_file(&output_path, None)
+                .map_err(|error| {
+                    JobFailure::new(
+                        "SESSION_MUTATION_VALIDATION_OPEN_FAILED",
+                        format!("Çıktı PDF PDFium ile yeniden açılamadı: {error}"),
+                    )
+                })?;
+            if document.pages().is_empty() {
+                return Err(JobFailure::new(
+                    "SESSION_MUTATION_VALIDATION_INVARIANT_FAILED",
+                    "Çıktı PDF en az bir sayfa içermelidir",
                 ));
             }
             Ok(JobResult::MutationValidated)
@@ -3055,6 +3147,21 @@ fn execute_mutate_pdf_command(
     output_name: &str,
 ) -> Result<JobResult, JobFailure> {
     let output_path = checked_output_path(job_dir, output_name)?;
+    if let Some(unsupported_message) = recipe.encrypted_unsupported_message() {
+        let pdfium = crate::pdf_engine::get_pdfium().map_err(pdfium_unavailable)?;
+        let revision = crate::pdf_permissions::read_file_security_revision(
+            pdfium.bindings(),
+            snapshot_path,
+            credential,
+        )
+        .map_err(pdf_open_failed)?;
+        if revision != crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION {
+            return Err(JobFailure::new(
+                crate::pdf_permissions::DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED,
+                unsupported_message,
+            ));
+        }
+    }
     if let MutationRecipe::FillFormFields { edits } = recipe {
         copy_mutation_input(snapshot_path, &output_path)?;
         let (_, appearance_warnings) = crate::forms::fill::fill_form_fields_report_with_warnings(
@@ -5485,6 +5592,240 @@ mod tests {
             assert_eq!(report.signatures_invalidated, expected, "{source}");
             assert_eq!(parts.len(), 1);
             assert_eq!(pdfium_signature_count(&parts[0].path), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn mutation_recipe_required_permission_and_encrypted_support_match_blueprint() {
+        use crate::pdf_permissions::RequiredPermission;
+
+        let rect = NormalizedPageRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.2,
+            height: 0.2,
+        };
+        assert_eq!(
+            MutationRecipe::RotatePage {
+                page_index: 0,
+                degrees: 90
+            }
+            .required_permission(),
+            RequiredPermission::Assemble
+        );
+        assert_eq!(
+            MutationRecipe::DeletePages {
+                page_indices: vec![0]
+            }
+            .required_permission(),
+            RequiredPermission::Assemble
+        );
+        assert_eq!(
+            MutationRecipe::ReorderPages {
+                page_order: vec![0]
+            }
+            .required_permission(),
+            RequiredPermission::Assemble
+        );
+        assert_eq!(
+            MutationRecipe::InsertBlankPage {
+                at_index: 0,
+                width: 612.0,
+                height: 792.0
+            }
+            .required_permission(),
+            RequiredPermission::Assemble
+        );
+        assert_eq!(
+            MutationRecipe::ImportPages {
+                source_path: None,
+                input_name: None,
+                source_pages: vec![0],
+                at_index: 0,
+                replace_count: 0,
+            }
+            .required_permission(),
+            RequiredPermission::Assemble
+        );
+        assert_eq!(
+            MutationRecipe::SetOutline { tree: vec![] }.required_permission(),
+            RequiredPermission::Assemble
+        );
+        assert_eq!(
+            MutationRecipe::AddAnnotation {
+                page_index: 0,
+                annot_type: "Text".into(),
+                normalized_rect: rect,
+                ink_strokes: None,
+                color: "#ff0000".into(),
+                contents: None,
+                options: None,
+            }
+            .required_permission(),
+            RequiredPermission::Annotate
+        );
+        assert_eq!(
+            MutationRecipe::AddAnnotationReply {
+                page_index: 0,
+                parent_annot_id: "0".into(),
+                contents: "hi".into(),
+                author: None,
+            }
+            .required_permission(),
+            RequiredPermission::Annotate
+        );
+        assert_eq!(
+            MutationRecipe::DeleteAnnotation {
+                page_index: 0,
+                annot_id: "0".into(),
+            }
+            .required_permission(),
+            RequiredPermission::Annotate
+        );
+        assert_eq!(
+            MutationRecipe::FillFormFields { edits: vec![] }.required_permission(),
+            RequiredPermission::FillForms
+        );
+        assert_eq!(
+            MutationRecipe::ResetFormFields { pages: vec![] }.required_permission(),
+            RequiredPermission::FillForms
+        );
+        assert_eq!(
+            MutationRecipe::ImportXfdf {
+                source_path: None,
+                input_name: None,
+                xfdf: None,
+            }
+            .required_permission(),
+            RequiredPermission::FillForms
+        );
+        assert_eq!(
+            MutationRecipe::AuthorFormFields { ops: vec![] }.required_permission(),
+            RequiredPermission::AuthorForms
+        );
+        assert_eq!(
+            MutationRecipe::DetectFormFields { pages: vec![] }.required_permission(),
+            RequiredPermission::AuthorForms
+        );
+        assert_eq!(
+            MutationRecipe::SetMetadata {
+                metadata: Default::default()
+            }
+            .required_permission(),
+            RequiredPermission::Modify
+        );
+        assert_eq!(
+            MutationRecipe::SetPageLabels { ranges: vec![] }.required_permission(),
+            RequiredPermission::Modify
+        );
+        assert_eq!(
+            MutationRecipe::ExtractPages {
+                page_order: vec![0]
+            }
+            .required_permission(),
+            RequiredPermission::Modify
+        );
+        assert_eq!(
+            MutationRecipe::FlattenFormFields { pages: vec![] }.required_permission(),
+            RequiredPermission::Modify
+        );
+
+        assert!(!MutationRecipe::ExtractPages {
+            page_order: vec![0]
+        }
+        .supports_encrypted_documents());
+        assert!(!MutationRecipe::FlattenFormFields { pages: vec![] }.supports_encrypted_documents());
+        assert!(MutationRecipe::RotatePage {
+            page_index: 0,
+            degrees: 90
+        }
+        .supports_encrypted_documents());
+    }
+
+    #[test]
+    fn validate_mutation_output_uses_credential_and_rejects_stripped_encryption() {
+        let dir = tempfile::tempdir().unwrap();
+        let encrypted_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sanitization/encrypted.pdf");
+        let plain_src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/minimal.pdf");
+        let snapshot = dir.path().join("snapshot.pdf");
+        let encrypted_out = dir.path().join("encrypted-out.pdf");
+        let decrypted_out = dir.path().join("decrypted-out.pdf");
+        fs::copy(&encrypted_src, &snapshot).unwrap();
+        fs::copy(&encrypted_src, &encrypted_out).unwrap();
+        fs::copy(&plain_src, &decrypted_out).unwrap();
+
+        // Matching encrypted output with valid credential passes.
+        let ok = execute_command(
+            dir.path(),
+            &snapshot,
+            Some("fixture-password"),
+            "val-enc-ok",
+            "val-enc-session",
+            JobCommand::ValidateMutationOutput {
+                output_name: "encrypted-out.pdf".to_string(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(ok, JobResult::MutationValidated));
+
+        // Silently decrypted output is rejected.
+        let err = execute_command(
+            dir.path(),
+            &snapshot,
+            Some("fixture-password"),
+            "val-enc-strip",
+            "val-enc-session",
+            JobCommand::ValidateMutationOutput {
+                output_name: "decrypted-out.pdf".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_MUTATION_VALIDATION_INVARIANT_FAILED");
+        assert!(
+            err.message.contains("şifrelemesini kaybetti"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn encrypted_extract_pages_and_flatten_form_fields_fail_closed_in_job_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let encrypted_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sanitization/encrypted.pdf");
+        let snapshot = dir.path().join("snapshot.pdf");
+        fs::copy(&encrypted_src, &snapshot).unwrap();
+
+        for recipe in [
+            MutationRecipe::ExtractPages {
+                page_order: vec![0],
+            },
+            MutationRecipe::FlattenFormFields { pages: vec![] },
+        ] {
+            let err = execute_command(
+                dir.path(),
+                &snapshot,
+                Some("fixture-password"),
+                "enc-unsupported-job",
+                "enc-unsupported-session",
+                JobCommand::MutatePdf {
+                    recipe,
+                    output_name: "out.pdf".to_string(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::pdf_permissions::DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED
+            );
+            assert!(
+                err.message.contains("desteklenmiyor"),
+                "{}",
+                err.message
+            );
+            assert!(!dir.path().join("out.pdf").exists());
         }
     }
 }

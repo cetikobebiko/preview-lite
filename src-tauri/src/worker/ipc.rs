@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
 
-pub const WORKER_PROTOCOL_VERSION: u16 = 10;
+pub const WORKER_PROTOCOL_VERSION: u16 = 11;
 pub const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_WORKER_RESPONSE_BYTES: usize =
     crate::pdf_engine::render_service::MAX_RENDER_BYTES + 64 * 1024;
@@ -200,6 +200,8 @@ pub enum WorkerResult {
         document_id: u64,
         page_count: u32,
         protected: bool,
+        security_handler_revision: i32,
+        permissions_bits: u32,
     },
     DocumentClosed,
     AllDocumentsClosed,
@@ -622,7 +624,7 @@ mod tests {
 
     #[test]
     fn metadata_with_producer_round_trips_through_bincode_v10() {
-        assert_eq!(WORKER_PROTOCOL_VERSION, 10);
+        const { assert!(WORKER_PROTOCOL_VERSION >= 10) };
         let response = WorkerResponse {
             protocol_version: WORKER_PROTOCOL_VERSION,
             request_id: 78,
@@ -647,6 +649,53 @@ mod tests {
                 assert_eq!(meta.producer, "Antigravity PDF Engine");
             }
             other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn document_opened_security_fields_round_trip_through_bincode_v11() {
+        assert_eq!(WORKER_PROTOCOL_VERSION, 11);
+        for (protected, rev, bits) in [
+            (
+                false,
+                crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
+                crate::pdf_permissions::ALL_PERMISSION_BITS,
+            ),
+            (
+                true,
+                6,
+                crate::pdf_permissions::BIT_FILL_FORMS | crate::pdf_permissions::BIT_PRINT,
+            ),
+        ] {
+            let response = WorkerResponse {
+                protocol_version: WORKER_PROTOCOL_VERSION,
+                request_id: 79,
+                result: Ok(WorkerResult::DocumentOpened {
+                    document_id: 3,
+                    page_count: 12,
+                    protected,
+                    security_handler_revision: rev,
+                    permissions_bits: bits,
+                }),
+            };
+            let frame = encode_response(&response).unwrap();
+            let decoded = decode_response(&frame[4..]).unwrap();
+            match decoded.result.unwrap() {
+                WorkerResult::DocumentOpened {
+                    document_id,
+                    page_count,
+                    protected: decoded_protected,
+                    security_handler_revision,
+                    permissions_bits,
+                } => {
+                    assert_eq!(document_id, 3);
+                    assert_eq!(page_count, 12);
+                    assert_eq!(decoded_protected, protected);
+                    assert_eq!(security_handler_revision, rev);
+                    assert_eq!(permissions_bits, bits);
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
         }
     }
 }

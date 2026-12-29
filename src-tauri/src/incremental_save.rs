@@ -57,6 +57,35 @@ impl<'b> RawDocument<'b> {
 }
 
 impl<'b> RawDocument<'b> {
+    /// Bir mutasyon için açar: yol UTF-8 olmalı, PDFium belgeyi verilen parola ile açabilmeli ve
+    /// şifreliyse `required` izni belgede açık olmalıdır (ham PDFium binding'leriyle kontrol
+    /// edilir; `pdfium-render` `.permissions()` AES-256 R5/R6'da başarısız olur).
+    #[allow(dead_code)] // Wave 2 PDFium mutasyon modülleri tarafından kullanılacak
+    pub(crate) fn open_for_mutation_with_permission(
+        bindings: &'b dyn PdfiumLibraryBindings,
+        source: &Path,
+        password: Option<&str>,
+        required: crate::pdf_permissions::RequiredPermission,
+    ) -> Result<Self, DocumentIoFailure> {
+        let path = source
+            .to_str()
+            .ok_or_else(|| DocumentIoFailure::preflight("PDF yolu UTF-8 değil"))?;
+        let document = Self::open(bindings, path, password).ok_or_else(|| {
+            DocumentIoFailure::preflight(format!(
+                "PDF yüklenemedi (PDFium hata kodu {})",
+                bindings.FPDF_GetLastError()
+            ))
+        })?;
+        crate::pdf_permissions::check_raw_document_permission(bindings, document.handle, required)
+            .map_err(DocumentIoFailure::preflight)?;
+        Ok(document)
+    }
+
+    #[allow(dead_code)] // Wave 2 PDFium mutasyon modülleri tarafından kullanılacak
+    pub(crate) fn security_handler_revision(&self) -> i32 {
+        self.bindings.FPDF_GetSecurityHandlerRevision(self.handle)
+    }
+
     /// Bir mutasyon için açar: yol UTF-8 olmalı, PDFium belgeyi açabilmeli ve belge şifresiz
     /// olmalı (şifreli belge mutasyonları henüz desteklenmiyor; `ensure_unprotected` ile aynı).
     pub(crate) fn open_for_mutation(
@@ -160,11 +189,24 @@ pub(crate) fn save_mutation_for_pages(
     temp: &Path,
     affected_pages: &[u32],
 ) -> Result<WriteMode, DocumentIoFailure> {
+    save_mutation_for_pages_with_credential(document, source, temp, affected_pages, None)
+}
+
+/// [`save_mutation_for_pages`]'ın şifreli belge parolası alan sürümü: çıktı üzerinde (tam
+/// yeniden yazım geri dönüş yolu dahil) şifreleme revizyonunun korunduğunu doğrular.
+pub(crate) fn save_mutation_for_pages_with_credential(
+    document: &RawDocument<'_>,
+    source: &Path,
+    temp: &Path,
+    affected_pages: &[u32],
+    password: Option<&str>,
+) -> Result<WriteMode, DocumentIoFailure> {
     save_mutation_with_config(
         document,
         source,
         temp,
         affected_pages,
+        password,
         compact::CompactConfig::default(),
     )
 }
@@ -181,15 +223,61 @@ pub fn save_mutation_for_pages_checked(
         .map_err(|failure| failure.detail)
 }
 
+fn verify_saved_encryption_preserved(
+    bindings: &dyn PdfiumLibraryBindings,
+    temp: &Path,
+    password: Option<&str>,
+    source_revision: i32,
+) -> Result<(), DocumentIoFailure> {
+    if source_revision == crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION {
+        return Ok(());
+    }
+    if let Some(password) = password {
+        return crate::pdf_permissions::verify_encryption_preserved(
+            bindings,
+            temp,
+            Some(password),
+            source_revision,
+        )
+        .map_err(DocumentIoFailure::invariant);
+    }
+    // Parola verilmemişse (yalnız sahip parolalı ya da eski çağrıcı): parolasız açmayı dene.
+    // Açılırsa revizyon hâlâ `source_revision` olmalı (asla -1 değil); FPDF_ERR_PASSWORD (4)
+    // dönerse şifreleme hâlâ zorunludur (kesin revizyon `atomic_write_pdf_with_credential` /
+    // `ValidateMutationOutput` tarafından parolayla doğrulanır).
+    let Some(path_str) = temp.to_str() else {
+        return Err(DocumentIoFailure::invariant("Temp PDF yolu UTF-8 değil"));
+    };
+    if let Some(reopened) = RawDocument::open(bindings, path_str, None) {
+        let actual_revision = bindings.FPDF_GetSecurityHandlerRevision(reopened.handle);
+        if actual_revision != source_revision {
+            return Err(DocumentIoFailure::invariant(format!(
+                "Şifreli belge çıktısı şifrelemesini kaybetti veya değiştirdi (beklenen security handler revision: {source_revision}, çıktı: {actual_revision})"
+            )));
+        }
+        return Ok(());
+    }
+    const FPDF_ERR_PASSWORD: FPDF_DWORD = 4;
+    let last_error = bindings.FPDF_GetLastError();
+    if last_error == FPDF_ERR_PASSWORD {
+        return Ok(());
+    }
+    Err(DocumentIoFailure::invariant(format!(
+        "Şifreli belge çıktısı yeniden doğrulanamadı (PDFium hata kodu {last_error})"
+    )))
+}
+
 fn save_mutation_with_config(
     document: &RawDocument<'_>,
     source: &Path,
     temp: &Path,
     affected_pages: &[u32],
+    password: Option<&str>,
     compact_config: compact::CompactConfig,
 ) -> Result<WriteMode, DocumentIoFailure> {
     let bindings = document.bindings;
     let signed = bindings.FPDF_GetSignatureCount(document.handle) > 0;
+    let source_revision = bindings.FPDF_GetSecurityHandlerRevision(document.handle);
     let fall_back = |failure: DocumentIoFailure| -> Result<WriteMode, DocumentIoFailure> {
         if signed {
             return Err(DocumentIoFailure::new(
@@ -206,6 +294,7 @@ fn save_mutation_with_config(
             "Artımlı kayıt kullanılamadı; imzasız belge tam yeniden yazılıyor"
         );
         save_copy(bindings, document.handle, temp, FPDF_FULL_REWRITE)?;
+        verify_saved_encryption_preserved(bindings, temp, password, source_revision)?;
         Ok(WriteMode::Rewritten)
     };
 
@@ -241,14 +330,16 @@ fn save_mutation_with_config(
     let appended_len = appended.len();
     drop(appended);
 
-    Ok(compact::try_compact_appended_pdf_with_config(
+    let mode = compact::try_compact_appended_pdf_with_config(
         document,
         temp,
         &input,
         appended_len,
         affected_pages,
         compact_config,
-    ))
+    );
+    verify_saved_encryption_preserved(bindings, temp, password, source_revision)?;
+    Ok(mode)
 }
 
 /// Artımlı çıktıyı girdiyle karşılaştırmak için girdiden gereken her şey; girdinin kendisi
@@ -722,6 +813,7 @@ mod tests {
                 &source,
                 &temp,
                 &[0],
+                password,
                 config,
             ))
         })
@@ -1335,5 +1427,109 @@ mod tests {
         assert!(!writer.failed);
         drop(writer);
         assert_eq!(std::fs::read(&path).unwrap(), payload);
+    }
+
+    #[test]
+    fn open_for_mutation_with_permission_enforces_iso_bits_and_preserves_encryption() {
+        use crate::pdf_permissions::RequiredPermission;
+        use lopdf::{
+            dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+        };
+
+        let mut plain = Document::with_version("1.7");
+        let pages_id = plain.new_object_id();
+        let content_id =
+            plain.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (p0) Tj ET".to_vec()));
+        let page_id = plain.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Contents" => content_id,
+        });
+        plain.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = plain.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        plain.trailer.set("Root", catalog_id);
+        plain.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("inc-perm-id"),
+                Object::string_literal("inc-perm-id"),
+            ]),
+        );
+
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &plain,
+            owner_password: "owner",
+            user_password: "user",
+            key_length: 128,
+            permissions: Permissions::FILLABLE | Permissions::PRINTABLE,
+        })
+        .unwrap();
+        plain.encrypt(&state).unwrap();
+        let mut bytes = Vec::new();
+        plain.save_to(&mut bytes).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("restricted.pdf");
+        let temp = dir.path().join("out.pdf");
+        std::fs::write(&source, &bytes).unwrap();
+
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            let bindings = pdfium.bindings();
+            // User credential has FillForms only -> Modify and Assemble are refused.
+            let denied = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                Some("user"),
+                RequiredPermission::Assemble,
+            );
+            assert!(denied.is_err());
+            assert!(
+                denied.err().unwrap().detail.contains("izin vermiyor"),
+                "expected permission-denied message"
+            );
+
+            // FillForms is allowed for the user credential.
+            let allowed_user = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                Some("user"),
+                RequiredPermission::FillForms,
+            )
+            .map_err(|f| f.detail)?;
+            assert_eq!(allowed_user.security_handler_revision(), 3);
+            drop(allowed_user);
+
+            // Owner credential unlocks Assemble & saves incrementally preserving encryption.
+            let allowed_owner = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                Some("owner"),
+                RequiredPermission::Assemble,
+            )
+            .map_err(|f| f.detail)?;
+            let page = RawPage::load(&allowed_owner, 0).map_err(|f| f.detail)?;
+            bindings.FPDFPage_SetRotation(page.handle, 1);
+            drop(page);
+            let mode = save_mutation_for_pages_with_credential(
+                &allowed_owner,
+                &source,
+                &temp,
+                &[0],
+                Some("owner"),
+            )
+            .map_err(|f| f.detail)?;
+            assert_eq!(mode, WriteMode::AppendedUnminimized);
+            crate::pdf_permissions::verify_encryption_preserved(bindings, &temp, Some("user"), 3)?;
+            Ok(())
+        })
+        .unwrap();
     }
 }

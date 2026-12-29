@@ -42,6 +42,7 @@ pub mod page_geometry;
 pub mod page_marks;
 pub mod pdf_engine;
 pub mod pdf_optimizer;
+pub mod pdf_permissions;
 pub mod pdf_x_readiness;
 pub mod plugins;
 pub mod prepress;

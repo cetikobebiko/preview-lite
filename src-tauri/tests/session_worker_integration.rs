@@ -37,9 +37,9 @@ mod macos_arm64 {
     }
 
     /// Owner password "owner", empty user password: viewers open it without asking.
-    fn owner_only_encrypted_pdf(page_count: usize) -> Vec<u8> {
+    fn owner_only_encrypted_pdf(page_count: usize, permissions: lopdf::Permissions) -> Vec<u8> {
         use lopdf::{
-            dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+            dictionary, Document, EncryptionState, EncryptionVersion, Object, Stream,
         };
         let mut document = Document::with_version("1.7");
         let pages_id = document.new_object_id();
@@ -76,7 +76,7 @@ mod macos_arm64 {
             owner_password: "owner",
             user_password: "",
             key_length: 128,
-            permissions: Permissions::all(),
+            permissions,
         })
         .unwrap();
         document.encrypt(&state).unwrap();
@@ -446,10 +446,14 @@ mod macos_arm64 {
         .await
         .unwrap();
 
-        // An empty user password opens without a prompt, read-only.
+        // An empty user password with restricted permissions opens without a prompt, read-only.
         let owner_only_dir = tempfile::tempdir().unwrap();
-        let owner_only_path = owner_only_dir.path().join("owner-only.pdf");
-        std::fs::write(&owner_only_path, owner_only_encrypted_pdf(2)).unwrap();
+        let owner_only_path = owner_only_dir.path().join("owner-only-restricted.pdf");
+        std::fs::write(
+            &owner_only_path,
+            owner_only_encrypted_pdf(2, lopdf::Permissions::PRINTABLE),
+        )
+        .unwrap();
         let owner_only = document_session::open_document_session(
             owner_only_path.to_string_lossy().to_string(),
             app.state(),
@@ -458,6 +462,7 @@ mod macos_arm64 {
         .unwrap();
         assert_eq!(owner_only.status, "candidate_ready");
         let owner_only_snapshot = owner_only.snapshot.unwrap();
+        assert!(owner_only_snapshot.encrypted);
         assert!(!owner_only_snapshot.editable);
         assert!(owner_only_snapshot.read_only_reason.is_some());
         let owner_only_probe = document_session::probe_candidate_render(
@@ -471,6 +476,34 @@ mod macos_arm64 {
         assert_eq!(owner_only_probe.page_count, 2);
         document_session::discard_candidate_session(
             owner_only.session_id,
+            app.state(),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+
+        // An empty user password with edit permissions opens without a prompt, editable & encrypted.
+        let owner_permitted_path = owner_only_dir.path().join("owner-only-permitted.pdf");
+        std::fs::write(
+            &owner_permitted_path,
+            owner_only_encrypted_pdf(2, lopdf::Permissions::all()),
+        )
+        .unwrap();
+        let owner_permitted = document_session::open_document_session(
+            owner_permitted_path.to_string_lossy().to_string(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(owner_permitted.status, "candidate_ready");
+        let owner_permitted_snapshot = owner_permitted.snapshot.unwrap();
+        assert!(owner_permitted_snapshot.encrypted);
+        assert!(owner_permitted_snapshot.editable);
+        assert!(owner_permitted_snapshot.read_only_reason.is_none());
+        document_session::discard_candidate_session(
+            owner_permitted.session_id,
             app.state(),
             app.state(),
             app.state(),
