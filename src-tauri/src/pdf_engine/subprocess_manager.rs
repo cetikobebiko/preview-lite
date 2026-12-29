@@ -66,6 +66,8 @@ struct RegisteredDocument {
     // mutation commits a new content generation, which is a new key.
     page_count: u32,
     protected: bool,
+    security_handler_revision: i32,
+    permissions_bits: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,6 +313,8 @@ pub struct WorkerDocumentReservation {
     reference: WorkerDocumentRef,
     page_count: u32,
     protected: bool,
+    security_handler_revision: i32,
+    permissions_bits: u32,
     armed: bool,
 }
 
@@ -325,6 +329,21 @@ impl WorkerDocumentReservation {
 
     pub fn protected(&self) -> bool {
         self.protected
+    }
+
+    pub fn security_handler_revision(&self) -> i32 {
+        self.security_handler_revision
+    }
+
+    pub fn permissions_bits(&self) -> u32 {
+        self.permissions_bits
+    }
+
+    pub fn permissions(&self) -> crate::pdf_permissions::DocumentPermissions {
+        crate::pdf_permissions::DocumentPermissions::from_pdfium_raw(
+            self.security_handler_revision,
+            self.permissions_bits,
+        )
     }
 
     pub fn commit(mut self) -> (WorkerDocumentRef, u32, bool) {
@@ -765,6 +784,24 @@ impl PdfiumWorkerBroker {
         credential: Option<String>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(WorkerDocumentRef, u32, bool), BrokerError> {
+        let registered = self
+            .ensure_document_registered(permit, key, path, credential, cancellation)
+            .await?;
+        Ok((
+            registered.reference,
+            registered.page_count,
+            registered.protected,
+        ))
+    }
+
+    async fn ensure_document_registered(
+        &self,
+        permit: &WorkerAdmissionPermit,
+        key: WorkerDocumentKey,
+        path: String,
+        credential: Option<String>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<RegisteredDocument, BrokerError> {
         self.admission
             .validate(permit, &key.session_id, AdmissionMode::Read)?;
         self.ensure_accepting()?;
@@ -781,13 +818,9 @@ impl PdfiumWorkerBroker {
             .ok_or_else(|| BrokerError::unavailable("PDF worker is not running"))?;
         if let Some(registered) = state.documents.get(&key).copied() {
             if registered.reference.worker_epoch == current_epoch {
-                // The page count and protection flag recorded at OpenDocument stay
+                // The page count and security metadata recorded at OpenDocument stay
                 // valid for this key, so a reused document costs no worker round-trip.
-                return Ok((
-                    registered.reference,
-                    registered.page_count,
-                    registered.protected,
-                ));
+                return Ok(registered);
             }
             state.documents.remove(&key);
         }
@@ -810,6 +843,8 @@ impl PdfiumWorkerBroker {
             document_id,
             page_count,
             protected,
+            security_handler_revision,
+            permissions_bits,
         } = result
         else {
             return Err(self
@@ -824,15 +859,15 @@ impl PdfiumWorkerBroker {
             worker_epoch: current_epoch,
             worker_document_id: document_id,
         };
-        state.documents.insert(
-            key,
-            RegisteredDocument {
-                reference,
-                page_count,
-                protected,
-            },
-        );
-        Ok((reference, page_count, protected))
+        let registered = RegisteredDocument {
+            reference,
+            page_count,
+            protected,
+            security_handler_revision,
+            permissions_bits,
+        };
+        state.documents.insert(key, registered);
+        Ok(registered)
     }
 
     pub async fn reserve_document(
@@ -843,15 +878,17 @@ impl PdfiumWorkerBroker {
         credential: Option<String>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<WorkerDocumentReservation, BrokerError> {
-        let (reference, page_count, protected) = self
-            .ensure_document(permit, key.clone(), path, credential, cancellation)
+        let registered = self
+            .ensure_document_registered(permit, key.clone(), path, credential, cancellation)
             .await?;
         Ok(WorkerDocumentReservation {
             broker: self.clone(),
             key,
-            reference,
-            page_count,
-            protected,
+            reference: registered.reference,
+            page_count: registered.page_count,
+            protected: registered.protected,
+            security_handler_revision: registered.security_handler_revision,
+            permissions_bits: registered.permissions_bits,
             armed: true,
         })
     }
@@ -2780,8 +2817,12 @@ mod tests {
             },
             page_count: 3,
             protected: true,
+            security_handler_revision: 6,
+            permissions_bits: crate::pdf_permissions::BIT_FILL_FORMS,
         };
         assert!(entry.protected);
         assert_eq!(entry.page_count, 3);
+        assert_eq!(entry.security_handler_revision, 6);
+        assert_eq!(entry.permissions_bits, crate::pdf_permissions::BIT_FILL_FORMS);
     }
 }

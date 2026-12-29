@@ -328,6 +328,36 @@ impl SaveCommitDiagnostic {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CandidateSecurity {
+    encryption: CandidateEncryption,
+    security_handler_revision: i32,
+    permissions: crate::pdf_permissions::DocumentPermissions,
+}
+
+impl CandidateSecurity {
+    #[cfg(test)]
+    fn from_test_encryption(encryption: CandidateEncryption) -> Self {
+        match encryption {
+            CandidateEncryption::None => Self {
+                encryption,
+                security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
+                permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            },
+            CandidateEncryption::OwnerPasswordOnly => Self {
+                encryption,
+                security_handler_revision: 3,
+                permissions: crate::pdf_permissions::DocumentPermissions::none(),
+            },
+            CandidateEncryption::PasswordRequired => Self {
+                encryption,
+                security_handler_revision: 0,
+                permissions: crate::pdf_permissions::DocumentPermissions::none(),
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DocumentSession {
     id: String,
@@ -340,6 +370,8 @@ pub(crate) struct DocumentSession {
     lifecycle: SessionLifecycle,
     editable: bool,
     encrypted: bool,
+    permissions: crate::pdf_permissions::DocumentPermissions,
+    security_handler_revision: i32,
     read_only_reason: Option<String>,
     opened_at_ms: u64,
     baseline: BaselineFingerprint,
@@ -1099,6 +1131,8 @@ impl MutationTransactionRecord {
                 dirty: true,
                 lifecycle: SessionLifecycle::CommitIndeterminate,
                 editable: false,
+                encrypted: false,
+                permissions: crate::pdf_permissions::DocumentPermissions::none(),
                 read_only_reason: None,
                 health_warning: Some(err.message.clone()),
                 undo_operation: None,
@@ -3705,6 +3739,8 @@ pub struct DocumentSessionSnapshot {
     pub dirty: bool,
     pub lifecycle: SessionLifecycle,
     pub editable: bool,
+    pub encrypted: bool,
+    pub permissions: crate::pdf_permissions::DocumentPermissions,
     pub read_only_reason: Option<String>,
     pub health_warning: Option<String>,
     /// Geri alınabilecek son mutasyonun işlem kodu (ör. `rotate_page`); yoksa `None`.
@@ -4569,7 +4605,7 @@ impl DocumentSessionStore {
             working_path,
             session_dir,
             digest,
-            encryption,
+            CandidateSecurity::from_test_encryption(encryption),
             SessionHistory::default(),
         )
     }
@@ -4580,11 +4616,14 @@ impl DocumentSessionStore {
         working_path: PathBuf,
         session_dir: PathBuf,
         digest: String,
-        encryption: CandidateEncryption,
+        security: CandidateSecurity,
         history: SessionHistory,
     ) -> OpenDocumentSessionResult {
-        let encrypted = encryption != CandidateEncryption::None;
-        let password_required = encryption == CandidateEncryption::PasswordRequired;
+        let encrypted = security.encryption != CandidateEncryption::None;
+        let password_required = security.encryption == CandidateEncryption::PasswordRequired;
+        let editable = !encrypted || security.permissions.any_mutation_allowed();
+        let read_only_reason =
+            (!editable).then(|| crate::pdf_permissions::READ_ONLY_PERMISSIONS_REASON.to_string());
         let id = session_dir
             .file_name()
             .and_then(|value| value.to_str())
@@ -4605,10 +4644,11 @@ impl DocumentSessionStore {
             state_revision: 1,
             dirty: false,
             lifecycle,
-            editable: !encrypted,
+            editable,
             encrypted,
-            read_only_reason: encrypted
-                .then(|| "Şifreli PDF mutasyonları desteklenmiyor".to_string()),
+            permissions: security.permissions,
+            security_handler_revision: security.security_handler_revision,
+            read_only_reason,
             opened_at_ms: now_ms(),
             baseline: BaselineFingerprint {
                 digest: digest.clone(),
@@ -4645,9 +4685,9 @@ impl DocumentSessionStore {
         working_path: PathBuf,
         session_dir: PathBuf,
         digest: String,
-        encryption: CandidateEncryption,
+        security: CandidateSecurity,
     ) -> OpenDocumentSessionResult {
-        let encrypted = encryption != CandidateEncryption::None;
+        let encrypted = security.encryption != CandidateEncryption::None;
         let history = if let Some(history_root) = self.persistent_history_root() {
             let io_lock = Arc::clone(&self.persistent_history_io_lock);
             let canonical_clone = canonical.clone();
@@ -4689,7 +4729,7 @@ impl DocumentSessionStore {
             working_path,
             session_dir,
             digest,
-            encryption,
+            security,
             history,
         )
     }
@@ -4767,21 +4807,34 @@ impl DocumentSessionStore {
             )
             .await;
         let mut pending_document = None;
-        let encryption = match open_result {
+        let security = match open_result {
             Ok(reservation) if !reservation.protected() => {
+                let security = CandidateSecurity {
+                    encryption: CandidateEncryption::None,
+                    security_handler_revision:
+                        crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
+                    permissions: crate::pdf_permissions::DocumentPermissions::all(),
+                };
                 pending_document = Some(reservation);
-                CandidateEncryption::None
+                security
             }
             // The worker opened it without a password, so the user password is empty and only
-            // an owner password restricts the file. Every viewer opens such a file without a
-            // prompt; it stays open, read-only like any encrypted session.
+            // an owner password restricts the file. Editability follows the document's /P bits;
+            // `encrypted` stays true so persistent undo history stays disabled.
             Ok(reservation) => {
+                let security = CandidateSecurity {
+                    encryption: CandidateEncryption::OwnerPasswordOnly,
+                    security_handler_revision: reservation.security_handler_revision(),
+                    permissions: reservation.permissions(),
+                };
                 pending_document = Some(reservation);
-                CandidateEncryption::OwnerPasswordOnly
+                security
             }
-            Err(error) if error.code == "DOCUMENT_SESSION_PASSWORD_REQUIRED" => {
-                CandidateEncryption::PasswordRequired
-            }
+            Err(error) if error.code == "DOCUMENT_SESSION_PASSWORD_REQUIRED" => CandidateSecurity {
+                encryption: CandidateEncryption::PasswordRequired,
+                security_handler_revision: 0,
+                permissions: crate::pdf_permissions::DocumentPermissions::none(),
+            },
             Err(error) => {
                 let _ = fs::remove_dir_all(&session_dir);
                 return Err(DocumentSessionError::from(error));
@@ -4789,7 +4842,7 @@ impl DocumentSessionStore {
         };
 
         let candidate = self
-            .finalize_candidate_open(canonical, working_path, session_dir, digest, encryption)
+            .finalize_candidate_open(canonical, working_path, session_dir, digest, security)
             .await;
         if let Some(reservation) = pending_document {
             reservation.commit();
@@ -4842,7 +4895,13 @@ impl DocumentSessionStore {
         };
 
         Ok(self
-            .finalize_candidate_open(canonical, working_path, session_dir, digest, encryption)
+            .finalize_candidate_open(
+                canonical,
+                working_path,
+                session_dir,
+                digest,
+                CandidateSecurity::from_test_encryption(encryption),
+            )
             .await)
     }
 
@@ -4867,7 +4926,7 @@ impl DocumentSessionStore {
         let _lease = entry.operation.clone().write_owned().await;
         let (working_path, credential, before_digest) = {
             let state = entry.state.lock();
-            ensure_open_for_mutation(&state, expected_generation)?;
+            ensure_open_for_mutation(&state, expected_generation, None)?;
             (
                 state.working_path.to_string_lossy().to_string(),
                 state.credential.clone(),
@@ -6857,6 +6916,8 @@ fn snapshot(state: &DocumentSession) -> DocumentSessionSnapshot {
         dirty: state.dirty,
         lifecycle: state.lifecycle,
         editable: state.editable,
+        encrypted: state.encrypted,
+        permissions: state.permissions,
         read_only_reason: state.read_only_reason.clone(),
         health_warning: state.health_warning.clone(),
         undo_operation: state
@@ -6891,6 +6952,7 @@ fn ensure_lifecycle(
 fn ensure_open_for_mutation(
     state: &DocumentSession,
     expected_generation: u64,
+    recipe: Option<&MutationRecipe>,
 ) -> Result<(), DocumentSessionError> {
     ensure_lifecycle(state, &[SessionLifecycle::Open])?;
     if !state.editable {
@@ -6902,6 +6964,25 @@ fn ensure_open_for_mutation(
                 .unwrap_or_else(|| "Session salt okunur".to_string()),
         )
         .with_snapshot(snapshot(state)));
+    }
+    if state.encrypted {
+        if let Some(recipe) = recipe {
+            if let Some(message) = recipe.encrypted_unsupported_message() {
+                return Err(DocumentSessionError::new(
+                    crate::pdf_permissions::DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED,
+                    message,
+                )
+                .with_snapshot(snapshot(state)));
+            }
+            let required = recipe.required_permission();
+            if !state.permissions.allows(required) {
+                return Err(DocumentSessionError::new(
+                    crate::pdf_permissions::DOCUMENT_SESSION_PERMISSION_DENIED,
+                    required.denied_message(None),
+                )
+                .with_snapshot(snapshot(state)));
+            }
+        }
     }
     if expected_generation != state.content_generation {
         return Err(DocumentSessionError::new(
@@ -7736,6 +7817,8 @@ fn finalize_with_existing_claim(
                     dirty: false,
                     lifecycle: SessionLifecycle::CommitIndeterminate,
                     editable: false,
+                    encrypted: false,
+                    permissions: crate::pdf_permissions::DocumentPermissions::none(),
                     read_only_reason: None,
                     health_warning: Some(pub_err.message.clone()),
                     undo_operation: None,
@@ -8271,9 +8354,14 @@ async fn execute_mutation_transaction(
         };
     }
 
+    let recipe_for_check = match &kind {
+        MutationTransactionKind::Recipe(recipe) => Some(recipe),
+        MutationTransactionKind::Restore(_) => None,
+    };
+
     let (working_path, session_dir, credential, before_digest) = {
         let state = entry.state.lock();
-        if let Err(err) = ensure_open_for_mutation(&state, expected_generation) {
+        if let Err(err) = ensure_open_for_mutation(&state, expected_generation, recipe_for_check) {
             return MutationOwnerResult {
                 transaction_id,
                 session_id,
@@ -8709,7 +8797,7 @@ async fn execute_mutation_transaction(
 
     let preflight_res = {
         let state = entry.state.lock();
-        if let Err(err) = ensure_open_for_mutation(&state, expected_generation) {
+        if let Err(err) = ensure_open_for_mutation(&state, expected_generation, recipe_for_check) {
             Err(err)
         } else {
             let next_gen = match state.content_generation.checked_add(1) {
@@ -9248,6 +9336,8 @@ pub async fn authenticate_document_session(
             "PDF en az bir sayfa içermeli",
         ));
     }
+    let security_handler_revision = reservation.security_handler_revision();
+    let permissions = reservation.permissions();
     let updated = {
         let mut state = entry.state.lock();
         (|| {
@@ -9260,8 +9350,11 @@ pub async fn authenticate_document_session(
             }
             state.credential = Some(password.clone());
             state.lifecycle = SessionLifecycle::CandidateReady;
-            state.editable = false;
-            state.read_only_reason = Some("Şifreli PDF mutasyonları desteklenmiyor".to_string());
+            state.security_handler_revision = security_handler_revision;
+            state.permissions = permissions;
+            state.editable = !state.encrypted || permissions.any_mutation_allowed();
+            state.read_only_reason = (!state.editable)
+                .then(|| crate::pdf_permissions::READ_ONLY_PERMISSIONS_REASON.to_string());
             bump_revision(&mut state)?;
             Ok(snapshot(&state))
         })()
@@ -14848,7 +14941,7 @@ fn validate_job_pdf_output(
         .to_string();
     match crate::job_worker::run_job(
         context,
-        JobCommand::ValidateMutationOutput { output_name },
+        JobCommand::ValidateCopyOutput { output_name },
         Duration::from_secs(60),
     )? {
         JobResult::MutationValidated => Ok(canonical_source),
@@ -15626,6 +15719,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -16176,6 +16271,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -16216,6 +16313,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -16350,6 +16449,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 0,
             baseline: BaselineFingerprint {
@@ -16373,7 +16474,7 @@ mod tests {
         assert_eq!(state.content_generation, 4);
         assert_eq!(state.state_revision, 8);
         assert!(state.working_digest.is_none());
-        assert!(ensure_open_for_mutation(&state, 4).is_err());
+        assert!(ensure_open_for_mutation(&state, 4, None).is_err());
     }
 
     #[test]
@@ -16430,7 +16531,7 @@ mod tests {
         apply_failed_mutation(&mut state, before.as_deref(), &error).unwrap();
         assert_eq!(state.lifecycle, SessionLifecycle::RecoveryRequired);
         assert!(state.working_digest.is_none());
-        assert!(ensure_open_for_mutation(&state, 1).is_err());
+        assert!(ensure_open_for_mutation(&state, 1, None).is_err());
     }
 
     #[test]
@@ -20589,7 +20690,7 @@ mod tests {
             "DOCUMENT_SESSION_INVALID_STATE"
         );
         assert_eq!(
-            ensure_open_for_mutation(&state, 1).unwrap_err().code,
+            ensure_open_for_mutation(&state, 1, None).unwrap_err().code,
             "DOCUMENT_SESSION_INVALID_STATE"
         );
         assert!(candidate_validation_path(&state, 1).is_ok());
@@ -21016,6 +21117,28 @@ mod tests {
         )
     }
 
+    fn insert_test_candidate_with_security(
+        store: &DocumentSessionStore,
+        original: &Path,
+        security: CandidateSecurity,
+    ) -> OpenDocumentSessionResult {
+        let session_dir = store
+            .instance_dir
+            .join("sessions")
+            .join(format!("session-{}", Uuid::new_v4()));
+        create_secure_dir(&session_dir).unwrap();
+        let working_path = session_dir.join("working.pdf");
+        let digest = copy_source_consistent(original, &working_path).unwrap();
+        store.insert_candidate_with_history(
+            original.to_path_buf(),
+            working_path,
+            session_dir,
+            digest,
+            security,
+            SessionHistory::default(),
+        )
+    }
+
     #[tokio::test]
     async fn owner_password_only_candidate_opens_without_prompt_and_rejects_mutations() {
         let documents = tempfile::tempdir().unwrap();
@@ -21024,15 +21147,21 @@ mod tests {
         fs::write(&original, &bytes).unwrap();
         let store = DocumentSessionStore::initialize().unwrap();
 
+        // Restricted owner-only PDF (no mutation permissions) opens without prompt, read-only.
         let opened =
             insert_test_candidate(&store, &original, CandidateEncryption::OwnerPasswordOnly);
         assert_eq!(opened.status, "candidate_ready");
         let snapshot = opened.snapshot.expect("no password prompt, so a snapshot");
         assert_eq!(snapshot.lifecycle, SessionLifecycle::CandidateReady);
+        assert!(snapshot.encrypted);
         assert!(!snapshot.editable);
         assert_eq!(
             snapshot.read_only_reason.as_deref(),
-            Some("Şifreli PDF mutasyonları desteklenmiyor")
+            Some(crate::pdf_permissions::READ_ONLY_PERMISSIONS_REASON)
+        );
+        assert_eq!(
+            snapshot.permissions,
+            crate::pdf_permissions::DocumentPermissions::none()
         );
 
         let working_path = {
@@ -21060,7 +21189,13 @@ mod tests {
 
         let plain = insert_test_candidate(&store, &original, CandidateEncryption::None);
         assert_eq!(plain.status, "candidate_ready");
-        assert!(plain.snapshot.unwrap().editable);
+        let plain_snap = plain.snapshot.unwrap();
+        assert!(plain_snap.editable);
+        assert!(!plain_snap.encrypted);
+        assert_eq!(
+            plain_snap.permissions,
+            crate::pdf_permissions::DocumentPermissions::all()
+        );
 
         let locked =
             insert_test_candidate(&store, &original, CandidateEncryption::PasswordRequired);
@@ -21069,7 +21204,120 @@ mod tests {
         let entry = store.entry(&locked.session_id).unwrap();
         let state = entry.state.lock();
         assert_eq!(state.lifecycle, SessionLifecycle::CandidateAuthPending);
+        assert!(state.encrypted);
         assert!(!state.editable);
+    }
+
+    #[test]
+    fn permitted_encrypted_session_enforces_per_recipe_permissions_and_refuses_unsupported() {
+        use crate::pdf_permissions::{
+            DocumentPermissions, BIT_FILL_FORMS, BIT_PRINT,
+            DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED, DOCUMENT_SESSION_PERMISSION_DENIED,
+        };
+
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("partial-enc.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &original).unwrap();
+        let store = DocumentSessionStore::initialize().unwrap();
+
+        // Fill-forms-only encrypted PDF (R6): editable = true, encrypted = true, read_only_reason = None.
+        let fill_only_perms = DocumentPermissions::from_pdfium_raw(6, BIT_FILL_FORMS | BIT_PRINT);
+        let opened = insert_test_candidate_with_security(
+            &store,
+            &original,
+            CandidateSecurity {
+                encryption: CandidateEncryption::OwnerPasswordOnly,
+                security_handler_revision: 6,
+                permissions: fill_only_perms,
+            },
+        );
+        let snap = opened.snapshot.unwrap();
+        assert!(snap.encrypted);
+        assert!(snap.editable);
+        assert_eq!(snap.read_only_reason, None);
+        assert_eq!(snap.permissions, fill_only_perms);
+
+        // Verify wire JSON exposes camelCase `encrypted` and `permissions`.
+        let wire = serde_json::to_value(&snap).unwrap();
+        assert_eq!(wire["encrypted"], true);
+        assert_eq!(wire["editable"], true);
+        assert_eq!(wire["permissions"]["fillForms"], true);
+        assert_eq!(wire["permissions"]["modify"], false);
+        assert_eq!(wire["permissions"]["assemble"], false);
+        assert_eq!(wire["permissions"]["annotate"], false);
+        assert_eq!(wire["permissions"]["authorForms"], false);
+        assert_eq!(wire["permissions"]["print"], true);
+        assert_eq!(wire["permissions"]["copy"], false);
+
+        let entry = store.entry(&opened.session_id).unwrap();
+        let mut state = entry.state.lock();
+        state.lifecycle = SessionLifecycle::Open;
+
+        // Allowed recipe: FillFormFields, ResetFormFields, ImportXfdf, Undo/Redo (None).
+        assert!(ensure_open_for_mutation(
+            &state,
+            1,
+            Some(&MutationRecipe::FillFormFields { edits: vec![] })
+        )
+        .is_ok());
+        assert!(ensure_open_for_mutation(
+            &state,
+            1,
+            Some(&MutationRecipe::ResetFormFields { pages: vec![] })
+        )
+        .is_ok());
+        assert!(ensure_open_for_mutation(&state, 1, None).is_ok());
+
+        // Denied recipes: Assemble, Modify, Annotate, AuthorForms -> DOCUMENT_SESSION_PERMISSION_DENIED.
+        for denied_recipe in [
+            MutationRecipe::RotatePage {
+                page_index: 0,
+                degrees: 90,
+            },
+            MutationRecipe::SetMetadata {
+                metadata: Default::default(),
+            },
+            MutationRecipe::DeleteAnnotation {
+                page_index: 0,
+                annot_id: "0".into(),
+            },
+            MutationRecipe::AuthorFormFields { ops: vec![] },
+        ] {
+            let err = ensure_open_for_mutation(&state, 1, Some(&denied_recipe)).unwrap_err();
+            assert_eq!(err.code, DOCUMENT_SESSION_PERMISSION_DENIED);
+            assert!(err.message.contains("izin vermiyor"), "{}", err.message);
+        }
+
+        // Unsupported on encrypted sessions even when full permissions are granted.
+        state.permissions = DocumentPermissions::all();
+        for unsupported in [
+            MutationRecipe::ExtractPages {
+                page_order: vec![0],
+            },
+            MutationRecipe::FlattenFormFields { pages: vec![] },
+        ] {
+            let err = ensure_open_for_mutation(&state, 1, Some(&unsupported)).unwrap_err();
+            assert_eq!(err.code, DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED);
+            assert!(err.message.contains("desteklenmiyor"), "{}", err.message);
+        }
+        // Full permissions allow RotatePage and SetMetadata on encrypted session.
+        assert!(ensure_open_for_mutation(
+            &state,
+            1,
+            Some(&MutationRecipe::RotatePage {
+                page_index: 0,
+                degrees: 90
+            })
+        )
+        .is_ok());
+        assert!(ensure_open_for_mutation(
+            &state,
+            1,
+            Some(&MutationRecipe::SetMetadata {
+                metadata: Default::default()
+            })
+        )
+        .is_ok());
     }
 
     #[tokio::test]
@@ -21991,6 +22239,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 100,
             baseline: BaselineFingerprint {
@@ -22037,6 +22287,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 100,
             baseline: BaselineFingerprint {
@@ -22081,6 +22333,8 @@ mod tests {
             lifecycle: SessionLifecycle::Open,
             editable: true,
             encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
+            security_handler_revision: crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
             read_only_reason: None,
             opened_at_ms: 100,
             baseline: BaselineFingerprint {
@@ -22285,6 +22539,8 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
             read_only_reason: None,
             health_warning: None,
             undo_operation: None,
@@ -22483,6 +22739,8 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
             read_only_reason: None,
             health_warning: None,
             undo_operation: None,
@@ -22548,6 +22806,8 @@ mod tests {
             dirty: false,
             lifecycle: SessionLifecycle::Open,
             editable: true,
+            encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::all(),
             read_only_reason: None,
             health_warning: None,
             undo_operation: None,
@@ -23462,6 +23722,8 @@ mod tests {
                 dirty: false,
                 lifecycle: SessionLifecycle::Open,
                 editable: true,
+                encrypted: false,
+                permissions: crate::pdf_permissions::DocumentPermissions::all(),
                 read_only_reason: None,
                 health_warning: None,
                 undo_operation: None,
@@ -23479,6 +23741,8 @@ mod tests {
             dirty: true,
             lifecycle: SessionLifecycle::CommitIndeterminate,
             editable: false,
+            encrypted: false,
+            permissions: crate::pdf_permissions::DocumentPermissions::none(),
             read_only_reason: None,
             health_warning: None,
             undo_operation: None,
@@ -24664,6 +24928,41 @@ mod tests {
         )
         .unwrap();
         assert!(!history_root.join(&key_owner).exists());
+
+        // Editable encrypted PDF (OwnerPasswordOnly with full permissions) must ALSO have
+        // `encrypted == true` and never load or persist history to disk.
+        let owner_editable = documents.path().join("owner-editable.pdf");
+        fs::copy(fixture_path("minimal.pdf"), &owner_editable).unwrap();
+        let key_editable = crate::session_history::doc_key_for_canonical_path(
+            &owner_editable.canonicalize().unwrap(),
+        );
+        create_secure_dir(&history_root.join(&key_editable)).unwrap();
+        fs::write(history_root.join(&key_editable).join("manifest.json"), b"{}").unwrap();
+        let session_dir = store
+            .instance_dir
+            .join("sessions")
+            .join(format!("session-{}", Uuid::new_v4()));
+        create_secure_dir(&session_dir).unwrap();
+        let working_path = session_dir.join("working.pdf");
+        let digest = copy_source_consistent(&owner_editable, &working_path).unwrap();
+        let opened_editable = store
+            .finalize_candidate_open(
+                owner_editable.canonicalize().unwrap(),
+                working_path,
+                session_dir,
+                digest,
+                CandidateSecurity {
+                    encryption: CandidateEncryption::OwnerPasswordOnly,
+                    security_handler_revision: 6,
+                    permissions: crate::pdf_permissions::DocumentPermissions::all(),
+                },
+            )
+            .await;
+        let editable_snap = opened_editable.snapshot.unwrap();
+        assert!(editable_snap.encrypted);
+        assert!(editable_snap.editable);
+        assert_eq!(editable_snap.undo_operation, None);
+        assert!(!history_root.join(&key_editable).exists());
     }
 
     #[tokio::test]

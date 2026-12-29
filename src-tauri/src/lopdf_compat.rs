@@ -31,20 +31,50 @@ pub(crate) enum CredentialedLoadError {
     CredentialRejected,
 }
 
+/// `bytes`'ı verilen `options` ve isteğe bağlı `credential` ile yükler.
+///
+/// - `credential` `Some(password)` ise parola doğrudan `options.password` içine konarak
+///   tek geçişte yüklenir (gereksiz çift ayrıştırma yapılmaz).
+/// - `credential` `None` ise önce `options` ile yüklenir; belge hâlâ şifreliyse
+///   (`document.is_encrypted()`) `CredentialRequired` döner.
+/// - Not: `lopdf` şifreli belgelerde `options.filter` alanını yok sayar.
+pub(crate) fn load_mem_with_options_and_credential(
+    bytes: &[u8],
+    mut options: lopdf::LoadOptions,
+    credential: Option<&str>,
+) -> Result<Document, CredentialedLoadError> {
+    if let Some(password) = credential {
+        options.password = Some(password.to_string());
+        match Document::load_mem_with_options(bytes, options) {
+            Ok(document) => {
+                if document.is_encrypted() {
+                    return Err(CredentialedLoadError::CredentialRejected);
+                }
+                return Ok(document);
+            }
+            Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => {
+                return Err(CredentialedLoadError::CredentialRejected);
+            }
+            Err(_) => {
+                return Err(CredentialedLoadError::Parse);
+            }
+        }
+    }
+    let document =
+        Document::load_mem_with_options(bytes, options).map_err(|_| CredentialedLoadError::Parse)?;
+    if document.is_encrypted() {
+        return Err(CredentialedLoadError::CredentialRequired);
+    }
+    Ok(document)
+}
+
 /// `bytes`'ı yükler; parola gerekiyorsa yükleme sırasında verir. Şifresiz ya da boş kullanıcı
 /// parolalı (lopdf'in kendisi çözer) belgede kimlik bilgisine bakılmaz.
 pub(crate) fn load_mem_with_credential(
     bytes: &[u8],
     credential: Option<&str>,
 ) -> Result<Document, CredentialedLoadError> {
-    let document = Document::load_mem(bytes).map_err(|_| CredentialedLoadError::Parse)?;
-    if !document.is_encrypted() {
-        return Ok(document);
-    }
-    let password = credential.ok_or(CredentialedLoadError::CredentialRequired)?;
-    // The bytes parsed without a password, so a failure now is the password's.
-    Document::load_mem_with_options(bytes, lopdf::LoadOptions::with_password(password))
-        .map_err(|_| CredentialedLoadError::CredentialRejected)
+    load_mem_with_options_and_credential(bytes, lopdf::LoadOptions::default(), credential)
 }
 
 /// Son revizyonun trailer'ındaki geçmiş göstergeleri.
@@ -419,5 +449,44 @@ mod tests {
         assert!(document.catalog().is_ok());
         assert!(!document.is_encrypted());
         assert!(was_encrypted(&document));
+    }
+
+    #[test]
+    fn load_mem_with_options_and_credential_respects_options_and_classifies_errors() {
+        let encrypted = fixture("sanitization/encrypted.pdf");
+        let options = lopdf::LoadOptions::with_max_decompressed_size(64 * 1024 * 1024);
+        assert_eq!(
+            load_mem_with_options_and_credential(&encrypted, options.clone(), None).unwrap_err(),
+            CredentialedLoadError::CredentialRequired
+        );
+        assert_eq!(
+            load_mem_with_options_and_credential(
+                &encrypted,
+                options.clone(),
+                Some("wrong-password")
+            )
+            .unwrap_err(),
+            CredentialedLoadError::CredentialRejected
+        );
+        let doc = load_mem_with_options_and_credential(
+            &encrypted,
+            options.clone(),
+            Some("fixture-password"),
+        )
+        .unwrap();
+        assert!(doc.catalog().is_ok());
+        assert!(was_encrypted(&doc));
+        assert!(doc.encryption_state.is_some());
+
+        // Malformed bytes with a credential still report Parse (not CredentialRejected).
+        assert_eq!(
+            load_mem_with_options_and_credential(
+                b"not-a-pdf",
+                options,
+                Some("fixture-password")
+            )
+            .unwrap_err(),
+            CredentialedLoadError::Parse
+        );
     }
 }

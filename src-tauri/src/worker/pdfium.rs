@@ -150,7 +150,7 @@ fn handle_command<'a>(
             }
 
             let accessibility_source = fs::File::open(path).ok();
-            let document = if let Some(credential) = credential.as_ref() {
+            let (document, security) = if let Some(credential) = credential.as_ref() {
                 let metadata = fs::metadata(path).map_err(|_| {
                     WorkerFailure::new(
                         WorkerFailureKind::FileNotFound,
@@ -169,9 +169,16 @@ fn handle_command<'a>(
                         "PDF file could not be read",
                     )
                 })?;
-                pdfium.load_pdf_from_byte_vec(bytes, Some(credential.expose()))
+                let security = crate::pdf_permissions::read_mem_document_security(
+                    pdfium.bindings(),
+                    &bytes,
+                    Some(credential.expose()),
+                );
+                let document = pdfium.load_pdf_from_byte_vec(bytes, Some(credential.expose()));
+                (document, security)
             } else {
-                pdfium.load_pdf_from_file(path, None)
+                let document = pdfium.load_pdf_from_file(path, None);
+                (document, None)
             };
             let document = document.map_err(|error| map_load_error(error, credential.is_some()))?;
             let page_count = u32::from(document.pages().len());
@@ -181,19 +188,24 @@ fn handle_command<'a>(
                     "PDF contains no pages",
                 ));
             }
-            let protected = match document.permissions().security_handler_revision() {
-                Ok(PdfSecurityHandlerRevision::Unprotected) => false,
-                Ok(_) => true,
-                // pdfium-render 0.8.37 names revisions 2–4 only and reports AES-256 (R5/R6)
-                // as unknown; PDFium's -1 (unprotected) is always known, so this one is encrypted.
-                Err(PdfiumError::UnknownPdfSecurityHandlerRevision) => true,
-                Err(_) => {
-                    return Err(WorkerFailure::new(
+            // Read raw PDFium security handler revision & effective permissions directly:
+            // pdfium-render 0.8.37's `.permissions()` fails on AES-256 (R5/R6).
+            let (security_handler_revision, permissions_bits, _) = match security {
+                Some(security) => security,
+                None => crate::pdf_permissions::read_file_security(
+                    pdfium.bindings(),
+                    Path::new(path),
+                    credential.as_ref().map(|c| c.expose()),
+                )
+                .map_err(|_| {
+                    WorkerFailure::new(
                         WorkerFailureKind::UnsupportedSecurity,
                         "PDF security handler state could not be determined",
-                    ))
-                }
+                    )
+                })?,
             };
+            let protected = security_handler_revision
+                != crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION;
             let document_id = *next_document_id;
             *next_document_id = next_document_id.checked_add(1).ok_or_else(|| {
                 WorkerFailure::new(
@@ -214,6 +226,8 @@ fn handle_command<'a>(
                 document_id,
                 page_count,
                 protected,
+                security_handler_revision,
+                permissions_bits,
             })
         }
         WorkerCommand::CloseDocument { document_id } => {
@@ -1823,5 +1837,118 @@ mod tests {
         assert_eq!(meta.keywords, "rapor, İzmir");
         assert_eq!(meta.creator, "Antigravity Editör");
         assert_eq!(meta.producer, "Antigravity PDF Motoru");
+    }
+
+    #[test]
+    fn open_document_reports_raw_security_revision_and_permissions_for_aes256_r6() {
+        use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
+        use lopdf::{EncryptionState, EncryptionVersion, Object, Permissions};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let Ok(pdfium) = crate::pdf_engine::get_pdfium() else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("aes256-r6.pdf");
+        write_a4_text_pdf(&path);
+
+        let mut doc = lopdf::Document::load(&path).unwrap();
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal("worker-aes256-id"),
+                Object::string_literal("worker-aes256-id"),
+            ]),
+        );
+        let key = [0x42u8; 32];
+        let filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> =
+            BTreeMap::from([(b"StdCF".to_vec(), Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>)]);
+        let state = EncryptionState::try_from(EncryptionVersion::V5 {
+            encrypt_metadata: true,
+            crypt_filters: filters,
+            file_encryption_key: &key,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner-şifre",
+            user_password: "user-şifre",
+            permissions: Permissions::PRINTABLE | Permissions::FILLABLE,
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
+        doc.save(&path).unwrap();
+
+        let pdfium_state = Ok(pdfium);
+        let mut documents = HashMap::new();
+        let mut next_document_id = 1u64;
+
+        // Open with user password -> AES-256 R6, fill_forms allowed, modify denied.
+        let opened_user = handle_command(
+            &WorkerCommand::OpenDocument {
+                path: path.to_string_lossy().into_owned(),
+                credential: Some(
+                    crate::worker::ipc::WorkerCredential::new("user-şifre".to_string()).unwrap(),
+                ),
+            },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        match opened_user {
+            WorkerResult::DocumentOpened {
+                protected,
+                security_handler_revision,
+                permissions_bits,
+                ..
+            } => {
+                assert!(protected);
+                assert_eq!(security_handler_revision, 6);
+                let perms = crate::pdf_permissions::DocumentPermissions::from_pdfium_raw(
+                    security_handler_revision,
+                    permissions_bits,
+                );
+                assert!(perms.fill_forms);
+                assert!(perms.print);
+                assert!(!perms.modify);
+                assert!(!perms.annotate);
+                assert!(!perms.assemble);
+                assert!(!perms.author_forms);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        // Open with owner password -> AES-256 R6, all permissions granted.
+        let opened_owner = handle_command(
+            &WorkerCommand::OpenDocument {
+                path: path.to_string_lossy().into_owned(),
+                credential: Some(
+                    crate::worker::ipc::WorkerCredential::new("owner-şifre".to_string()).unwrap(),
+                ),
+            },
+            &pdfium_state,
+            &mut documents,
+            &mut next_document_id,
+            &[],
+        )
+        .unwrap();
+        match opened_owner {
+            WorkerResult::DocumentOpened {
+                protected,
+                security_handler_revision,
+                permissions_bits,
+                ..
+            } => {
+                assert!(protected);
+                assert_eq!(security_handler_revision, 6);
+                let perms = crate::pdf_permissions::DocumentPermissions::from_pdfium_raw(
+                    security_handler_revision,
+                    permissions_bits,
+                );
+                assert_eq!(perms, crate::pdf_permissions::DocumentPermissions::all());
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

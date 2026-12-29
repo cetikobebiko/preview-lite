@@ -276,6 +276,9 @@ fn main() {
                         1
                     },
                     protected: false,
+                    security_handler_revision:
+                        preview_alternative_lib::pdf_permissions::UNPROTECTED_SECURITY_REVISION,
+                    permissions_bits: preview_alternative_lib::pdf_permissions::ALL_PERMISSION_BITS,
                 })
             }
             preview_alternative_lib::worker::ipc::WorkerCommand::SearchTextPages {

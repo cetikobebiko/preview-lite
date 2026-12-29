@@ -1781,6 +1781,77 @@ where
     W: FnOnce(&Pdfium, &Path) -> Result<T, DocumentIoFailure>,
     V: FnOnce(&PdfDocument<'_>, &T) -> Result<(), DocumentIoFailure>,
 {
+    atomic_write_pdf_with_credential(operation, source_paths, target, None, write, validate)
+}
+
+fn read_security_revision_raw(
+    bindings: &dyn pdfium_render::prelude::PdfiumLibraryBindings,
+    path: &Path,
+    password: Option<&str>,
+) -> Result<i32, String> {
+    if let Some(path_str) = path.to_str() {
+        let handle = bindings.FPDF_LoadDocument(path_str, password);
+        if handle.is_null() {
+            return Err(format!(
+                "PDF güvenlik durumu okunamadı (PDFium hata kodu {})",
+                bindings.FPDF_GetLastError()
+            ));
+        }
+        let revision = bindings.FPDF_GetSecurityHandlerRevision(handle);
+        bindings.FPDF_CloseDocument(handle);
+        return Ok(revision);
+    }
+    let bytes = fs::read(path).map_err(|error| format!("PDF okunamadı: {error}"))?;
+    let handle = bindings.FPDF_LoadMemDocument(&bytes, password);
+    if handle.is_null() {
+        return Err(format!(
+            "PDF güvenlik durumu okunamadı (PDFium hata kodu {})",
+            bindings.FPDF_GetLastError()
+        ));
+    }
+    let revision = bindings.FPDF_GetSecurityHandlerRevision(handle);
+    bindings.FPDF_CloseDocument(handle);
+    Ok(revision)
+}
+
+fn verify_encryption_preserved_raw(
+    bindings: &dyn pdfium_render::prelude::PdfiumLibraryBindings,
+    output_path: &Path,
+    password: Option<&str>,
+    expected_revision: i32,
+) -> Result<(), String> {
+    let actual_revision = read_security_revision_raw(bindings, output_path, password)
+        .map_err(|detail| format!("Çıktı PDF güvenlik doğrulaması başarısız: {detail}"))?;
+    if actual_revision != expected_revision {
+        if expected_revision != -1 && actual_revision == -1 {
+            return Err(format!(
+                "Şifreli belge çıktısı şifrelemesini kaybetti (beklenen security handler revision: {expected_revision}, çıktı: {actual_revision})"
+            ));
+        }
+        return Err(format!(
+            "Belge çıktısının şifreleme sürümü değişti (beklenen: {expected_revision}, çıktı: {actual_revision})"
+        ));
+    }
+    Ok(())
+}
+
+/// [`atomic_write_pdf`] işleminin şifreli belge parolası destekleyen sürümü: geçici çıktıyı
+/// `password` ile PDFium'da yeniden açar ve birincil kaynak PDF'in
+/// `FPDF_GetSecurityHandlerRevision` değerinin çıktıda aynen korunduğunu doğrular (sessiz şifre
+/// çözmeyi engeller).
+pub(crate) fn atomic_write_pdf_with_credential<T, W, V>(
+    operation: &str,
+    source_paths: &[PathBuf],
+    target: &Path,
+    password: Option<&str>,
+    write: W,
+    validate: V,
+) -> Result<AtomicWriteReport, DocumentIoError>
+where
+    W: FnOnce(&Pdfium, &Path) -> Result<T, DocumentIoFailure>,
+    V: FnOnce(&PdfDocument<'_>, &T) -> Result<(), DocumentIoFailure>,
+{
+    let primary_source = source_paths.first().cloned();
     atomic_write_with(
         operation,
         source_paths,
@@ -1789,7 +1860,22 @@ where
         |temp, expected| {
             validate_general_pdf(temp)?;
             with_pdfium(|pdfium| {
-                let document = pdfium.load_pdf_from_file(temp, None).map_err(|error| {
+                if let Some(source) = primary_source.as_deref() {
+                    let expected_revision =
+                        read_security_revision_raw(pdfium.bindings(), source, password).map_err(
+                            |detail| DocumentIoFailure::new(DocumentIoStage::ValidateOpen, detail),
+                        )?;
+                    verify_encryption_preserved_raw(
+                        pdfium.bindings(),
+                        temp,
+                        password,
+                        expected_revision,
+                    )
+                    .map_err(|detail| {
+                        DocumentIoFailure::new(DocumentIoStage::ValidateInvariant, detail)
+                    })?;
+                }
+                let document = pdfium.load_pdf_from_file(temp, password).map_err(|error| {
                     DocumentIoFailure::new(
                         DocumentIoStage::ValidateOpen,
                         format!("Temp PDF PDFium ile yeniden açılamadı: {error}"),
@@ -3851,4 +3937,129 @@ fn verified_publication_rejects_same_digest_identity_replacement() {
 
     assert_eq!(error.state, CommitState::OriginalPreserved);
     assert_eq!(fs::read(&target).unwrap(), b"%PDF-same-bytes");
+}
+
+#[test]
+fn atomic_write_pdf_with_credential_preserves_encryption_and_rejects_silent_decryption() {
+    use lopdf::{
+        dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+    };
+
+    // The PDFium-free `document_io_fs` binary deliberately stubs `with_pdfium` to Err.
+    if with_pdfium(|_| Ok::<(), String>(())).is_err() {
+        return;
+    }
+
+    let mut plain = Document::with_version("1.7");
+    let pages_id = plain.new_object_id();
+    let content_id =
+        plain.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (hi) Tj ET".to_vec()));
+    let page_id = plain.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        "Contents" => content_id,
+    });
+    plain.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = plain.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+    plain.trailer.set("Root", catalog_id);
+    let mut plain_bytes = Vec::new();
+    plain.save_to(&mut plain_bytes).unwrap();
+
+    let mut enc = Document::load_mem(&plain_bytes).unwrap();
+    enc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::string_literal("doc-io-enc-id"),
+            Object::string_literal("doc-io-enc-id"),
+        ]),
+    );
+    let state = EncryptionState::try_from(EncryptionVersion::V2 {
+        document: &enc,
+        owner_password: "owner-pw",
+        user_password: "user-pw",
+        key_length: 128,
+        permissions: Permissions::all(),
+    })
+    .unwrap();
+    enc.encrypt(&state).unwrap();
+    let mut enc_bytes = Vec::new();
+    enc.save_to(&mut enc_bytes).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("encrypted.pdf");
+    fs::write(&target, &enc_bytes).unwrap();
+
+    // 1. Silent decryption in temp must be rejected at ValidateInvariant, leaving target untouched.
+    let plain_copy = plain_bytes.clone();
+    let stripped = atomic_write_pdf_with_credential(
+        "test_strip_encryption",
+        std::slice::from_ref(&target),
+        &target,
+        Some("user-pw"),
+        move |_, temp| {
+            fs::write(temp, &plain_copy).map_err(|e| DocumentIoFailure::write(e.to_string()))?;
+            Ok(())
+        },
+        |_, ()| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(stripped.stage, DocumentIoStage::ValidateInvariant);
+    assert_eq!(stripped.state, CommitState::OriginalPreserved);
+    assert!(
+        stripped.detail.contains("şifrelemesini kaybetti"),
+        "{}",
+        stripped.detail
+    );
+    assert_eq!(fs::read(&target).unwrap(), enc_bytes);
+
+    // 2. Preserving encryption succeeds and commits the encrypted output.
+    let enc_copy = enc_bytes.clone();
+    let report = atomic_write_pdf_with_credential(
+        "test_preserve_encryption",
+        std::slice::from_ref(&target),
+        &target,
+        Some("user-pw"),
+        move |_, temp| {
+            let previous = Document::load_mem_with_options(
+                &enc_copy,
+                lopdf::LoadOptions::with_password("user-pw"),
+            )
+            .map_err(|e| DocumentIoFailure::write(e.to_string()))?;
+            let mut inc = lopdf::IncrementalDocument::create_from(enc_copy, previous);
+            let info_id = inc.new_document.add_object(dictionary! {
+                "Title" => lopdf::text_string("Encrypted Commit"),
+            });
+            inc.new_document.trailer.set("Info", info_id);
+            let mut out = File::create(temp).map_err(|e| DocumentIoFailure::write(e.to_string()))?;
+            inc.save_to(&mut out)
+                .map_err(|e| DocumentIoFailure::write(e.to_string()))?;
+            Ok(())
+        },
+        |document, ()| {
+            assert_eq!(document.pages().len(), 1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        report.state,
+        CommitState::NewCommitted | CommitState::NewCommittedDurabilityUnconfirmed
+    ));
+    with_pdfium(|pdfium| -> Result<(), String> {
+        verify_encryption_preserved_raw(pdfium.bindings(), &target, Some("user-pw"), 3)?;
+        assert!(
+            pdfium.load_pdf_from_file(&target, None).is_err(),
+            "committed PDF must still require password"
+        );
+        Ok(())
+    })
+    .unwrap();
 }
