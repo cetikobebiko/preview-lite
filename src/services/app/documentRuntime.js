@@ -218,7 +218,16 @@ export function createDocumentRuntime({
     void getSessionPdfMetadata(snapshot.id, snapshot.contentGeneration)
       .then((metadata) => {
         if (documentSession.activeSessionId === snapshot.id
-          && documentSession.contentGeneration === snapshot.contentGeneration) viewer.pdfMetadata = metadata;
+          && documentSession.contentGeneration === snapshot.contentGeneration) {
+          viewer.pdfMetadata = {
+            title: metadata?.title ?? "",
+            author: metadata?.author ?? "",
+            subject: metadata?.subject ?? "",
+            keywords: metadata?.keywords ?? "",
+            creator: metadata?.creator ?? "",
+            producer: metadata?.producer ?? "",
+          };
+        }
       })
       .catch((error) => console.warn("PDF metadata yenilenemedi:", error));
     const pageCount = await getSessionPageCount(snapshot.id, snapshot.contentGeneration);

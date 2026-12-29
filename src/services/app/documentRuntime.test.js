@@ -9,7 +9,7 @@ vi.mock("../../configManager.js", () => ({
 vi.mock("../backend/index.js", async (importOriginal) => ({
   ...(await importOriginal()),
   getSessionPageCount: vi.fn(async () => 3),
-  getSessionPdfMetadata: vi.fn(async () => ({ title: "", author: "", subject: "", keywords: "", creator: "" })),
+  getSessionPdfMetadata: vi.fn(async () => ({ title: "", author: "", subject: "", keywords: "", creator: "", producer: "" })),
   getSessionPageLabels: vi.fn(async () => [
     { startPage: 0, style: "lower_roman", prefix: "", firstNumber: 1 },
     { startPage: 1, style: "decimal", prefix: "", firstNumber: 1 },
@@ -17,7 +17,7 @@ vi.mock("../backend/index.js", async (importOriginal) => ({
 }));
 
 const { createDocumentRuntime } = await import("./documentRuntime.js");
-const { getSessionPageLabels } = await import("../backend/index.js");
+const { getSessionPageLabels, getSessionPdfMetadata } = await import("../backend/index.js");
 
 function setup(activeSessionId = "doc-a") {
   const documentSession = {
@@ -85,5 +85,43 @@ describe("documentRuntime.applyMutationSnapshot page remapping", () => {
     release([{ startPage: 0, style: "upper_alpha", prefix: "", firstNumber: 1 }]);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(viewer.pageLabels).toBeUndefined();
+  });
+
+  it("refreshes pdfMetadata with creator and producer and defaults missing producer to empty string", async () => {
+    const { runtime, viewer } = setup();
+    getSessionPdfMetadata.mockResolvedValueOnce({
+      title: "T",
+      author: "A",
+      subject: "S",
+      keywords: "K",
+      creator: "C",
+      producer: "P",
+    });
+    await runtime.applyMutationSnapshot({ id: "doc-a", contentGeneration: 2, stateRevision: 5 });
+    await vi.waitFor(() => expect(viewer.pdfMetadata).toEqual({
+      title: "T",
+      author: "A",
+      subject: "S",
+      keywords: "K",
+      creator: "C",
+      producer: "P",
+    }));
+
+    getSessionPdfMetadata.mockResolvedValueOnce({
+      title: "T2",
+      author: "A2",
+      subject: "S2",
+      keywords: "K2",
+      creator: "C2",
+    });
+    await runtime.applyMutationSnapshot({ id: "doc-a", contentGeneration: 2, stateRevision: 6 });
+    await vi.waitFor(() => expect(viewer.pdfMetadata).toEqual({
+      title: "T2",
+      author: "A2",
+      subject: "S2",
+      keywords: "K2",
+      creator: "C2",
+      producer: "",
+    }));
   });
 });

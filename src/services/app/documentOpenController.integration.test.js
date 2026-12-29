@@ -123,7 +123,7 @@ function createHarness({ initialActive = null, decision = { action: "discard" } 
     flipV: false,
     outlineList: [],
     pageLabels: [],
-    pdfMetadata: { title: "", author: "", subject: "", keywords: "", creator: "" },
+    pdfMetadata: { title: "", author: "", subject: "", keywords: "", creator: "", producer: "" },
     isDocumentLoading: false,
     isRendering: false,
   };
@@ -138,7 +138,7 @@ function createHarness({ initialActive = null, decision = { action: "discard" } 
   const onDocumentOpened = vi.fn();
   const chooseTransition = vi.fn(async () => decision);
   const getOutline = vi.fn(async () => []);
-  const getMetadata = vi.fn(async () => ({ title: "", author: "", subject: "", keywords: "", creator: "" }));
+  const getMetadata = vi.fn(async () => ({ title: "", author: "", subject: "", keywords: "", creator: "", producer: "" }));
   const getPageLabels = vi.fn(async () => []);
   const addRecentFile = vi.fn(async () => {});
   const applyBackendSessionSnapshot = vi.fn((next) => {

@@ -27,6 +27,17 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-29, Item 28 (Metadata: Editable Creator & Producer + XMP Creation):
+> `get_session_pdf_metadata` (`getSessionPdfMetadata`) returns all 6 string fields
+> `{ title, author, subject, keywords, creator, producer }` from PDFium (frontend normalizes
+> missing `producer` defensively via `?? ""`). `update_session_metadata` (`updateSessionMetadata`)
+> extends `documentMetadataEdit` (`DocumentMetadataEdit`) to require all 6 strings
+> `{ title, author, subject, keywords, creator, producer }` (unknown keys rejected pre-invoke in
+> `contracts.js`). It runs as `MutationRecipe::SetMetadata` inside the isolated job worker via
+> incremental `StructureWriter`, updates `/Info` and existing XMP (or creates an uncompressed
+> ISO 32000-2 `/Type /Metadata /Subtype /XML` XMP packet when absent and at least one field is
+> non-empty), and verifies all 6 fields by PDFium readback.
+
 > Current-state note — 2026-12-28, Item 27 (Split PDF by Max File Size):
 > A new isolated session snapshot job command `split_session_pdf_by_size`
 > (`splitSessionPdfBySize`, `PROTECTED_CONTRACT_IDS`) is registered in `generate_handler!`:
