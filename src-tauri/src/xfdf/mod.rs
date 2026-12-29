@@ -18,11 +18,15 @@ pub mod fdf;
 pub(crate) mod richtext;
 
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
-    DocumentIoStage,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure, DocumentIoStage,
 };
 use crate::document_structure::{
-    check_page_count, read_bounded_bytes, StructureWriter, MAX_STRUCTURE_INPUT_BYTES,
+    check_page_count_with_permission, read_bounded_bytes, StructureWriter,
+    MAX_STRUCTURE_INPUT_BYTES,
+};
+use crate::pdf_permissions::{
+    read_file_security, RequiredPermission, UNPROTECTED_SECURITY_REVISION,
 };
 use crate::forms::fill::{FormFieldEdit, FormFieldValue};
 use crate::forms::{
@@ -2350,13 +2354,25 @@ fn persist_field_rich_values_report(
 ) -> Result<AtomicWriteReport, DocumentIoError> {
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+    atomic_write_pdf_with_credential(
         "import_xfdf_field_rv",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
-            let mut writer = StructureWriter::load(&source, "form zengin metin (/RV) yazımı")?;
-            let page_count = check_page_count(pdfium, &source, &writer)?;
+            let mut writer = StructureWriter::load_with_credential(
+                &source,
+                password_for_write.as_deref(),
+                "form zengin metin (/RV) yazımı",
+            )?;
+            let page_count = check_page_count_with_permission(
+                pdfium,
+                &source,
+                password_for_write.as_deref(),
+                RequiredPermission::FillForms,
+                &writer,
+            )?;
             let catalog_id = writer.catalog_id()?;
             let acroform_obj = writer
                 .dict(catalog_id)?
@@ -2365,7 +2381,7 @@ fn persist_field_rich_values_report(
                 .cloned();
             let Some(acroform_obj) = acroform_obj else {
                 writer.finish(temp)?;
-                return Ok((page_count, password.clone()));
+                return Ok((page_count, password_for_write.clone()));
             };
             let fields_list: Vec<Object> = {
                 let acro_dict = writer
@@ -2465,7 +2481,7 @@ fn persist_field_rich_values_report(
                 })?;
             }
             writer.finish(temp)?;
-            Ok((page_count, password.clone()))
+            Ok((page_count, password_for_write.clone()))
         },
         move |document, (page_count, _)| {
             if usize::from(document.pages().len()) != *page_count {
@@ -2505,6 +2521,20 @@ pub(crate) fn import_bytes_report_with_summary(
     let path = PathBuf::from(&file_path);
     let (edits, field_rich_values, annotations) =
         crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+            let (security_revision, _bits, permissions) =
+                read_file_security(pdfium.bindings(), &path, password.as_deref())?;
+            if security_revision != UNPROTECTED_SECURITY_REVISION {
+                if !data.fields.is_empty() && !permissions.allows(RequiredPermission::FillForms) {
+                    return Err(RequiredPermission::FillForms
+                        .denied_message(Some("XFDF/FDF form alanı içe aktarma")));
+                }
+                if !data.annotations.is_empty()
+                    && !permissions.allows(RequiredPermission::Annotate)
+                {
+                    return Err(RequiredPermission::Annotate
+                        .denied_message(Some("XFDF/FDF açıklama içe aktarma")));
+                }
+            }
             let document =
                 crate::pdf_engine::open_pdfium_doc(pdfium, &file_path, password.as_deref())?;
             let page_count = u32::from(document.pages().len());

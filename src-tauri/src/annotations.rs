@@ -7,10 +7,11 @@ pub(crate) use enrich::enrich_page_annotations;
 pub(crate) use structured::add_annotation_reply_report;
 
 use crate::document_io::{
-    atomic_write_pdf, ensure_unprotected, AtomicWriteReport, CommitState, DocumentIoError,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
     DocumentIoFailure, DocumentIoStage,
 };
-use crate::incremental_save::{save_mutation_for_pages, RawDocument, RawPage};
+use crate::incremental_save::{save_mutation_for_pages_with_credential, RawDocument, RawPage};
+use crate::pdf_permissions::RequiredPermission;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::os::raw::c_int;
@@ -1231,10 +1232,13 @@ pub(crate) fn add_annotation_with_options_report(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+
+    atomic_write_pdf_with_credential(
         "add_annotation",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
             // Okumalar (görüntü dönüşümü, önceki parmak izleri) pdfium-render ile aynı dosyanın ayrı
             // bir açılışında yapılır; düzenleme ve artımlı kayıt ham PDFium ile (`RawDocument`),
@@ -1243,10 +1247,9 @@ pub(crate) fn add_annotation_with_options_report(
                 let reader = open_pdfium_doc(
                     pdfium,
                     source.to_string_lossy().as_ref(),
-                    password.as_deref(),
+                    password_for_write.as_deref(),
                 )
                 .map_err(DocumentIoFailure::preflight)?;
-                ensure_unprotected(&reader)?;
                 let page_count = validate_page_index(&reader, page_index)?;
                 let before = page_annotation_fingerprints(&reader, page_index as u16)?;
                 let page = reader.pages().get(page_index as u16).map_err(|error| {
@@ -1288,7 +1291,12 @@ pub(crate) fn add_annotation_with_options_report(
                 }
             };
             let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+            let document = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                password_for_write.as_deref(),
+                RequiredPermission::Annotate,
+            )?;
             let nm = new_annotation_nm();
             let saved_bounds = {
                 let page = RawPage::load(&document, page_index)?;
@@ -1338,7 +1346,13 @@ pub(crate) fn add_annotation_with_options_report(
                 let rect = RawAnnotation::get(&page, count - 1)?.rect()?;
                 rect
             };
-            let mode = save_mutation_for_pages(&document, &source, temp, &[page_index])?;
+            let mode = save_mutation_for_pages_with_credential(
+                &document,
+                &source,
+                temp,
+                &[page_index],
+                password_for_write.as_deref(),
+            )?;
             tracing::info!(operation = "add_annotation", write_mode = ?mode, "Annotation eklendi");
             let expected = AnnotationFingerprint {
                 annotation_type: expected_type.clone(),
@@ -1423,15 +1437,21 @@ pub(crate) fn import_annotations_report(
 
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+    atomic_write_pdf_with_credential(
         "import_annotations",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
             let bindings = pdfium.bindings();
             let (page_count, existing_counts, existing_nms_by_page) = {
-                let document =
-                    RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+                let document = RawDocument::open_for_mutation_with_permission(
+                    bindings,
+                    &source,
+                    password_for_write.as_deref(),
+                    RequiredPermission::Annotate,
+                )?;
                 let page_count = u32::from(document.page_count()?);
                 let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
                 let mut nms_by_page: HashMap<u32, HashSet<String>> = HashMap::new();
@@ -1555,8 +1575,12 @@ pub(crate) fn import_annotations_report(
             let mut stage1_file: Option<tempfile::NamedTempFile> = None;
 
             if run_step1 {
-                let document =
-                    RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+                let document = RawDocument::open_for_mutation_with_permission(
+                    bindings,
+                    &source,
+                    password_for_write.as_deref(),
+                    RequiredPermission::Annotate,
+                )?;
                 let affected_step1_pages: Vec<u32> = step1_by_page.keys().copied().collect();
                 for (page_index, page_annotations) in step1_by_page {
                     let page = RawPage::load(&document, page_index)?;
@@ -1703,11 +1727,12 @@ pub(crate) fn import_annotations_report(
                 } else {
                     temp.to_path_buf()
                 };
-                let mode = save_mutation_for_pages(
+                let mode = save_mutation_for_pages_with_credential(
                     &document,
                     &source,
                     &step1_target,
                     &affected_step1_pages,
+                    password_for_write.as_deref(),
                 )?;
                 tracing::info!(
                     operation = "import_annotations",
@@ -1726,7 +1751,7 @@ pub(crate) fn import_annotations_report(
                     pdfium,
                     step2_source,
                     temp,
-                    password.as_deref(),
+                    password_for_write.as_deref(),
                     &step1_patches,
                     &step2_annotations,
                 )?;
@@ -3020,6 +3045,217 @@ mod tests {
                     "imported non-Text annotation {i} missing /AP"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn encrypted_classic_annotations_and_import_enforce_annotate_permission_and_preserve_encryption()
+    {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Rc4_128,
+            Aes128,
+            Aes256,
+        }
+
+        let base_bytes = fs::read(fixture()).unwrap();
+        let encrypt = |kind: Kind, owner: &str, user: &str, perms: Permissions| -> (Vec<u8>, i32) {
+            let mut doc = Document::load_mem(&base_bytes).unwrap();
+            if !doc.trailer.has(b"ID") {
+                doc.trailer.set(
+                    "ID",
+                    Object::Array(vec![
+                        Object::string_literal("annot-enc-id"),
+                        Object::string_literal("annot-enc-id"),
+                    ]),
+                );
+            }
+            let key = [0x51u8; 32];
+            let (version, rev) = match kind {
+                Kind::Rc4_128 => (
+                    EncryptionVersion::V2 {
+                        document: &doc,
+                        owner_password: owner,
+                        user_password: user,
+                        key_length: 128,
+                        permissions: perms,
+                    },
+                    3,
+                ),
+                Kind::Aes128 => (
+                    EncryptionVersion::V4 {
+                        document: &doc,
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    4,
+                ),
+                Kind::Aes256 => (
+                    EncryptionVersion::V5 {
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        file_encryption_key: &key,
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    6,
+                ),
+            };
+            let state = EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            (out, rev)
+        };
+
+        for (kind, owner_pw, user_pw) in [
+            (Kind::Rc4_128, "a-rc4-owner", "a-rc4-user"),
+            (Kind::Aes128, "a-aes128-owner", "a-aes128-user"),
+            (Kind::Aes256, "Sahip-ığü", "Kullanıcı-şç"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+
+            // 1. FILLABLE only (no ANNOTABLE) -> classic add_annotation & import_annotations refused unchanged.
+            let (restricted_bytes, expected_rev) =
+                encrypt(kind, owner_pw, user_pw, Permissions::FILLABLE);
+            let restricted_path = dir.path().join("restricted.pdf");
+            fs::write(&restricted_path, &restricted_bytes).unwrap();
+
+            let err = add_annotation_with_options_report(
+                restricted_path.to_string_lossy().into_owned(),
+                0,
+                "Highlight".into(),
+                NormalizedPageRect {
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.3,
+                    height: 0.05,
+                },
+                None,
+                "#ffeb3b".into(),
+                Some("Reddedilmeli".into()),
+                None,
+                Some(user_pw.into()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("güvenlik izinleri"), "{err}");
+            assert_eq!(fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            let batch_one = vec![crate::xfdf::XfdfAnnotation {
+                kind: crate::xfdf::AnnotKind::Text,
+                page: 0,
+                rect: [60.0, 120.0, 84.0, 144.0],
+                color: Some([255, 210, 0]),
+                interior_color: None,
+                opacity: None,
+                contents: Some("Not".into()),
+                rich_text: None,
+                default_style: None,
+                default_appearance: None,
+                title: Some("Tester".into()),
+                subject: None,
+                name: Some("enc-note-1".into()),
+                creation_date: None,
+                date: None,
+                in_reply_to: None,
+                reply_type: None,
+                width: None,
+                coords: Vec::new(),
+                ink: Vec::new(),
+                line: None,
+                line_endings: None,
+                vertices: Vec::new(),
+                stamp_name: None,
+            }];
+            let imp_err = import_annotations_report(
+                restricted_path.to_string_lossy().into_owned(),
+                batch_one.clone(),
+                Some(user_pw.into()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(imp_err.contains("güvenlik izinleri"), "{imp_err}");
+            assert_eq!(fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // 2. ANNOTABLE granted -> classic Highlight + import_annotations_report succeed
+            //    and preserve encryption revision & both passwords.
+            let (permitted_bytes, _) = encrypt(kind, owner_pw, user_pw, Permissions::ANNOTABLE);
+            let permitted_path = dir.path().join("permitted.pdf");
+            fs::write(&permitted_path, &permitted_bytes).unwrap();
+
+            add_annotation_with_options_report(
+                permitted_path.to_string_lossy().into_owned(),
+                0,
+                "Highlight".into(),
+                NormalizedPageRect {
+                    x: 0.1,
+                    y: 0.15,
+                    width: 0.3,
+                    height: 0.05,
+                },
+                None,
+                "#ffeb3b".into(),
+                Some("Şifreli Vurgu".into()),
+                None,
+                Some(user_pw.into()),
+            )
+            .unwrap();
+
+            import_annotations_report(
+                permitted_path.to_string_lossy().into_owned(),
+                batch_one,
+                Some(user_pw.into()),
+            )
+            .unwrap();
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(user_pw),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(owner_pw),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&permitted_path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&permitted_path, Some(user_pw))
+                    .map_err(|e| e.to_string())?;
+                let page = doc.pages().get(0).map_err(|e| e.to_string())?;
+                let contents: Vec<String> = page
+                    .annotations()
+                    .iter()
+                    .filter_map(|a| a.contents())
+                    .collect();
+                assert!(contents.iter().any(|c| c == "Şifreli Vurgu"), "{contents:?}");
+                assert!(contents.iter().any(|c| c == "Not"), "{contents:?}");
+                Ok(())
+            })
+            .unwrap();
         }
     }
 }

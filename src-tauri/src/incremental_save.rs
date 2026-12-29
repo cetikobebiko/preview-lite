@@ -60,7 +60,6 @@ impl<'b> RawDocument<'b> {
     /// Bir mutasyon için açar: yol UTF-8 olmalı, PDFium belgeyi verilen parola ile açabilmeli ve
     /// şifreliyse `required` izni belgede açık olmalıdır (ham PDFium binding'leriyle kontrol
     /// edilir; `pdfium-render` `.permissions()` AES-256 R5/R6'da başarısız olur).
-    #[allow(dead_code)] // Wave 2 PDFium mutasyon modülleri tarafından kullanılacak
     pub(crate) fn open_for_mutation_with_permission(
         bindings: &'b dyn PdfiumLibraryBindings,
         source: &Path,
@@ -88,6 +87,7 @@ impl<'b> RawDocument<'b> {
 
     /// Bir mutasyon için açar: yol UTF-8 olmalı, PDFium belgeyi açabilmeli ve belge şifresiz
     /// olmalı (şifreli belge mutasyonları henüz desteklenmiyor; `ensure_unprotected` ile aynı).
+    #[cfg(test)]
     pub(crate) fn open_for_mutation(
         bindings: &'b dyn PdfiumLibraryBindings,
         source: &Path,

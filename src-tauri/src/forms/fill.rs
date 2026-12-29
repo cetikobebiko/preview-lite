@@ -37,9 +37,11 @@ use super::{
     MAX_FORM_TEXT_CHARS, SESSION_FORM_FILL_INVALID,
 };
 use crate::document_io::{
-    atomic_write_pdf, AtomicWriteReport, CommitState, DocumentIoError, DocumentIoFailure,
+    atomic_write_pdf_with_credential, AtomicWriteReport, CommitState, DocumentIoError,
+    DocumentIoFailure,
 };
 use crate::incremental_save::{self, RawDocument};
+use crate::pdf_permissions::{RequiredPermission, DOCUMENT_SESSION_PERMISSION_DENIED};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -223,10 +225,11 @@ pub(crate) fn fill_form_fields_report_with_warnings(
     let source = path.clone();
     let typed_error: Cell<Option<&'static str>> = Cell::new(None);
     let warnings_slot: RefCell<Vec<FormAppearanceWarning>> = RefCell::new(Vec::new());
-    let result = atomic_write_pdf(
+    let result = atomic_write_pdf_with_credential(
         OPERATION,
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         |pdfium, temp| {
             let (expected, warnings) = fill_and_save(
                 pdfium.bindings(),
@@ -358,16 +361,20 @@ fn fill_and_save(
     temp: &Path,
     error_code: &Cell<Option<&'static str>>,
 ) -> Result<(Vec<ExpectedWidget>, Vec<FormAppearanceWarning>), DocumentIoFailure> {
-    let source = source
+    let source_str = source
         .to_str()
         .ok_or_else(|| DocumentIoFailure::preflight("PDF yolu UTF-8 değil"))?;
-    let document = RawDocument::open(bindings, source, password)
-        .ok_or_else(|| DocumentIoFailure::preflight("PDF form yazımı için açılamadı"))?;
-    if bindings.FPDF_GetSecurityHandlerRevision(document.handle) != -1 {
-        return Err(DocumentIoFailure::preflight(
-            "Şifreli PDF mutasyonları henüz desteklenmiyor",
-        ));
-    }
+    let document = RawDocument::open_for_mutation_with_permission(
+        bindings,
+        source,
+        password,
+        RequiredPermission::FillForms,
+    )
+    .inspect_err(|failure| {
+        if failure.detail.contains("güvenlik izinleri") {
+            error_code.set(Some(DOCUMENT_SESSION_PERMISSION_DENIED));
+        }
+    })?;
     check_form_type_for_mutation(
         bindings.FPDF_GetFormType(document.handle),
         SESSION_FORM_FILL_INVALID,
@@ -409,7 +416,7 @@ fn fill_and_save(
         }
     }
 
-    let fields = scan_fields(bindings, source, password)?;
+    let fields = scan_fields(bindings, source_str, password)?;
     let calculated = recalculate(&fields, &edited)?;
     let mut writes_by_page: BTreeMap<u32, Vec<&CalculatedValue>> = BTreeMap::new();
     for write in &calculated {
@@ -466,11 +473,12 @@ fn fill_and_save(
     }
 
     let affected_pages: Vec<u32> = expected.iter().map(|item| item.page_index).collect();
-    let mode = incremental_save::save_mutation_for_pages(
+    let mode = incremental_save::save_mutation_for_pages_with_credential(
         &document,
-        Path::new(source),
+        source,
         temp,
         &affected_pages,
+        password,
     )?;
     let appearance_warnings = detect_undrawn_glyphs(bindings, temp, password, &glyph_targets);
     tracing::info!(
@@ -2495,5 +2503,160 @@ mod tests {
             warnings.iter().all(|w| w.field_name != "turkish"),
             "patched macOS arm64 should draw Turkish glyphs cleanly: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn encrypted_form_fill_enforces_fill_forms_permission_and_preserves_encryption() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
+        use std::sync::Arc;
+
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Rc4_128,
+            Aes128,
+            Aes256,
+        }
+
+        let base_dir = tempfile::tempdir().unwrap();
+        let base_path = base_dir.path().join("base-form.pdf");
+        let mut f = FormFixture::new();
+        f.widget(
+            dictionary! { "FT" => "Tx", "T" => string("customer") },
+            [50.0, 700.0, 250.0, 725.0],
+        );
+        f.save(&base_path, true);
+        let base_bytes = std::fs::read(&base_path).unwrap();
+
+        let encrypt = |kind: Kind, owner: &str, user: &str, perms: Permissions| -> (Vec<u8>, i32) {
+            let mut doc = Document::load_mem(&base_bytes).unwrap();
+            if !doc.trailer.has(b"ID") {
+                doc.trailer.set(
+                    "ID",
+                    Object::Array(vec![
+                        Object::string_literal("fill-enc-id"),
+                        Object::string_literal("fill-enc-id"),
+                    ]),
+                );
+            }
+            let key = [0x71u8; 32];
+            let (version, rev) = match kind {
+                Kind::Rc4_128 => (
+                    EncryptionVersion::V2 {
+                        document: &doc,
+                        owner_password: owner,
+                        user_password: user,
+                        key_length: 128,
+                        permissions: perms,
+                    },
+                    3,
+                ),
+                Kind::Aes128 => (
+                    EncryptionVersion::V4 {
+                        document: &doc,
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    4,
+                ),
+                Kind::Aes256 => (
+                    EncryptionVersion::V5 {
+                        encrypt_metadata: true,
+                        crypt_filters: BTreeMap::from([(
+                            b"StdCF".to_vec(),
+                            Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                        )]),
+                        file_encryption_key: &key,
+                        stream_filter: b"StdCF".to_vec(),
+                        string_filter: b"StdCF".to_vec(),
+                        owner_password: owner,
+                        user_password: user,
+                        permissions: perms,
+                    },
+                    6,
+                ),
+            };
+            let state = EncryptionState::try_from(version).unwrap();
+            doc.encrypt(&state).unwrap();
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            (out, rev)
+        };
+
+        for (kind, owner_pw, user_pw) in [
+            (Kind::Rc4_128, "ff-rc4-owner", "ff-rc4-user"),
+            (Kind::Aes128, "ff-aes128-owner", "ff-aes128-user"),
+            (Kind::Aes256, "Sahip-Form", "Kullanıcı-Form-ğş"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+
+            // 1. PRINTABLE only (no FILLABLE): rejected with DOCUMENT_SESSION_PERMISSION_DENIED, bytes unchanged.
+            let (restricted_bytes, expected_rev) =
+                encrypt(kind, owner_pw, user_pw, Permissions::PRINTABLE);
+            let restricted_path = dir.path().join("restricted.pdf");
+            std::fs::write(&restricted_path, &restricted_bytes).unwrap();
+            let err = fill_form_fields_report_with_warnings(
+                restricted_path.to_string_lossy().into_owned(),
+                vec![edit(0, 0, "customer", text("Blocked"))],
+                Some(user_pw.into()),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, DOCUMENT_SESSION_PERMISSION_DENIED);
+            assert!(err.detail.contains("güvenlik izinleri"), "{}", err.detail);
+            assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // Wrong password rejected unchanged.
+            assert!(fill_form_fields_report_with_warnings(
+                restricted_path.to_string_lossy().into_owned(),
+                vec![edit(0, 0, "customer", text("WrongPw"))],
+                Some("wrong".into()),
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // 2. FILLABLE only (without MODIFIABLE/ANNOTABLE): succeeds and preserves encryption.
+            let (permitted_bytes, _) = encrypt(kind, owner_pw, user_pw, Permissions::FILLABLE);
+            let permitted_path = dir.path().join("permitted.pdf");
+            std::fs::write(&permitted_path, &permitted_bytes).unwrap();
+
+            fill_form_fields_report_with_warnings(
+                permitted_path.to_string_lossy().into_owned(),
+                vec![edit(0, 0, "customer", text("Ada Lovelace"))],
+                Some(user_pw.into()),
+            )
+            .unwrap();
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(user_pw),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(owner_pw),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&permitted_path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&permitted_path, Some(user_pw))
+                    .map_err(|e| e.to_string())?;
+                let widgets = crate::forms::read_page_form_fields(&doc, 0)
+                    .map_err(|e| format!("{e:?}"))?;
+                assert_eq!(widgets[0].value.as_deref(), Some("Ada Lovelace"));
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }

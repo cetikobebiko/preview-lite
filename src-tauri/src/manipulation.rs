@@ -1,12 +1,15 @@
 mod import_fixup;
 
 use crate::document_io::{
-    atomic_write_pdf, ensure_unprotected, AtomicWriteReport, CommitState, DocumentIoError,
-    DocumentIoFailure, DocumentIoStage,
+    atomic_write_pdf, atomic_write_pdf_with_credential, ensure_unprotected, AtomicWriteReport,
+    CommitState, DocumentIoError, DocumentIoFailure, DocumentIoStage,
 };
 use crate::incremental_save::{
-    find_xref_inconsistency, read_appended_section, save_mutation_for_pages,
+    find_xref_inconsistency, read_appended_section, save_mutation_for_pages_with_credential,
     validate_appended_section, InputFingerprint, RawDocument, RawPage, WriteMode,
+};
+use crate::pdf_permissions::{
+    read_file_security, RequiredPermission, UNPROTECTED_SECURITY_REVISION,
 };
 use pdfium_render::prelude::*;
 use std::collections::HashSet;
@@ -55,8 +58,10 @@ fn save_logged(
     source: &Path,
     temp: &Path,
     affected_pages: &[u32],
+    password: Option<&str>,
 ) -> Result<WriteMode, DocumentIoFailure> {
-    let mode = save_mutation_for_pages(document, source, temp, affected_pages)?;
+    let mode =
+        save_mutation_for_pages_with_credential(document, source, temp, affected_pages, password)?;
     tracing::info!(operation, write_mode = ?mode, "Sayfa mutasyonu kaydedildi");
     Ok(mode)
 }
@@ -303,6 +308,24 @@ fn page_tree_only(
     }
 }
 
+/// Önceki XRef akışından yeni artımlı trailer'a taşınmaması gereken iç anahtarlar.
+const STALE_REORDER_TRAILER_KEYS: &[&[u8]] = &[
+    b"XRefStm",
+    b"Type",
+    b"W",
+    b"Index",
+    b"Length",
+    b"Filter",
+    b"DecodeParms",
+    b"DL",
+    b"F",
+    b"FFilter",
+    b"FDecodeParms",
+];
+
+/// Tek bir akışın açılma üst sınırı (64 MiB).
+const MAX_DECOMPRESSED_REORDER_STREAM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Writes the reordered document to `temp` as an incremental update of `input`. `input` is
 /// consumed so the bytes are held once; the output goes straight to the file and is checked
 /// from disk.
@@ -311,19 +334,43 @@ fn reorder_incrementally(
     order: &[u32],
     page_count: usize,
     temp: &Path,
+    password: Option<&str>,
 ) -> Result<(), String> {
     if let Some(reason) = find_xref_inconsistency(&input) {
         return Err(format!("xref zinciri onarım gerektiriyor: {reason}"));
     }
-    let previous = lopdf::Document::load_mem_with_options(
-        &input,
-        lopdf::LoadOptions::with_filter(page_tree_only),
-    )
-    .map_err(|error| format!("lopdf açamadı: {error}"))?;
-    // lopdf 0.45 decrypts empty-user-password files on load; the bytes on disk are still
-    // encrypted, so plain incremental objects would corrupt them.
+    let might_be_encrypted =
+        password.is_some() || input.windows(b"/Encrypt".len()).any(|w| w == b"/Encrypt");
+    let options = lopdf::LoadOptions {
+        filter: (!might_be_encrypted).then_some(page_tree_only),
+        max_decompressed_size: Some(MAX_DECOMPRESSED_REORDER_STREAM_BYTES),
+        ..Default::default()
+    };
+    let previous =
+        crate::lopdf_compat::load_mem_with_options_and_credential(&input, options, password)
+            .map_err(|error| match error {
+                crate::lopdf_compat::CredentialedLoadError::Parse => {
+                    "lopdf belgeyi ayrıştıramadı".to_string()
+                }
+                crate::lopdf_compat::CredentialedLoadError::CredentialRequired => {
+                    "şifreli belge için parola gerekiyor".to_string()
+                }
+                crate::lopdf_compat::CredentialedLoadError::CredentialRejected => {
+                    "şifreli belge parolası doğrulanamadı".to_string()
+                }
+            })?;
     if crate::lopdf_compat::was_encrypted(&previous) {
-        return Err("şifreli belge lopdf ile artımlı yazılamaz".to_string());
+        let has_indirect_encrypt = previous
+            .encryption_state
+            .as_ref()
+            .and_then(|state| state.encrypt_object_id())
+            .is_some();
+        if !has_indirect_encrypt {
+            return Err(
+                "şifreli belgenin güvenlik sözlüğü artımlı sıralama için desteklenmiyor"
+                    .to_string(),
+            );
+        }
     }
     let catalog = previous
         .trailer
@@ -356,6 +403,9 @@ fn reorder_incrementally(
     let mut incremental = lopdf::IncrementalDocument::create_from(input, previous);
     // Artımlı bölümün başına yazılan `%PDF-x.y` satırı yalnız bir yorumdur; sürümü koru.
     incremental.new_document.version = version;
+    for key in STALE_REORDER_TRAILER_KEYS {
+        incremental.new_document.trailer.remove(key);
+    }
     for leaf in leaves.iter().filter(|leaf| leaf.parent != root) {
         incremental
             .opt_clone_object_to_new_document(leaf.id)
@@ -497,20 +547,42 @@ pub(crate) fn reorder_pdf_to_target_report(
     let source = PathBuf::from(&source_path);
     let target = PathBuf::from(&target_path);
     let source_for_write = source.clone();
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+    atomic_write_pdf_with_credential(
         match mode {
             ReorderMode::FullPermutation => "reorder_pages",
             ReorderMode::OrderedSubset => "reorder_pdf_pages",
         },
         std::slice::from_ref(&source),
         &target,
+        password.as_deref(),
         move |pdfium, temp| {
+            let (security_revision, _bits, permissions) = read_file_security(
+                pdfium.bindings(),
+                &source_for_write,
+                password_for_write.as_deref(),
+            )
+            .map_err(|detail| {
+                DocumentIoFailure::preflight(format!("Kaynak PDF açılamadı: {detail}"))
+            })?;
+            let is_encrypted = security_revision != UNPROTECTED_SECURITY_REVISION;
+            if is_encrypted {
+                if matches!(mode, ReorderMode::OrderedSubset) {
+                    return Err(DocumentIoFailure::preflight(
+                        "Şifreli PDF'lerde sayfa ayıklama desteklenmiyor; önce güvenlik ayarlarından korumasız bir kopya oluşturun",
+                    ));
+                }
+                if !permissions.allows(RequiredPermission::Assemble) {
+                    return Err(DocumentIoFailure::preflight(
+                        RequiredPermission::Assemble.denied_message(Some("sayfa sıralama")),
+                    ));
+                }
+            }
             let source_document = pdfium
-                .load_pdf_from_file(&source_for_write, password.as_deref())
+                .load_pdf_from_file(&source_for_write, password_for_write.as_deref())
                 .map_err(|error| {
                     DocumentIoFailure::preflight(format!("Kaynak PDF açılamadı: {error}"))
                 })?;
-            ensure_unprotected(&source_document)?;
             let source_count = source_document.pages().len();
             validate_reorder(&page_order, source_count, mode)?;
             let source_pages = page_snapshots(&source_document)?;
@@ -519,8 +591,9 @@ pub(crate) fn reorder_pdf_to_target_report(
                 .map(|index| source_pages[*index as usize].clone())
                 .collect::<Vec<_>>();
 
-            // Yerinde sıralama önce artımlı denenir; böylece imzalı baytlar ve sayfa dışındaki
-            // bütün yapılar korunur. Ayıklama (OrderedSubset) yeni bir belgedir, PDFium'la kalır.
+            // Yerinde sıralama önce artımlı denenir; böylece imzalı baytlar, şifreleme ve sayfa
+            // dışındaki bütün yapılar korunur. Ayıklama (OrderedSubset) yeni bir belgedir,
+            // yalnızca şifresiz PDF'lerde PDFium'la yazılır.
             if matches!(mode, ReorderMode::FullPermutation) {
                 let incremental_result =
                     read_bounded_reorder_input(&source_for_write, MAX_INCREMENTAL_REORDER_BYTES)
@@ -530,6 +603,7 @@ pub(crate) fn reorder_pdf_to_target_report(
                                 &page_order,
                                 usize::from(source_count),
                                 temp,
+                                password_for_write.as_deref(),
                             )
                         });
                 match incremental_result {
@@ -540,6 +614,13 @@ pub(crate) fn reorder_pdf_to_target_report(
                             "Sayfa sırası kaydedildi"
                         );
                         return Ok(expected_pages);
+                    }
+                    Err(reason) if is_encrypted => {
+                        // KRİTİK: `create_new_pdf()` şifrelemeyi sessizce kaldırır; şifreli
+                        // belgelerde asla tam yeniden yazıma geçilmez (fail-closed).
+                        return Err(DocumentIoFailure::write(format!(
+                            "Şifreli belge artımlı (incremental) sıralanamadı; şifrelemeyi korumak için tam yeniden yazıma geçilmedi: {reason}"
+                        )));
                     }
                     Err(reason) if !source_document.signatures().is_empty() => {
                         return Err(DocumentIoFailure::write(format!(
@@ -558,7 +639,7 @@ pub(crate) fn reorder_pdf_to_target_report(
                 pdfium,
                 &source_document,
                 &source_for_write,
-                password.as_deref(),
+                password_for_write.as_deref(),
             )?;
 
             let mut output = pdfium.create_new_pdf().map_err(|error| {
@@ -599,14 +680,21 @@ pub(crate) fn rotate_page_report(
     })?;
     let path = PathBuf::from(&file_path);
     let source = path.clone();
+    let password_for_write = password.clone();
 
-    atomic_write_pdf(
+    atomic_write_pdf_with_credential(
         "rotate_page",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
             let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+            let document = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                password_for_write.as_deref(),
+                RequiredPermission::Assemble,
+            )?;
             let page_count = document.page_count()?;
             if page_index >= u32::from(page_count) {
                 return Err(DocumentIoFailure::preflight(format!(
@@ -622,7 +710,14 @@ pub(crate) fn rotate_page_report(
                 bindings.FPDFPage_SetRotation(page.handle, degrees_from_rotation(rotation) / 90);
                 rotation
             };
-            save_logged("rotate_page", &document, &source, temp, &[page_index])?;
+            save_logged(
+                "rotate_page",
+                &document,
+                &source,
+                temp,
+                &[page_index],
+                password_for_write.as_deref(),
+            )?;
             Ok((page_count, format!("{rotation:?}")))
         },
         move |document, (expected_count, expected_rotation)| {
@@ -655,13 +750,20 @@ pub(crate) fn delete_pages_report(
 ) -> Result<AtomicWriteReport, DocumentIoError> {
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+    atomic_write_pdf_with_credential(
         "delete_pages",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
             let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+            let document = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                password_for_write.as_deref(),
+                RequiredPermission::Assemble,
+            )?;
             let page_count = document.page_count()?;
             if page_indices.is_empty() {
                 return Err(DocumentIoFailure::preflight("Silinecek sayfa listesi boş"));
@@ -695,7 +797,14 @@ pub(crate) fn delete_pages_report(
                     "Sayfalar silinemedi: beklenen {expected_count} sayfa"
                 )));
             }
-            save_logged("delete_pages", &document, &source, temp, &[])?;
+            save_logged(
+                "delete_pages",
+                &document,
+                &source,
+                temp,
+                &[],
+                password_for_write.as_deref(),
+            )?;
             Ok(expected_count)
         },
         |document, expected_count| {
@@ -736,13 +845,20 @@ pub(crate) fn insert_blank_page_report(
 
     let path = PathBuf::from(&file_path);
     let source = path.clone();
-    atomic_write_pdf(
+    let password_for_write = password.clone();
+    atomic_write_pdf_with_credential(
         "insert_blank_page",
         std::slice::from_ref(&path),
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
             let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &source, password.as_deref())?;
+            let document = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &source,
+                password_for_write.as_deref(),
+                RequiredPermission::Assemble,
+            )?;
             let page_count = document.page_count()?;
             if at_index > page_count as u32 {
                 return Err(DocumentIoFailure::preflight(format!(
@@ -759,7 +875,14 @@ pub(crate) fn insert_blank_page_report(
                 return Err(DocumentIoFailure::write("Boş sayfa oluşturulamadı"));
             }
             bindings.FPDF_ClosePage(page);
-            save_logged("insert_blank_page", &document, &source, temp, &[at_index])?;
+            save_logged(
+                "insert_blank_page",
+                &document,
+                &source,
+                temp,
+                &[at_index],
+                password_for_write.as_deref(),
+            )?;
             Ok((page_count + 1, width, height))
         },
         move |document, (expected_count, expected_width, expected_height)| {
@@ -821,15 +944,22 @@ pub(crate) fn import_pages_report(
     }
     let path = PathBuf::from(&file_path);
     let target = path.clone();
+    let password_for_write = password.clone();
     let mut inputs = vec![path.clone()];
     inputs.extend(source.iter().cloned());
-    atomic_write_pdf(
+    atomic_write_pdf_with_credential(
         "import_pages",
         &inputs,
         &path,
+        password.as_deref(),
         move |pdfium, temp| {
             let bindings = pdfium.bindings();
-            let document = RawDocument::open_for_mutation(bindings, &target, password.as_deref())?;
+            let document = RawDocument::open_for_mutation_with_permission(
+                bindings,
+                &target,
+                password_for_write.as_deref(),
+                RequiredPermission::Assemble,
+            )?;
             let page_count = u32::from(document.page_count()?);
             let dest_was_signed = bindings.FPDF_GetSignatureCount(document.handle) > 0;
             // Çoğaltmada kaynak, düzenlenen belgenin ayrı açılmış bir kopyasıdır: PDFium aynı
@@ -837,7 +967,7 @@ pub(crate) fn import_pages_report(
             let same_document = source.is_none();
             let (source_path, source_password) = match &source {
                 Some(path) => (path.as_path(), None),
-                None => (target.as_path(), password.as_deref()),
+                None => (target.as_path(), password_for_write.as_deref()),
             };
             let source_str = source_path
                 .to_str()
@@ -903,8 +1033,14 @@ pub(crate) fn import_pages_report(
                 bindings.FPDFPage_Delete(document.handle, (at_index + inserted + offset) as c_int);
             }
             let affected_pages: Vec<u32> = (at_index..at_index + inserted).collect();
-            let write_mode =
-                save_logged("import_pages", &document, &target, temp, &affected_pages)?;
+            let write_mode = save_logged(
+                "import_pages",
+                &document,
+                &target,
+                temp,
+                &affected_pages,
+                password_for_write.as_deref(),
+            )?;
             // `source_document`, `save_logged` ve `document` kapanışı tamamlanana kadar canlı
             // kalmalı: `FPDF_ImportPagesByIndex` kopyaladığı bazı dolaylı referanslarda (ör.
             // içe aktarılmayan `/Parent` veya `/Dest`) kaynak `CPDF_IndirectObjectHolder`
@@ -922,6 +1058,8 @@ pub(crate) fn import_pages_report(
                 temp_path: temp,
                 orig_dest_path: &target,
                 source_path,
+                dest_password: password_for_write.as_deref(),
+                source_password,
                 same_document,
                 source_indices: &indices,
                 at_index,
@@ -1099,13 +1237,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_only_encrypted_input_is_not_reordered_incrementally() {
-        // lopdf 0.45 decrypts it on load; appending plain objects would corrupt the file.
+    fn owner_only_encrypted_input_reorders_incrementally_and_preserves_encryption() {
         let input = crate::lopdf_compat::owner_only_encrypted_pdf(2);
         let directory = tempfile::tempdir().unwrap();
-        let error = reorder_incrementally(input, &[1, 0], 2, &directory.path().join("out.pdf"))
-            .unwrap_err();
-        assert!(error.contains("şifreli"), "{error}");
+        let output = directory.path().join("out.pdf");
+        reorder_incrementally(input.clone(), &[1, 0], 2, &output, None).unwrap();
+        let saved = fs::read(&output).unwrap();
+        assert!(saved.starts_with(&input), "incremental prefix must be preserved");
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            let expected_rev = crate::pdf_permissions::read_mem_document_security(
+                pdfium.bindings(),
+                &input,
+                None,
+            )
+            .unwrap()
+            .0;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &output,
+                None,
+                expected_rev,
+            )?;
+            let doc = pdfium
+                .load_pdf_from_file(&output, None)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(doc.pages().len(), 2);
+            Ok(())
+        })
+        .unwrap();
     }
     use std::fs;
     use std::path::Path;
@@ -1300,22 +1459,301 @@ mod tests {
         assert_eq!(page_rotation(), "None");
     }
 
+    #[derive(Clone, Copy)]
+    enum TestEncKind {
+        Rc4_128,
+        Aes128,
+        Aes256,
+    }
+
+    fn encrypt_fixture_bytes(
+        base_bytes: &[u8],
+        kind: TestEncKind,
+        owner_pw: &str,
+        user_pw: &str,
+        permissions: lopdf::Permissions,
+    ) -> (Vec<u8>, i32) {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+        use lopdf::{Document, EncryptionState, EncryptionVersion, Object};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut doc = Document::load_mem(base_bytes).unwrap();
+        if !doc.trailer.has(b"ID") {
+            doc.trailer.set(
+                "ID",
+                Object::Array(vec![
+                    Object::string_literal("manip-enc-test-id"),
+                    Object::string_literal("manip-enc-test-id"),
+                ]),
+            );
+        }
+        let key = [0x42u8; 32];
+        let (version, expected_rev) = match kind {
+            TestEncKind::Rc4_128 => (
+                EncryptionVersion::V2 {
+                    document: &doc,
+                    owner_password: owner_pw,
+                    user_password: user_pw,
+                    key_length: 128,
+                    permissions,
+                },
+                3,
+            ),
+            TestEncKind::Aes128 => (
+                EncryptionVersion::V4 {
+                    document: &doc,
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes128CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner_pw,
+                    user_password: user_pw,
+                    permissions,
+                },
+                4,
+            ),
+            TestEncKind::Aes256 => (
+                EncryptionVersion::V5 {
+                    encrypt_metadata: true,
+                    crypt_filters: BTreeMap::from([(
+                        b"StdCF".to_vec(),
+                        Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+                    )]),
+                    file_encryption_key: &key,
+                    stream_filter: b"StdCF".to_vec(),
+                    string_filter: b"StdCF".to_vec(),
+                    owner_password: owner_pw,
+                    user_password: user_pw,
+                    permissions,
+                },
+                6,
+            ),
+        };
+        let state = EncryptionState::try_from(version).unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        (out, expected_rev)
+    }
+
     #[test]
-    fn document_io_rejects_encrypted_mutation_without_changing_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = copied_fixture("encrypted.pdf", directory.path());
-        let original = fs::read(&path).unwrap();
+    fn document_io_encrypted_mutations_enforce_permissions_and_preserve_encryption() {
+        let base_bytes = fs::read(fixture("three-distinct-pages.pdf")).unwrap();
+        let cases = [
+            (TestEncKind::Rc4_128, "rc4-owner", "rc4-user"),
+            (TestEncKind::Aes128, "aes128-owner", "aes128-user"),
+            (TestEncKind::Aes256, "Sahip-ığüöç", "Şifre-ığüöç"),
+        ];
 
-        let error = rotate_page_with_password(
-            path.to_string_lossy().to_string(),
+        for (kind, owner_pw, user_pw) in cases {
+            let directory = tempfile::tempdir().unwrap();
+
+            // 1. Restricted permissions (PRINTABLE only -> Assemble denied): refused unchanged.
+            let (restricted_bytes, expected_rev) = encrypt_fixture_bytes(
+                &base_bytes,
+                kind,
+                owner_pw,
+                user_pw,
+                lopdf::Permissions::PRINTABLE,
+            );
+            let restricted_path = directory.path().join("restricted.pdf");
+            fs::write(&restricted_path, &restricted_bytes).unwrap();
+            let restricted_str = restricted_path.to_string_lossy().to_string();
+
+            // Wrong password refused unchanged.
+            let wrong_err =
+                rotate_page_with_password(restricted_str.clone(), 0, 90, Some("wrong".into()))
+                    .unwrap_err();
+            assert!(!wrong_err.is_empty());
+            assert_eq!(fs::read(&restricted_path).unwrap(), restricted_bytes);
+
+            // Missing Assemble permission refused unchanged for rotate, delete, insert, reorder, import.
+            for err in [
+                rotate_page_with_password(restricted_str.clone(), 0, 90, Some(user_pw.into()))
+                    .unwrap_err(),
+                delete_pages_with_password(restricted_str.clone(), vec![1], Some(user_pw.into()))
+                    .unwrap_err(),
+                insert_blank_page_with_password(
+                    restricted_str.clone(),
+                    1,
+                    200.0,
+                    300.0,
+                    Some(user_pw.into()),
+                )
+                .unwrap_err(),
+                reorder_pdf_to_target(
+                    restricted_str.clone(),
+                    vec![2, 0, 1],
+                    restricted_str.clone(),
+                    Some(user_pw.into()),
+                    ReorderMode::FullPermutation,
+                )
+                .unwrap_err(),
+                import_pages_report(
+                    restricted_str.clone(),
+                    None,
+                    vec![0],
+                    1,
+                    0,
+                    Some(user_pw.into()),
+                )
+                .unwrap_err()
+                .to_string(),
+            ] {
+                assert!(
+                    err.contains("güvenlik izinleri"),
+                    "expected permission error, got: {err}"
+                );
+                assert_eq!(fs::read(&restricted_path).unwrap(), restricted_bytes);
+            }
+
+            // 2. Permitted (ASSEMBLABLE only, without MODIFIABLE): rotate, insert, duplicate,
+            //    reorder, and delete all succeed and preserve encryption revision & both passwords.
+            let (permitted_bytes, _) = encrypt_fixture_bytes(
+                &base_bytes,
+                kind,
+                owner_pw,
+                user_pw,
+                lopdf::Permissions::ASSEMBLABLE,
+            );
+            let permitted_path = directory.path().join("permitted.pdf");
+            fs::write(&permitted_path, &permitted_bytes).unwrap();
+            let permitted_str = permitted_path.to_string_lossy().to_string();
+
+            // ExtractPages (OrderedSubset) MUST stay fail-closed even with owner password!
+            let extract_out = directory.path().join("extract.pdf");
+            let extract_err = reorder_pdf_to_target(
+                permitted_str.clone(),
+                vec![0, 2],
+                extract_out.to_string_lossy().to_string(),
+                Some(owner_pw.into()),
+                ReorderMode::OrderedSubset,
+            )
+            .unwrap_err();
+            assert!(extract_err.contains("sayfa ayıklama desteklenmiyor"), "{extract_err}");
+            assert!(!extract_out.exists(), "ExtractPages must not write decrypted output");
+
+            // Rotate
+            rotate_page_with_password(permitted_str.clone(), 0, 90, Some(user_pw.into())).unwrap();
+            // Insert blank page
+            insert_blank_page_with_password(
+                permitted_str.clone(),
+                1,
+                250.0,
+                350.0,
+                Some(user_pw.into()),
+            )
+            .unwrap();
+            // Same-document duplicate via import_pages_report
+            import_pages_report(
+                permitted_str.clone(),
+                None,
+                vec![0],
+                2,
+                0,
+                Some(user_pw.into()),
+            )
+            .unwrap();
+            // Reorder (5 pages now)
+            reorder_pdf_to_target(
+                permitted_str.clone(),
+                vec![4, 3, 2, 1, 0],
+                permitted_str.clone(),
+                Some(user_pw.into()),
+                ReorderMode::FullPermutation,
+            )
+            .unwrap();
+            // Delete one page (4 pages left)
+            delete_pages_with_password(permitted_str.clone(), vec![0], Some(user_pw.into()))
+                .unwrap();
+
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(user_pw),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &permitted_path,
+                    Some(owner_pw),
+                    expected_rev,
+                )?;
+                assert!(
+                    pdfium.load_pdf_from_file(&permitted_path, None).is_err(),
+                    "output must still require password (rev={expected_rev})"
+                );
+                let doc = pdfium
+                    .load_pdf_from_file(&permitted_path, Some(user_pw))
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(doc.pages().len(), 4);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn import_pages_on_encrypted_form_pdf_runs_encrypted_fixup_and_preserves_encryption() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_form = dir.path().join("plain-form.pdf");
+        crate::forms::test_support::standard_fixture(&plain_form);
+        let plain_bytes = fs::read(&plain_form).unwrap();
+
+        let (enc_bytes, expected_rev) = encrypt_fixture_bytes(
+            &plain_bytes,
+            TestEncKind::Aes256,
+            "Sahip-Import",
+            "Parola-Import-ğş",
+            lopdf::Permissions::ASSEMBLABLE,
+        );
+        let enc_path = dir.path().join("encrypted-form.pdf");
+        fs::write(&enc_path, &enc_bytes).unwrap();
+
+        // Duplicate page 0 within the encrypted AcroForm document -> exercises both PDFium
+        // `FPDF_ImportPagesByIndex` and `import_fixup::apply_post_import_fixup` encrypted incremental save!
+        import_pages_report(
+            enc_path.to_string_lossy().into_owned(),
+            None,
+            vec![0],
+            1,
             0,
-            90,
-            Some("fixture-password".to_string()),
+            Some("Parola-Import-ğş".into()),
         )
-        .unwrap_err();
+        .unwrap();
 
-        assert!(error.contains("Şifreli PDF mutasyonları henüz desteklenmiyor"));
-        assert_eq!(fs::read(path).unwrap(), original);
+        crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &enc_path,
+                Some("Parola-Import-ğş"),
+                expected_rev,
+            )?;
+            crate::pdf_permissions::verify_encryption_preserved(
+                pdfium.bindings(),
+                &enc_path,
+                Some("Sahip-Import"),
+                expected_rev,
+            )?;
+            assert!(pdfium.load_pdf_from_file(&enc_path, None).is_err());
+            let doc = pdfium
+                .load_pdf_from_file(&enc_path, Some("Parola-Import-ğş"))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(doc.pages().len(), 2);
+            let p0_widgets =
+                crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
+            let p1_widgets =
+                crate::forms::read_page_form_fields(&doc, 1).map_err(|e| format!("{e:?}"))?;
+            assert!(!p0_widgets.is_empty());
+            assert!(!p1_widgets.is_empty());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
