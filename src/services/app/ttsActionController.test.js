@@ -1,15 +1,22 @@
 import { describe, expect, it, vi } from "vitest";
+import { FeatureUnavailableError } from "../../featureActionGuard.js";
 import { createTtsActionController, TTS_FINISHED_EVENT } from "./ttsActionController.js";
 
 function setup(overrides = {}) {
-  const viewer = { documentTextContext: "Hazır metin", documentTextPageIndex: 2, isSpeaking: false };
-  const context = { isPdf: true, sessionId: "session-a", contentGeneration: 4, pageIndex: 2, displayPageIndex: 2, viewer };
+  const viewer = { documentTextContext: "Hazır metin", documentTextPageIndex: 2, documentTextImageKey: "", isSpeaking: false };
+  const context = { isPdf: true, sessionId: "session-a", contentGeneration: 4, pageIndex: 2, displayPageIndex: 2, imagePath: "", rotation: 0, flipH: false, flipV: false, viewer };
   const extractText = vi.fn(async () => "\n--- Sayfa 3 ---\n\n");
   const guard = vi.fn(async (_feature, _runtime, action) => action());
   const performOcr = vi.fn(async () => "OCR metni");
+  const performImageOcr = vi.fn(async () => "Görsel OCR metni");
   const speak = vi.fn(async () => undefined);
   const stop = vi.fn(async (_runtime, onStopped) => onStopped());
   const onToast = vi.fn();
+  const reportUnavailable = vi.fn((error) => {
+    if (!(error instanceof FeatureUnavailableError)) return false;
+    onToast(error.presentation?.warning || error.message);
+    return true;
+  });
   const listeners = new Map();
   const unlisten = vi.fn();
   const listenToEvent = vi.fn(async (name, handler) => {
@@ -17,11 +24,11 @@ function setup(overrides = {}) {
     return unlisten;
   });
   const controller = createTtsActionController({
-    getContext: () => ({ ...context }), extractText, performOcr, speak, stop, guard, featureContext: {},
-    reportUnavailable: () => false, onToast, listenToEvent, ...overrides,
+    getContext: () => ({ ...context }), extractText, performOcr, performImageOcr, speak, stop, guard, featureContext: {},
+    reportUnavailable, onToast, listenToEvent, ...overrides,
   });
   const emitFinished = (payload) => listeners.get(TTS_FINISHED_EVENT)?.({ payload });
-  return { controller, context, viewer, guard, extractText, performOcr, speak, stop, onToast, listenToEvent, unlisten, emitFinished };
+  return { controller, context, viewer, guard, extractText, performOcr, performImageOcr, speak, stop, onToast, reportUnavailable, listenToEvent, unlisten, emitFinished };
 }
 
 async function startedController(overrides = {}) {
@@ -68,17 +75,64 @@ describe("ttsActionController", () => {
     expect(viewer.isSpeaking).toBe(false);
   });
 
-  it("cleans up after an unsupported image request and after stopping", async () => {
+  it("cleans up when no document is open and after stopping", async () => {
     const { controller, context, viewer, stop, onToast } = setup();
     viewer.documentTextContext = "";
     context.isPdf = false;
+    context.imagePath = "";
     await controller.speakCurrentPage();
     expect(viewer.isSpeaking).toBe(false);
-    expect(onToast).toHaveBeenLastCalledWith("Bağımsız görseller için OCR bu sürümde desteklenmiyor.");
+    expect(onToast).toHaveBeenLastCalledWith("Sesli okuma için açık bir PDF sayfası veya görsel gerekir.");
     viewer.isSpeaking = true;
     await controller.stopSpeaking();
     expect(stop).toHaveBeenCalledOnce();
     expect(viewer.isSpeaking).toBe(false);
+  });
+
+  it("speaks standalone image text via Vision OCR, handles empty text, stale switches, and non-macOS unavailability", async () => {
+    const { controller, context, viewer, performImageOcr, speak, onToast, reportUnavailable } = setup();
+    context.isPdf = false;
+    context.sessionId = null;
+    context.imagePath = "/scans/note.png";
+    context.rotation = 90;
+    viewer.documentTextContext = "";
+
+    await controller.speakCurrentPage();
+    expect(performImageOcr).toHaveBeenCalledWith("/scans/note.png", { rotation: 90, flipH: false, flipV: false }, {});
+    expect(speak).toHaveBeenLastCalledWith("Görsel OCR metni", "Yelda", {});
+    expect(viewer.isSpeaking).toBe(true);
+
+    // Empty OCR result on a rotated image releases speaking state without invoking speak().
+    speak.mockClear();
+    context.rotation = 180;
+    performImageOcr.mockResolvedValueOnce("");
+    await controller.speakCurrentPage();
+    expect(speak).not.toHaveBeenCalled();
+    expect(viewer.isSpeaking).toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("Görselde okunacak metin bulunamadı.");
+
+    // Switching images mid-flight drops stale OCR text.
+    context.rotation = 0;
+    performImageOcr.mockImplementationOnce(async () => {
+      context.imagePath = "/scans/other.png";
+      return "Eski görsel";
+    });
+    await controller.speakCurrentPage();
+    expect(speak).not.toHaveBeenCalled();
+    expect(viewer.isSpeaking).toBe(false);
+
+    // Non-macOS Vision unavailability reports cleanly via reportUnavailable.
+    const unavailable = new FeatureUnavailableError("macos_vision_ocr", {
+      warning: "Yalnız macOS üzerinde kullanılabilir.",
+      reason: "Apple Vision OCR bu platformda kullanılamaz.",
+    });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    performImageOcr.mockRejectedValueOnce(unavailable);
+    await controller.speakCurrentPage();
+    errorSpy.mockRestore();
+    expect(reportUnavailable).toHaveBeenCalledWith(unavailable);
+    expect(viewer.isSpeaking).toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith("Yalnız macOS üzerinde kullanılabilir.");
   });
 
   it("resets speaking state when the backend reports the active generation finished", async () => {

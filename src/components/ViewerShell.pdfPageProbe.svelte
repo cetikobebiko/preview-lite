@@ -8,6 +8,7 @@
     "pendingRedactionRegions",
     "approximateCoveragePreview",
     "approximateProcessPreview",
+    "showOcrBanner",
   ]);
   // Every update since the last clear, and the current value per page and prop.
   export const probeLog = [];

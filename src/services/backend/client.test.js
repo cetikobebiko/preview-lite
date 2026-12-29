@@ -1299,4 +1299,60 @@ describe("scanSensitiveData pattern contract", () => {
     });
     expect(invokeMock).not.toHaveBeenCalled();
   });
+
+  it("validates getAvailableOcrLanguages optional forceRefresh and rejects bad payloads", async () => {
+    invokeMock.mockResolvedValue(["eng", "tur"]);
+    await callBackend("getAvailableOcrLanguages", {});
+    expect(invokeMock).toHaveBeenLastCalledWith("get_available_ocr_languages", {});
+    await callBackend("getAvailableOcrLanguages", { forceRefresh: true });
+    expect(invokeMock).toHaveBeenLastCalledWith("get_available_ocr_languages", { forceRefresh: true });
+    invokeMock.mockReset();
+
+    await expect(
+      callBackend("getAvailableOcrLanguages", { forceRefresh: "yes" }),
+    ).rejects.toMatchObject({
+      command: "get_available_ocr_languages",
+      message: expect.stringContaining("expected boolean"),
+    });
+    await expect(
+      callBackend("getAvailableOcrLanguages", { extra: true }),
+    ).rejects.toMatchObject({
+      command: "get_available_ocr_languages",
+      message: expect.stringContaining("extra: unknown field"),
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("validates performOcrOnImage path and optional orientation transforms before invoke", async () => {
+    invokeMock.mockResolvedValue("Tanınan metin");
+    await callBackend("performOcrOnImage", { path: "/scans/a.png" });
+    expect(invokeMock).toHaveBeenLastCalledWith("perform_ocr_on_image", { path: "/scans/a.png" });
+    await callBackend("performOcrOnImage", {
+      path: "/scans/a.png",
+      rotation: 90,
+      flipH: true,
+      flipV: false,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("perform_ocr_on_image", {
+      path: "/scans/a.png",
+      rotation: 90,
+      flipH: true,
+      flipV: false,
+    });
+    invokeMock.mockReset();
+
+    for (const [payload, message] of [
+      [{}, "path: required field is missing"],
+      [{ path: null }, "null is not allowed"],
+      [{ path: "/a.png", rotation: 1.5 }, "expected integer"],
+      [{ path: "/a.png", flipH: "true" }, "expected boolean"],
+      [{ path: "/a.png", sessionId: "sid" }, "sessionId: unknown field"],
+    ]) {
+      await expect(callBackend("performOcrOnImage", payload)).rejects.toMatchObject({
+        command: "perform_ocr_on_image",
+        message: expect.stringContaining(message),
+      });
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
 });

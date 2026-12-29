@@ -141,6 +141,9 @@ describe("bionic word splitting", () => {
     const ocr = renderModal({ text: "Merhaba", source: { pageNumber: 7, method: "ocr" } });
     expect(ocr.getByTestId("bionic-source").textContent).toBe("Yalnız sayfa 7 · OCR ile tanınan metin");
     cleanup();
+    const imageOcr = renderModal({ text: "Merhaba", source: { pageNumber: null, scope: "image", method: "ocr" } });
+    expect(imageOcr.getByTestId("bionic-source").textContent).toBe("Görsel · OCR ile tanınan metin");
+    cleanup();
     const none = renderModal({ text: "Merhaba" });
     expect(none.queryByTestId("bionic-source")).toBeNull();
   });

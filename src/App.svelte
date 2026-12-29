@@ -82,7 +82,7 @@
   });
   const documentScopedState = createDocumentScopedStateReconciler({
     viewer, annotation, aiController, formDrafts, formCommits, formDesign, documentCompareState,
-    closeDocumentModals: () => ui.closeModal("bionic"),
+    closeDocumentModals: () => { ui.closeModal("bionic"); ui.setPanel("pageOcr", false); },
   });
   const documentRuntime = createDocumentRuntime({
     documentSession, renderSession, viewer, annotation, ui, tick,
@@ -292,6 +292,8 @@
         getSensitiveDataHighlights={featureRuntime.getSensitiveDataHighlightsForPage}
         {documentCompareState}
         showCompareHighlights={ui.panels.documentCompare}
+        showOcrBanner={ui.panels.pageOcr}
+        onDismissOcrBanner={() => ui.setPanel("pageOcr", false)}
         {secureRedactionState}
         secureRedaction={featureRuntime.secureRedaction}
         onSelectFile={documentRuntime.selectFile}

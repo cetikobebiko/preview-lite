@@ -6,8 +6,11 @@ export const detectScannedPages = (sessionId, expectedContentGeneration) =>
     callBackend("detectScannedPages", { jobId, sessionId, expectedContentGeneration }),
   ).promise;
 
-export const getAvailableOcrLanguages = () =>
-  callBackend("getAvailableOcrLanguages");
+export const getAvailableOcrLanguages = (forceRefresh = false) =>
+  callBackend(
+    "getAvailableOcrLanguages",
+    forceRefresh ? { forceRefresh: true } : {},
+  );
 
 export const runOcrOnPage = (sessionId, expectedContentGeneration, pageIndex, lang) =>
   runSessionJob(sessionId, (jobId) =>

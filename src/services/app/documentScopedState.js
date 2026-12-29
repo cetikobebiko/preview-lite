@@ -32,6 +32,7 @@ export function createDocumentScopedStateReconciler({
     contentGeneration = nextGeneration;
     viewer.documentTextContext = "";
     viewer.documentTextPageIndex = -1;
+    viewer.documentTextImageKey = "";
     viewer.bionicText = "";
     viewer.bionicSource = null;
     if (documentChanged) {

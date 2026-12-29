@@ -8,7 +8,7 @@ const SKIP_LABELS = Object.freeze({
 });
 
 export const TESSERACT_INSTALL_HINT =
-  "Kurulum: macOS'ta `brew install tesseract tesseract-lang`; Windows'ta UB-Mannheim Tesseract kurulumu (Türkçe dil verisiyle); Linux'ta `tesseract-ocr` ve `tesseract-ocr-tur` paketleri. Kurduktan sonra uygulamayı yeniden başlatın.";
+  "Kurulum: macOS'ta `brew install tesseract tesseract-lang`; Windows'ta UB-Mannheim Tesseract kurulumu (Türkçe dil verisiyle); Linux'ta `tesseract-ocr` ve `tesseract-ocr-tur` paketleri. Kurduktan sonra uygulamayı yeniden başlatmadan \"Dilleri yenile\" düğmesine tıklayın.";
 
 /** Türkçe varsa onu, yoksa İngilizceyi, yoksa ilk kurulu dili seçer. */
 export function preferredOcrLanguage(languages) {
@@ -21,6 +21,13 @@ export function preferredOcrLanguage(languages) {
 /** Seçilebilir diller: `osd` (yalnız yön tespiti) metin tanımaz. */
 export function selectableOcrLanguages(languages) {
   return Array.isArray(languages) ? languages.filter((lang) => lang !== "osd") : [];
+}
+
+/** Mevcut dil seçimi yeni listede hâlâ varsa korur; yoksa tercih edilen dili seçer. */
+export function resolveOcrLanguageSelection(languages, currentLang = "") {
+  if (!Array.isArray(languages) || languages.length === 0) return "";
+  if (currentLang && languages.includes(currentLang)) return currentLang;
+  return preferredOcrLanguage(languages);
 }
 
 function pageList(pages) {

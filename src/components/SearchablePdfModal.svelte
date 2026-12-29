@@ -1,16 +1,18 @@
 <script>
+  import { onDestroy } from "svelte";
   import AppDialog from "./AppDialog.svelte";
   import { Input } from "$lib/components/ui/input";
   import { Label } from "$lib/components/ui/label";
   import { Button } from "$lib/components/ui/button";
   import { save } from "@tauri-apps/plugin-dialog";
   import { startSearchablePdfExport } from "../pdfState.js";
-  import { getOcrLanguages } from "../ocrDocumentState.js";
+  import { getOcrLanguages, refreshOcrLanguages } from "../ocrDocumentState.js";
   import { getSessionFormInfo } from "../services/backend/session.js";
   import { parsePageRanges, toPhysicalPages } from "../utils/pageRanges.js";
   import {
     TESSERACT_INSTALL_HINT,
     preferredOcrLanguage,
+    resolveOcrLanguageSelection,
     searchablePdfDetails,
     searchablePdfErrorMessage,
     searchablePdfSummary,
@@ -28,11 +30,12 @@
     onclose,
   } = $props();
 
-  const selectClass = "h-9 w-full rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50";
+  const selectClass = "h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50";
 
   let languages = $state([]);
   let languagesLoading = $state(true);
   let languageError = $state("");
+  let languageNotice = $state("");
   let lang = $state("");
   let scope = $state("all");
   let pageRange = $state("");
@@ -44,29 +47,79 @@
   let notice = $state("");
   /** Çalışan job'un handle'ı ve başlatıldığı (oturum, generation). */
   let activeJob = null;
+  let languageSequence = 0;
+  let destroyed = false;
 
-  const canRun = $derived(Boolean(sessionId) && !running && !languagesLoading && Boolean(lang) && !languageError);
+  const canRun = $derived(
+    Boolean(sessionId) &&
+      !running &&
+      !languagesLoading &&
+      Boolean(lang) &&
+      languages.length > 0 &&
+      !languageError,
+  );
+
+  onDestroy(() => {
+    destroyed = true;
+    languageSequence += 1;
+  });
 
   $effect(() => {
-    let disposed = false;
+    const seq = ++languageSequence;
     languagesLoading = true;
+    languageError = "";
+    languageNotice = "";
     getOcrLanguages()
       .then((list) => {
-        if (disposed) return;
+        if (destroyed || seq !== languageSequence) return;
         languages = selectableOcrLanguages(list);
         lang = preferredOcrLanguage(languages);
         languageError = languages.length === 0 ? `Tesseract için kurulu dil verisi yok. ${TESSERACT_INSTALL_HINT}` : "";
       })
       .catch(() => {
-        if (!disposed) languageError = `Tesseract bulunamadı. ${TESSERACT_INSTALL_HINT}`;
+        if (!destroyed && seq === languageSequence) {
+          languageError = `Tesseract bulunamadı. ${TESSERACT_INSTALL_HINT}`;
+        }
       })
       .finally(() => {
-        if (!disposed) languagesLoading = false;
+        if (!destroyed && seq === languageSequence) languagesLoading = false;
       });
     return () => {
-      disposed = true;
+      languageSequence += 1;
     };
   });
+
+  async function refreshLanguages() {
+    if (running || languagesLoading) return;
+    const seq = ++languageSequence;
+    languagesLoading = true;
+    languageError = "";
+    languageNotice = "";
+    try {
+      const list = await refreshOcrLanguages();
+      if (destroyed || seq !== languageSequence) return;
+      const next = selectableOcrLanguages(list);
+      if (next.length === 0) {
+        languages = [];
+        lang = "";
+        languageError = `Tesseract için kurulu dil verisi yok. ${TESSERACT_INSTALL_HINT}`;
+        return;
+      }
+      languages = next;
+      lang = resolveOcrLanguageSelection(next, lang);
+      languageNotice = `${next.length} OCR dili yüklendi.`;
+    } catch (e) {
+      if (destroyed || seq !== languageSequence) return;
+      const detail = e?.message || String(e || "");
+      languageError = detail
+        ? `OCR dilleri yenilenemedi: ${detail} ${TESSERACT_INSTALL_HINT}`
+        : `Tesseract bulunamadı. ${TESSERACT_INSTALL_HINT}`;
+    } finally {
+      if (!destroyed && seq === languageSequence) {
+        languagesLoading = false;
+      }
+    }
+  }
 
   // İmza uyarısı için; okunamazsa uyarı gösterilmez, backend raporu yine söyler.
   $effect(() => {
@@ -172,12 +225,28 @@
   <div class="grid gap-3">
     <div class="grid gap-1.5">
       <Label for="searchable-lang" class="text-[11px] text-muted-foreground">OCR dili</Label>
-      <select id="searchable-lang" bind:value={lang} class={selectClass} disabled={running || languagesLoading || languages.length === 0}>
-        {#if languagesLoading}<option value="">Diller yükleniyor…</option>{/if}
-        {#each languages as language (language)}
-          <option value={language}>{language}</option>
-        {/each}
-      </select>
+      <div class="flex items-center gap-2">
+        <select id="searchable-lang" bind:value={lang} class={selectClass} disabled={running || languagesLoading || languages.length === 0}>
+          {#if languagesLoading && languages.length === 0}<option value="">Diller yükleniyor…</option>{/if}
+          {#each languages as language (language)}
+            <option value={language}>{language}</option>
+          {/each}
+        </select>
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          onclick={refreshLanguages}
+          disabled={running || languagesLoading}
+          aria-label="OCR dillerini yenile"
+          title="Kurulu Tesseract dil paketlerini yeniden tara"
+        >
+          {languagesLoading ? "Yenileniyor…" : "Dilleri yenile"}
+        </Button>
+      </div>
+      {#if languageNotice && !languageError}
+        <p class="text-[11px] text-muted-foreground" role="status">{languageNotice}</p>
+      {/if}
       {#if !languagesLoading && languages.length > 0 && !languages.includes("tur")}
         <p class="text-[11px] text-muted-foreground">Türkçe (tur) dil verisi kurulu değil; Türkçe karakterler yanlış tanınabilir.</p>
       {/if}
@@ -190,7 +259,7 @@
       {#if scope === "range"}
         <Input id="searchable-range" placeholder="ör. 1-3, 7" bind:value={pageRange} aria-label="Sayfa aralığı" />
       {/if}
-      <p class="text-[11px] text-muted-foreground">Zaten metni olan sayfalar her durumda atlanır; ikinci bir metin katmanı eklenmez.</p>
+      <p class="text-[11px] text-muted-foreground">Zaten anlamlı metni olan, boş veya yalnızca vektör içeren sayfalar otomatik olarak atlanır; ikinci bir metin katmanı eklenmez.</p>
     </fieldset>
 
     {#if signatureCount > 0}

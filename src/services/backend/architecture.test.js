@@ -135,6 +135,8 @@ describe("backend service boundaries", () => {
       "addSessionAnnotation",
       "addSessionAnnotationReply",
       "deleteSessionAnnotation",
+      "performOcrOnPage",
+      "performOcrOnImage",
     ]) {
       expect(PROTECTED_CONTRACT_IDS).toContain(requiredId);
     }
@@ -355,7 +357,7 @@ describe("backend service boundaries", () => {
     }
   });
 
-  it("uses session identity for PDF OCR, signature verification and PDF share while isolating external share", () => {
+  it("uses session identity for PDF OCR, signature verification and PDF share while isolating external share and standalone image OCR", () => {
     for (const key of [
       "detectScannedPages",
       "runOcrOnPage",
@@ -371,6 +373,10 @@ describe("backend service boundaries", () => {
     }
     expect(Object.keys(CONTRACTS.shareExternalFileMacos.payload.required))
       .toEqual(["path"]);
+    expect(Object.keys(CONTRACTS.performOcrOnImage.payload.required))
+      .toEqual(["path"]);
+    expect(Object.keys(CONTRACTS.performOcrOnImage.payload.optional).sort())
+      .toEqual(["flipH", "flipV", "rotation"]);
   });
 
   it("does not expose working-copy paths or path-based render identity in frontend source", () => {

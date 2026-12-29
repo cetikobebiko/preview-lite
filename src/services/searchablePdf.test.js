@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  TESSERACT_INSTALL_HINT,
   preferredOcrLanguage,
+  resolveOcrLanguageSelection,
   searchablePdfDetails,
   searchablePdfErrorMessage,
   searchablePdfSummary,
@@ -16,6 +18,15 @@ describe("searchable PDF helpers", () => {
     expect(preferredOcrLanguage(["osd", "fra"])).toBe("fra");
     expect(preferredOcrLanguage([])).toBe("");
     expect(selectableOcrLanguages(["osd", "tur", "eng"])).toEqual(["tur", "eng"]);
+  });
+
+  it("preserves the user's selected language across refreshes when still installed", () => {
+    expect(resolveOcrLanguageSelection(["deu", "eng", "tur"], "deu")).toBe("deu");
+    expect(resolveOcrLanguageSelection(["eng", "tur"], "fra")).toBe("tur");
+    expect(resolveOcrLanguageSelection(["deu", "eng"], "")).toBe("eng");
+    expect(resolveOcrLanguageSelection([], "eng")).toBe("");
+    expect(TESSERACT_INSTALL_HINT).toContain("Dilleri yenile");
+    expect(TESSERACT_INSTALL_HINT).not.toMatch(/uygulamayı yeniden başlatın/i);
   });
 
   it("summarizes processed and skipped pages with 1-based page numbers", () => {

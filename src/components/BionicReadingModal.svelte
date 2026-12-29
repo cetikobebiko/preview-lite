@@ -5,11 +5,13 @@
   let { isOpen = false, text = "", source = null, onclose } = $props();
 
   const bionicLines = $derived(toBionicLines(text));
-  // Bionic Reading covers a single page; say which one and how its text was obtained.
+  // Bionic Reading covers a single PDF page or standalone image; say where its text came from.
   const sourceLabel = $derived(
     source && Number.isInteger(source.pageNumber)
       ? `Yalnız sayfa ${source.pageNumber} · ${source.method === "ocr" ? "OCR ile tanınan metin" : "PDF metin katmanı"}`
-      : "",
+      : source?.scope === "image"
+        ? `Görsel · ${source.method === "ocr" ? "OCR ile tanınan metin" : "Metin"}`
+        : "",
   );
 
   function close() {

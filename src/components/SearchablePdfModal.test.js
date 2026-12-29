@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 
 const pdfStateMocks = vi.hoisted(() => ({ startSearchablePdfExport: vi.fn() }));
-const ocrStateMocks = vi.hoisted(() => ({ getOcrLanguages: vi.fn() }));
+const ocrStateMocks = vi.hoisted(() => ({
+  getOcrLanguages: vi.fn(),
+  refreshOcrLanguages: vi.fn(),
+}));
 const sessionMocks = vi.hoisted(() => ({ getSessionFormInfo: vi.fn() }));
 const dialogMocks = vi.hoisted(() => ({ save: vi.fn() }));
 
@@ -40,6 +43,7 @@ describe("SearchablePdfModal", () => {
     Element.prototype.animate = vi.fn(() => ({ finished: Promise.resolve(), cancel: vi.fn(), onfinish: null }));
     pdfStateMocks.startSearchablePdfExport.mockReset();
     ocrStateMocks.getOcrLanguages.mockReset().mockResolvedValue(["eng", "osd", "tur"]);
+    ocrStateMocks.refreshOcrLanguages.mockReset().mockResolvedValue(["eng", "osd", "tur"]);
     sessionMocks.getSessionFormInfo.mockReset().mockResolvedValue({ signature_count: 0 });
     dialogMocks.save.mockReset().mockResolvedValue("/tmp/rapor_aranabilir.pdf");
   });
@@ -170,5 +174,44 @@ describe("SearchablePdfModal", () => {
 
     expect(await screen.findByText(/değişti; işlem başlatılmadı/)).toBeTruthy();
     expect(pdfStateMocks.startSearchablePdfExport).not.toHaveBeenCalled();
+  });
+
+  it("refreshes installed languages in place and recovers from missing Tesseract without restart", async () => {
+    ocrStateMocks.getOcrLanguages.mockRejectedValueOnce(new Error("Tesseract bulunamadı"));
+    ocrStateMocks.refreshOcrLanguages.mockResolvedValueOnce(["eng", "osd", "tur", "deu"]);
+    render(SearchablePdfModal, { props: { sessionId: "s", contentGeneration: 1, pageCount: 2 } });
+
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Dilleri yenile/);
+    expect(saveButton().disabled).toBe(true);
+
+    await fireEvent.click(screen.getByRole("button", { name: "OCR dillerini yenile" }));
+    expect(ocrStateMocks.refreshOcrLanguages).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(document.getElementById("searchable-lang").value).toBe("tur"));
+    expect([...document.getElementById("searchable-lang").options].map((o) => o.value)).toEqual(["eng", "tur", "deu"]);
+    expect(saveButton().disabled).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("3 OCR dili yüklendi.");
+  });
+
+  it("preserves user's chosen language across refresh and surfaces refresh errors without wiping options", async () => {
+    ocrStateMocks.getOcrLanguages.mockResolvedValueOnce(["eng", "deu"]);
+    ocrStateMocks.refreshOcrLanguages
+      .mockResolvedValueOnce(["eng", "deu", "tur"])
+      .mockRejectedValueOnce(new Error("Tesseract yanıt vermedi"));
+    render(SearchablePdfModal, { props: { sessionId: "s", contentGeneration: 1, pageCount: 2 } });
+
+    const select = document.getElementById("searchable-lang");
+    await waitFor(() => expect(select.value).toBe("eng"));
+    await fireEvent.change(select, { target: { value: "deu" } });
+    expect(select.value).toBe("deu");
+
+    await fireEvent.click(screen.getByRole("button", { name: "OCR dillerini yenile" }));
+    await waitFor(() => expect([...select.options].map((o) => o.value)).toEqual(["eng", "deu", "tur"]));
+    expect(select.value).toBe("deu");
+
+    await fireEvent.click(screen.getByRole("button", { name: "OCR dillerini yenile" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Tesseract yanıt vermedi");
+    expect([...select.options].map((o) => o.value)).toEqual(["eng", "deu", "tur"]);
+    expect(select.value).toBe("deu");
   });
 });

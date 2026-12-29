@@ -35,6 +35,7 @@ describe("Command Palette policy", () => {
     expect(filterCommands("markdown", productionMac).map((command) => command.id)).toEqual(["export-notes-md"]);
     const ocrCommands = filterCommands("OCR", productionMac);
     expect(ocrCommands.map((command) => command.id)).toContain("run-ocr-page");
+    expect(ocrCommands.map((command) => command.id)).toContain("toggle-ocr-banner");
   });
 
   it("maps the sanitization command to the sanitization feature and lists it only while runnable", () => {
@@ -161,6 +162,23 @@ describe("Command Palette policy", () => {
     expect(filterCommands("fdf", productionMac).map((command) => command.id)).toContain("open-xfdf");
     expect(getCommandPresentation(xfdfCmd, { ...productionMac, isPdf: false })).toMatchObject({
       visible: true,
+      runnable: false,
+    });
+  });
+
+  it("allows Apple Vision OCR (run-ocr-page) in standalone image mode on macOS while keeping platform gating", () => {
+    const visionCmd = getCommandById("run-ocr-page");
+    expect(visionCmd).toMatchObject({ id: "run-ocr-page", featureId: "macos_vision_ocr" });
+    expect(visionCmd.requiresPdf).toBeUndefined();
+    expect(visionCmd.title).toContain("Apple Vision");
+    expect(visionCmd.title).toContain("OCR");
+
+    expect(getCommandPresentation(visionCmd, { ...productionMac, isPdf: false })).toMatchObject({
+      visible: true,
+      runnable: true,
+    });
+    expect(getCommandPresentation(visionCmd, { build: "production", platform: "windows", isPdf: false })).toMatchObject({
+      visible: false,
       runnable: false,
     });
   });

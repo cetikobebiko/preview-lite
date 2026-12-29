@@ -112,7 +112,7 @@ const RAW_FEATURES = [
     label: "Apple Vision OCR",
     status: "platform_limited",
     enabled: true,
-    warning: "Yalnız macOS üzerinde kullanılabilir; runtime davranışı tüm sürümlerde doğrulanmamıştır.",
+    warning: "Yalnız macOS üzerinde kullanılabilir (PDF sayfaları ve bağımsız görseller); runtime davranışı tüm sürümlerde doğrulanmamıştır.",
     platform: ["macos"],
     documentation: "docs/engineering/feature-matrix.md#ocr",
   },

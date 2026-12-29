@@ -19,6 +19,7 @@ import {
   startPadesSigning,
 } from "./backend/signing.js";
 import {
+  performOcrOnImage,
   performOcrOnPage,
   shareExternalFileMacos,
   shareFileMacos,
@@ -240,3 +241,24 @@ export const performOcrOnPageAction = (
       pageIndex,
     ),
   );
+
+export const performOcrOnImageAction = (
+  path,
+  optionsOrContext = undefined,
+  maybeContext = undefined,
+) => {
+  const isTransformOptions =
+    maybeContext !== undefined ||
+    (optionsOrContext != null &&
+      typeof optionsOrContext === "object" &&
+      ("rotation" in optionsOrContext ||
+        "flipH" in optionsOrContext ||
+        "flipV" in optionsOrContext));
+  const options = isTransformOptions ? (optionsOrContext ?? undefined) : undefined;
+  const context = isTransformOptions ? maybeContext : optionsOrContext;
+  return guardFeatureAction(
+    "macos_vision_ocr",
+    runtimeContext(context),
+    () => performOcrOnImage(path, options),
+  );
+};

@@ -113,6 +113,9 @@
     onsearchHighlightReady,
     onsessionSnapshot,
     onAppearanceWarnings = null,
+    // Yalnız kullanıcı istediğinde sayfa OCR şeridini gösterir.
+    showOcrBanner = false,
+    onDismissOcrBanner = null,
     // Taranmış sayfa banner'ından aranabilir kopya penceresini açar; null ise düğme gösterilmez.
     onOpenSearchablePdf = null,
   } = $props();
@@ -998,6 +1001,8 @@
                     {pageIndex}
                     pageWidth={unscaledWidth}
                     pageHeight={unscaledHeight}
+                    bannerVisible={showOcrBanner}
+                    onDismissBanner={onDismissOcrBanner}
                     {onOpenSearchablePdf}
                   />
                 {/if}
@@ -1125,6 +1130,7 @@
     transform: translate(-50%, -50%);
     transform-origin: center;
     z-index: 20;
+    line-height: normal;
     pointer-events: none;
   }
   .page-loading-state {

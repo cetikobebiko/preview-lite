@@ -1660,8 +1660,12 @@ export const CONTRACTS = Object.freeze({
     sessionId: renderIdentifierType,
     expectedContentGeneration: safeIntegerType,
   }),
-  getAvailableOcrLanguages: commandWithoutPayload(
+  getAvailableOcrLanguages: command(
     "get_available_ocr_languages",
+    {},
+    {
+      forceRefresh: booleanType,
+    },
   ),
   runOcrOnPage: command("run_ocr_on_page", {
     jobId: renderIdentifierType,
@@ -1940,6 +1944,17 @@ export const CONTRACTS = Object.freeze({
     expectedContentGeneration: safeIntegerType,
     pageIndex: u32Type,
   }),
+  performOcrOnImage: command(
+    "perform_ocr_on_image",
+    {
+      path: stringType,
+    },
+    {
+      rotation: i32Type,
+      flipH: booleanType,
+      flipV: booleanType,
+    },
+  ),
 });
 
 export const PROTECTED_CONTRACT_IDS = Object.freeze([
@@ -1992,6 +2007,7 @@ export const PROTECTED_CONTRACT_IDS = Object.freeze([
   "shareExternalFileMacos",
   "scanWithContinuityCamera",
   "performOcrOnPage",
+  "performOcrOnImage",
   "mergeSessionPdfs",
   "splitSessionPdf",
   "splitSessionPdfBySize",

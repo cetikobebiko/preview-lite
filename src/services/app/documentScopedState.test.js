@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createDocumentScopedStateReconciler } from "./documentScopedState.js";
 
 function setup() {
-  const viewer = { documentTextContext: "", documentTextPageIndex: -1, bionicText: "", bionicSource: null };
+  const viewer = { documentTextContext: "", documentTextPageIndex: -1, documentTextImageKey: "", bionicText: "", bionicSource: null };
   const annotation = { annotationsMap: {}, isDrawing: false, currentPoints: [], currentAnnoItem: null };
   const closeDocumentModals = vi.fn();
   const reconciler = createDocumentScopedStateReconciler({ viewer, annotation, closeDocumentModals });
@@ -58,8 +58,10 @@ describe("document-scoped state reconciler", () => {
 
     reconciler.reconcile({ sessionId: null, contentGeneration: 0, imagePath: "/a.png" });
     fillText(viewer, "görsel metni");
+    viewer.documentTextImageKey = "/a.png\u00000\u00000\u00000";
     reconciler.reconcile({ sessionId: null, contentGeneration: 0, imagePath: "/b.png" });
     expect(viewer.documentTextContext).toBe("");
+    expect(viewer.documentTextImageKey).toBe("");
   });
 
   it("drops canvas drawings and any in-progress gesture when another document becomes active", () => {

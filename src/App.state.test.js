@@ -69,10 +69,10 @@ describe("App state consolidation & stale guard rules", () => {
     expect(shareControllerSource).toContain("context.imagePath");
   });
 
-  it("keeps image OCR unsupported and sends PDF OCR through session identity", () => {
+  it("separates PDF session OCR from isolated standalone image OCR", () => {
     expect(featureRuntimeSource).toContain("createOcrActionController");
-    expect(ocrControllerSource).toContain("if (!context.isPdf || !context.sessionId || context.pageIndex < 0)");
     expect(ocrControllerSource).toContain("runOcr(sessionId, contentGeneration, pageIndex, featureContext)");
+    expect(ocrControllerSource).toContain("runImageOcr(imagePath, transform, featureContext)");
     expect(ocrControllerSource).not.toMatch(/runOcr\(.*imagePath/);
   });
 });

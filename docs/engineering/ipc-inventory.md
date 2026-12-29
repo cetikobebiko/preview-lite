@@ -27,6 +27,30 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-29, Item 31 (OCR: Language Refresh, Standalone Image Vision OCR, Unified Scanned-Page Detection):
+> - `get_available_ocr_languages` (`getAvailableOcrLanguages`) now accepts an optional
+>   `forceRefresh: boolean` field (`force_refresh: Option<bool>`, defaulting to `false` when omitted
+>   via `{}` payload). Backend caches successful probes with a 300 s TTL and failed probes with a
+>   60 s backoff using non-blocking single-flight coordination; `forceRefresh: true` bypasses both
+>   TTL and backoff so newly installed Tesseract language packs can be discovered without restarting
+>   the app (`OcrLayer.svelte` and `SearchablePdfModal.svelte` "Dilleri yenile" controls; automatic
+>   single-refresh retry in `export_as_searchable_pdf` and `run_ocr_on_page`).
+> - A new protected platform command `perform_ocr_on_image(path, rotation?, flipH?, flipV?)`
+>   (`performOcrOnImage`, listed in `PROTECTED_CONTRACT_IDS`, excluded from `services/backend/index.js`,
+>   guarded by `macos_vision_ocr` via `performOcrOnImageAction`) enables standalone image OCR via
+>   Apple Vision on macOS while keeping `perform_ocr_on_page(jobId, sessionId, expectedContentGeneration, pageIndex)`
+>   strictly session-native. It runs in `spawn_blocking`, rejects private temp/history roots before
+>   and after `canonicalize()`, opens via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` on Unix, validates
+>   regular file + size (`1..=256 MiB`) and decoded `Png | Jpeg | WebP | Bmp` image (`<= 16384x16384` px),
+>   applies optional viewer rotation/flip into a `0o700` RAII `TempDir` PNG for `antigravity-macos-helper ocr`
+>   (120 s timeout, bounded stdout/stderr), returns `""` when no text is detected, and fails closed
+>   with `FEATURE_UNAVAILABLE` on non-macOS targets.
+> - `detect_scanned_pages` (`SessionJobOutcome<Vec<bool>>`) and `searchable_pdf::plan` share one
+>   unified PDFium classifier inside the ephemeral job worker (display-space `PageFrame`, nested
+>   Form XObject image traversal up to depth 8, micro-image filtering, sweep-line union image
+>   coverage, meaningful body text vs margin-band header/footer stamp detection), keeping wire types
+>   (`Vec<bool>`, `SkipReason`: `has_text | no_image | ocr_failed | no_words`) backwards-compatible.
+
 > Current-state note — 2026-12-29, Item 29 (Encrypted PDF Mutation Support & Granular Permissions):
 > `DocumentSessionSnapshot` now exposes `encrypted: boolean` (default `false` when unprotected) and
 > `permissions: { modify, annotate, fillForms, assemble, authorForms, print, copy }` (camelCase,
@@ -181,8 +205,9 @@ external operands such as merge inputs/images/batch inputs, and user-selected
 output targets. Active PDF sharing remains
 `share_file_macos(sessionId, expectedContentGeneration)`; independent files use
 `share_external_file_macos(path)`. PDF page OCR remains
-`perform_ocr_on_page(sessionId, expectedContentGeneration, pageIndex)`;
-independent image OCR is unsupported. The public session snapshot omits source
+`perform_ocr_on_page(jobId, sessionId, expectedContentGeneration, pageIndex)`;
+standalone image OCR on macOS uses the isolated external-file command
+`perform_ocr_on_image(path, rotation?, flipH?, flipV?)`. The public session snapshot omits source
 and working-copy paths. Metadata reads use PDFium; metadata, page-label and outline writes are isolated
 session mutations (`SetMetadata`, `SetPageLabels`, `SetOutline`) written incrementally
 with lopdf in the job worker; alt-text writes are not exposed. Page copies
