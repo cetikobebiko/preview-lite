@@ -614,6 +614,7 @@ describe("backend service boundaries", () => {
       [sources.documentSession, "export_session_page_to_image"],
       [sources.documentSession, "export_session_pages_as_images"],
       [sources.documentSession, "export_session_text_content"],
+      [sources.documentSession, "extract_session_pages_text"],
       [sources.documentSession, "export_session_text_to_file"],
       [sources.documentSession, "export_session_document"],
       [sources.documentSession, "print_session_pdf"],
@@ -649,6 +650,7 @@ describe("backend service boundaries", () => {
       "produce_security_copy",
       "produce_document_export",
       "produce_text",
+      "produce_pages_text",
       "produce_page_images",
     ]) {
       const body = rustFunctionBody(copyJobs, functionName);
