@@ -428,7 +428,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         let mut stack = vec![initial_state.clone()];
         let mut painted = false;
         let mut stream_ops = 0usize;
-        let mut inline_image_index = 0usize;
+        let mut bi_cursor = InlineImageCursor::new(bytes);
 
         for operation in content.operations {
             stream_ops += 1;
@@ -470,7 +470,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     }
                 }
                 "g" => {
-                    let active = self.resolve_device_or_default(b"DeviceGray", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceGray", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                     if let Some(state) = stack.last_mut() {
                         state.fill_cs = active;
@@ -478,7 +479,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     }
                 }
                 "G" => {
-                    let active = self.resolve_device_or_default(b"DeviceGray", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceGray", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                     if let Some(state) = stack.last_mut() {
                         state.stroke_cs = active;
@@ -486,7 +488,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     }
                 }
                 "rg" => {
-                    let active = self.resolve_device_or_default(b"DeviceRGB", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceRGB", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                     if let Some(state) = stack.last_mut() {
                         state.fill_cs = active;
@@ -494,7 +497,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     }
                 }
                 "RG" => {
-                    let active = self.resolve_device_or_default(b"DeviceRGB", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceRGB", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                     if let Some(state) = stack.last_mut() {
                         state.stroke_cs = active;
@@ -502,7 +506,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     }
                 }
                 "k" => {
-                    let active = self.resolve_device_or_default(b"DeviceCMYK", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceCMYK", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                     if let Some(state) = stack.last_mut() {
                         state.fill_cs = active;
@@ -510,7 +515,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     }
                 }
                 "K" => {
-                    let active = self.resolve_device_or_default(b"DeviceCMYK", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceCMYK", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                     if let Some(state) = stack.last_mut() {
                         state.stroke_cs = active;
@@ -658,14 +664,12 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                 }
                 "BI" => {
                     painted = true;
-                    let bi_index = inline_image_index;
-                    inline_image_index = inline_image_index.saturating_add(1);
+                    bi_cursor.on_bi_operation();
                     self.stats.inline_images = self.stats.inline_images.saturating_add(1);
                     if let Some(state) = stack.last_mut() {
                         self.handle_inline_image(
                             &operation.operands,
-                            bytes,
-                            bi_index,
+                            &mut bi_cursor,
                             state,
                             resources,
                             page_index,
@@ -710,6 +714,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         &mut self,
         device_name: &[u8],
         resources: &ResourceContext,
+        page_index: u32,
     ) -> ActiveColorSpace {
         let default_key: Option<&[u8]> = match device_name {
             b"DeviceGray" | b"G" => Some(b"DefaultGray"),
@@ -718,7 +723,9 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
             _ => None,
         };
         if let Some(default_name) = default_key {
-            if let Some(resolved) = self.lookup_resource_color_space(default_name, resources) {
+            if let Some(resolved) =
+                self.lookup_resource_color_space(default_name, resources, page_index)
+            {
                 return resolved;
             }
         }
@@ -737,15 +744,15 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
     ) -> Option<ActiveColorSpace> {
         match name {
             b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" => {
-                Some(self.resolve_device_or_default(name, resources))
+                Some(self.resolve_device_or_default(name, resources, page_index))
             }
             b"Pattern" => Some(ActiveColorSpace::Implicit {
                 family: "pattern".to_string(),
                 is_pattern: true,
             }),
             other => {
-                let found = self.lookup_resource_color_space(other, resources);
-                if found.is_none() {
+                let found = self.lookup_resource_color_space(other, resources, page_index);
+                if found.is_none() && !self.stats.page_incomplete(page_index) {
                     self.scanner.warning(format!(
                         "Page {page_index} referenced undefined ColorSpace /{}",
                         pdf_name(other)
@@ -760,19 +767,64 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         &mut self,
         name: &[u8],
         resources: &ResourceContext,
+        page_index: u32,
     ) -> Option<ActiveColorSpace> {
         let cs_dict = self.resolve_subdict(&resources.dictionary, b"ColorSpace")?;
         let cs_object = cs_dict.get(name).ok()?;
         let path = format!("{}/ColorSpace/{}", resources.scope, pdf_name(name));
-        self.resolve_color_space_object(cs_object, &path)
+        self.resolve_color_space_object(cs_object, &path, page_index)
     }
 
     fn resolve_color_space_object(
         &mut self,
         object: &Object,
         scope_path: &str,
+        page_index: u32,
     ) -> Option<ActiveColorSpace> {
-        let (resolved, obj_id) = self.scanner.resolve_object(object).ok()?;
+        let mut seen = HashSet::new();
+        self.resolve_color_space_object_inner(object, scope_path, page_index, 0, &mut seen)
+    }
+
+    fn resolve_color_space_object_inner(
+        &mut self,
+        object: &Object,
+        scope_path: &str,
+        page_index: u32,
+        depth: usize,
+        seen: &mut HashSet<ObjectId>,
+    ) -> Option<ActiveColorSpace> {
+        if depth > MAX_TRAVERSAL_DEPTH {
+            self.scanner.truncated = true;
+            self.mark_page_incomplete(
+                page_index,
+                format!("Page {page_index} ColorSpace resolution depth limit exceeded"),
+            );
+            return None;
+        }
+        let (resolved, obj_id) = match self.scanner.resolve_object(object) {
+            Ok(value) => value,
+            Err(error) => {
+                self.scanner.truncated = true;
+                self.mark_page_incomplete(
+                    page_index,
+                    format!("Page {page_index} ColorSpace reference error: {error}"),
+                );
+                return None;
+            }
+        };
+        if let Some(id) = obj_id {
+            if !seen.insert(id) {
+                self.scanner.truncated = true;
+                self.mark_page_incomplete(
+                    page_index,
+                    format!(
+                        "Page {page_index} cyclic ColorSpace reference at {} {} R",
+                        id.0, id.1
+                    ),
+                );
+                return None;
+            }
+        }
         let (family, items) = color_space_family(&resolved);
         let key = obj_id
             .map(object_id_string)
@@ -787,13 +839,21 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                         key: base_key,
                         base_keys: nested,
                         ..
-                    }) = self.resolve_color_space_object(base_obj, &base_path)
-                    {
+                    }) = self.resolve_color_space_object_inner(
+                        base_obj,
+                        &base_path,
+                        page_index,
+                        depth + 1,
+                        seen,
+                    ) {
                         base_keys.push(base_key);
                         base_keys.extend(nested);
                     }
                 }
             }
+        }
+        if let Some(id) = obj_id {
+            seen.remove(&id);
         }
         Some(ActiveColorSpace::Resolved {
             key,
@@ -826,7 +886,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         page_index: u32,
     ) {
         if matches!(state.fill_cs, ActiveColorSpace::DefaultGray) {
-            let active = self.resolve_device_or_default(b"DeviceGray", resources);
+            let active = self.resolve_device_or_default(b"DeviceGray", resources, page_index);
             self.record_active_color_space(&active, page_index);
             state.fill_cs = active;
             state.fill_cs_pending = false;
@@ -843,7 +903,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         page_index: u32,
     ) {
         if matches!(state.stroke_cs, ActiveColorSpace::DefaultGray) {
-            let active = self.resolve_device_or_default(b"DeviceGray", resources);
+            let active = self.resolve_device_or_default(b"DeviceGray", resources, page_index);
             self.record_active_color_space(&active, page_index);
             state.stroke_cs = active;
             state.stroke_cs_pending = false;
@@ -935,7 +995,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
             .map(|id| format!("obj:{} {}", id.0, id.1))
             .unwrap_or_else(|| format!("{}/Shading/{}", resources.scope, pdf_name(name)));
         let cs_path = format!("{sh_prefix}/ColorSpace");
-        if let Some(active) = self.resolve_color_space_object(cs_obj, &cs_path) {
+        if let Some(active) = self.resolve_color_space_object(cs_obj, &cs_path, page_index) {
             self.record_active_color_space(&active, page_index);
         }
     }
@@ -943,8 +1003,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
     fn handle_inline_image(
         &mut self,
         operands: &[Object],
-        stream_bytes: &[u8],
-        bi_index: usize,
+        bi_cursor: &mut InlineImageCursor<'_>,
         state: &mut GraphicsState,
         resources: &ResourceContext,
         page_index: u32,
@@ -952,7 +1011,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         let fallback_dict;
         let dict = if let Some(Object::Stream(image)) = operands.first() {
             &image.dict
-        } else if let Some(parsed) = extract_nth_inline_image_dict(stream_bytes, bi_index) {
+        } else if let Some(parsed) = bi_cursor.extract_current_dict() {
             fallback_dict = parsed;
             &fallback_dict
         } else {
@@ -1005,22 +1064,27 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
         match cs_obj {
             Object::Name(name) => match name.as_slice() {
                 b"G" | b"DeviceGray" => {
-                    let active = self.resolve_device_or_default(b"DeviceGray", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceGray", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                 }
                 b"RGB" | b"DeviceRGB" => {
-                    let active = self.resolve_device_or_default(b"DeviceRGB", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceRGB", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                 }
                 b"CMYK" | b"DeviceCMYK" => {
-                    let active = self.resolve_device_or_default(b"DeviceCMYK", resources);
+                    let active =
+                        self.resolve_device_or_default(b"DeviceCMYK", resources, page_index);
                     self.record_active_color_space(&active, page_index);
                 }
                 b"I" | b"Indexed" => {
                     self.record_implicit_color_space("indexed", page_index);
                 }
                 other => {
-                    if let Some(active) = self.lookup_resource_color_space(other, resources) {
+                    if let Some(active) =
+                        self.lookup_resource_color_space(other, resources, page_index)
+                    {
                         self.record_active_color_space(&active, page_index);
                     } else {
                         let family = normalize_color_space_name(&pdf_name(other));
@@ -1124,7 +1188,9 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                         .map(|id| format!("obj:{} {}", id.0, id.1))
                         .unwrap_or_else(|| format!("{}/XObject/{xobj_name}", resources.scope));
                     let cs_path = format!("{xobj_prefix}/ColorSpace");
-                    if let Some(active) = self.resolve_color_space_object(cs_obj, &cs_path) {
+                    if let Some(active) =
+                        self.resolve_color_space_object(cs_obj, &cs_path, page_index)
+                    {
                         self.record_active_color_space(&active, page_index);
                     }
                 }
@@ -1368,7 +1434,8 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                                     format!("{}/Pattern/{pat_name}/Shading", resources.scope)
                                 });
                             let cs_path = format!("{sh_prefix}/ColorSpace");
-                            if let Some(active) = self.resolve_color_space_object(cs_obj, &cs_path)
+                            if let Some(active) =
+                                self.resolve_color_space_object(cs_obj, &cs_path, page_index)
                             {
                                 self.record_active_color_space(&active, page_index);
                                 return Ok(true);
@@ -1465,89 +1532,116 @@ fn matches_keyword_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
     before_ok && after_ok
 }
 
-/// Extracts the dictionary of the `target_index`-th `BI ... ID ... EI` inline image from
-/// raw content-stream bytes when `lopdf`'s content decoder skipped it (e.g., filtered inline
-/// images or custom `/CS` resource names).
-fn extract_nth_inline_image_dict(bytes: &[u8], target_index: usize) -> Option<Dictionary> {
-    let mut i = 0usize;
-    let mut seen = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
-                    i += 1;
-                }
-            }
-            b'(' => i = skip_pdf_literal_string(bytes, i),
-            b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
-            b'<' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'>' {
-                    i += 1;
-                }
-                i = i.saturating_add(1).min(bytes.len());
-            }
-            _ if matches_keyword_at(bytes, i, b"BI") => {
-                let header_start = i + 2;
-                let header_limit = header_start
-                    .saturating_add(MAX_INLINE_IMAGE_HEADER_BYTES)
-                    .min(bytes.len());
-                let mut j = header_start;
-                let mut id_pos = None;
-                while j < header_limit {
-                    match bytes[j] {
-                        b'%' => {
-                            while j < header_limit && !matches!(bytes[j], b'\r' | b'\n') {
-                                j += 1;
-                            }
-                        }
-                        b'(' => j = skip_pdf_literal_string(bytes, j).min(header_limit),
-                        _ if matches_keyword_at(bytes, j, b"ID") => {
-                            id_pos = Some(j);
-                            break;
-                        }
-                        _ => j += 1,
-                    }
-                }
-                let id_pos = id_pos?;
-                if seen == target_index {
-                    let header = &bytes[header_start..id_pos];
-                    let mut wrapped = Vec::with_capacity(header.len() + 14);
-                    wrapped.extend_from_slice(b"<< ");
-                    wrapped.extend_from_slice(header);
-                    wrapped.extend_from_slice(b" >> BIDICT");
-                    let parsed = Content::decode_strict(&wrapped).ok()?;
-                    if parsed.operations.len() != 1 {
-                        return None;
-                    }
-                    let [Object::Dictionary(dict)] = parsed.operations[0].operands.as_slice()
-                    else {
-                        return None;
-                    };
-                    return Some(dict.clone());
-                }
-                seen += 1;
-                // Advance past the corresponding EI marker.
-                let mut k = id_pos + 2;
-                let mut found_ei = false;
-                while k + 2 < bytes.len() {
-                    if is_pdf_whitespace(bytes[k])
-                        && bytes[k + 1] == b'E'
-                        && bytes[k + 2] == b'I'
-                        && bytes.get(k + 3).is_none_or(|b| is_pdf_whitespace(*b))
-                    {
-                        i = k + 3;
-                        found_ei = true;
-                        break;
-                    }
-                    k += 1;
-                }
-                if !found_ei {
-                    return None;
-                }
-            }
-            _ => i += 1,
+/// Monotonic single-pass cursor over raw content-stream bytes for locating `BI ... ID ... EI`
+/// inline image dictionaries when `lopdf`'s decoder skipped them (e.g., filtered inline images
+/// or custom `/CS` resource names). Guarantees at most $O(\text{bytes.len()})$ total scan work
+/// across all `BI` operators in the stream.
+struct InlineImageCursor<'s> {
+    bytes: &'s [u8],
+    offset: usize,
+    scanned_bi: usize,
+    op_index: usize,
+}
+
+impl<'s> InlineImageCursor<'s> {
+    fn new(bytes: &'s [u8]) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            scanned_bi: 0,
+            op_index: 0,
         }
     }
-    None
+
+    fn on_bi_operation(&mut self) {
+        self.op_index = self.op_index.saturating_add(1);
+    }
+
+    fn extract_current_dict(&mut self) -> Option<Dictionary> {
+        let target_index = self.op_index.checked_sub(1)?;
+        let bytes = self.bytes;
+        let mut i = self.offset;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'%' => {
+                    while i < bytes.len() && !matches!(bytes[i], b'\r' | b'\n') {
+                        i += 1;
+                    }
+                }
+                b'(' => i = skip_pdf_literal_string(bytes, i),
+                b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
+                b'<' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    i = i.saturating_add(1).min(bytes.len());
+                }
+                _ if matches_keyword_at(bytes, i, b"BI") => {
+                    let header_start = i + 2;
+                    let header_limit = header_start
+                        .saturating_add(MAX_INLINE_IMAGE_HEADER_BYTES)
+                        .min(bytes.len());
+                    let mut j = header_start;
+                    let mut id_pos = None;
+                    while j < header_limit {
+                        match bytes[j] {
+                            b'%' => {
+                                while j < header_limit && !matches!(bytes[j], b'\r' | b'\n') {
+                                    j += 1;
+                                }
+                            }
+                            b'(' => j = skip_pdf_literal_string(bytes, j).min(header_limit),
+                            _ if matches_keyword_at(bytes, j, b"ID") => {
+                                id_pos = Some(j);
+                                break;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    let Some(id_pos) = id_pos else {
+                        self.offset = bytes.len();
+                        return None;
+                    };
+                    // Advance past the corresponding EI marker so the cursor stays monotonic.
+                    let mut k = id_pos + 2;
+                    let mut next_offset = None;
+                    while k + 2 < bytes.len() {
+                        if is_pdf_whitespace(bytes[k])
+                            && bytes[k + 1] == b'E'
+                            && bytes[k + 2] == b'I'
+                            && bytes.get(k + 3).is_none_or(|b| is_pdf_whitespace(*b))
+                        {
+                            next_offset = Some(k + 3);
+                            break;
+                        }
+                        k += 1;
+                    }
+                    let current = self.scanned_bi;
+                    self.scanned_bi = self.scanned_bi.saturating_add(1);
+                    self.offset = next_offset.unwrap_or(bytes.len());
+                    if current == target_index {
+                        let header = &bytes[header_start..id_pos];
+                        let mut wrapped = Vec::with_capacity(header.len() + 14);
+                        wrapped.extend_from_slice(b"<< ");
+                        wrapped.extend_from_slice(header);
+                        wrapped.extend_from_slice(b" >> BIDICT");
+                        let parsed = Content::decode_strict(&wrapped).ok()?;
+                        if parsed.operations.len() != 1 {
+                            return None;
+                        }
+                        let [Object::Dictionary(dict)] = parsed.operations[0].operands.as_slice()
+                        else {
+                            return None;
+                        };
+                        return Some(dict.clone());
+                    }
+                    i = self.offset;
+                }
+                _ => i += 1,
+            }
+        }
+        self.offset = bytes.len();
+        None
+    }
 }

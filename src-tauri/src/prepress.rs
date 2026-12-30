@@ -4056,6 +4056,132 @@ mod tests {
                 .contains(&"content_stream_usage".to_string()));
             assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
         }
+
+        // 6. Cyclic /Indexed ColorSpace referenced in content stream fails closed without stack overflow.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let cyclic_cs_id = document.new_object_id();
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "CyclicCsFont",
+            });
+            document.objects.insert(
+                cyclic_cs_id,
+                Object::Array(vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Reference(cyclic_cs_id),
+                    1.into(),
+                    Object::String(vec![0], lopdf::StringFormat::Literal),
+                ]),
+            );
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                b"/CSCycle cs 0 scn 0 0 10 10 re f".to_vec(),
+            ));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "ColorSpace" => dictionary! { "CSCycle" => cyclic_cs_id },
+                        "Font" => dictionary! { "F1" => font_id },
+                    },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let report =
+                scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+            assert_usage_invariants(&report);
+            assert!(report.truncated);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert!(report
+                .coverage
+                .incomplete_areas
+                .contains(&"content_stream_usage".to_string()));
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+            assert!(report
+                .warnings
+                .iter()
+                .any(|w| w.contains("cyclic ColorSpace")));
+        }
+
+        // 7. Sequential custom-CS and filtered inline images resolve monotonically in a single pass.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let spot_a = document.add_object(Object::Array(vec![
+                Object::Name(b"Separation".to_vec()),
+                Object::Name(b"SpotFirst".to_vec()),
+                Object::Name(b"DeviceCMYK".to_vec()),
+                Object::Dictionary(dictionary! {}),
+            ]));
+            let spot_b = document.add_object(Object::Array(vec![
+                Object::Name(b"Separation".to_vec()),
+                Object::Name(b"SpotSecond".to_vec()),
+                Object::Name(b"DeviceCMYK".to_vec()),
+                Object::Dictionary(dictionary! {}),
+            ]));
+            let mut stream = Vec::new();
+            stream.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /SpotA ID \x11\nEI\n");
+            stream.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /RGB ID \x01\x02\x03\nEI\n");
+            stream.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /SpotB /F /AHx ID 7f>\nEI\n");
+            let content_id = document.add_object(Stream::new(dictionary! {}, stream));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "ColorSpace" => dictionary! { "SpotA" => spot_a, "SpotB" => spot_b },
+                    },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let report =
+                scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+            assert_usage_invariants(&report);
+            assert_eq!(report.summary_status, "findings_detected");
+            assert_eq!(report.coverage.resource_counts.inline_images, 3);
+            assert!(report
+                .spot_colors
+                .iter()
+                .all(|s| s.usage_status == "used_in_content"));
+            assert!(report
+                .color_spaces
+                .iter()
+                .any(|cs| cs.id == "implicit:device_rgb" && cs.usage_status == "used_in_content"));
+        }
     }
 
     #[test]
