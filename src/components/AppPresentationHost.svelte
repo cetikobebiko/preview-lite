@@ -26,7 +26,7 @@
     permissionDeniedReason,
   } from "../services/documentPermissions.js";
 
-  let { ui, viewer, documentSession, featureUi, activePdfDisplayPath, fileName, bionicReading = null, onToast, onSessionMutation, onOpenFile = null } = $props();
+  let { ui, viewer, documentSession, featureUi, activePdfDisplayPath, fileName, bionicReading = null, readingAnalytics = null, onToast, onSessionMutation, onOpenFile = null } = $props();
 
   const permissions = $derived(getDocumentPermissions(documentSession.active));
   const encrypted = $derived(isEncryptedSession(documentSession.active));
@@ -45,6 +45,13 @@
       : "",
   );
   const physicalPageIndex = $derived(viewer.pageOrder[viewer.currentPageIndex] ?? viewer.currentPageIndex);
+  const analyticsDocumentPath = $derived(activePdfDisplayPath || viewer.activeImageSourcePath || "");
+  const analyticsTotalPages = $derived(
+    activePdfDisplayPath ? viewer.pageOrder.length : (viewer.activeImageSourcePath ? 1 : 0),
+  );
+  const analyticsPageIndex = $derived(
+    activePdfDisplayPath ? viewer.currentPageIndex : (viewer.activeImageSourcePath ? 0 : -1),
+  );
 
   $effect(() => {
     documentSession.activeSessionId;
@@ -57,13 +64,36 @@
       bionicReading?.reconcileContext?.();
     });
   });
+
+  $effect(() => {
+    const documentPath = analyticsDocumentPath;
+    const pageIndex = analyticsPageIndex;
+    const totalPages = analyticsTotalPages;
+    const isDocumentLoading = viewer.isDocumentLoading;
+    untrack(() => {
+      readingAnalytics?.syncDocument?.({
+        documentPath,
+        pageIndex,
+        totalPages,
+        isDocumentLoading,
+      });
+    });
+  });
+
+  $effect(() => {
+    if (ui.isModalOpen("analytics")) {
+      untrack(() => {
+        void readingAnalytics?.flush?.();
+      });
+    }
+  });
 </script>
 
 {#if ui.isModalOpen("export")}<ExportModal sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} maxPages={viewer.pageOrder.length} pageOrder={viewer.pageOrder} onclose={() => ui.closeModal("export")} onsuccess={(message) => onToast(message)} />{/if}
 {#if ui.isModalOpen("shortcuts")}<ShortcutsModal onclose={() => ui.closeModal("shortcuts")} />{/if}
 {#if ui.isModalOpen("page_organizer") && featureUi("page_manipulation").visible}<PageOrganizer sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} pageCount={viewer.pageOrder.length} {canAssemble} {encrypted} onclose={() => ui.closeModal("page_organizer")} onorderSaved={(detail) => onSessionMutation(detail.snapshot, detail)} onpageMutated={(detail) => onSessionMutation(detail.snapshot, detail)} />{/if}
 {#if ui.isModalOpen("merge_split") && featureUi("page_manipulation").visible}<MergeSplitModal currentFilePath={activePdfDisplayPath} maxPages={viewer.pageOrder.length} pageOrder={viewer.pageOrder} outline={viewer.outlineList} sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} onclose={() => ui.closeModal("merge_split")} onsuccess={(message) => onToast(message)} />{/if}
-<ReadingRuler isActive={ui.panels.readingRuler} />
+<ReadingRuler isActive={ui.panels.readingRuler} scale={viewer.scale} onclose={() => ui.setPanel("readingRuler", false)} />
 <MetadataModal isOpen={ui.isModalOpen("metadata")} metadata={viewer.pdfMetadata} sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} editable={canModify} readOnlyMessage={modifyReadOnlyMessage} onsaved={(snapshot, metadata) => { viewer.pdfMetadata = metadata; onToast("Meta veriler kaydedildi."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("metadata")} />
 {#if ui.isModalOpen("page_labels") && documentSession.activeSessionId}<PageLabelsModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} pageCount={viewer.pageOrder.length} editable={canModify} readOnlyMessage={modifyReadOnlyMessage} onsaved={(snapshot) => { onToast("Sayfa etiketleri kaydedildi."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("page_labels")} />{/if}
 {#if ui.isModalOpen("page_marks") && documentSession.activeSessionId}<PageMarksModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} pageCount={viewer.pageOrder.length} pageOrder={viewer.pageOrder} editable={canModify} readOnlyMessage={modifyReadOnlyMessage} onsaved={(snapshot) => { onToast("Sayfa işaretleri uygulandı."); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("page_marks")} />{/if}
@@ -95,4 +125,17 @@
     ui.closeModal("bionic");
   }}
 />
-<AnalyticsModal isOpen={ui.isModalOpen("analytics")} {fileName} totalPages={viewer.pageOrder.length} currentPage={viewer.currentPageIndex + 1} readingTimeSeconds={viewer.readingTimeSeconds} scale={viewer.scale} onclose={() => ui.closeModal("analytics")} />
+<AnalyticsModal
+  isOpen={ui.isModalOpen("analytics")}
+  {fileName}
+  totalPages={analyticsTotalPages}
+  currentPage={analyticsTotalPages > 0 ? analyticsPageIndex + 1 : 0}
+  readingTimeSeconds={viewer.readingTimeSeconds}
+  analytics={viewer.readingAnalytics}
+  scale={viewer.scale}
+  onreset={readingAnalytics ? async () => {
+    await readingAnalytics.resetCurrentDocument();
+    onToast("Okuma istatistikleri sıfırlandı.");
+  } : null}
+  onclose={() => ui.closeModal("analytics")}
+/>
