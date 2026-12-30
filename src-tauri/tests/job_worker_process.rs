@@ -2796,7 +2796,11 @@ trailer\n<< /Root 1 0 R >>\n%%EOF\n"
 
     let export_dir = tempfile::tempdir().unwrap();
     let export_snapshot = export_dir.path().join("snapshot.pdf");
-    fs::copy(directory.path().join("mutation-output.pdf"), &export_snapshot).unwrap();
+    fs::copy(
+        directory.path().join("mutation-output.pdf"),
+        &export_snapshot,
+    )
+    .unwrap();
     // Export back as FDF via JobCommand::ExportXfdf with format="fdf".
     let export_resp = run_worker(
         export_dir.path(),
@@ -3893,4 +3897,204 @@ fn split_by_size_worker_splits_validates_and_cancels_over_ipc() {
         "SESSION_JOB_WORKER_CANCELLED"
     );
     assert!(!directory.path().join("split-size-trial.pdf").exists());
+}
+
+#[test]
+fn ephemeral_job_worker_extracts_structured_pages_text_with_limits_credentials_and_cancellation() {
+    let fixture_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+
+    // 1. Multi-page extraction (empty = all pages, explicit reordered subset, camelCase wire keys).
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = directory.path().join("snapshot.pdf");
+    fs::copy(fixture_root.join("pdf/reorder-rich.pdf"), &snapshot).unwrap();
+
+    let all_resp = run_worker(
+        directory.path(),
+        430,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": [] } }
+        }),
+    );
+    assert_eq!(all_resp["protocol_version"], JOB_WORKER_PROTOCOL_VERSION);
+    let all_payload = &all_resp["result"]["Ok"]["ExtractedPagesText"];
+    assert_eq!(all_payload["totalPageCount"], 3);
+    assert!(all_payload.get("total_page_count").is_none());
+    let all_pages = all_payload["pages"].as_array().unwrap();
+    assert_eq!(all_pages.len(), 3);
+    for (idx, entry) in all_pages.iter().enumerate() {
+        assert_eq!(entry["pageIndex"], idx);
+        assert!(entry.get("page_index").is_none());
+        let text = entry["text"].as_str().unwrap();
+        assert!(!text.trim().is_empty());
+        assert!(!text.contains("--- Sayfa"));
+    }
+
+    assert!(all_pages[0]["text"].as_str().unwrap().contains("PAGE-ONE"));
+    assert!(all_pages[1]["text"].as_str().unwrap().contains("PAGE-TWO"));
+    assert!(all_pages[2]["text"]
+        .as_str()
+        .unwrap()
+        .contains("PAGE-THREE"));
+
+    let subset_resp = run_worker(
+        directory.path(),
+        431,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": [2, 0] } }
+        }),
+    );
+    let subset_payload = &subset_resp["result"]["Ok"]["ExtractedPagesText"];
+    assert_eq!(subset_payload["totalPageCount"], 3);
+    let subset_pages = subset_payload["pages"].as_array().unwrap();
+    assert_eq!(subset_pages.len(), 2);
+    assert_eq!(subset_pages[0]["pageIndex"], 2);
+    assert_eq!(subset_pages[0]["text"], all_pages[2]["text"]);
+    assert_eq!(subset_pages[1]["pageIndex"], 0);
+    assert_eq!(subset_pages[1]["text"], all_pages[0]["text"]);
+
+    // 2. Out-of-range page index & MAX_JOB_PAGES input limit.
+    let invalid_resp = run_worker(
+        directory.path(),
+        432,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": [0, 99] } }
+        }),
+    );
+    assert_eq!(
+        invalid_resp["result"]["Err"]["code"],
+        "SESSION_JOB_INVALID_PAGE"
+    );
+
+    let oversized_pages = vec![0u32; 10_001];
+    let limit_resp = run_worker(
+        directory.path(),
+        433,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": oversized_pages } }
+        }),
+    );
+    assert_eq!(
+        limit_resp["result"]["Err"]["code"],
+        "SESSION_JOB_INPUT_LIMIT_EXCEEDED"
+    );
+
+    // 3. Cooperative cancellation via PREPRESS_CANCELLATION_MARKER.
+    fs::write(directory.path().join("prepress-cancel.requested"), b"").unwrap();
+    let cancelled = run_worker(
+        directory.path(),
+        434,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": [] } }
+        }),
+    );
+    assert_eq!(
+        cancelled["result"]["Err"]["code"],
+        "SESSION_JOB_WORKER_CANCELLED"
+    );
+
+    // 4. Scanned/blank page preservation over worker IPC.
+    let scanned_dir = tempfile::tempdir().unwrap();
+    let scanned_snapshot = scanned_dir.path().join("snapshot.pdf");
+    fs::copy(
+        fixture_root.join("pdf/scanned-turkish.pdf"),
+        &scanned_snapshot,
+    )
+    .unwrap();
+    let scanned_resp = run_worker(
+        scanned_dir.path(),
+        435,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": scanned_snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": [] } }
+        }),
+    );
+    let scanned_payload = &scanned_resp["result"]["Ok"]["ExtractedPagesText"];
+    assert_eq!(scanned_payload["totalPageCount"], 7);
+    let scanned_pages = scanned_payload["pages"].as_array().unwrap();
+    assert_eq!(scanned_pages.len(), 7);
+    assert!(scanned_pages[0]["text"].as_str().unwrap().trim().is_empty());
+    assert!(!scanned_pages[5]["text"].as_str().unwrap().trim().is_empty());
+    assert!(scanned_pages[6]["text"].as_str().unwrap().trim().is_empty());
+
+    // 5. Rotated & cropped page text over worker IPC.
+    for (fixture_rel, id) in [
+        ("redaction/rotations.pdf", 436u64),
+        ("redaction/cropbox-mediabox-diff.pdf", 437u64),
+    ] {
+        let geom_dir = tempfile::tempdir().unwrap();
+        let geom_snapshot = geom_dir.path().join("snapshot.pdf");
+        fs::copy(fixture_root.join(fixture_rel), &geom_snapshot).unwrap();
+        let geom_resp = run_worker(
+            geom_dir.path(),
+            id,
+            json!({
+                "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+                "snapshot_path": geom_snapshot,
+                "credential": null,
+                "command": { "ExtractPagesText": { "pages": [] } }
+            }),
+        );
+        let geom_payload = &geom_resp["result"]["Ok"]["ExtractedPagesText"];
+        let geom_pages = geom_payload["pages"].as_array().unwrap();
+        assert!(!geom_pages.is_empty(), "{fixture_rel}");
+        assert!(
+            geom_pages
+                .iter()
+                .any(|p| !p["text"].as_str().unwrap().trim().is_empty()),
+            "{fixture_rel} should extract text"
+        );
+    }
+
+    // 6. Encrypted snapshot with credential succeeds; without credential fails cleanly.
+    let enc_dir = tempfile::tempdir().unwrap();
+    let enc_snapshot = enc_dir.path().join("snapshot.pdf");
+    fs::copy(fixture_root.join("pdf/encrypted.pdf"), &enc_snapshot).unwrap();
+    let enc_ok = run_worker(
+        enc_dir.path(),
+        438,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": enc_snapshot,
+            "credential": "fixture-password",
+            "command": { "ExtractPagesText": { "pages": [] } }
+        }),
+    );
+    let enc_payload = &enc_ok["result"]["Ok"]["ExtractedPagesText"];
+    assert!(enc_payload["totalPageCount"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        enc_payload["pages"].as_array().unwrap().len(),
+        enc_payload["totalPageCount"].as_u64().unwrap() as usize
+    );
+
+    let enc_missing = run_worker(
+        enc_dir.path(),
+        439,
+        json!({
+            "protocol_version": JOB_WORKER_PROTOCOL_VERSION,
+            "snapshot_path": enc_snapshot,
+            "credential": null,
+            "command": { "ExtractPagesText": { "pages": [0] } }
+        }),
+    );
+    assert_eq!(
+        enc_missing["result"]["Err"]["code"],
+        "SESSION_JOB_PDF_OPEN_FAILED"
+    );
 }

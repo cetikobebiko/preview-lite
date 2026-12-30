@@ -10367,6 +10367,26 @@ pub async fn export_session_text_content(
         .await
 }
 
+/// Seçili sayfaların (boşsa tüm belgenin) metnini job worker'da kanonik PDFium metin motoruyla
+/// yapılandırılmış sayfa listesi olarak çıkarır (`--- Sayfa N ---` ayırıcısı eklemez).
+#[tauri::command]
+pub async fn extract_session_pages_text(
+    job_id: String,
+    session_id: String,
+    expected_content_generation: u64,
+    pages: Vec<u32>,
+    store: State<'_, DocumentSessionStore>,
+) -> Result<SessionJobOutcome<crate::job_worker::ExtractedPagesText>, DocumentSessionError> {
+    store
+        .run_snapshot_job(
+            &job_id,
+            &session_id,
+            expected_content_generation,
+            move |context| crate::copy_jobs::produce_pages_text(&context, pages),
+        )
+        .await
+}
+
 /// Seçili sayfaların metnini job worker'da çıkarır ve hedefe `document_io::write_atomically`
 /// ile yazar; hedef ya eski içeriğini korur ya da tam metni alır. Hedef yalnız `.txt` veya
 /// `.md` olabilir, böylece aynı kaydetme diyaloğundan bir PDF'in üzerine metin yazılamaz.
@@ -20803,6 +20823,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn extract_session_pages_text_returns_structured_pages_and_guards_lifecycle_cancellation_and_credentials(
+    ) {
+        let documents = tempfile::tempdir().unwrap();
+        let original = documents.path().join("reorder-rich.pdf");
+        fs::copy(fixture_path("reorder-rich.pdf"), &original).unwrap();
+        let app = test_command_app();
+        let store = app.state::<DocumentSessionStore>();
+        let session_id = open_test_session(&store, &original);
+
+        // 1. Empty pages extracts all pages in canonical order with camelCase outcome serialization.
+        let outcome = extract_session_pages_text(
+            Uuid::new_v4().to_string(),
+            session_id.clone(),
+            1,
+            vec![],
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let serialized = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(serialized["status"], "completed");
+        assert_eq!(serialized["value"]["totalPageCount"], 3);
+        assert_eq!(serialized["value"]["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(serialized["value"]["pages"][0]["pageIndex"], 0);
+        assert!(serialized["value"].get("total_page_count").is_none());
+        assert!(serialized["value"]["pages"][0].get("page_index").is_none());
+
+        let SessionJobOutcome::Completed {
+            value: all_pages, ..
+        } = outcome
+        else {
+            panic!("expected completed outcome");
+        };
+        assert_eq!(all_pages.total_page_count, 3);
+        assert!(all_pages.pages[0].text.contains("PAGE-ONE"));
+        assert!(all_pages.pages[1].text.contains("PAGE-TWO"));
+        assert!(all_pages.pages[2].text.contains("PAGE-THREE"));
+        assert!(all_pages
+            .pages
+            .iter()
+            .all(|page| !page.text.trim().is_empty() && !page.text.contains("--- Sayfa")));
+
+        // 2. Explicit reordered pages preserves requested order.
+        let SessionJobOutcome::Completed {
+            value: reordered, ..
+        } = extract_session_pages_text(
+            Uuid::new_v4().to_string(),
+            session_id.clone(),
+            1,
+            vec![2, 0],
+            app.state(),
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected completed reordered outcome");
+        };
+        assert_eq!(reordered.total_page_count, 3);
+        assert_eq!(reordered.pages.len(), 2);
+        assert_eq!(reordered.pages[0].page_index, 2);
+        assert_eq!(reordered.pages[0].text, all_pages.pages[2].text);
+        assert_eq!(reordered.pages[1].page_index, 0);
+        assert_eq!(reordered.pages[1].text, all_pages.pages[0].text);
+
+        // 3. Stale content generation is rejected before spawning a job.
+        let stale_err = extract_session_pages_text(
+            Uuid::new_v4().to_string(),
+            session_id.clone(),
+            99,
+            vec![0],
+            app.state(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stale_err.code, "STALE_GENERATION");
+
+        // 4. Out-of-range page index returns typed failed job outcome.
+        let invalid_outcome = extract_session_pages_text(
+            Uuid::new_v4().to_string(),
+            session_id.clone(),
+            1,
+            vec![99],
+            app.state(),
+        )
+        .await
+        .unwrap();
+        match invalid_outcome {
+            SessionJobOutcome::Failed { error, .. } => {
+                assert_eq!(error.code, "SESSION_JOB_INVALID_PAGE");
+            }
+            other => panic!("expected failed outcome for invalid page, got {other:?}"),
+        }
+
+        // 5. Pre-cancelled job resolves to Cancelled without leaking output.
+        let cancelled_job_id = Uuid::new_v4().to_string();
+        let cancel_outcome =
+            cancel_session_job(session_id.clone(), cancelled_job_id.clone(), app.state())
+                .await
+                .unwrap();
+        assert!(matches!(
+            cancel_outcome,
+            SessionJobCancelOutcome::CancelPending
+        ));
+        let job_outcome =
+            extract_session_pages_text(cancelled_job_id, session_id, 1, vec![0, 1, 2], app.state())
+                .await
+                .unwrap();
+        assert!(
+            matches!(job_outcome, SessionJobOutcome::Cancelled { .. }),
+            "expected cancelled outcome, got {job_outcome:?}"
+        );
+
+        // 6. Authenticated encrypted session forwards credential safely to the job worker.
+        let encrypted_session_id = open_encrypted_test_session(&store, &documents);
+        let encrypted_outcome = extract_session_pages_text(
+            Uuid::new_v4().to_string(),
+            encrypted_session_id,
+            1,
+            vec![],
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let encrypted_serialized = serde_json::to_string(&encrypted_outcome).unwrap();
+        assert!(!encrypted_serialized.contains("fixture-password"));
+        match encrypted_outcome {
+            SessionJobOutcome::Completed { value, .. } => {
+                assert!(value.total_page_count >= 1);
+                assert_eq!(value.pages.len(), value.total_page_count as usize);
+            }
+            other => panic!("expected completed encrypted outcome, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn candidate_ready_public_commands_reject_mutation_save_job_ocr_export_and_ai() {
         let documents = tempfile::tempdir().unwrap();
         let original = documents.path().join("candidate.pdf");
@@ -21211,8 +21366,8 @@ mod tests {
     #[test]
     fn permitted_encrypted_session_enforces_per_recipe_permissions_and_refuses_unsupported() {
         use crate::pdf_permissions::{
-            DocumentPermissions, BIT_FILL_FORMS, BIT_PRINT,
-            DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED, DOCUMENT_SESSION_PERMISSION_DENIED,
+            DocumentPermissions, BIT_FILL_FORMS, BIT_PRINT, DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED,
+            DOCUMENT_SESSION_PERMISSION_DENIED,
         };
 
         let documents = tempfile::tempdir().unwrap();
@@ -23958,7 +24113,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(export_outcome, SessionJobOutcome::Completed { .. }));
+        assert!(matches!(
+            export_outcome,
+            SessionJobOutcome::Completed { .. }
+        ));
         let exported_fdf = fs::read(&fdf_target).unwrap();
         assert!(exported_fdf.starts_with(b"%FDF-1.2\n"));
 
@@ -23975,7 +24133,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(fdf_imported.summary.format, crate::xfdf::ExchangeFormat::Fdf);
+        assert_eq!(
+            fdf_imported.summary.format,
+            crate::xfdf::ExchangeFormat::Fdf
+        );
         assert_eq!(fdf_imported.summary.annotations, 1);
         assert_eq!(fdf_imported.snapshot.content_generation, 3);
     }
@@ -24937,7 +25098,11 @@ mod tests {
             &owner_editable.canonicalize().unwrap(),
         );
         create_secure_dir(&history_root.join(&key_editable)).unwrap();
-        fs::write(history_root.join(&key_editable).join("manifest.json"), b"{}").unwrap();
+        fs::write(
+            history_root.join(&key_editable).join("manifest.json"),
+            b"{}",
+        )
+        .unwrap();
         let session_dir = store
             .instance_dir
             .join("sessions")
@@ -25355,7 +25520,9 @@ mod tests {
         assert_eq!(fs::read(&first_file).unwrap(), sentinel);
 
         // Overwrite=true succeeds and replaces the sentinel with a valid PDF.
-        let SessionJobOutcome::Completed { value: overwritten, .. } = split_session_pdf_by_size(
+        let SessionJobOutcome::Completed {
+            value: overwritten, ..
+        } = split_session_pdf_by_size(
             Uuid::new_v4().to_string(),
             session_id,
             1,
@@ -25365,7 +25532,8 @@ mod tests {
             app.state(),
         )
         .await
-        .unwrap() else {
+        .unwrap()
+        else {
             panic!("expected overwrite to complete");
         };
         assert_eq!(overwritten.outputs, outcome.outputs);

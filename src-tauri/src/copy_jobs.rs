@@ -129,6 +129,24 @@ pub(crate) fn produce_text(
     }
 }
 
+/// Structured per-page text of `pages` (empty: all pages) extracted in the job worker.
+pub(crate) fn produce_pages_text(
+    context: &SessionJobContext,
+    pages: Vec<u32>,
+) -> Result<crate::job_worker::ExtractedPagesText, SessionJobOperationError> {
+    context.cancellation.check_cancelled()?;
+    match run_job(
+        context,
+        JobCommand::ExtractPagesText { pages },
+        TEXT_EXPORT_TIMEOUT,
+    )? {
+        JobResult::ExtractedPagesText(extracted) => Ok(extracted),
+        _ => Err(protocol_error(
+            "Structured page text extraction worker beklenmeyen sonuç döndürdü",
+        )),
+    }
+}
+
 /// Page images, each checked to lie inside the job directory.
 pub(crate) fn produce_page_images(
     context: &SessionJobContext,

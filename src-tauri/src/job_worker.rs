@@ -46,6 +46,20 @@ pub struct JobPageText {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedPageText {
+    pub page_index: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedPagesText {
+    pub total_page_count: u32,
+    pub pages: Vec<ExtractedPageText>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum MutationRecipe {
     RotatePage {
@@ -377,6 +391,11 @@ pub enum JobCommand {
         pages: Option<Vec<u32>>,
         format: String,
     },
+    /// Read-only structured per-page text extraction (`pages` empty = all pages).
+    /// Cancelled cooperatively via `PREPRESS_CANCELLATION_MARKER` between pages.
+    ExtractPagesText {
+        pages: Vec<u32>,
+    },
     ExtractSemanticText,
     ExportPagesAsImages {
         pages: Vec<u32>,
@@ -616,6 +635,7 @@ pub enum JobResult {
     Files(Vec<PathBuf>),
     Text(String),
     PageTexts(Vec<JobPageText>),
+    ExtractedPagesText(ExtractedPagesText),
     Comparison(crate::compare::DocumentComparison),
     PageLabels(Vec<crate::document_structure::labels::PageLabelRange>),
     ReadingOrder(crate::a11y_tagging::reading_order::ReadingOrderLayout),
@@ -786,6 +806,7 @@ pub fn run_job(
                 | JobCommand::ExportNotesMarkdown { .. }
                 | JobCommand::CompareDocuments { .. }
                 | JobCommand::SplitPdfBySize { .. }
+                | JobCommand::ExtractPagesText { .. }
         );
         let exchange_id = NEXT_JOB_WORKER_EXCHANGE_ID.fetch_add(1, Ordering::Relaxed);
         let response_path = job_dir.join(format!("worker-response-{exchange_id}.json"));
@@ -1294,8 +1315,7 @@ fn execute_command(
             Ok(JobResult::SplitCopies { paths, report })
         }
         JobCommand::SplitPdfBySize { max_bytes } => {
-            let (parts, report) =
-                split_pdf_by_size(snapshot_path, credential, job_dir, max_bytes)?;
+            let (parts, report) = split_pdf_by_size(snapshot_path, credential, job_dir, max_bytes)?;
             Ok(JobResult::SplitBySizeCopies { parts, report })
         }
         JobCommand::MergePdf {
@@ -1627,6 +1647,28 @@ fn execute_command(
         JobCommand::ExtractText { pages, format } => {
             let text = extract_text(snapshot_path, credential, pages.as_deref(), &format)?;
             Ok(JobResult::Text(text))
+        }
+        JobCommand::ExtractPagesText { pages } => {
+            let marker = job_dir.join(PREPRESS_CANCELLATION_MARKER);
+            let extracted = extract_pages_text(
+                snapshot_path,
+                credential,
+                &pages,
+                MAX_JOB_PAGES,
+                MAX_JOB_TEXT_CHARS,
+                MAX_JOB_TEXT_BYTES,
+                || {
+                    if marker.exists() {
+                        Err(job_failed(
+                            "SESSION_JOB_WORKER_CANCELLED",
+                            "Sayfa metin çıkarma iptal edildi",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )?;
+            Ok(JobResult::ExtractedPagesText(extracted))
         }
         JobCommand::ExtractSemanticText => with_document(snapshot_path, credential, |document| {
             let mut page_texts = Vec::new();
@@ -2738,7 +2780,13 @@ fn split_pdf_by_size(
     credential: Option<&str>,
     job_dir: &Path,
     max_bytes: u64,
-) -> Result<(Vec<SplitBySizeWorkerPart>, crate::copy_jobs::CopySignatureReport), JobFailure> {
+) -> Result<
+    (
+        Vec<SplitBySizeWorkerPart>,
+        crate::copy_jobs::CopySignatureReport,
+    ),
+    JobFailure,
+> {
     validate_split_max_bytes(max_bytes)
         .map_err(|message| job_failed("SESSION_JOB_INVALID_SPLIT_SIZE", message))?;
     let marker = job_dir.join(PREPRESS_CANCELLATION_MARKER);
@@ -2796,8 +2844,7 @@ fn split_pdf_by_size(
             })?;
 
         let part_index = parts.len();
-        let output_path =
-            checked_output_path(job_dir, &split_output_file_name(part_index, start))?;
+        let output_path = checked_output_path(job_dir, &split_output_file_name(part_index, start))?;
         let byte_size = if last_trial == Some((start, best_end)) && trial_path.is_file() {
             fs::rename(&trial_path, &output_path).map_err(|error| {
                 job_failed(
@@ -2935,6 +2982,24 @@ fn get_page<'a>(document: &'a PdfDocument<'_>, page_index: u32) -> Result<PdfPag
         .map_err(|_| job_failed("SESSION_JOB_INVALID_PAGE", "Sayfa bulunamadı"))
 }
 
+fn accumulate_text_budget(
+    total_chars: &mut usize,
+    total_bytes: &mut usize,
+    page_text: &str,
+    max_chars: usize,
+    max_bytes: usize,
+    message: &str,
+) -> Result<(), JobFailure> {
+    let next_chars = total_chars.saturating_add(page_text.chars().count());
+    let next_bytes = total_bytes.saturating_add(page_text.len());
+    if next_chars > max_chars || next_bytes > max_bytes {
+        return Err(job_failed("SESSION_JOB_OUTPUT_LIMIT_EXCEEDED", message));
+    }
+    *total_chars = next_chars;
+    *total_bytes = next_bytes;
+    Ok(())
+}
+
 fn accumulate_semantic_text_budget(
     total_chars: &mut usize,
     total_bytes: &mut usize,
@@ -2942,17 +3007,80 @@ fn accumulate_semantic_text_budget(
     max_chars: usize,
     max_bytes: usize,
 ) -> Result<(), JobFailure> {
-    let next_chars = total_chars.saturating_add(page_text.chars().count());
-    let next_bytes = total_bytes.saturating_add(page_text.len());
-    if next_chars > max_chars || next_bytes > max_bytes {
+    accumulate_text_budget(
+        total_chars,
+        total_bytes,
+        page_text,
+        max_chars,
+        max_bytes,
+        "Semantic extraction metin limiti aşıldı",
+    )
+}
+
+fn extract_pages_text(
+    snapshot_path: &Path,
+    credential: Option<&str>,
+    requested_pages: &[u32],
+    max_pages: usize,
+    max_chars: usize,
+    max_bytes: usize,
+    mut check_cancelled: impl FnMut() -> Result<(), JobFailure>,
+) -> Result<ExtractedPagesText, JobFailure> {
+    check_cancelled()?;
+    if !requested_pages.is_empty() && requested_pages.len() > max_pages {
         return Err(job_failed(
-            "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
-            "Semantic extraction metin limiti aşıldı",
+            "SESSION_JOB_INPUT_LIMIT_EXCEEDED",
+            "Metin çıkarma sayfa limiti aşıldı",
         ));
     }
-    *total_chars = next_chars;
-    *total_bytes = next_bytes;
-    Ok(())
+    with_document(snapshot_path, credential, |document| {
+        let total_page_count = u32::from(document.pages().len());
+        let target_pages: Vec<u32> = if requested_pages.is_empty() {
+            if usize::try_from(total_page_count).unwrap_or(usize::MAX) > max_pages {
+                return Err(job_failed(
+                    "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED",
+                    "Metin çıkarma sayfa limiti aşıldı",
+                ));
+            }
+            (0..total_page_count).collect()
+        } else {
+            for &page_index in requested_pages {
+                if page_index >= total_page_count {
+                    return Err(job_failed(
+                        "SESSION_JOB_INVALID_PAGE",
+                        "Sayfa numarası sınır dışında",
+                    ));
+                }
+            }
+            requested_pages.to_vec()
+        };
+
+        let mut pages = Vec::with_capacity(target_pages.len());
+        let mut total_chars = 0usize;
+        let mut total_bytes = 0usize;
+        for page_index in target_pages {
+            check_cancelled()?;
+            let page = get_page(document, page_index)?;
+            let text = page
+                .text()
+                .map(|text| crate::worker::pdfium::full_page_text(&text))
+                .unwrap_or_default();
+            accumulate_text_budget(
+                &mut total_chars,
+                &mut total_bytes,
+                &text,
+                max_chars,
+                max_bytes,
+                "Metin çıkarma çıktı limiti aşıldı",
+            )?;
+            pages.push(ExtractedPageText { page_index, text });
+        }
+
+        Ok(ExtractedPagesText {
+            total_page_count,
+            pages,
+        })
+    })
 }
 
 fn extract_text(
@@ -3348,7 +3476,10 @@ fn load_xfdf_input_bytes(
     if let Some(name) = input_name {
         let staged = checked_existing_output_path(job_dir, name)?;
         let metadata = fs::metadata(&staged).map_err(|error| {
-            JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF/FDF okunamadı: {error}"))
+            JobFailure::new(
+                "SESSION_XFDF_INVALID",
+                format!("XFDF/FDF okunamadı: {error}"),
+            )
         })?;
         if metadata.len() > crate::xfdf::MAX_XFDF_BYTES as u64 {
             return Err(job_failed(
@@ -3363,7 +3494,10 @@ fn load_xfdf_input_bytes(
                     .read_to_end(&mut bytes)
             })
             .map_err(|error| {
-                JobFailure::new("SESSION_XFDF_INVALID", format!("XFDF/FDF okunamadı: {error}"))
+                JobFailure::new(
+                    "SESSION_XFDF_INVALID",
+                    format!("XFDF/FDF okunamadı: {error}"),
+                )
             })?;
         if bytes.len() > crate::xfdf::MAX_XFDF_BYTES {
             return Err(job_failed(
@@ -5161,7 +5295,9 @@ mod tests {
             },
         };
         assert_eq!(
-            prepare(Some(vec![0]), Some(invalid_labels)).unwrap_err().code,
+            prepare(Some(vec![0]), Some(invalid_labels))
+                .unwrap_err()
+                .code,
             "SESSION_JOB_PRINT_LAYOUT_INVALID"
         );
 
@@ -5482,7 +5618,10 @@ mod tests {
             parts.len()
         );
         assert!(
-            !directory.path().join(SPLIT_BY_SIZE_TRIAL_FILE_NAME).exists(),
+            !directory
+                .path()
+                .join(SPLIT_BY_SIZE_TRIAL_FILE_NAME)
+                .exists(),
             "trial file must be removed before returning"
         );
 
@@ -5532,21 +5671,36 @@ mod tests {
         };
         assert_eq!(parts.len(), 3);
         assert_eq!(
-            (parts[0].start_page, parts[0].end_page, parts[0].exceeds_limit),
+            (
+                parts[0].start_page,
+                parts[0].end_page,
+                parts[0].exceeds_limit
+            ),
             (0, 0, false)
         );
         assert!(parts[0].byte_size <= max_bytes);
         assert_eq!(
-            (parts[1].start_page, parts[1].end_page, parts[1].exceeds_limit),
+            (
+                parts[1].start_page,
+                parts[1].end_page,
+                parts[1].exceeds_limit
+            ),
             (1, 1, true)
         );
         assert!(parts[1].byte_size > max_bytes);
         assert_eq!(
-            (parts[2].start_page, parts[2].end_page, parts[2].exceeds_limit),
+            (
+                parts[2].start_page,
+                parts[2].end_page,
+                parts[2].exceeds_limit
+            ),
             (2, 2, false)
         );
         assert!(parts[2].byte_size <= max_bytes);
-        assert!(!directory.path().join(SPLIT_BY_SIZE_TRIAL_FILE_NAME).exists());
+        assert!(!directory
+            .path()
+            .join(SPLIT_BY_SIZE_TRIAL_FILE_NAME)
+            .exists());
     }
 
     #[test]
@@ -5580,7 +5734,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "SESSION_JOB_WORKER_CANCELLED");
-        assert!(!directory.path().join(SPLIT_BY_SIZE_TRIAL_FILE_NAME).exists());
+        assert!(!directory
+            .path()
+            .join(SPLIT_BY_SIZE_TRIAL_FILE_NAME)
+            .exists());
     }
 
     #[test]
@@ -5758,8 +5915,8 @@ mod tests {
     #[test]
     fn validate_mutation_output_uses_credential_and_rejects_stripped_encryption() {
         let dir = tempfile::tempdir().unwrap();
-        let encrypted_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/pdf/encrypted.pdf");
+        let encrypted_src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/encrypted.pdf");
         let plain_src =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/minimal.pdf");
         let snapshot = dir.path().join("snapshot.pdf");
@@ -5806,8 +5963,8 @@ mod tests {
     #[test]
     fn encrypted_extract_pages_and_flatten_form_fields_fail_closed_in_job_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let encrypted_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/pdf/encrypted.pdf");
+        let encrypted_src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/encrypted.pdf");
         let snapshot = dir.path().join("snapshot.pdf");
         fs::copy(&encrypted_src, &snapshot).unwrap();
 
@@ -5833,12 +5990,345 @@ mod tests {
                 err.code,
                 crate::pdf_permissions::DOCUMENT_SESSION_ENCRYPTED_UNSUPPORTED
             );
-            assert!(
-                err.message.contains("desteklenmiyor"),
-                "{}",
-                err.message
-            );
+            assert!(err.message.contains("desteklenmiyor"), "{}", err.message);
             assert!(!dir.path().join("out.pdf").exists());
         }
+    }
+
+    #[test]
+    fn extract_pages_text_preserves_order_all_pages_and_camel_case_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("snapshot.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/reorder-rich.pdf"),
+            &snapshot,
+        )
+        .unwrap();
+
+        let JobResult::ExtractedPagesText(all_pages) = execute_command(
+            dir.path(),
+            &snapshot,
+            None,
+            "extract-pages-all",
+            "extract-pages-session",
+            JobCommand::ExtractPagesText { pages: vec![] },
+        )
+        .unwrap() else {
+            panic!("expected ExtractedPagesText");
+        };
+
+        assert_eq!(all_pages.total_page_count, 3);
+        assert_eq!(all_pages.pages.len(), 3);
+        assert_eq!(
+            all_pages
+                .pages
+                .iter()
+                .map(|entry| entry.page_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(all_pages.pages[0].text.contains("PAGE-ONE"));
+        assert!(all_pages.pages[1].text.contains("PAGE-TWO"));
+        assert!(all_pages.pages[2].text.contains("PAGE-THREE"));
+        for entry in &all_pages.pages {
+            assert!(!entry.text.trim().is_empty());
+            assert!(
+                !entry.text.contains("--- Sayfa"),
+                "structured text must not inject page delimiters: {:?}",
+                entry.text
+            );
+        }
+
+        // Non-empty pages preserves exact requested order (e.g. reordered viewer pages).
+        let JobResult::ExtractedPagesText(subset) = execute_command(
+            dir.path(),
+            &snapshot,
+            None,
+            "extract-pages-subset",
+            "extract-pages-session",
+            JobCommand::ExtractPagesText { pages: vec![2, 0] },
+        )
+        .unwrap() else {
+            panic!("expected ExtractedPagesText");
+        };
+        assert_eq!(subset.total_page_count, 3);
+        assert_eq!(subset.pages.len(), 2);
+        assert_eq!(subset.pages[0].page_index, 2);
+        assert_eq!(subset.pages[0].text, all_pages.pages[2].text);
+        assert_eq!(subset.pages[1].page_index, 0);
+        assert_eq!(subset.pages[1].text, all_pages.pages[0].text);
+
+        // Verify exact camelCase IPC JSON keys (and absence of snake_case keys).
+        let json = serde_json::to_value(&subset).unwrap();
+        let object = json.as_object().unwrap();
+        assert_eq!(
+            object.get("totalPageCount").and_then(|v| v.as_u64()),
+            Some(3)
+        );
+        assert!(object.get("total_page_count").is_none());
+        let first_page = object["pages"][0].as_object().unwrap();
+        assert_eq!(
+            first_page.get("pageIndex").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert!(first_page.get("page_index").is_none());
+        assert_eq!(
+            first_page.get("text").and_then(|v| v.as_str()),
+            Some(all_pages.pages[2].text.as_str())
+        );
+    }
+
+    #[test]
+    fn extract_pages_text_preserves_rotated_cropped_and_empty_scanned_pages() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Rotated pages preserve canonical PDFium full_page_text.
+        let rotated = dir.path().join("rotations.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/redaction/rotations.pdf"),
+            &rotated,
+        )
+        .unwrap();
+        let JobResult::ExtractedPagesText(rotated_result) = execute_command(
+            dir.path(),
+            &rotated,
+            None,
+            "extract-rotated",
+            "extract-session",
+            JobCommand::ExtractPagesText { pages: vec![] },
+        )
+        .unwrap() else {
+            panic!("expected ExtractedPagesText");
+        };
+        assert!(rotated_result.total_page_count >= 1);
+        assert_eq!(
+            rotated_result.pages.len(),
+            rotated_result.total_page_count as usize
+        );
+        for page in &rotated_result.pages {
+            assert!(
+                !page.text.trim().is_empty(),
+                "rotated page {} should retain extracted text",
+                page.page_index
+            );
+        }
+
+        // 2. Cropped / non-origin CropBox pages preserve canonical PDFium full_page_text.
+        let cropped = dir.path().join("cropbox.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/redaction/cropbox-mediabox-diff.pdf"),
+            &cropped,
+        )
+        .unwrap();
+        let JobResult::ExtractedPagesText(cropped_result) = execute_command(
+            dir.path(),
+            &cropped,
+            None,
+            "extract-cropped",
+            "extract-session",
+            JobCommand::ExtractPagesText { pages: vec![] },
+        )
+        .unwrap() else {
+            panic!("expected ExtractedPagesText");
+        };
+        assert!(cropped_result.total_page_count >= 1);
+        assert!(cropped_result
+            .pages
+            .iter()
+            .any(|page| !page.text.trim().is_empty()));
+
+        // 3. Scanned & blank pages are preserved as empty strings rather than dropped.
+        let scanned = dir.path().join("scanned-turkish.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/scanned-turkish.pdf"),
+            &scanned,
+        )
+        .unwrap();
+        let JobResult::ExtractedPagesText(scanned_result) = execute_command(
+            dir.path(),
+            &scanned,
+            None,
+            "extract-scanned",
+            "extract-session",
+            JobCommand::ExtractPagesText { pages: vec![] },
+        )
+        .unwrap() else {
+            panic!("expected ExtractedPagesText");
+        };
+        // Fixture layout: pages 0..=4 scanned (no text layer), page 5 born-digital text, page 6 blank.
+        assert_eq!(scanned_result.total_page_count, 7);
+        assert_eq!(scanned_result.pages.len(), 7);
+        for index in 0..5usize {
+            assert_eq!(scanned_result.pages[index].page_index, index as u32);
+            assert!(
+                scanned_result.pages[index].text.trim().is_empty(),
+                "scanned page {index} should have empty text"
+            );
+        }
+        assert_eq!(scanned_result.pages[5].page_index, 5);
+        assert!(
+            !scanned_result.pages[5].text.trim().is_empty(),
+            "born-digital page 5 should have non-empty text"
+        );
+        assert_eq!(scanned_result.pages[6].page_index, 6);
+        assert!(
+            scanned_result.pages[6].text.trim().is_empty(),
+            "blank page 6 should be preserved with empty text"
+        );
+    }
+
+    #[test]
+    fn extract_pages_text_enforces_limits_invalid_pages_and_cooperative_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("snapshot.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/reorder-rich.pdf"),
+            &snapshot,
+        )
+        .unwrap();
+
+        // Out-of-range page index fails cleanly with SESSION_JOB_INVALID_PAGE.
+        for bad_pages in [vec![3], vec![0, 99], vec![u32::MAX]] {
+            let err = execute_command(
+                dir.path(),
+                &snapshot,
+                None,
+                "extract-invalid-page",
+                "extract-session",
+                JobCommand::ExtractPagesText { pages: bad_pages },
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "SESSION_JOB_INVALID_PAGE");
+        }
+
+        // Explicit pages exceeding MAX_JOB_PAGES fails with SESSION_JOB_INPUT_LIMIT_EXCEEDED.
+        let err = execute_command(
+            dir.path(),
+            &snapshot,
+            None,
+            "extract-too-many-input",
+            "extract-session",
+            JobCommand::ExtractPagesText {
+                pages: vec![0; MAX_JOB_PAGES + 1],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_INPUT_LIMIT_EXCEEDED");
+
+        // Empty pages exceeding page limit fails with SESSION_JOB_OUTPUT_LIMIT_EXCEEDED.
+        let err = extract_pages_text(
+            &snapshot,
+            None,
+            &[],
+            2,
+            MAX_JOB_TEXT_CHARS,
+            MAX_JOB_TEXT_BYTES,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
+
+        // Char budget limit fails with SESSION_JOB_OUTPUT_LIMIT_EXCEEDED (no silent truncation).
+        let err = extract_pages_text(
+            &snapshot,
+            None,
+            &[],
+            MAX_JOB_PAGES,
+            1,
+            MAX_JOB_TEXT_BYTES,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
+
+        // Byte budget limit fails with SESSION_JOB_OUTPUT_LIMIT_EXCEEDED.
+        let err = extract_pages_text(
+            &snapshot,
+            None,
+            &[],
+            MAX_JOB_PAGES,
+            MAX_JOB_TEXT_CHARS,
+            1,
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_OUTPUT_LIMIT_EXCEEDED");
+
+        // Mid-loop cooperative cancellation aborts between pages.
+        let mut checks = 0usize;
+        let err = extract_pages_text(
+            &snapshot,
+            None,
+            &[0, 1, 2],
+            MAX_JOB_PAGES,
+            MAX_JOB_TEXT_CHARS,
+            MAX_JOB_TEXT_BYTES,
+            || {
+                checks += 1;
+                if checks >= 3 {
+                    Err(job_failed(
+                        "SESSION_JOB_WORKER_CANCELLED",
+                        "Sayfa metin çıkarma iptal edildi",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_WORKER_CANCELLED");
+        assert_eq!(checks, 3);
+
+        // Pre-existing cooperative cancellation marker aborts before extraction.
+        fs::write(dir.path().join(PREPRESS_CANCELLATION_MARKER), b"").unwrap();
+        let err = execute_command(
+            dir.path(),
+            &snapshot,
+            None,
+            "extract-cancelled",
+            "extract-session",
+            JobCommand::ExtractPagesText { pages: vec![] },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_WORKER_CANCELLED");
+    }
+
+    #[test]
+    fn extract_pages_text_handles_encrypted_snapshot_with_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("snapshot.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/encrypted.pdf"),
+            &snapshot,
+        )
+        .unwrap();
+
+        let JobResult::ExtractedPagesText(extracted) = execute_command(
+            dir.path(),
+            &snapshot,
+            Some("fixture-password"),
+            "extract-enc-ok",
+            "extract-enc-session",
+            JobCommand::ExtractPagesText { pages: vec![] },
+        )
+        .unwrap() else {
+            panic!("expected ExtractedPagesText");
+        };
+        assert!(extracted.total_page_count >= 1);
+        assert_eq!(extracted.pages.len(), extracted.total_page_count as usize);
+        assert_eq!(extracted.pages[0].page_index, 0);
+
+        // Missing credential fails cleanly without panic.
+        let err = execute_command(
+            dir.path(),
+            &snapshot,
+            None,
+            "extract-enc-missing-pw",
+            "extract-enc-session",
+            JobCommand::ExtractPagesText { pages: vec![0] },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "SESSION_JOB_PDF_OPEN_FAILED");
     }
 }
