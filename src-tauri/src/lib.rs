@@ -912,17 +912,12 @@ where
         ));
     }
 
-    let (_staging_dir, staged_path) = validate_and_stage_ocr_image(
-        path,
-        rotation,
-        flip_h,
-        flip_v,
-        private_root,
-        history_root,
-    )?;
+    let (_staging_dir, staged_path) =
+        validate_and_stage_ocr_image(path, rotation, flip_h, flip_v, private_root, history_root)?;
 
-    let mut command = build_command(&staged_path)
-        .map_err(|message| document_session::DocumentSessionError::new("OCR_VISION_FAILED", message))?;
+    let mut command = build_command(&staged_path).map_err(|message| {
+        document_session::DocumentSessionError::new("OCR_VISION_FAILED", message)
+    })?;
     let children = document_session::SessionJobChildProcessOwner::default();
     let output = children
         .run_process_tree_with_bounded_output_timeout(
@@ -2008,6 +2003,7 @@ pub fn run() {
             document_session::export_session_page_to_image,
             document_session::export_session_pages_as_images,
             document_session::export_session_text_content,
+            document_session::extract_session_pages_text,
             document_session::export_session_text_to_file,
             app_config::read_app_config,
             app_config::write_app_config,
@@ -2823,19 +2819,15 @@ mod tests {
         write_png(&history_png);
 
         let validate = |path: &Path| {
-            validate_and_stage_ocr_image(
-                path,
-                0,
-                false,
-                false,
-                &private_root,
-                Some(&history_root),
-            )
-            .map_err(|error| error.code)
+            validate_and_stage_ocr_image(path, 0, false, false, &private_root, Some(&history_root))
+                .map_err(|error| error.code)
         };
 
         // Boş, göreli ve NUL içeren yollar reddedilir.
-        assert_eq!(validate(Path::new("")).unwrap_err(), "OCR_IMAGE_PATH_INVALID");
+        assert_eq!(
+            validate(Path::new("")).unwrap_err(),
+            "OCR_IMAGE_PATH_INVALID"
+        );
         assert_eq!(
             validate(Path::new("relative.png")).unwrap_err(),
             "OCR_IMAGE_PATH_INVALID"
@@ -2860,14 +2852,14 @@ mod tests {
             validate(&public_dir.join("missing.png")).unwrap_err(),
             "OCR_IMAGE_NOT_FOUND"
         );
-        assert_eq!(
-            validate(&public_dir).unwrap_err(),
-            "OCR_IMAGE_PATH_INVALID"
-        );
+        assert_eq!(validate(&public_dir).unwrap_err(), "OCR_IMAGE_PATH_INVALID");
 
         // Desteklenmeyen uzantılar (.svg, .pdf, uzantısız) reddedilir.
         for (name, bytes) in [
-            ("vector.svg", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice()),
+            (
+                "vector.svg",
+                b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice(),
+            ),
             ("doc.pdf", b"%PDF-1.4\n".as_slice()),
             ("noext", b"hello".as_slice()),
         ] {
@@ -2957,7 +2949,11 @@ mod tests {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = std::fs::metadata(&staged_dir_path).unwrap().permissions().mode() & 0o777;
+                    let mode = std::fs::metadata(&staged_dir_path)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
                     assert_eq!(mode, 0o700, "{file_name}");
                 }
                 let decoded = image::open(&staged_png).unwrap();
