@@ -4,8 +4,13 @@
 //! - Kullanıcı metni hiçbir kabuk/komut satırına gömülmez; 0600 izinli UTF-8
 //!   geçici dosyaya yazılır ve TTS süreci metni bu dosyadan okur.
 //! - Windows'ta PowerShell betiği sabittir; dosya yolu ortam değişkeniyle verilir.
+//! - Linux'ta yalnız doğrudan süreç-sahipli `espeak-ng` (öncelik 1) ve `espeak`
+//!   (öncelik 2) desteklenir; `spd-say` (paylaşılan `speech-dispatcher` daemon'u
+//!   child kill sonrası okumaya devam ettiği ve `-C`/`-S` diğer uygulamaların
+//!   sesini kestiği için) ve `festival` (kabuk/harici oynatıcı riski) bilinçli
+//!   olarak desteklenmez.
 //! - Yalnız bu modülün başlattığı süreç izlenir ve sonlandırılır; sistemdeki
-//!   diğer `say` / `powershell` süreçlerine dokunulmaz.
+//!   diğer `say` / `powershell` / `espeak-ng` / `espeak` süreçlerine dokunulmaz.
 //!
 //! Bitiş sözleşmesi: süreç kendiliğinden bittiğinde [`SPEECH_FINISHED_EVENT`]
 //! olayı `speak_text`'in döndürdüğü `generation` ile yayınlanır. `stop()` veya
@@ -16,11 +21,12 @@
 //! çözümü ve geçici dosya hazırlanırken `stop()` veya daha yeni bir istek
 //! gelirse bilet geçersizleşir ve süreç hiç başlatılmaz (`cancelled: true`).
 //!
-//! Komut/argüman üretimi cfg'siz saf fonksiyonlardadır; testler her platformda çalışır.
+//! Komut/argüman üretimi ve motor/ses ayrıştırması cfg'siz saf fonksiyonlardadır;
+//! testler her platformda çalışır.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -33,6 +39,8 @@ pub const DEFAULT_MACOS_VOICE: &str = "Yelda";
 pub const MAX_SPEECH_TEXT_CHARS: usize = 1_000_000;
 pub const MAX_VOICE_CHARS: usize = 64;
 pub const WINDOWS_TEXT_PATH_ENV: &str = "ANTIGRAVITY_TTS_TEXT_PATH";
+pub const LINUX_MISSING_ENGINE_ERROR: &str =
+    "Linux'ta metin okuma için desteklenen bir ses motoru bulunamadı. Lütfen espeak-ng veya espeak paketini kurun.";
 
 /// Süreç kendiliğinden bittiğinde yayınlanan Tauri olayı.
 pub const SPEECH_FINISHED_EVENT: &str = "tts://finished";
@@ -64,6 +72,38 @@ try { $synth.Speak($text) } finally { $synth.Dispose() }";
 pub enum SpeechPlatform {
     MacOs,
     Windows,
+    Linux,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxTtsEngine {
+    EspeakNg,
+    Espeak,
+}
+
+impl LinuxTtsEngine {
+    pub const fn binary_name(self) -> &'static str {
+        match self {
+            Self::EspeakNg => "espeak-ng",
+            Self::Espeak => "espeak",
+        }
+    }
+}
+
+/// Linux'ta desteklenen TTS motorları öncelik sırasıyla.
+pub const LINUX_TTS_ENGINES: &[LinuxTtsEngine] =
+    &[LinuxTtsEngine::EspeakNg, LinuxTtsEngine::Espeak];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxEngineBinary {
+    pub engine: LinuxTtsEngine,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxVoiceEntry {
+    pub language: String,
+    pub name: String,
 }
 
 pub fn current_platform() -> Option<SpeechPlatform> {
@@ -71,6 +111,8 @@ pub fn current_platform() -> Option<SpeechPlatform> {
         Some(SpeechPlatform::MacOs)
     } else if cfg!(target_os = "windows") {
         Some(SpeechPlatform::Windows)
+    } else if cfg!(target_os = "linux") {
+        Some(SpeechPlatform::Linux)
     } else {
         None
     }
@@ -83,6 +125,7 @@ pub struct SpeechInvocation {
     pub args: Vec<OsString>,
     pub envs: Vec<(OsString, OsString)>,
     pub text_file: TempPath,
+    pub not_found_message: Option<&'static str>,
 }
 
 pub fn validate_text(text: &str) -> Result<(), String> {
@@ -257,8 +300,224 @@ pub fn write_text_file(text: &str) -> Result<TempPath, String> {
     Ok(file.into_temp_path())
 }
 
-/// `voice` macOS'ta `-v` ile verilecek sestir; `None` sistem varsayılanını
-/// kullanır. Kurulu olup olmadığını çağıran taraf ([`SpeechController`]) çözer.
+/// `espeak-ng` / `espeak` argümanları: `[-v <voice>] -f <file>`.
+/// Metin argüman olarak verilmez, bu yüzden "-" ile başlayan metin seçenek
+/// olarak yorumlanamaz. `voice` yoksa motorun varsayılan sesi kullanılır.
+pub fn linux_espeak_args(voice: Option<&str>, text_path: &Path) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(4);
+    if let Some(voice) = voice {
+        args.push(OsString::from("-v"));
+        args.push(OsString::from(voice));
+    }
+    args.push(OsString::from("-f"));
+    args.push(text_path.as_os_str().to_owned());
+    args
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    // `fs::metadata` sembolik bağlantıları izler (Linux `/bin -> /usr/bin`,
+    // `update-alternatives`, NixOS yolları için gereklidir).
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// `PATH` içindeki mutlak dizinlerde desteklenen Linux TTS ikilisini öncelik
+/// sırasına göre (`espeak-ng` -> `espeak`) arar. Göreli/boş `PATH` girdileri
+/// çalışma dizini enjeksiyonunu önlemek için atlanır.
+pub fn resolve_linux_engine_in_path(path_env: Option<&OsStr>) -> Option<LinuxEngineBinary> {
+    let path_env = path_env?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_env)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    for &engine in LINUX_TTS_ENGINES {
+        for dir in &dirs {
+            let candidate = dir.join(engine.binary_name());
+            if is_executable_file(&candidate) {
+                return Some(LinuxEngineBinary {
+                    engine,
+                    path: candidate,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn split_next_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(idx) => Some((&s[..idx], &s[idx..])),
+        None => Some((s, "")),
+    }
+}
+
+fn strip_espeak_other_languages(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_end();
+        let Some(without_close) = trimmed.strip_suffix(')') else {
+            return trimmed;
+        };
+        let Some(open) = without_close.rfind('(') else {
+            return trimmed;
+        };
+        let inner = &without_close[open + 1..];
+        // `Other Languages` sütunu `(<dil> <öncelik>)` biçimindedir (ör. `(en 2)`).
+        let is_other_lang = inner
+            .split_once(char::is_whitespace)
+            .is_some_and(|(lang, prio)| {
+                let prio = prio.trim();
+                !lang.is_empty() && !prio.is_empty() && prio.chars().all(|c| c.is_ascii_digit())
+            });
+        if is_other_lang {
+            s = &without_close[..open];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// `espeak-ng --voices` ve `espeak --voices` çıktısını doğrulanmış ses
+/// kayıtlarına ayırır. Güvensiz dil kodları (`-` ile başlayan vb.) reddedilir.
+pub fn parse_espeak_voice_list(output: &str) -> Vec<LinuxVoiceEntry> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (pty, rest) = split_next_token(line)?;
+            if !pty.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let (language, rest) = split_next_token(rest)?;
+            validate_voice(language).ok()?;
+            let (_age_gender, rest) = split_next_token(rest)?;
+            let body = strip_espeak_other_languages(rest.trim());
+            if body.is_empty() {
+                return None;
+            }
+            let name = match body.rsplit_once(char::is_whitespace) {
+                Some((voice_name, _file)) if !voice_name.trim().is_empty() => voice_name.trim(),
+                _ => body,
+            };
+            Some(LinuxVoiceEntry {
+                language: language.to_string(),
+                name: name.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn normalize_voice_name_key(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c == '_' { ' ' } else { c })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// İstenen sesi kurulu Linux `espeak-ng`/`espeak` listesinde çözer ve `-v`
+/// bayrağı için doğrulanmış dil kodunu döndürür.
+pub fn resolve_linux_voice(requested: &str, installed: &[LinuxVoiceEntry]) -> Option<String> {
+    let requested_lower = requested.to_lowercase();
+    let requested_lang = requested_lower.replace('_', "-");
+    let requested_name = normalize_voice_name_key(requested);
+
+    let verified_lang = |entry: &LinuxVoiceEntry| {
+        validate_voice(&entry.language)
+            .ok()
+            .map(|()| entry.language.clone())
+    };
+
+    if let Some(entry) = installed
+        .iter()
+        .find(|entry| entry.language.to_lowercase() == requested_lower)
+    {
+        return verified_lang(entry);
+    }
+
+    if let Some(entry) = installed
+        .iter()
+        .find(|entry| entry.language.to_lowercase().replace('_', "-") == requested_lang)
+    {
+        return verified_lang(entry);
+    }
+
+    if let Some(entry) = installed
+        .iter()
+        .find(|entry| normalize_voice_name_key(&entry.name) == requested_name)
+    {
+        return verified_lang(entry);
+    }
+
+    if let Some((base_lang, region)) = requested_lang.split_once('-') {
+        if !base_lang.is_empty()
+            && !region.is_empty()
+            && region.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            if let Some(entry) = installed
+                .iter()
+                .find(|entry| entry.language.to_lowercase() == base_lang)
+            {
+                return verified_lang(entry);
+            }
+        }
+    }
+
+    None
+}
+
+fn list_installed_linux_voices(engine_path: &Path) -> Option<Vec<LinuxVoiceEntry>> {
+    let mut command = Command::new(engine_path);
+    command.arg("--voices");
+    let stdout = run_command_stdout_with_timeout(
+        &mut command,
+        VOICE_LIST_TIMEOUT,
+        MAX_VOICE_LIST_STDOUT_BYTES,
+    )?;
+    let voices = parse_espeak_voice_list(&String::from_utf8_lossy(&stdout));
+    (!voices.is_empty()).then_some(voices)
+}
+
+/// Seçilen Linux TTS ikilisi için süreç başlatma yükü oluşturur.
+pub fn prepare_linux_speech(
+    binary: &LinuxEngineBinary,
+    text: &str,
+    voice: Option<&str>,
+) -> Result<SpeechInvocation, String> {
+    validate_text(text)?;
+    if let Some(voice) = voice {
+        validate_voice(voice)?;
+    }
+    let text_file = write_text_file(text)?;
+    Ok(SpeechInvocation {
+        program: binary.path.as_os_str().to_owned(),
+        args: linux_espeak_args(voice, &text_file),
+        envs: Vec::new(),
+        text_file,
+        not_found_message: Some(LINUX_MISSING_ENGINE_ERROR),
+    })
+}
+
+/// `voice` macOS/Linux'ta `-v` ile verilecek sestir; `None` sistem/motor
+/// varsayılanını kullanır. Kurulu olup olmadığını çağıran taraf
+/// ([`SpeechController`]) çözer.
 pub fn prepare_speech(
     platform: SpeechPlatform,
     text: &str,
@@ -275,6 +534,7 @@ pub fn prepare_speech(
             args: macos_say_args(voice, &text_file),
             envs: Vec::new(),
             text_file,
+            not_found_message: None,
         },
         // Windows SAPI varsayılan sesi kullanılır; voice parametresi yalnız doğrulanır.
         SpeechPlatform::Windows => SpeechInvocation {
@@ -285,6 +545,14 @@ pub fn prepare_speech(
                 text_file.as_os_str().to_owned(),
             )],
             text_file,
+            not_found_message: None,
+        },
+        SpeechPlatform::Linux => SpeechInvocation {
+            program: OsString::from(LinuxTtsEngine::EspeakNg.binary_name()),
+            args: linux_espeak_args(voice, &text_file),
+            envs: Vec::new(),
+            text_file,
+            not_found_message: Some(LINUX_MISSING_ENGINE_ERROR),
         },
     };
     Ok(invocation)
@@ -379,6 +647,44 @@ impl VoiceCache {
                 None => fallback,
             },
         }
+    }
+}
+
+/// Kurulu Linux sesleri; kullanılan motor ikilisinin yoluna göre anahtarlanır.
+#[derive(Default)]
+struct LinuxVoiceCache {
+    engine_path: Option<PathBuf>,
+    voices: Option<Arc<[LinuxVoiceEntry]>>,
+    fetched_at: Option<Instant>,
+}
+
+impl LinuxVoiceCache {
+    fn lookup(&self, engine_path: &Path, requested: &str, now: Instant) -> VoiceCacheLookup {
+        if self.engine_path.as_deref() != Some(engine_path) {
+            return VoiceCacheLookup::NeedsRefresh { fallback: None };
+        }
+        let age = self.fetched_at.map(|at| now.saturating_duration_since(at));
+        let cached = self
+            .voices
+            .as_deref()
+            .and_then(|voices| resolve_linux_voice(requested, voices));
+        let refresh = match (age, &cached) {
+            (None, _) => true,
+            (Some(age), _) if age >= VOICE_LIST_MAX_AGE => true,
+            (Some(age), None) => age >= VOICE_LIST_MISS_REFRESH,
+            (Some(_), Some(_)) => false,
+        };
+        if refresh {
+            VoiceCacheLookup::NeedsRefresh { fallback: cached }
+        } else {
+            VoiceCacheLookup::Fresh(cached)
+        }
+    }
+
+    fn update(&mut self, engine_path: PathBuf, voices: Vec<LinuxVoiceEntry>, now: Instant) {
+        self.engine_path = Some(engine_path);
+        self.voices = Some(Arc::from(voices));
+        self.fetched_at = Some(now);
     }
 }
 
@@ -484,6 +790,7 @@ pub struct SpeechController {
     slot: Arc<Mutex<SpeechSlot>>,
     on_finished: SpeechEventSink,
     installed_voices: Arc<Mutex<VoiceCache>>,
+    linux_voices: Arc<Mutex<LinuxVoiceCache>>,
 }
 
 impl SpeechController {
@@ -493,6 +800,7 @@ impl SpeechController {
             slot: Arc::default(),
             on_finished: Arc::new(on_finished),
             installed_voices: Arc::default(),
+            linux_voices: Arc::default(),
         }
     }
 
@@ -542,7 +850,50 @@ impl SpeechController {
             }
             // Windows SAPI varsayılan sesi kullanılır; voice yalnız doğrulanır.
             SpeechPlatform::Windows => (None, false),
+            // Linux ses çözümü seçilen motor ikilisiyle `resolve_linux_voice_cached` üzerinden yürür.
+            SpeechPlatform::Linux => (None, false),
         }
+    }
+
+    fn resolve_linux_voice_cached(
+        &self,
+        engine_path: &Path,
+        requested: &str,
+    ) -> (Option<String>, bool) {
+        self.resolve_linux_voice_with(engine_path, requested, || {
+            list_installed_linux_voices(engine_path)
+        })
+    }
+
+    fn resolve_linux_voice_with(
+        &self,
+        engine_path: &Path,
+        requested: &str,
+        list: impl FnOnce() -> Option<Vec<LinuxVoiceEntry>>,
+    ) -> (Option<String>, bool) {
+        let now = Instant::now();
+        let lookup = self.linux_voices.lock().lookup(engine_path, requested, now);
+        let resolved = match lookup {
+            VoiceCacheLookup::Fresh(cached) => cached,
+            VoiceCacheLookup::NeedsRefresh { fallback } => {
+                // Alt süreç kilit dışında çalışır; asılı kalan `--voices` çağrısı
+                // diğer TTS isteklerini kilitlemez.
+                match list() {
+                    Some(voices) => {
+                        let resolved = resolve_linux_voice(requested, &voices);
+                        self.linux_voices.lock().update(
+                            engine_path.to_path_buf(),
+                            voices,
+                            Instant::now(),
+                        );
+                        resolved
+                    }
+                    None => fallback,
+                }
+            }
+        };
+        let fallback = resolved.is_none();
+        (resolved, fallback)
     }
 
     /// Yeni bir başlatma isteği için bilet verir; önceki biletleri geçersizleştirir.
@@ -550,6 +901,10 @@ impl SpeechController {
         let mut slot = self.slot.lock();
         slot.latest_ticket = slot.latest_ticket.wrapping_add(1);
         SpeechTicket(slot.latest_ticket)
+    }
+
+    fn is_ticket_current(&self, ticket: SpeechTicket) -> bool {
+        self.slot.lock().latest_ticket == ticket.0
     }
 
     /// Bilet hâlâ en sonuncuysa mevcut süreci kill+wait ile sonlandırır,
@@ -583,9 +938,14 @@ impl SpeechController {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Seslendirme başlatılamadı: {}", e))?;
+        let mut child = command.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                if let Some(message) = invocation.not_found_message {
+                    return message.to_string();
+                }
+            }
+            format!("Seslendirme başlatılamadı: {}", e)
+        })?;
         let stderr = child.stderr.take().map(spawn_stderr_collector);
         slot.generation = slot.generation.wrapping_add(1);
         let generation = slot.generation;
@@ -649,6 +1009,88 @@ impl SpeechController {
     }
 }
 
+fn speak_on_platform(
+    controller: &SpeechController,
+    platform: SpeechPlatform,
+    text: &str,
+    voice: Option<&str>,
+    ticket: SpeechTicket,
+    linux_path_env: Option<&OsStr>,
+) -> Result<SpeechStarted, String> {
+    validate_text(text)?;
+    match platform {
+        SpeechPlatform::MacOs => {
+            let requested = voice.unwrap_or(DEFAULT_MACOS_VOICE);
+            validate_voice(requested)?;
+            if !controller.is_ticket_current(ticket) {
+                return Ok(SpeechStarted {
+                    generation: None,
+                    voice: None,
+                    voice_fallback: false,
+                    cancelled: true,
+                });
+            }
+            let (resolved, voice_fallback) = controller.resolve_voice(platform, requested);
+            let invocation = prepare_speech(platform, text, resolved.as_deref())?;
+            let generation = controller.start(invocation, ticket)?;
+            Ok(SpeechStarted {
+                generation,
+                voice: resolved,
+                voice_fallback,
+                cancelled: generation.is_none(),
+            })
+        }
+        SpeechPlatform::Windows => {
+            let requested = voice.unwrap_or(DEFAULT_MACOS_VOICE);
+            validate_voice(requested)?;
+            if !controller.is_ticket_current(ticket) {
+                return Ok(SpeechStarted {
+                    generation: None,
+                    voice: None,
+                    voice_fallback: false,
+                    cancelled: true,
+                });
+            }
+            let (resolved, voice_fallback) = controller.resolve_voice(platform, requested);
+            let invocation = prepare_speech(platform, text, resolved.as_deref())?;
+            let generation = controller.start(invocation, ticket)?;
+            Ok(SpeechStarted {
+                generation,
+                voice: resolved,
+                voice_fallback,
+                cancelled: generation.is_none(),
+            })
+        }
+        SpeechPlatform::Linux => {
+            if let Some(requested) = voice {
+                validate_voice(requested)?;
+            }
+            if !controller.is_ticket_current(ticket) {
+                return Ok(SpeechStarted {
+                    generation: None,
+                    voice: None,
+                    voice_fallback: false,
+                    cancelled: true,
+                });
+            }
+            let engine = resolve_linux_engine_in_path(linux_path_env)
+                .ok_or_else(|| LINUX_MISSING_ENGINE_ERROR.to_string())?;
+            let (resolved, voice_fallback) = match voice {
+                Some(requested) => controller.resolve_linux_voice_cached(&engine.path, requested),
+                None => (None, false),
+            };
+            let invocation = prepare_linux_speech(&engine, text, resolved.as_deref())?;
+            let generation = controller.start(invocation, ticket)?;
+            Ok(SpeechStarted {
+                generation,
+                voice: resolved,
+                voice_fallback,
+                cancelled: generation.is_none(),
+            })
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn speak_text(
     state: tauri::State<'_, SpeechController>,
@@ -664,17 +1106,17 @@ pub async fn speak_text(
         let Some(platform) = current_platform() else {
             return Err("Metin okuma platformunuzda desteklenmiyor.".to_string());
         };
-        let requested = voice.as_deref().unwrap_or(DEFAULT_MACOS_VOICE);
-        validate_voice(requested)?;
-        let (voice, voice_fallback) = controller.resolve_voice(platform, requested);
-        let invocation = prepare_speech(platform, &text, voice.as_deref())?;
-        let generation = controller.start(invocation, ticket)?;
-        Ok(SpeechStarted {
-            generation,
-            voice,
-            voice_fallback,
-            cancelled: generation.is_none(),
-        })
+        let linux_path_env = (platform == SpeechPlatform::Linux)
+            .then(|| std::env::var_os("PATH"))
+            .flatten();
+        speak_on_platform(
+            &controller,
+            platform,
+            &text,
+            voice.as_deref(),
+            ticket,
+            linux_path_env.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("Seslendirme görevi başarısız: {}", e))?
@@ -747,7 +1189,11 @@ mod tests {
 
     #[test]
     fn hostile_texts_never_reach_command_line_or_script() {
-        for platform in [SpeechPlatform::MacOs, SpeechPlatform::Windows] {
+        for platform in [
+            SpeechPlatform::MacOs,
+            SpeechPlatform::Windows,
+            SpeechPlatform::Linux,
+        ] {
             for text in HOSTILE_TEXTS {
                 assert_text_isolated(platform, text);
             }
@@ -758,7 +1204,11 @@ mod tests {
     fn hundred_thousand_char_text_goes_to_file_only() {
         let text: String = "‘a’ $(b) `c`\n".chars().cycle().take(100_000).collect();
         assert_eq!(text.chars().count(), 100_000);
-        for platform in [SpeechPlatform::MacOs, SpeechPlatform::Windows] {
+        for platform in [
+            SpeechPlatform::MacOs,
+            SpeechPlatform::Windows,
+            SpeechPlatform::Linux,
+        ] {
             assert_text_isolated(platform, &text);
             let invocation = prepare_speech(platform, &text, None).unwrap();
             let total: usize = all_strings(&invocation).iter().map(String::len).sum();
@@ -977,6 +1427,7 @@ garbage
                 args: args.iter().map(OsString::from).collect(),
                 envs: Vec::new(),
                 text_file,
+                not_found_message: None,
             },
             path,
         )
@@ -1258,5 +1709,729 @@ garbage
         assert!(lock_was_free.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(resolved.as_deref(), Some("Yelda"));
         assert!(!fallback);
+    }
+
+    #[test]
+    fn linux_args_pass_text_via_file_not_argument() {
+        let invocation =
+            prepare_speech(SpeechPlatform::Linux, "-v Evil hello", Some("tr")).unwrap();
+        assert_eq!(invocation.program, OsString::from("espeak-ng"));
+        assert_eq!(
+            invocation.not_found_message,
+            Some(LINUX_MISSING_ENGINE_ERROR)
+        );
+        let args = arg_strings(&invocation);
+        assert_eq!(args.len(), 4);
+        assert_eq!(args[0], "-v");
+        assert_eq!(args[1], "tr");
+        assert_eq!(args[2], "-f");
+        assert_eq!(Path::new(&args[3]), invocation.text_file.as_ref() as &Path);
+        assert!(Path::new(&args[3]).is_absolute());
+    }
+
+    #[test]
+    fn linux_args_without_voice_use_engine_default() {
+        let invocation = prepare_speech(SpeechPlatform::Linux, "-v Evil hello", None).unwrap();
+        let args = arg_strings(&invocation);
+        assert_eq!(args.len(), 2, "ses yoksa -v verilmemeli: {args:?}");
+        assert_eq!(args[0], "-f");
+        assert_eq!(Path::new(&args[1]), invocation.text_file.as_ref() as &Path);
+    }
+
+    #[test]
+    fn linux_voice_validation_rejects_bad_values() {
+        let too_long = "a".repeat(MAX_VOICE_CHARS + 1);
+        for voice in [
+            "-x",
+            "--voice=x",
+            "",
+            "   ",
+            " tr",
+            too_long.as_str(),
+            "tr;rm",
+            "tr\n",
+            "tr$(id)",
+            "en`id`",
+            "trk/tr",
+        ] {
+            assert!(
+                validate_voice(voice).is_err(),
+                "Linux ses adı kabul edilmemeli: {voice:?}"
+            );
+            assert!(prepare_speech(SpeechPlatform::Linux, "merhaba", Some(voice)).is_err());
+        }
+        for voice in ["tr", "en-us", "en_US", "Turkish", "English (America)"] {
+            assert!(
+                validate_voice(voice).is_ok(),
+                "Linux ses adı kabul edilmeli: {voice:?}"
+            );
+        }
+    }
+
+    const ESPEAK_NG_VOICE_LIST: &str = "\
+Pty Language       Age/Gender VoiceName          File                 Other Languages
+ 5  af              --/M      Afrikaans          gmw/af
+ 2  en-gb           --/M      English_(Great_Britain) gmw/en          (en 2)
+ 2  en-us           --/M      English (America)  gmw/en-US            (en 2)
+ 5  tr              --/M      Turkish            trk/tr
+
+garbage line
+";
+
+    const ESPEAK_CLASSIC_VOICE_LIST: &str = "\
+Pty Language Age/Gender VoiceName          File          Other Languages
+ 5  en             M  english              default       (en-uk 2)(en 2)
+ 5  en-us          M  english-us           en-us         (en-r 5)(en 3)
+ 5  tr             M  turkish              tr
+";
+
+    #[test]
+    fn linux_espeak_voice_list_is_parsed_for_espeak_ng_and_espeak() {
+        let ng_voices = parse_espeak_voice_list(ESPEAK_NG_VOICE_LIST);
+        assert_eq!(
+            ng_voices,
+            vec![
+                LinuxVoiceEntry {
+                    language: "af".to_string(),
+                    name: "Afrikaans".to_string(),
+                },
+                LinuxVoiceEntry {
+                    language: "en-gb".to_string(),
+                    name: "English_(Great_Britain)".to_string(),
+                },
+                LinuxVoiceEntry {
+                    language: "en-us".to_string(),
+                    name: "English (America)".to_string(),
+                },
+                LinuxVoiceEntry {
+                    language: "tr".to_string(),
+                    name: "Turkish".to_string(),
+                },
+            ]
+        );
+
+        let classic_voices = parse_espeak_voice_list(ESPEAK_CLASSIC_VOICE_LIST);
+        assert_eq!(
+            classic_voices,
+            vec![
+                LinuxVoiceEntry {
+                    language: "en".to_string(),
+                    name: "english".to_string(),
+                },
+                LinuxVoiceEntry {
+                    language: "en-us".to_string(),
+                    name: "english-us".to_string(),
+                },
+                LinuxVoiceEntry {
+                    language: "tr".to_string(),
+                    name: "turkish".to_string(),
+                },
+            ]
+        );
+        assert!(parse_espeak_voice_list("").is_empty());
+    }
+
+    #[test]
+    fn linux_voice_resolution_matches_language_locale_and_name() {
+        let installed = parse_espeak_voice_list(ESPEAK_NG_VOICE_LIST);
+        assert_eq!(resolve_linux_voice("tr", &installed).as_deref(), Some("tr"));
+        assert_eq!(resolve_linux_voice("TR", &installed).as_deref(), Some("tr"));
+        assert_eq!(
+            resolve_linux_voice("tr_TR", &installed).as_deref(),
+            Some("tr")
+        );
+        assert_eq!(
+            resolve_linux_voice("tr-TR", &installed).as_deref(),
+            Some("tr")
+        );
+        assert_eq!(
+            resolve_linux_voice("Turkish", &installed).as_deref(),
+            Some("tr")
+        );
+        assert_eq!(
+            resolve_linux_voice("en_US", &installed).as_deref(),
+            Some("en-us")
+        );
+        assert_eq!(
+            resolve_linux_voice("English (America)", &installed).as_deref(),
+            Some("en-us")
+        );
+        assert_eq!(
+            resolve_linux_voice("English_(America)", &installed).as_deref(),
+            Some("en-us")
+        );
+        assert_eq!(
+            resolve_linux_voice("English (Great Britain)", &installed).as_deref(),
+            Some("en-gb")
+        );
+        assert_eq!(
+            resolve_linux_voice("English_(Great_Britain)", &installed).as_deref(),
+            Some("en-gb")
+        );
+        assert_eq!(resolve_linux_voice("Yelda", &installed), None);
+        assert_eq!(resolve_linux_voice("fr-FR", &installed), None);
+        assert_eq!(resolve_linux_voice("tr", &[]), None);
+    }
+
+    #[test]
+    fn linux_voice_resolution_rejects_unsafe_entries_from_output() {
+        let hostile_output = "\
+Pty Language       Age/Gender VoiceName          File
+ 5  -evil          --/M      Evil               gmw/evil
+ 5  --stdout       --/M      Stdout             gmw/stdout
+ 5  tr;id          --/M      Injected           trk/tr
+ 5  tr             --/M      Turkish            trk/tr
+";
+        let parsed = parse_espeak_voice_list(hostile_output);
+        assert_eq!(
+            parsed,
+            vec![LinuxVoiceEntry {
+                language: "tr".to_string(),
+                name: "Turkish".to_string(),
+            }]
+        );
+
+        // Doğrudan kurulmuş güvensiz kayıt bile çözülmemeli.
+        let manually_crafted = vec![LinuxVoiceEntry {
+            language: "-flag".to_string(),
+            name: "FlagVoice".to_string(),
+        }];
+        assert_eq!(resolve_linux_voice("FlagVoice", &manually_crafted), None);
+        assert_eq!(resolve_linux_voice("-flag", &manually_crafted), None);
+    }
+
+    #[test]
+    fn linux_missing_engine_error_is_actionable_when_path_empty() {
+        assert_eq!(resolve_linux_engine_in_path(None), None);
+        assert_eq!(resolve_linux_engine_in_path(Some(OsStr::new(""))), None);
+        let empty_dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_linux_engine_in_path(Some(empty_dir.path().as_os_str())),
+            None
+        );
+        assert!(LINUX_MISSING_ENGINE_ERROR.contains("espeak-ng"));
+        assert!(LINUX_MISSING_ENGINE_ERROR.contains("espeak"));
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_engine_discovery_prefers_espeak_ng_over_espeak_and_skips_relative_and_non_exec() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir_first = tempfile::tempdir().unwrap();
+        let dir_second = tempfile::tempdir().unwrap();
+        let dir_real = tempfile::tempdir().unwrap();
+
+        // İlk dizinde çalıştırılabilir olmayan `espeak-ng` ve çalıştırılabilir `espeak` var.
+        let non_exec = dir_first.path().join("espeak-ng");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let espeak_first =
+            write_executable_script(dir_first.path(), "espeak", "#!/bin/sh\nexit 0\n");
+
+        // İkinci dizinde `espeak-ng` geçerli bir sembolik bağlantı (Linux dağıtımlarındaki gibi).
+        let real_target =
+            write_executable_script(dir_real.path(), "espeak-ng-bin", "#!/bin/sh\nexit 0\n");
+        let symlinked_ng = dir_second.path().join("espeak-ng");
+        symlink(&real_target, &symlinked_ng).unwrap();
+
+        // Göreli yol girdileri yok sayılmalı; `espeak-ng` ikinci dizinde olsa da `espeak`'e öncelikli.
+        let joined = std::env::join_paths([
+            Path::new("."),
+            Path::new("relative/bin"),
+            dir_first.path(),
+            dir_second.path(),
+        ])
+        .unwrap();
+        let resolved = resolve_linux_engine_in_path(Some(joined.as_os_str())).unwrap();
+        assert_eq!(resolved.engine, LinuxTtsEngine::EspeakNg);
+        assert_eq!(resolved.path, symlinked_ng);
+
+        // Yalnız ilk dizin verildiğinde çalıştırılabilir olmayan `espeak-ng` atlanır, `espeak` seçilir.
+        let fallback_only =
+            resolve_linux_engine_in_path(Some(dir_first.path().as_os_str())).unwrap();
+        assert_eq!(fallback_only.engine, LinuxTtsEngine::Espeak);
+        assert_eq!(fallback_only.path, espeak_first);
+
+        // Yalnız göreli dizinler içeren PATH reddedilir.
+        let relative_only = std::env::join_paths([Path::new("."), Path::new("bin")]).unwrap();
+        assert_eq!(
+            resolve_linux_engine_in_path(Some(relative_only.as_os_str())),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_mock_espeak_reads_0600_temp_file_and_emits_completed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let argv_log = dir.path().join("argv.log");
+        let text_log = dir.path().join("text.log");
+        let path_log = dir.path().join("path.log");
+        let voices_log = dir.path().join("voices.log");
+
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--voices\" ]; then\n\
+               echo called >> \"{voices}\"\n\
+               printf 'Pty Language Age/Gender VoiceName File Other Languages\\n'\n\
+               printf ' 5  tr       --/M       Turkish   trk/tr\\n'\n\
+               printf ' 2  en-us    --/M       English (America) gmw/en-US (en 2)\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$@\" > \"{argv}\"\n\
+             file=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"-f\" ]; then\n\
+                 shift\n\
+                 file=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             printf '%s' \"$file\" > \"{path}\"\n\
+             cat \"$file\" > \"{text}\"\n",
+            voices = voices_log.display(),
+            argv = argv_log.display(),
+            path = path_log.display(),
+            text = text_log.display(),
+        );
+        let mock_bin = write_executable_script(dir.path(), "espeak-ng", &script);
+
+        // Geçici dosya 0600 izinli olmalı.
+        let engine = LinuxEngineBinary {
+            engine: LinuxTtsEngine::EspeakNg,
+            path: mock_bin,
+        };
+        let probe = prepare_linux_speech(&engine, "izin testi", None).unwrap();
+        let mode = std::fs::metadata(&probe.text_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "geçici metin dosyası 0600 izinli olmalı");
+        drop(probe);
+
+        let (controller, events) = recording_controller();
+        let hostile_text = "Merhaba şğüöçıİ $(rm -rf /) 'quoted'\n-v evil";
+        let ticket1 = controller.reserve();
+        let started1 = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            hostile_text,
+            None,
+            ticket1,
+            Some(dir.path().as_os_str()),
+        )
+        .unwrap();
+        assert!(!started1.cancelled);
+        assert!(!started1.voice_fallback);
+        assert_eq!(started1.voice, None);
+        let gen1 = started1.generation.unwrap();
+
+        let recorded = wait_for_events(&events, 1);
+        assert_eq!(
+            recorded,
+            vec![SpeechFinished {
+                generation: gen1,
+                status: SpeechOutcome::Completed,
+                message: None,
+            }]
+        );
+        assert!(
+            !voices_log.exists(),
+            "voice: None iken --voices çalıştırılmamalı"
+        );
+        let captured_argv: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let captured_path = PathBuf::from(std::fs::read_to_string(&path_log).unwrap());
+        assert_eq!(
+            captured_argv,
+            vec![
+                "-f".to_string(),
+                captured_path.to_string_lossy().into_owned()
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&text_log).unwrap(), hostile_text);
+        assert!(
+            !captured_path.exists(),
+            "tamamlanan konuşmanın geçici dosyası silinmeli"
+        );
+
+        // Açık ses seçimi (--voices ile doğrulama -> -v tr -f <path>).
+        let ticket2 = controller.reserve();
+        let started2 = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "İkinci metin",
+            Some("Turkish"),
+            ticket2,
+            Some(dir.path().as_os_str()),
+        )
+        .unwrap();
+        assert!(!started2.cancelled);
+        assert!(!started2.voice_fallback);
+        assert_eq!(started2.voice.as_deref(), Some("tr"));
+        let gen2 = started2.generation.unwrap();
+
+        let recorded = wait_for_events(&events, 2);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].generation, gen2);
+        assert_eq!(recorded[1].status, SpeechOutcome::Completed);
+        assert_eq!(
+            std::fs::read_to_string(&voices_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let captured_argv2: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let captured_path2 = PathBuf::from(std::fs::read_to_string(&path_log).unwrap());
+        assert_eq!(
+            captured_argv2,
+            vec![
+                "-v".to_string(),
+                "tr".to_string(),
+                "-f".to_string(),
+                captured_path2.to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&text_log).unwrap(), "İkinci metin");
+        assert!(!captured_path2.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_mock_espeak_stop_kills_only_own_process_and_cleans_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_log = dir.path().join("active-path.log");
+        let script = format!(
+            "#!/bin/sh\n\
+             file=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = \"-f\" ]; then\n\
+                 shift\n\
+                 file=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             printf '%s' \"$file\" > \"{path}\"\n\
+             exec sleep 30\n",
+            path = path_log.display(),
+        );
+        write_executable_script(dir.path(), "espeak-ng", &script);
+
+        let mut bystander = Command::new("sleep").arg("30").spawn().unwrap();
+        let (controller, events) = recording_controller();
+        let ticket = controller.reserve();
+        let started = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "uzun metin",
+            None,
+            ticket,
+            Some(dir.path().as_os_str()),
+        )
+        .unwrap();
+        assert!(started.generation.is_some());
+        let pid = controller.current_pid().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path_log.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let temp_path = PathBuf::from(std::fs::read_to_string(&path_log).unwrap());
+        assert!(temp_path.exists());
+
+        controller.stop();
+        assert!(!pid_alive(pid), "kendi espeak-ng süreci sonlandırılmalı");
+        assert!(!temp_path.exists(), "stop sonrası geçici dosya silinmeli");
+        assert!(controller.current_pid().is_none());
+        assert!(pid_alive(bystander.id()), "yabancı süreç etkilenmemeli");
+
+        std::thread::sleep(REAPER_SETTLE);
+        assert!(
+            events.lock().is_empty(),
+            "stop edilen süreç tts://finished yayınlamamalı"
+        );
+
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_mock_espeak_voice_discovery_caches_outside_lock_and_falls_back() {
+        let dir_ng = tempfile::tempdir().unwrap();
+        let dir_classic = tempfile::tempdir().unwrap();
+        let ng_voices_log = dir_ng.path().join("ng-voices.log");
+        let ng_argv_log = dir_ng.path().join("ng-argv.log");
+        let classic_voices_log = dir_classic.path().join("classic-voices.log");
+
+        let ng_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--voices\" ]; then\n\
+               echo called >> \"{voices}\"\n\
+               printf 'Pty Language Age/Gender VoiceName File Other Languages\\n'\n\
+               printf ' 5  tr       --/M       Turkish   trk/tr\\n'\n\
+               printf ' 2  en-us    --/M       English_(America) gmw/en-US (en 2)\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$@\" > \"{argv}\"\n",
+            voices = ng_voices_log.display(),
+            argv = ng_argv_log.display(),
+        );
+        let ng_bin = write_executable_script(dir_ng.path(), "espeak-ng", &ng_script);
+
+        let classic_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--voices\" ]; then\n\
+               echo called >> \"{voices}\"\n\
+               printf 'Pty Language Age/Gender VoiceName File\\n'\n\
+               printf ' 5  de       M          german    de\\n'\n\
+               exit 0\n\
+             fi\n",
+            voices = classic_voices_log.display(),
+        );
+        let classic_bin = write_executable_script(dir_classic.path(), "espeak", &classic_script);
+
+        // 1. Liste sorgusu kilit dışında çalışmalı.
+        let (probe_controller, _events) = recording_controller();
+        let lock_was_free = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lock_was_free_probe = Arc::clone(&lock_was_free);
+        let cache = Arc::clone(&probe_controller.linux_voices);
+        let (resolved, fallback) =
+            probe_controller.resolve_linux_voice_with(&ng_bin, "Turkish", move || {
+                let acquired = cache.try_lock().is_some();
+                lock_was_free_probe.store(acquired, std::sync::atomic::Ordering::Release);
+                Some(parse_espeak_voice_list(ESPEAK_NG_VOICE_LIST))
+            });
+        assert!(lock_was_free.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(resolved.as_deref(), Some("tr"));
+        assert!(!fallback);
+
+        // 2. Önbellek isabeti yeniden `--voices` çalıştırmaz; motor yolu değişince yenilenir.
+        let (controller, events) = recording_controller();
+        let (first, fb1) = controller.resolve_linux_voice_cached(&ng_bin, "Turkish");
+        assert_eq!((first.as_deref(), fb1), (Some("tr"), false));
+        let (second, fb2) = controller.resolve_linux_voice_cached(&ng_bin, "en_US");
+        assert_eq!((second.as_deref(), fb2), (Some("en-us"), false));
+        assert_eq!(
+            std::fs::read_to_string(&ng_voices_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "aynı motor için --voices önbellekten dönmeli"
+        );
+
+        // Kurulu olmayan ses (`Yelda`) fallback ile motor varsayılanına düşer (`-v` geçilmez).
+        let ticket = controller.reserve();
+        let started = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "fallback metni",
+            Some("Yelda"),
+            ticket,
+            Some(dir_ng.path().as_os_str()),
+        )
+        .unwrap();
+        assert!(!started.cancelled);
+        assert_eq!(started.voice, None);
+        assert!(started.voice_fallback);
+        let recorded = wait_for_events(&events, 1);
+        assert_eq!(recorded[0].status, SpeechOutcome::Completed);
+        let argv_lines: Vec<String> = std::fs::read_to_string(&ng_argv_log)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(argv_lines.len(), 2);
+        assert_eq!(argv_lines[0], "-f");
+
+        // Farklı motor ikilisine geçilince önbellek motor yoluna göre ayrılır.
+        let (classic_resolved, classic_fb) =
+            controller.resolve_linux_voice_cached(&classic_bin, "german");
+        assert_eq!(
+            (classic_resolved.as_deref(), classic_fb),
+            (Some("de"), false)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&classic_voices_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_mock_espeak_nonzero_exit_reports_bounded_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "#!/bin/sh\n\
+            printf '\\nAudio device busy\\033[0m\\nsecond line\\n' >&2\n\
+            exit 4\n";
+        write_executable_script(dir.path(), "espeak-ng", script);
+
+        let (controller, events) = recording_controller();
+        let ticket1 = controller.reserve();
+        let started1 = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "hata testi",
+            None,
+            ticket1,
+            Some(dir.path().as_os_str()),
+        )
+        .unwrap();
+        let gen1 = started1.generation.unwrap();
+        let recorded = wait_for_events(&events, 1);
+        assert_eq!(recorded[0].generation, gen1);
+        assert_eq!(recorded[0].status, SpeechOutcome::Failed);
+        assert_eq!(
+            recorded[0].message.as_deref(),
+            Some("Seslendirme süreci hata koduyla sonlandı (4): Audio device busy[0m")
+        );
+
+        // Büyük stderr boruyu tıkamamalı ve mesaj kısa tutulmalı.
+        let noisy_script = "#!/bin/sh\n\
+            head -c 200000 /dev/zero | tr '\\0' 'z' >&2\n\
+            exit 5\n";
+        write_executable_script(dir.path(), "espeak-ng", noisy_script);
+        let ticket2 = controller.reserve();
+        let started2 = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "büyük stderr testi",
+            None,
+            ticket2,
+            Some(dir.path().as_os_str()),
+        )
+        .unwrap();
+        let gen2 = started2.generation.unwrap();
+        let recorded = wait_for_events(&events, 2);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].generation, gen2);
+        assert_eq!(recorded[1].status, SpeechOutcome::Failed);
+        let message = recorded[1].message.as_deref().unwrap();
+        assert!(message.starts_with("Seslendirme süreci hata koduyla sonlandı (5): zzz"));
+        assert!(message.chars().count() < MAX_STDERR_MESSAGE_CHARS + 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_mock_espeak_cancelled_before_start_spawns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let invoked_marker = dir.path().join("invoked");
+        let script = format!(
+            "#!/bin/sh\necho invoked >> \"{}\"\nexit 0\n",
+            invoked_marker.display()
+        );
+        let mock_bin = write_executable_script(dir.path(), "espeak-ng", &script);
+
+        let (controller, events) = recording_controller();
+        let ticket = controller.reserve();
+        controller.stop();
+
+        let started = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "iptal edilen metin",
+            Some("tr"),
+            ticket,
+            Some(dir.path().as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(
+            started,
+            SpeechStarted {
+                generation: None,
+                voice: None,
+                voice_fallback: false,
+                cancelled: true,
+            }
+        );
+        assert!(
+            !invoked_marker.exists(),
+            "iptal edilen istek süreç açmamalı"
+        );
+        assert!(controller.current_pid().is_none());
+
+        // Hazırlık tamamlandıktan sonra eski bilet ile `start()` çağrılırsa da süreç açılmaz.
+        let older = controller.reserve();
+        let _newer = controller.reserve();
+        let invocation = prepare_linux_speech(
+            &LinuxEngineBinary {
+                engine: LinuxTtsEngine::EspeakNg,
+                path: mock_bin,
+            },
+            "eski istek",
+            None,
+        )
+        .unwrap();
+        let temp_path = invocation.text_file.to_path_buf();
+        assert_eq!(controller.start(invocation, older).unwrap(), None);
+        assert!(!temp_path.exists());
+        assert!(!invoked_marker.exists());
+
+        std::thread::sleep(REAPER_SETTLE);
+        assert!(events.lock().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_mock_espeak_missing_engine_returns_clear_error() {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let (controller, _events) = recording_controller();
+
+        // 1. PATH'te hiçbir desteklenen motor yok.
+        let ticket1 = controller.reserve();
+        let err = speak_on_platform(
+            &controller,
+            SpeechPlatform::Linux,
+            "motor yok",
+            None,
+            ticket1,
+            Some(empty_dir.path().as_os_str()),
+        )
+        .unwrap_err();
+        assert_eq!(err, LINUX_MISSING_ENGINE_ERROR);
+
+        // 2. TOCTOU: keşif ile spawn arasında ikili kaybolursa da aynı net hata döner.
+        let vanished = LinuxEngineBinary {
+            engine: LinuxTtsEngine::EspeakNg,
+            path: empty_dir.path().join("espeak-ng-missing"),
+        };
+        let invocation = prepare_linux_speech(&vanished, "kaybolan motor", None).unwrap();
+        let temp_path = invocation.text_file.to_path_buf();
+        let ticket2 = controller.reserve();
+        let spawn_err = controller.start(invocation, ticket2).unwrap_err();
+        assert_eq!(spawn_err, LINUX_MISSING_ENGINE_ERROR);
+        assert!(
+            !temp_path.exists(),
+            "başarısız spawn sonrası geçici dosya temizlenmeli"
+        );
     }
 }
