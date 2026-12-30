@@ -8,6 +8,12 @@ import {
 export const TTS_FINISHED_EVENT = "tts://finished";
 export const DEFAULT_TTS_VOICE = "Yelda";
 
+export function defaultTtsVoiceForContext(featureContext) {
+  const platform = featureContext?.platform;
+  if (platform === "linux" || platform === "windows") return null;
+  return DEFAULT_TTS_VOICE;
+}
+
 // `speak_text` yanıtı gelmeden önce aktif isteğin generation'ı bilinmez.
 const PENDING_GENERATION = Symbol("pending");
 
@@ -126,7 +132,8 @@ export function createTtsActionController({
         onToast("Görselde okunacak metin bulunamadı.");
         return;
       }
-      const started = await speak(textToRead, DEFAULT_TTS_VOICE, featureContext);
+      const requestedVoice = defaultTtsVoiceForContext(featureContext);
+      const started = await speak(textToRead, requestedVoice, featureContext);
       // Başlatma sürerken durdurulan veya yenisiyle değiştirilen istek durumu değiştirmez.
       if (activeRequest !== request) return;
       // Backend, hazırlık sırasında stop/yeni istek geldiyse süreci hiç başlatmaz.
@@ -136,7 +143,11 @@ export function createTtsActionController({
       }
       request.generation = Number.isSafeInteger(started?.generation) ? started.generation : null;
       if (started?.voice_fallback) {
-        onToast(`${DEFAULT_TTS_VOICE} sesi kurulu değil; sistem varsayılan sesi kullanılıyor.`);
+        onToast(
+          requestedVoice
+            ? `${requestedVoice} sesi kurulu değil; sistem varsayılan sesi kullanılıyor.`
+            : "İstenen ses kurulu değil; sistem varsayılan sesi kullanılıyor.",
+        );
       }
       const early = earlyFinished;
       earlyFinished = null;
@@ -147,7 +158,7 @@ export function createTtsActionController({
       if (activeRequest !== request) return;
       release(request);
       if (reportUnavailable?.(error)) return;
-      onToast("Seslendirme hatası: " + (error?.message ?? error.toString()));
+      onToast("Seslendirme hatası: " + (error?.message ?? String(error)));
     }
   }
 

@@ -13,24 +13,27 @@ describe("text-to-speech stop action", () => {
     backend.stopSpeaking.mockReset();
   });
 
-  it("only invokes stop_speaking and updates stopped state", async () => {
-    const onStopped = vi.fn();
-    backend.stopSpeaking.mockResolvedValueOnce(undefined);
+  it.each(["macos", "windows", "linux"])(
+    "only invokes stop_speaking and updates stopped state on %s",
+    async (platform) => {
+      const onStopped = vi.fn();
+      backend.stopSpeaking.mockResolvedValueOnce(undefined);
 
-    await expect(
-      stopSpeaking({ build: "production", platform: "macos" }, onStopped),
-    ).resolves.toBeUndefined();
+      await expect(
+        stopSpeaking({ build: "production", platform }, onStopped),
+      ).resolves.toBeUndefined();
 
-    expect(backend.stopSpeaking).toHaveBeenCalledOnce();
-    expect(backend.stopSpeaking).toHaveBeenCalledWith();
-    expect(onStopped).toHaveBeenCalledOnce();
-  });
+      expect(backend.stopSpeaking).toHaveBeenCalledOnce();
+      expect(backend.stopSpeaking).toHaveBeenCalledWith();
+      expect(onStopped).toHaveBeenCalledOnce();
+    },
+  );
 
   it("does not invoke or mutate state when the platform is unavailable", async () => {
     const onStopped = vi.fn();
 
     await expect(
-      stopSpeaking({ build: "development", platform: "linux" }, onStopped),
+      stopSpeaking({ build: "development", platform: "unknown" }, onStopped),
     ).rejects.toBeInstanceOf(FeatureUnavailableError);
 
     expect(backend.stopSpeaking).not.toHaveBeenCalled();

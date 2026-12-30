@@ -27,6 +27,24 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-30, Item 32 (Text-to-Speech — Linux Support):
+> - `speak_text(text: String, voice: Option<String>) -> SpeechStarted { generation, voice, voice_fallback, cancelled }`
+>   (`speakText`) and `stop_speaking() -> ()` (`stopSpeaking`) keep their exact wire signatures and
+>   `tts://finished` (`SpeechFinished { generation, status: "completed" | "failed", message }`)
+>   event contract across macOS (`say`), Windows (`powershell.exe` constant `-EncodedCommand`
+>   `System.Speech` via `ANTIGRAVITY_TTS_TEXT_PATH`), and Linux (`espeak-ng` preferred, fallback
+>   `espeak`, discovered strictly from absolute `PATH` directories).
+> - Both commands remain protected (`PROTECTED_CONTRACT_IDS`, excluded from `services/backend/index.js`,
+>   guarded by `text_to_speech` — now `experimental` on `macos | windows | linux`).
+> - Security & lifecycle boundaries on all three desktop platforms: user text is never passed on
+>   argv or through a shell (written to a `0600` UTF-8 `TempPath` file; Linux passes `-f <path>`),
+>   `SpeechController` kills/reaps only its own spawned child process (`spd-say` and `festival` are
+>   intentionally excluded), voice validation rejects unsafe/flag-like names (`MAX_VOICE_CHARS = 64`),
+>   and voice discovery (`say -v '?'` / `<engine> --voices`) runs outside the cache lock with bounded
+>   timeout (`3s`) and stdout (`512 KiB`). On Linux, `voice: None` uses the engine default without
+>   running `--voices` (`ttsActionController.js` sends `null` on Linux/Windows and `"Yelda"` on macOS);
+>   when neither `espeak-ng` nor `espeak` is installed, `speak_text` returns an actionable Turkish error.
+
 > Current-state note — 2026-12-29, Item 31 (OCR: Language Refresh, Standalone Image Vision OCR, Unified Scanned-Page Detection):
 > - `get_available_ocr_languages` (`getAvailableOcrLanguages`) now accepts an optional
 >   `forceRefresh: boolean` field (`force_refresh: Option<bool>`, defaulting to `false` when omitted

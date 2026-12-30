@@ -359,10 +359,10 @@ const RAW_FEATURES = [
   {
     id: "text_to_speech",
     label: "Text to speech",
-    status: "platform_limited",
+    status: "experimental",
     enabled: true,
-    warning: "Yalnız desteklenen masaüstü platformlarında kullanılabilir; ses ve dil desteği sisteme bağlıdır.",
-    platform: ["macos", "windows"],
+    warning: "Metin okuma sistemin kurulu TTS motoruna bağlıdır (macOS: say, Windows: System.Speech, Linux: espeak-ng veya espeak); ses ve dil desteği sisteme bağlıdır.",
+    platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#platform-specific-features",
   },
   {

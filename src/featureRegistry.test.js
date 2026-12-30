@@ -292,6 +292,28 @@ describe("feature policy", () => {
     }
   });
 
+  it("ships text_to_speech as experimental on macOS, Windows, and Linux with honest engine caveats", () => {
+    const tts = getFeature("text_to_speech");
+    expect(tts).toMatchObject({
+      status: "experimental",
+      enabled: true,
+      platform: ["macos", "windows", "linux"],
+    });
+    for (const phrase of ["say", "System.Speech", "espeak-ng", "espeak", "sisteme bağlıdır"]) {
+      expect(tts.warning).toContain(phrase);
+    }
+    for (const platform of ["macos", "windows", "linux"]) {
+      for (const build of ["production", "development"]) {
+        const presentation = getFeaturePresentation("text_to_speech", { build, platform });
+        expect(presentation.visible).toBe(true);
+        expect(presentation.runnable).toBe(true);
+        expect(presentation.badge).toBe("EXPERIMENTAL");
+      }
+    }
+    expect(isFeatureVisible("text_to_speech", { build: "production", platform: "unknown" })).toBe(false);
+    expect(isFeatureRunnable("text_to_speech", { build: "production", platform: "unknown" })).toBe(false);
+  });
+
   it("still shows a platform-compatible mock disabled in development", () => {
     const presentation = getFeatureRecordPresentation(syntheticMock, developmentMac);
     expect(presentation.visible).toBe(true);

@@ -166,6 +166,7 @@ const cases = [
   ["startEnablePadesLtv", () => signatures.startEnablePadesLtv("sid", 1, "/out_ltv.pdf", { tsaEndpointId: "tsa-1", addArchiveTimestamp: true }).promise, "enable_session_pades_ltv", { sessionId: "sid", expectedContentGeneration: 1, targetPath: "/out_ltv.pdf", tsaEndpointId: "tsa-1", addArchiveTimestamp: true }],
 
   ["speakText", () => platform.speakText("hello", "Yelda"), "speak_text", { text: "hello", voice: "Yelda" }],
+  ["speakText default voice", () => platform.speakText("hello", null), "speak_text", { text: "hello", voice: null }],
   ["stopSpeaking", () => platform.stopSpeaking(), "stop_speaking"],
   ["readAppConfig", () => platform.readAppConfig(), "read_app_config"],
   ["writeAppConfig", () => platform.writeAppConfig("{}"), "write_app_config", { contents: "{}" }],

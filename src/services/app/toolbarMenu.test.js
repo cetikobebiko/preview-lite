@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { getFeaturePresentation } from "../../featureRegistry.js";
 import { badgeLabel, buildToolbarMenu } from "./toolbarMenu.js";
 
 const gates = (states = {}) => (id) => ({ visible: false, runnable: false, warning: "", badge: "", ...states[id] });
@@ -126,14 +127,33 @@ describe("toolbar overflow menu", () => {
     expect(find("cover-mode")).toBeUndefined();
   });
 
-  it("swaps speech for a stop entry while speaking", () => {
+  it("swaps speech for a stop entry while speaking, including on Linux feature context", () => {
+    const onSpeak = vi.fn();
     const onStopSpeaking = vi.fn();
-    const { find } = menu({
-      viewer: { historyStack: [], forwardStack: [], isSpeaking: true },
-      featureUi: gates({ text_to_speech: on() }),
-      actions: { onStopSpeaking },
+    const linuxFeatureUi = (id) => getFeaturePresentation(id, { build: "production", platform: "linux" });
+
+    const idle = menu({
+      viewer: { historyStack: [], forwardStack: [], isSpeaking: false },
+      featureUi: linuxFeatureUi,
+      actions: { onSpeak, onStopSpeaking },
     });
-    find("text_to_speech").onSelect();
+    const speakItem = idle.find("text_to_speech");
+    expect(speakItem).toMatchObject({
+      label: "Sesli oku",
+      badge: "Deneysel",
+      disabled: false,
+    });
+    speakItem.onSelect();
+    expect(onSpeak).toHaveBeenCalledOnce();
+
+    const active = menu({
+      viewer: { historyStack: [], forwardStack: [], isSpeaking: true },
+      featureUi: linuxFeatureUi,
+      actions: { onSpeak, onStopSpeaking },
+    });
+    const stopItem = active.find("text_to_speech");
+    expect(stopItem).toMatchObject({ label: "Okumayı durdur", disabled: false });
+    stopItem.onSelect();
     expect(onStopSpeaking).toHaveBeenCalledOnce();
   });
 

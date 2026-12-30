@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { FeatureUnavailableError } from "../../featureActionGuard.js";
-import { createTtsActionController, TTS_FINISHED_EVENT } from "./ttsActionController.js";
+import { createTtsActionController, defaultTtsVoiceForContext, TTS_FINISHED_EVENT } from "./ttsActionController.js";
 
 function setup(overrides = {}) {
   const viewer = { documentTextContext: "Hazır metin", documentTextPageIndex: 2, documentTextImageKey: "", isSpeaking: false };
@@ -271,5 +271,58 @@ describe("ttsActionController", () => {
     errorSpy.mockRestore();
     expect(viewer.isSpeaking).toBe(false);
     expect(onToast).not.toHaveBeenCalledWith(expect.stringContaining("geç hata"));
+  });
+
+  it("resolves default voice as null on Linux and Windows while preserving Yelda on macOS", async () => {
+    expect(defaultTtsVoiceForContext({ build: "production", platform: "macos" })).toBe("Yelda");
+    expect(defaultTtsVoiceForContext({})).toBe("Yelda");
+    expect(defaultTtsVoiceForContext({ build: "production", platform: "linux" })).toBeNull();
+    expect(defaultTtsVoiceForContext({ build: "production", platform: "windows" })).toBeNull();
+
+    const linuxContext = { build: "production", platform: "linux" };
+    const { controller, viewer, speak, onToast, emitFinished } = await startedController({
+      featureContext: linuxContext,
+    });
+    speak.mockResolvedValueOnce({ generation: 11, voice: null, voice_fallback: false, cancelled: false });
+
+    await controller.speakCurrentPage();
+    expect(speak).toHaveBeenCalledWith("PDF katmanı metni", null, linuxContext);
+    expect(viewer.isSpeaking).toBe(true);
+    expect(onToast).not.toHaveBeenCalledWith(expect.stringContaining("Yelda"));
+
+    emitFinished({ generation: 11, status: "completed", message: null });
+    expect(viewer.isSpeaking).toBe(false);
+  });
+
+  it("surfaces a missing Linux TTS engine error cleanly and resets speaking state", async () => {
+    const linuxContext = { build: "production", platform: "linux" };
+    const { controller, viewer, speak, onToast } = await startedController({
+      featureContext: linuxContext,
+    });
+    const missingEngineError = new Error(
+      "Linux'ta metin okuma için desteklenen bir ses motoru bulunamadı. Lütfen espeak-ng veya espeak paketini kurun.",
+    );
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    speak.mockRejectedValueOnce(missingEngineError);
+
+    await controller.speakCurrentPage();
+    errorSpy.mockRestore();
+
+    expect(viewer.isSpeaking).toBe(false);
+    expect(onToast).toHaveBeenLastCalledWith(
+      "Seslendirme hatası: Linux'ta metin okuma için desteklenen bir ses motoru bulunamadı. Lütfen espeak-ng veya espeak paketini kurun.",
+    );
+  });
+
+  it("uses a generic fallback notice without printing null when requestedVoice is null", async () => {
+    const linuxContext = { build: "production", platform: "linux" };
+    const { controller, speak, onToast } = await startedController({
+      featureContext: linuxContext,
+    });
+    speak.mockResolvedValueOnce({ generation: 12, voice: null, voice_fallback: true, cancelled: false });
+
+    await controller.speakCurrentPage();
+    expect(onToast).toHaveBeenLastCalledWith("İstenen ses kurulu değil; sistem varsayılan sesi kullanılıyor.");
+    expect(onToast).not.toHaveBeenCalledWith(expect.stringContaining("null"));
   });
 });

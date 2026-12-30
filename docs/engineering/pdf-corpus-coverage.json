@@ -5701,7 +5701,7 @@
     {
       "id": "text_to_speech",
       "name": "Text To Speech",
-      "statusObservation": "platform_limited",
+      "statusObservation": "experimental",
       "fixtureIds": [],
       "testIds": [],
       "dimensions": {
