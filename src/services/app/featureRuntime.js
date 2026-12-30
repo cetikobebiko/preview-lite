@@ -24,6 +24,7 @@ import {
   exportSessionPageToImage,
   exportSessionTextContent,
   extractSessionPages,
+  extractSessionPagesText,
   getSessionPageCount,
   searchSessionPdfText,
 } from "../backend/session.js";
@@ -203,6 +204,7 @@ export function createFeatureRuntime({
     secureRedactionController.destroy();
     sanitizationController.destroy();
     tts.destroy();
+    reading.destroy();
     notesExport.destroy();
     continuityScan.cancel();
   }
@@ -214,6 +216,8 @@ export function createFeatureRuntime({
     // Backend commands take physical page indices; labels use the display position.
     pageIndex: toPhysicalPageIndex(viewer.pageOrder, viewer.currentPageIndex),
     displayPageIndex: viewer.currentPageIndex,
+    pageOrder: viewer.pageOrder,
+    pageLabels: viewer.pageLabels,
     imagePath: viewer.activeImageSourcePath,
     rotation: viewer.rotation,
     flipH: viewer.flipH,
@@ -284,11 +288,19 @@ export function createFeatureRuntime({
   });
   const reading = createReadingPresentationController({
     getContext: featureRequestContext,
+    extractPagesText: extractSessionPagesText,
     extractText: exportSessionTextContent,
     performOcr: performOcrOnPageAction,
     performImageOcr: performOcrOnImageAction,
     featureContext,
+    isOcrAvailable: () => featureUi("macos_vision_ocr").runnable,
     reportUnavailable,
+    onJumpToPage: (displayPageIndex) => {
+      const physicalIndex = toPhysicalPageIndex(viewer.pageOrder, displayPageIndex);
+      if (physicalIndex < 0) return;
+      viewer.currentPageIndex = displayPageIndex;
+      viewerRuntime.navigation.scrollToPhysicalPage?.(physicalIndex, { block: "start" });
+    },
     onToast,
   });
   const transform = createDocumentTransformController({
@@ -542,6 +554,7 @@ export function createFeatureRuntime({
     searchPrevious: searchController.previous,
     toggleDarkMode,
     openBionicReading: reading.openBionicReading,
+    bionicReading: reading,
     runOcr: ocr.run,
     speak: tts.speakCurrentPage,
     stopSpeaking: tts.stopSpeaking,

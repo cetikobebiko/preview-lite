@@ -377,6 +377,13 @@ describe("backend service boundaries", () => {
       .toEqual(["path"]);
     expect(Object.keys(CONTRACTS.performOcrOnImage.payload.optional).sort())
       .toEqual(["flipH", "flipV", "rotation"]);
+    expect(CONTRACTS.extractSessionPagesText.command).toBe("extract_session_pages_text");
+    expect(Object.keys(CONTRACTS.extractSessionPagesText.payload.required)).toEqual([
+      "jobId",
+      "sessionId",
+      "expectedContentGeneration",
+      "pages",
+    ]);
   });
 
   it("does not expose working-copy paths or path-based render identity in frontend source", () => {

@@ -1355,4 +1355,33 @@ describe("scanSensitiveData pattern contract", () => {
     }
     expect(invokeMock).not.toHaveBeenCalled();
   });
+
+  it("validates extractSessionPagesText session-native payload and page index bounds before invoke", async () => {
+    const base = {
+      jobId: JOB_ID,
+      sessionId: "sid",
+      expectedContentGeneration: 3,
+    };
+    invokeMock.mockResolvedValue({ status: "completed", value: { totalPageCount: 2, pages: [] } });
+    await callBackend("extractSessionPagesText", { ...base, pages: [] });
+    expect(invokeMock).toHaveBeenLastCalledWith("extract_session_pages_text", { ...base, pages: [] });
+    await callBackend("extractSessionPagesText", { ...base, pages: [2, 0] });
+    expect(invokeMock).toHaveBeenLastCalledWith("extract_session_pages_text", { ...base, pages: [2, 0] });
+    invokeMock.mockReset();
+
+    for (const [payload, message] of [
+      [{ ...base }, "pages: required field is missing"],
+      [{ ...base, pages: [-1] }, "expected value >= 0"],
+      [{ ...base, pages: [1.5] }, "expected integer"],
+      [{ ...base, pages: ["0"] }, "expected finite number"],
+      [{ ...base, pages: [], filePath: "/tmp/a.pdf" }, "filePath: unknown field"],
+      [{ jobId: JOB_ID, expectedContentGeneration: 3, pages: [] }, "sessionId: required field is missing"],
+    ]) {
+      await expect(callBackend("extractSessionPagesText", payload)).rejects.toMatchObject({
+        command: "extract_session_pages_text",
+        message: expect.stringContaining(message),
+      });
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
 });

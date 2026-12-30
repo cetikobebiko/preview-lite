@@ -202,6 +202,7 @@
   featureUi={featureRuntime.featureUi}
   activePdfDisplayPath={documentRuntime.activeDisplayPath}
   fileName={documentRuntime.fileName}
+  bionicReading={featureRuntime.bionicReading}
   onToast={presentation.showToast}
   onSessionMutation={(snapshot, options) => void documentRuntime.applyMutationSnapshot(snapshot, options)}
   onOpenFile={(path) => void documentRuntime.openFile(path)}

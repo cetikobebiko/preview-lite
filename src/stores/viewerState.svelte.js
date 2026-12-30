@@ -1,3 +1,19 @@
+export function createInitialBionicReadingState() {
+  return {
+    mode: "current",
+    rangeInput: "",
+    rangeError: "",
+    totalPageCount: 0,
+    targetDisplayPages: [],
+    loadedCount: 0,
+    hasMore: false,
+    loading: false,
+    loadingMore: false,
+    error: "",
+    pages: [],
+  };
+}
+
 export function resolvePhysicalPageIndex(order, displayIndex) {
   if (!Array.isArray(order) || !Number.isInteger(displayIndex) || displayIndex < 0 || displayIndex >= order.length) return -1;
   const physicalIndex = order[displayIndex];
@@ -42,8 +58,9 @@ export function createViewerState() {
     documentTextImageKey: "",
     readingTimeSeconds: 0,
     bionicText: "",
-    // { pageNumber: number | null, scope?: "pdf" | "image", method: "pdf" | "ocr" } describing where bionicText came from.
+    // { pageNumber: number | null, scope?: "pdf" | "image" | "all" | "range", method: "pdf" | "ocr" | "empty" | "mixed" } describing where bionicText came from.
     bionicSource: null,
+    bionicReading: createInitialBionicReadingState(),
     isSpeaking: false,
   });
 
@@ -92,6 +109,7 @@ export function createViewerState() {
     get readingTimeSeconds() { return state.readingTimeSeconds; }, set readingTimeSeconds(value) { state.readingTimeSeconds = value; },
     get bionicText() { return state.bionicText; }, set bionicText(value) { state.bionicText = value; },
     get bionicSource() { return state.bionicSource; }, set bionicSource(value) { state.bionicSource = value; },
+    get bionicReading() { return state.bionicReading; }, set bionicReading(value) { state.bionicReading = value; },
     get isSpeaking() { return state.isSpeaking; }, set isSpeaking(value) { state.isSpeaking = value; },
     get physicalPageIndex() { return resolvePhysicalPageIndex(state.pageOrder, state.currentPageIndex); },
     // Same array until pageOrder or the book layout changes; the page layout model keys on it.

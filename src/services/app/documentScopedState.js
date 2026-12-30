@@ -1,4 +1,5 @@
 import { remapPageKeyedDrawings } from "./pageIndexMapping.js";
+import { createInitialBionicReadingState } from "../../stores/viewerState.svelte.js";
 
 /**
  * Single owner for document-scoped transient viewer data: clears it when the active
@@ -35,6 +36,9 @@ export function createDocumentScopedStateReconciler({
     viewer.documentTextImageKey = "";
     viewer.bionicText = "";
     viewer.bionicSource = null;
+    if ("bionicReading" in viewer) {
+      viewer.bionicReading = createInitialBionicReadingState();
+    }
     if (documentChanged) {
       clearDrawings();
       closeDocumentModals();

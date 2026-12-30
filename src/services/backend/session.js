@@ -128,6 +128,23 @@ export const exportSessionTextContent = (
     }),
   ).promise;
 
+// Structured per-page PDFium text extraction inside the ephemeral job worker; returns the
+// cancellable job handle `{ jobId, promise, cancel }`. `pages` empty = all pages; non-empty
+// preserves requested order and keeps scanned/blank pages as `{ pageIndex, text: "" }`.
+export const extractSessionPagesText = (
+  sessionId,
+  expectedContentGeneration,
+  pages = [],
+) =>
+  runSessionJob(sessionId, (jobId) =>
+    callBackend("extractSessionPagesText", {
+      jobId,
+      sessionId,
+      expectedContentGeneration,
+      pages,
+    }),
+  );
+
 export const exportSessionTextToFile = (
   sessionId,
   expectedContentGeneration,

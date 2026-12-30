@@ -169,4 +169,22 @@ describe("document-scoped state reconciler", () => {
     expect(formDesign.remapPages).toHaveBeenCalledWith(replaceMap);
     expect(formCommits.cancelPending).toHaveBeenCalledTimes(1);
   });
+
+  it("resets structured bionicReading state on document switch and contentGeneration change", () => {
+    const viewer = {
+      documentTextContext: "",
+      documentTextPageIndex: -1,
+      documentTextImageKey: "",
+      bionicText: "",
+      bionicSource: null,
+      bionicReading: { mode: "all", pages: [{ pageNumber: 1, text: "A" }], loadedCount: 1, hasMore: true },
+    };
+    const annotation = { annotationsMap: {}, isDrawing: false, currentPoints: [], currentAnnoItem: null };
+    const reconciler = createDocumentScopedStateReconciler({ viewer, annotation });
+
+    reconciler.reconcile({ sessionId: "doc-a", contentGeneration: 1, imagePath: "" });
+    viewer.bionicReading = { mode: "all", pages: [{ pageNumber: 1, text: "A" }], loadedCount: 1, hasMore: true };
+    reconciler.reconcile({ sessionId: "doc-a", contentGeneration: 2, imagePath: "" });
+    expect(viewer.bionicReading).toMatchObject({ mode: "current", pages: [], loadedCount: 0, hasMore: false });
+  });
 });
