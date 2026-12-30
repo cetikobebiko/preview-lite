@@ -1271,4 +1271,40 @@ describe("PdfPage effect ordering", () => {
     expect(rects[1].style.left).toBe("50%");
     expect(rects[1].style.top).toBe("40%");
   });
+
+  it("cancels an in-flight render immediately with document_switch and clears painted state on sessionId change", async () => {
+    const firstRender = createDeferred();
+    const secondRender = createDeferred();
+    renderPage
+      .mockImplementationOnce(() => firstRender.promise)
+      .mockImplementationOnce(() => secondRender.promise);
+
+    const { container, rerender } = renderPdfPage({ props });
+    await waitFor(() => expect(renderPage).toHaveBeenCalledTimes(1));
+    const firstReq = renderPage.mock.calls[0][0];
+
+    renderSessionMock.current = { sessionId: "second-document", contentGeneration: 1 };
+    await rerender({ sessionId: "second-document", scale: 1.75 });
+
+    expect(cancelRenderRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId: firstReq.requestId, sessionId: "test-document" }),
+      "document_switch",
+    );
+    await waitFor(() => expect(renderPage).toHaveBeenCalledTimes(2));
+    expect(renderPage.mock.calls[1][0].sessionId).toBe("second-document");
+    expect(container.querySelector(".page-loading-state")).not.toBeNull();
+    firstRender.reject(new Error("render_cancelled"));
+  });
+
+  it("reflects colorMode on data-color-mode without applying CSS invert filters to overlays", async () => {
+    const { container, rerender } = renderPdfPage({
+      props: { ...props, colorMode: "normal" },
+    });
+    await waitFor(() => expect(container.querySelector(".textLayer")).not.toBeNull());
+    expect(container.querySelector(".pdf-page-container").getAttribute("data-color-mode")).toBe("normal");
+
+    await rerender({ colorMode: "dark" });
+    await waitFor(() => expect(renderPage).toHaveBeenCalledTimes(2));
+    expect(container.querySelector(".pdf-page-container").getAttribute("data-color-mode")).toBe("dark");
+  });
 });

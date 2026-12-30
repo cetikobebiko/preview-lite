@@ -449,4 +449,31 @@ describe("viewerNavigationController with pages that are not mounted", () => {
     expect(fixture.getPageLayout).not.toHaveBeenCalled();
     expect(viewer.isZooming).toBe(true);
   });
+
+  it("preserves the viewport anchor when switching from book mode to single-page mode and clears split/book flags", async () => {
+    const fixture = createModelFixture({ scrollTop: 32 + 5 * 1024 });
+    const { viewer, controller, render } = setupWithModel(fixture, { isBookMode: true, isSplitView: true });
+    fixture.getPageLayout.mockImplementation(() => ({
+      pageRect: (physicalIndex) => (viewer.isBookMode
+        ? { physicalIndex, top: Math.floor(physicalIndex / 2) * 1024, height: 1000 }
+        : { physicalIndex, top: physicalIndex * 1024, height: 1000 }),
+    }));
+
+    await controller.toggleSinglePageMode();
+    expect(viewer.isSinglePageMode).toBe(true);
+    expect(viewer.isBookMode).toBe(false);
+    expect(viewer.isSplitView).toBe(false);
+    expect(viewer.renderGenerationId).toBe(1);
+    expect(render).toHaveBeenCalledTimes(1);
+    // In book mode row 5 held page 10; in single-page mode page 10 sits on row 10.
+    expect(fixture.area.scrollTop).toBe(32 + 10 * 1024);
+
+    // Toggling book mode clears single-page and split flags and advances renderGenerationId.
+    viewer.isSplitView = true;
+    await controller.toggleBookMode();
+    expect(viewer.isBookMode).toBe(true);
+    expect(viewer.isSinglePageMode).toBe(false);
+    expect(viewer.isSplitView).toBe(false);
+    expect(viewer.renderGenerationId).toBe(2);
+  });
 });
