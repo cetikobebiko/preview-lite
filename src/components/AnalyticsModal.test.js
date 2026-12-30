@@ -82,6 +82,29 @@ describe("AnalyticsModal", () => {
     expect(screen.getByTestId("analytics-avg-time").textContent).toBe("—");
   });
 
+  it("shows honest unpersisted status when analytics.isPersisted is false even with active seconds", () => {
+    render(AnalyticsModal, {
+      props: {
+        isOpen: true,
+        fileName: "rapor.pdf",
+        totalPages: 10,
+        currentPage: 1,
+        analytics: {
+          sessionSeconds: 12,
+          totalSeconds: 12,
+          sessionCount: 1,
+          visitedPageCount: 1,
+          status: "active",
+          pauseReason: "none",
+          isPersisted: false,
+        },
+      },
+    });
+
+    expect(screen.getByTestId("analytics-persistence-status").textContent).toContain("Kaydedilmedi");
+    expect(screen.getByTestId("analytics-persistence-status").textContent).not.toContain("Kayıtlı");
+  });
+
   it("requires explicit inline confirmation before resetting active document statistics", async () => {
     const onreset = vi.fn(async () => {});
     const onclose = vi.fn();

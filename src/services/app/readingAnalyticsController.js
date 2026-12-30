@@ -1,7 +1,10 @@
 import {
-  decodeVisitedPageRanges,
+  containsVisitedPage,
+  countVisitedPageIntervals,
   encodeVisitedPageRanges,
   getReadingAnalytics,
+  mergeVisitedPageIntervals,
+  parseVisitedPageIntervals,
   resetReadingAnalytics,
   saveReadingAnalytics,
 } from "../../configManager.js";
@@ -40,7 +43,7 @@ export function createReadingAnalyticsController({
 
   let persistedBaselineSeconds = 0;
   let persistedSessionCount = 0;
-  let persistedVisitedPages = new Set();
+  let persistedVisitedIntervals = [];
   let persistedVisitedPageCount = 0;
   let extraPersistedPages = 0;
   let lastReadAt = null;
@@ -57,16 +60,17 @@ export function createReadingAnalyticsController({
   let pageHidden = false;
   let lastActivityAt = now();
 
-  function computeUnionVisitedPages() {
-    const union = new Set(persistedVisitedPages);
+  function computeUnionVisitedIntervals() {
+    if (sessionVisitedPages.size === 0) return persistedVisitedIntervals;
+    const combined = [...persistedVisitedIntervals];
     for (const page of sessionVisitedPages) {
-      union.add(page);
+      combined.push([page, page]);
     }
-    return union;
+    return mergeVisitedPageIntervals(combined);
   }
 
   function computeVisitedPageCount() {
-    const unionSize = computeUnionVisitedPages().size;
+    const unionSize = countVisitedPageIntervals(computeUnionVisitedIntervals());
     const rawCount = unionSize + extraPersistedPages;
     const bounded = totalPages > 0 ? Math.min(totalPages, rawCount) : rawCount;
     return Math.max(persistedVisitedPageCount, bounded);
@@ -111,8 +115,8 @@ export function createReadingAnalyticsController({
   }
 
   function buildPersistencePayload(timestampIso) {
-    const union = computeUnionVisitedPages();
-    const visitedPageRanges = encodeVisitedPageRanges(union);
+    const unionIntervals = computeUnionVisitedIntervals();
+    const visitedPageRanges = encodeVisitedPageRanges(unionIntervals);
     const visitedPageCount = computeVisitedPageCount();
     return {
       totalReadingSeconds: computeTotalSeconds(),
@@ -123,7 +127,7 @@ export function createReadingAnalyticsController({
     };
   }
 
-  function flushPathSnapshot(path, payload, epoch) {
+  function flushPathSnapshot(path, payload, epoch, flushedUnsavedSeconds) {
     if (!path) return Promise.resolve(false);
     let pending;
     try {
@@ -135,12 +139,18 @@ export function createReadingAnalyticsController({
       .then(() => {
         if (activePath === path && mutationEpoch === epoch) {
           isPersisted = true;
+          lastReadAt = payload.lastReadAt;
           publishState();
         }
         return true;
       })
       .catch((error) => {
         onError("Okuma istatistikleri kaydedilemedi", error);
+        if (activePath === path && mutationEpoch === epoch) {
+          dirty = true;
+          unsavedSeconds += flushedUnsavedSeconds;
+          publishState();
+        }
         return false;
       });
   }
@@ -148,15 +158,13 @@ export function createReadingAnalyticsController({
   function flush() {
     if (!activePath || !dirty) return Promise.resolve(false);
     const timestampIso = new Date(now()).toISOString();
-    lastReadAt = timestampIso;
     const payload = buildPersistencePayload(timestampIso);
     const pathToSave = activePath;
     const epoch = mutationEpoch;
+    const flushedUnsavedSeconds = unsavedSeconds;
     dirty = false;
     unsavedSeconds = 0;
-    isPersisted = true;
-    publishState();
-    return flushPathSnapshot(pathToSave, payload, epoch);
+    return flushPathSnapshot(pathToSave, payload, epoch, flushedUnsavedSeconds);
   }
 
   function loadPersistedForActivePath({ preserveSession = false } = {}) {
@@ -164,15 +172,15 @@ export function createReadingAnalyticsController({
     if (saved) {
       persistedBaselineSeconds = saved.totalReadingSeconds;
       persistedSessionCount = saved.sessionCount;
-      persistedVisitedPages = decodeVisitedPageRanges(saved.visitedPageRanges);
+      persistedVisitedIntervals = parseVisitedPageIntervals(saved.visitedPageRanges);
       persistedVisitedPageCount = saved.visitedPageCount;
-      extraPersistedPages = Math.max(0, persistedVisitedPageCount - persistedVisitedPages.size);
+      extraPersistedPages = Math.max(0, persistedVisitedPageCount - countVisitedPageIntervals(persistedVisitedIntervals));
       lastReadAt = saved.lastReadAt;
       isPersisted = true;
     } else {
       persistedBaselineSeconds = 0;
       persistedSessionCount = 0;
-      persistedVisitedPages = new Set();
+      persistedVisitedIntervals = [];
       persistedVisitedPageCount = 0;
       extraPersistedPages = 0;
       lastReadAt = null;
@@ -192,7 +200,7 @@ export function createReadingAnalyticsController({
     if (!activePath || isDocumentLoading || totalPages <= 0) return;
     if (!Number.isInteger(currentPageIndex) || currentPageIndex < 0) return;
     const clampedPage = Math.min(currentPageIndex, totalPages - 1);
-    const alreadyKnown = persistedVisitedPages.has(clampedPage) || sessionVisitedPages.has(clampedPage);
+    const alreadyKnown = containsVisitedPage(persistedVisitedIntervals, clampedPage) || sessionVisitedPages.has(clampedPage);
     if (!sessionVisitedPages.has(clampedPage)) {
       sessionVisitedPages.add(clampedPage);
     }
@@ -366,7 +374,7 @@ export function createReadingAnalyticsController({
     mutationEpoch += 1;
     persistedBaselineSeconds = 0;
     persistedSessionCount = 0;
-    persistedVisitedPages = new Set();
+    persistedVisitedIntervals = [];
     persistedVisitedPageCount = 0;
     extraPersistedPages = 0;
     lastReadAt = null;

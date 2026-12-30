@@ -106,16 +106,52 @@ describe("configManager", () => {
   });
 
   describe("reading analytics persistence", () => {
-    it("encodes and decodes visited page ranges canonically while enforcing segment and length caps", async () => {
+    it("encodes and parses visited page intervals canonically while enforcing segment and length caps", async () => {
       const config = await loadConfig(null);
 
       expect(config.encodeVisitedPageRanges([5, 0, 1, 2, 2, -1, 1.5, NaN, 6, 10])).toBe("0-2,5-6,10");
-      expect([...config.decodeVisitedPageRanges("0-2, 5-6, 10, bad, -3, 9999999")]).toEqual([0, 1, 2, 5, 6, 10]);
+      expect(config.parseVisitedPageIntervals("0-2, 5-6, 10, bad, -3, 9999999")).toEqual([[0, 2], [5, 6], [10, 10]]);
+      expect(config.countVisitedPageIntervals([[0, 2], [5, 6], [10, 10]])).toBe(6);
+      expect(config.containsVisitedPage([[0, 2], [5, 6], [10, 10]], 6)).toBe(true);
+      expect(config.containsVisitedPage([[0, 2], [5, 6], [10, 10]], 4)).toBe(false);
 
       const disjointPages = Array.from({ length: 120 }, (_, i) => i * 2);
       const bounded = config.encodeVisitedPageRanges(disjointPages);
       expect(bounded.length).toBeLessThanOrEqual(config.MAX_VISITED_PAGE_RANGES_LENGTH);
       expect(bounded.split(",").length).toBeLessThanOrEqual(config.MAX_VISITED_PAGE_SEGMENTS);
+    });
+
+    it("normalizes 200 wide-range entries (0-100000) in O(K log K) without expanding integers", async () => {
+      const wideAnalytics = Object.fromEntries(
+        Array.from({ length: 200 }, (_, index) => [
+          `/wide-${index}.pdf`,
+          {
+            totalReadingSeconds: 600,
+            sessionCount: 2,
+            visitedPageCount: 1,
+            visitedPageRanges: "0-100000",
+            lastReadAt: "2026-12-30T10:00:00.000Z",
+          },
+        ]),
+      );
+
+      const startMs = performance.now();
+      const config = await loadConfig({
+        recentFiles: [],
+        documentStates: {},
+        readingAnalytics: wideAnalytics,
+      });
+      const elapsedMs = performance.now() - startMs;
+
+      expect(config.getReadingAnalytics("/wide-0.pdf")).toEqual({
+        totalReadingSeconds: 600,
+        sessionCount: 2,
+        visitedPageCount: 100001,
+        visitedPageRanges: "0-100000",
+        lastReadAt: "2026-12-30T10:00:00.000Z",
+      });
+      // Interval math avoids ~40M iterations; 200 wide entries complete well under 500ms.
+      expect(elapsedMs).toBeLessThan(500);
     });
 
     it("sanitizes malformed/corrupt analytics entries and strips unknown keys", async () => {

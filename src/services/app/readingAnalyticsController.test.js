@@ -407,4 +407,31 @@ describe("readingAnalyticsController", () => {
     advanceSeconds(10);
     expect(saveAnalytics).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps isPersisted false on flush failure and retries saving unsaved time on next flush", async () => {
+    const saveAnalytics = vi.fn()
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockResolvedValueOnce({ totalReadingSeconds: 8 });
+    const { controller, viewer, onError, advanceSeconds } = createHarness({ saveAnalytics });
+
+    controller.start();
+    controller.syncDocument({ documentPath: "/docs/retry.pdf", pageIndex: 0, totalPages: 5 });
+    advanceSeconds(5);
+
+    expect(viewer.readingAnalytics.isPersisted).toBe(false);
+    await expect(controller.flush()).resolves.toBe(false);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(viewer.readingAnalytics.isPersisted).toBe(false);
+
+    // Next flush retries cleanly without losing the prior 5 seconds.
+    advanceSeconds(3);
+    await expect(controller.flush()).resolves.toBe(true);
+    expect(saveAnalytics).toHaveBeenCalledTimes(2);
+    expect(saveAnalytics).toHaveBeenLastCalledWith("/docs/retry.pdf", expect.objectContaining({
+      totalReadingSeconds: 8,
+    }));
+    expect(viewer.readingAnalytics.isPersisted).toBe(true);
+
+    controller.stop();
+  });
 });

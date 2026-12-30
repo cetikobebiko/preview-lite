@@ -39,58 +39,116 @@ function normalizeIsoTimestamp(value) {
 }
 
 /**
- * 0-tabanlı sayfa indekslerinden kanonik, sıralı ve sıkı sınırlı aralık metni üretir.
- * Örnek: [0, 1, 2, 5, 6] -> "0-2,5-6".
+ * [start, end] aralıklarını ya da tekil sayfa indekslerini geçerli sınırlar içinde
+ * sıralı ve birleştirilmiş aralıklara indirger — aralıkları tek tek tamsayılara açmaz.
  */
-export function encodeVisitedPageRanges(pages) {
-  if (!pages) return "";
-  const sorted = [];
-  const seen = new Set();
-  for (const raw of pages) {
-    if (typeof raw !== "number" || !Number.isInteger(raw)) continue;
-    if (raw < 0 || raw > MAX_TRACKED_PAGE_INDEX || seen.has(raw)) continue;
-    seen.add(raw);
-    sorted.push(raw);
-  }
-  if (sorted.length === 0) return "";
-  sorted.sort((a, b) => a - b);
-
-  const segments = [];
-  let start = sorted[0];
-  let end = sorted[0];
-  for (let i = 1; i < sorted.length; i += 1) {
-    const current = sorted[i];
-    if (current === end + 1) {
-      end = current;
+export function mergeVisitedPageIntervals(items) {
+  if (!items) return [];
+  const rawIntervals = [];
+  for (const item of items) {
+    let start;
+    let end;
+    if (Array.isArray(item) && item.length >= 2) {
+      start = item[0];
+      end = item[1];
+    } else if (typeof item === "number") {
+      start = item;
+      end = item;
     } else {
-      segments.push(start === end ? `${start}` : `${start}-${end}`);
-      start = current;
-      end = current;
+      continue;
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
+    if (start < 0 || end < start || end > MAX_TRACKED_PAGE_INDEX) continue;
+    rawIntervals.push([start, end]);
+  }
+  if (rawIntervals.length === 0) return [];
+  rawIntervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+  const merged = [rawIntervals[0]];
+  for (let i = 1; i < rawIntervals.length; i += 1) {
+    const [start, end] = rawIntervals[i];
+    const last = merged[merged.length - 1];
+    if (start <= last[1] + 1) {
+      if (end > last[1]) last[1] = end;
+    } else {
+      merged.push([start, end]);
     }
   }
-  segments.push(start === end ? `${start}` : `${start}-${end}`);
-
-  const bounded = [];
-  let totalLength = 0;
-  for (const segment of segments) {
-    if (bounded.length >= MAX_VISITED_PAGE_SEGMENTS) break;
-    const nextLength = totalLength + (bounded.length > 0 ? 1 : 0) + segment.length;
-    if (nextLength > MAX_VISITED_PAGE_RANGES_LENGTH) break;
-    bounded.push(segment);
-    totalLength = nextLength;
-  }
-  return bounded.join(",");
+  return merged;
 }
 
 /**
- * Kanonik veya dışarıdan gelen aralık metnini güvenli 0-tabanlı sayfa indeks kümesine çözer.
+ * Birleştirilmiş [start, end] aralıklarının kapsadığı toplam benzersiz sayfa sayısını
+ * O(K) sürede hesaplar.
+ */
+export function countVisitedPageIntervals(intervals) {
+  if (!Array.isArray(intervals) || intervals.length === 0) return 0;
+  let total = 0;
+  for (const interval of intervals) {
+    if (!Array.isArray(interval) || interval.length < 2) continue;
+    const [start, end] = interval;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) continue;
+    total += end - start + 1;
+  }
+  return Math.min(MAX_TRACKED_PAGE_INDEX + 1, total);
+}
+
+/**
+ * Bir sayfa indeksinin birleştirilmiş [start, end] aralıkları içinde olup olmadığını
+ * O(log K) ikili aramayla denetler.
+ */
+export function containsVisitedPage(intervals, page) {
+  if (!Array.isArray(intervals) || intervals.length === 0 || !Number.isInteger(page)) return false;
+  let low = 0;
+  let high = intervals.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const [start, end] = intervals[mid];
+    if (page < start) high = mid - 1;
+    else if (page > end) low = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+function formatBoundedIntervals(mergedIntervals) {
+  const segments = [];
+  const keptIntervals = [];
+  let totalLength = 0;
+  for (const [start, end] of mergedIntervals) {
+    if (segments.length >= MAX_VISITED_PAGE_SEGMENTS) break;
+    const segment = start === end ? `${start}` : `${start}-${end}`;
+    const nextLength = totalLength + (segments.length > 0 ? 1 : 0) + segment.length;
+    if (nextLength > MAX_VISITED_PAGE_RANGES_LENGTH) break;
+    segments.push(segment);
+    keptIntervals.push([start, end]);
+    totalLength = nextLength;
+  }
+  return {
+    ranges: segments.join(","),
+    keptIntervals,
+  };
+}
+
+/**
+ * 0-tabanlı sayfa indekslerinden veya [start, end] aralıklarından kanonik, sıralı ve
+ * sıkı sınırlı aralık metni üretir. Örnek: [0, 1, 2, 5, 6] -> "0-2,5-6".
+ */
+export function encodeVisitedPageRanges(pagesOrIntervals) {
+  const merged = mergeVisitedPageIntervals(pagesOrIntervals);
+  return formatBoundedIntervals(merged).ranges;
+}
+
+/**
+ * Kanonik veya dışarıdan gelen aralık metnini tamsayı açılımı yapmadan O(K log K)
+ * sürede birleştirilmiş [start, end] aralıklarına ayrıştırır.
  * Bozuk, negatif veya aşırı büyük parçalar sessizce yok sayılır.
  */
-export function decodeVisitedPageRanges(ranges) {
-  const result = new Set();
-  if (typeof ranges !== "string" || !ranges.trim()) return result;
+export function parseVisitedPageIntervals(ranges) {
+  if (typeof ranges !== "string" || !ranges.trim()) return [];
   const boundedInput = ranges.slice(0, MAX_VISITED_PAGE_RANGES_LENGTH * 2);
   const tokens = boundedInput.split(",");
+  const parsed = [];
   for (const rawToken of tokens) {
     const token = rawToken.trim();
     if (!token) continue;
@@ -100,11 +158,9 @@ export function decodeVisitedPageRanges(ranges) {
     const end = match[2] !== undefined ? Number.parseInt(match[2], 10) : start;
     if (!Number.isInteger(start) || !Number.isInteger(end)) continue;
     if (start < 0 || end < start || end > MAX_TRACKED_PAGE_INDEX) continue;
-    for (let page = start; page <= end; page += 1) {
-      result.add(page);
-    }
+    parsed.push([start, end]);
   }
-  return result;
+  return mergeVisitedPageIntervals(parsed);
 }
 
 /**
@@ -114,16 +170,18 @@ export function decodeVisitedPageRanges(ranges) {
 export function normalizeReadingAnalyticsEntry(raw) {
   if (!isPlainObject(raw)) return null;
 
-  const decoded = typeof raw.visitedPageRanges === "string"
-    ? decodeVisitedPageRanges(raw.visitedPageRanges)
-    : Array.isArray(raw.visitedPages)
-      ? decodeVisitedPageRanges(encodeVisitedPageRanges(raw.visitedPages))
-      : new Set();
+  let mergedIntervals = [];
+  if (typeof raw.visitedPageRanges === "string") {
+    mergedIntervals = parseVisitedPageIntervals(raw.visitedPageRanges);
+  } else if (Array.isArray(raw.visitedPages)) {
+    mergedIntervals = mergeVisitedPageIntervals(raw.visitedPages.slice(0, 4096));
+  }
 
-  const visitedPageRanges = encodeVisitedPageRanges(decoded);
-  const encodedSet = decodeVisitedPageRanges(visitedPageRanges);
+  const { ranges: visitedPageRanges, keptIntervals } = formatBoundedIntervals(mergedIntervals);
+  const parsedCount = countVisitedPageIntervals(mergedIntervals);
+  const keptCount = countVisitedPageIntervals(keptIntervals);
   const rawVisitedCount = clampNonNegativeInt(raw.visitedPageCount, MAX_TRACKED_PAGE_INDEX + 1);
-  const visitedPageCount = Math.max(decoded.size, encodedSet.size, rawVisitedCount);
+  const visitedPageCount = Math.max(parsedCount, keptCount, rawVisitedCount);
 
   return {
     totalReadingSeconds: clampNonNegativeInt(raw.totalReadingSeconds, MAX_READING_SECONDS),

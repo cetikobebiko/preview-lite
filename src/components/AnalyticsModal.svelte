@@ -94,9 +94,14 @@
   const trackingStatusText = $derived(
     isTrackingActive ? "Aktif takip" : pauseReasonLabel(analytics?.pauseReason),
   );
-  const persistenceText = $derived(
-    analytics?.isPersisted || totalSeconds > 0 ? "Kayıtlı" : "Henüz kayıt yok",
-  );
+  const persistenceText = $derived.by(() => {
+    if (analytics) {
+      if (analytics.isPersisted) return "Kayıtlı";
+      if (totalSeconds > 0 || visitedPageCount > 0) return "Kaydedilmedi";
+      return "Henüz kayıt yok";
+    }
+    return totalSeconds > 0 ? "Kayıtlı" : "Henüz kayıt yok";
+  });
   const hasStatsToReset = $derived(
     Boolean(onreset)
       && (totalSeconds > 0 || sessionSeconds > 0 || visitedPageCount > 0 || sessionCount > 0 || Boolean(analytics?.isPersisted)),
