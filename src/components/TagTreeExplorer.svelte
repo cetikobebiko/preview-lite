@@ -33,8 +33,11 @@
         {node.rawType ?? node.kind}
       </span>
       <span class="text-sm text-foreground truncate flex-1">
+        {#if Number.isSafeInteger(node.pageIndex)}<span class="text-muted-foreground font-mono text-xs mr-1">p.{node.pageIndex + 1}</span>{/if}
+        {#if Number.isSafeInteger(node.mcid)}<span class="text-muted-foreground font-mono text-xs mr-1">MCID {node.mcid}</span>{/if}
         {#if node.altTextPreview}<span class="text-emerald-700 dark:text-emerald-300 italic text-xs mr-1">Alt: {node.altTextPreview}</span>{/if}
         {#if node.languagePreview}<span class="text-warning-foreground text-xs mr-1">[{node.languagePreview}]</span>{/if}
+        {#if node.findings?.length > 0}<span class="text-warning-foreground text-xs mr-1">({node.findings.length} finding{node.findings.length === 1 ? "" : "s"})</span>{/if}
         <span class="text-muted-foreground text-xs">#{node.id}</span>
       </span>
     </button>
