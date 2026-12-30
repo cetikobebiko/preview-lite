@@ -1,4 +1,7 @@
+mod content_usage;
+
 use crate::document_session::SessionJobOperationError;
+use crate::lopdf_compat::{self, CredentialedLoadError};
 use crate::pdf_engine::{get_pdfium, open_pdfium_doc};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
@@ -8,11 +11,12 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-pub const PRINT_INSPECTION_SCHEMA_VERSION: &str = "print-resource-inspection/1";
-pub const PRINT_INSPECTION_VERSION: &str = "print-resource-inspection/1.0";
+pub const PRINT_INSPECTION_SCHEMA_VERSION: &str = "print-resource-inspection/2";
+pub const PRINT_INSPECTION_VERSION: &str = "print-resource-inspection/2.0";
 pub const RGB_PREVIEW_SCHEMA_VERSION: &str = "rgb-derived-print-preview/1";
 pub const RGB_PREVIEW_METHODOLOGY_VERSION: &str = "naive-rgb-to-cmyk/1";
 
+const MAX_PREPRESS_LOAD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INSPECTION_PAGES: usize = 10_000;
 const MAX_INSPECTION_OBJECTS: usize = 100_000;
 const MAX_TRAVERSAL_DEPTH: usize = 64;
@@ -53,9 +57,10 @@ pub struct DocumentFacts {
     pub pdf_version: String,
     pub page_count: u32,
     pub encrypted: bool,
+    pub encryption_status: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceCounts {
     pub visited_objects: u32,
@@ -70,6 +75,10 @@ pub struct ResourceCounts {
     pub spot_colors: u32,
     pub fonts: u32,
     pub transparency_observations: u32,
+    pub content_streams_inspected: u32,
+    pub content_operators_inspected: u32,
+    pub form_xobject_invocations: u32,
+    pub inline_images: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -104,6 +113,8 @@ pub struct ColorSpaceObservation {
     pub affected_pages: Vec<u32>,
     pub alternate_family: Option<String>,
     pub usage_status: String,
+    pub usage_count: u32,
+    pub used_pages: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -147,6 +158,7 @@ pub struct OutputIntentObservation {
 #[serde(rename_all = "camelCase")]
 pub struct SpotColorObservation {
     pub object_id: Option<String>,
+    pub resource_name: Option<String>,
     pub family: String,
     pub colorant_names: Vec<String>,
     pub contains_all: bool,
@@ -156,6 +168,8 @@ pub struct SpotColorObservation {
     pub attributes_present: bool,
     pub affected_pages: Vec<u32>,
     pub usage_status: String,
+    pub usage_count: u32,
+    pub used_pages: Vec<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -163,10 +177,13 @@ pub struct SpotColorObservation {
 #[serde(rename_all = "camelCase")]
 pub struct TransparencyObservation {
     pub object_id: Option<String>,
+    pub resource_name: Option<String>,
     pub kind: String,
     pub keys: Vec<String>,
     pub affected_pages: Vec<u32>,
     pub usage_status: String,
+    pub usage_count: u32,
+    pub used_pages: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -180,6 +197,8 @@ pub struct FontObservation {
     pub subset_name_indication: bool,
     pub affected_pages: Vec<u32>,
     pub usage_status: String,
+    pub usage_count: u32,
+    pub used_pages: Vec<u32>,
     pub warnings: Vec<String>,
 }
 
@@ -310,36 +329,109 @@ impl<'a> PrepressCancellation<'a> {
 }
 
 #[derive(Default)]
-struct MutableColorSpace {
+pub(super) struct MutableColorSpace {
+    pub(super) object_id: Option<String>,
+    pub(super) resource_name: Option<String>,
+    pub(super) family: String,
+    pub(super) references: u32,
+    pub(super) definitions: u32,
+    pub(super) pages: BTreeSet<u32>,
+    pub(super) alternate: Option<String>,
+    pub(super) usage_count: u32,
+    pub(super) used_pages: BTreeSet<u32>,
+}
+
+struct MutableSpotColor {
     object_id: Option<String>,
     resource_name: Option<String>,
     family: String,
-    references: u32,
-    definitions: u32,
+    colorant_names: Vec<String>,
+    contains_all: bool,
+    contains_none: bool,
+    alternate_family: Option<String>,
+    tint_transform_present: bool,
+    attributes_present: bool,
     pages: BTreeSet<u32>,
-    alternate: Option<String>,
+    usage_count: u32,
+    used_pages: BTreeSet<u32>,
+    warnings: Vec<String>,
 }
 
-struct InspectionScanner<'a> {
-    document: &'a Document,
-    cancellation: PrepressCancellation<'a>,
+struct MutableTransparency {
+    object_id: Option<String>,
+    resource_name: Option<String>,
+    kind: String,
+    keys: Vec<String>,
+    pages: BTreeSet<u32>,
+    usage_count: u32,
+    used_pages: BTreeSet<u32>,
+}
+
+struct MutableFont {
+    object_id: Option<String>,
+    resource_name: String,
+    subtype: Option<String>,
+    base_font: Option<String>,
+    embedded_stream_present: bool,
+    subset_name_indication: bool,
+    pages: BTreeSet<u32>,
+    usage_count: u32,
+    used_pages: BTreeSet<u32>,
+}
+
+pub(super) fn resource_scope_key(res_id: Option<ObjectId>, fallback: &str) -> String {
+    res_id
+        .map(|id| format!("res:{} {}", id.0, id.1))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+pub(super) fn ext_g_state_key(gs_id: Option<ObjectId>, scope: &str, name: &str) -> String {
+    gs_id
+        .map(|id| format!("ext_g_state:{}", object_id_string(id)))
+        .unwrap_or_else(|| format!("ext_g_state:{scope}/ExtGState/{name}"))
+}
+
+pub(super) fn xobject_transparency_key(
+    kind: &str,
+    xobj_id: Option<ObjectId>,
+    scope: &str,
+    name: &str,
+) -> String {
+    xobj_id
+        .map(|id| format!("{kind}:{}", object_id_string(id)))
+        .unwrap_or_else(|| format!("{kind}:{scope}/XObject/{name}"))
+}
+
+pub(super) fn page_group_transparency_key(page_id: ObjectId) -> String {
+    format!("transparency_group:page:{}", object_id_string(page_id))
+}
+
+pub(super) fn font_key(font_id: Option<ObjectId>, scope: &str, name: &str) -> String {
+    font_id
+        .map(object_id_string)
+        .unwrap_or_else(|| format!("{scope}/Font/{name}"))
+}
+
+pub(super) struct InspectionScanner<'a> {
+    pub(super) document: &'a Document,
+    pub(super) cancellation: PrepressCancellation<'a>,
     visited_objects: HashSet<ObjectId>,
     resource_references: usize,
     xobjects_scanned: usize,
     patterns_scanned: usize,
     shadings_scanned: usize,
     pages_inspected: usize,
-    color_spaces: BTreeMap<String, MutableColorSpace>,
+    pub(super) color_spaces: BTreeMap<String, MutableColorSpace>,
     icc_profiles: Vec<IccProfileObservation>,
     icc_object_indices: BTreeMap<ObjectId, usize>,
     total_icc_bytes: usize,
     output_intents: Vec<OutputIntentObservation>,
-    spot_colors: Vec<SpotColorObservation>,
-    transparency: Vec<TransparencyObservation>,
-    fonts: Vec<FontObservation>,
+    spot_colors: BTreeMap<String, MutableSpotColor>,
+    transparency: BTreeMap<String, MutableTransparency>,
+    fonts: BTreeMap<String, MutableFont>,
     page_boxes: Vec<PageBoxesObservation>,
     warnings: Vec<String>,
-    truncated: bool,
+    pub(super) truncated: bool,
 }
 
 impl<'a> InspectionScanner<'a> {
@@ -358,16 +450,16 @@ impl<'a> InspectionScanner<'a> {
             icc_object_indices: BTreeMap::new(),
             total_icc_bytes: 0,
             output_intents: Vec::new(),
-            spot_colors: Vec::new(),
-            transparency: Vec::new(),
-            fonts: Vec::new(),
+            spot_colors: BTreeMap::new(),
+            transparency: BTreeMap::new(),
+            fonts: BTreeMap::new(),
             page_boxes: Vec::new(),
             warnings: Vec::new(),
             truncated: false,
         }
     }
 
-    fn warning(&mut self, message: impl Into<String>) {
+    pub(super) fn warning(&mut self, message: impl Into<String>) {
         if self.warnings.len() < MAX_FINDINGS {
             self.warnings.push(message.into());
         } else {
@@ -375,13 +467,75 @@ impl<'a> InspectionScanner<'a> {
         }
     }
 
-    fn push_transparency(&mut self, observation: TransparencyObservation) {
-        if self.transparency.len() < MAX_TRANSPARENCY_OBSERVATIONS {
-            self.transparency.push(observation);
-        } else {
+    pub(super) fn record_color_space_usage(&mut self, key: &str, page_index: u32) {
+        if let Some(entry) = self.color_spaces.get_mut(key) {
+            entry.pages.insert(page_index);
+            entry.used_pages.insert(page_index);
+            entry.usage_count = entry.usage_count.saturating_add(1);
+        }
+        if let Some(spot) = self.spot_colors.get_mut(key) {
+            spot.pages.insert(page_index);
+            spot.used_pages.insert(page_index);
+            spot.usage_count = spot.usage_count.saturating_add(1);
+        }
+    }
+
+    pub(super) fn record_transparency_usage(&mut self, key: &str, page_index: u32) {
+        if let Some(entry) = self.transparency.get_mut(key) {
+            entry.pages.insert(page_index);
+            entry.used_pages.insert(page_index);
+            entry.usage_count = entry.usage_count.saturating_add(1);
+        }
+    }
+
+    pub(super) fn record_font_usage(&mut self, key: &str, page_index: u32) {
+        if let Some(entry) = self.fonts.get_mut(key) {
+            entry.pages.insert(page_index);
+            entry.used_pages.insert(page_index);
+            entry.usage_count = entry.usage_count.saturating_add(1);
+        }
+    }
+
+    fn insert_transparency(
+        &mut self,
+        key: String,
+        object_id: Option<String>,
+        resource_name: Option<String>,
+        kind: &str,
+        keys: Vec<String>,
+        page_index: u32,
+    ) {
+        if let Some(existing) = self.transparency.get_mut(&key) {
+            existing.pages.insert(page_index);
+            if existing.resource_name.is_none() {
+                existing.resource_name = resource_name;
+            }
+            for k in keys {
+                if !existing.keys.contains(&k) {
+                    existing.keys.push(k);
+                }
+            }
+            return;
+        }
+        if self.transparency.len() >= MAX_TRANSPARENCY_OBSERVATIONS {
             self.truncated = true;
             self.warning("Transparency/overprint observation limit exceeded");
+            return;
         }
+        let mut pages = BTreeSet::new();
+        pages.insert(page_index);
+        self.transparency.insert(
+            key,
+            MutableTransparency {
+                object_id,
+                resource_name,
+                kind: kind.to_string(),
+                keys,
+                pages,
+                usage_count: 0,
+                used_pages: BTreeSet::new(),
+            },
+        );
     }
 
     fn touch_reference(&mut self, object_id: Option<ObjectId>) -> bool {
@@ -400,7 +554,10 @@ impl<'a> InspectionScanner<'a> {
         true
     }
 
-    fn resolve_object(&self, object: &Object) -> Result<(Object, Option<ObjectId>), String> {
+    pub(super) fn resolve_object(
+        &self,
+        object: &Object,
+    ) -> Result<(Object, Option<ObjectId>), String> {
         let mut current = object;
         let mut last_id = None;
         let mut seen = HashSet::new();
@@ -437,14 +594,19 @@ impl<'a> InspectionScanner<'a> {
             let page_index = u32::try_from(ordinal).unwrap_or(u32::MAX);
             self.pages_inspected += 1;
             self.scan_page_boxes(page_id, page_index);
-            match self.find_inherited(page_id, b"Resources") {
-                Ok(Some((resources, source))) => match self.resolve_object(resources) {
+            self.scan_page_group(page_id, page_index);
+            match self.find_inherited_with_owner(page_id, b"Resources") {
+                Ok(Some((resources, _source, owner_id))) => match self.resolve_object(resources) {
                     Ok((Object::Dictionary(dictionary), object_id)) => {
+                        let scope = resource_scope_key(
+                            object_id,
+                            &format!("owner:{} {}", owner_id.0, owner_id.1),
+                        );
                         self.scan_resources(
                             &dictionary,
                             object_id,
                             page_index,
-                            &source,
+                            &scope,
                             0,
                             &mut HashSet::new(),
                         );
@@ -463,11 +625,41 @@ impl<'a> InspectionScanner<'a> {
         Ok(self)
     }
 
-    fn find_inherited<'b>(
+    fn scan_page_group(&mut self, page_id: ObjectId, page_index: u32) {
+        let Ok(page_dict) = self.document.get_dictionary(page_id) else {
+            return;
+        };
+        let Ok(group) = page_dict.get(b"Group") else {
+            return;
+        };
+        let is_transparency = self
+            .resolve_object(group)
+            .ok()
+            .and_then(|(value, _)| {
+                value
+                    .as_dict()
+                    .ok()
+                    .and_then(|dict| dict.get(b"S").ok())
+                    .and_then(object_name)
+            })
+            .is_some_and(|name| name == "Transparency");
+        if is_transparency {
+            self.insert_transparency(
+                page_group_transparency_key(page_id),
+                Some(object_id_string(page_id)),
+                None,
+                "transparency_group",
+                vec!["Group/S/Transparency".to_string()],
+                page_index,
+            );
+        }
+    }
+
+    pub(super) fn find_inherited_with_owner<'b>(
         &'b self,
         page_id: ObjectId,
         key: &[u8],
-    ) -> Result<Option<(&'b Object, String)>, String> {
+    ) -> Result<Option<(&'b Object, String, ObjectId)>, String> {
         let mut current = page_id;
         let mut seen = HashSet::new();
         for depth in 0..=MAX_TRAVERSAL_DEPTH {
@@ -480,7 +672,7 @@ impl<'a> InspectionScanner<'a> {
                 .map_err(|error| format!("page-tree dictionary unavailable: {error}"))?;
             if let Ok(value) = dictionary.get(key) {
                 let source = if depth == 0 { "direct" } else { "inherited" };
-                return Ok(Some((value, source.to_string())));
+                return Ok(Some((value, source.to_string(), current)));
             }
             let Ok(Object::Reference(parent)) = dictionary.get(b"Parent") else {
                 return Ok(None);
@@ -490,12 +682,22 @@ impl<'a> InspectionScanner<'a> {
         Err("page-tree inheritance depth limit exceeded".to_string())
     }
 
+    fn find_inherited<'b>(
+        &'b self,
+        page_id: ObjectId,
+        key: &[u8],
+    ) -> Result<Option<(&'b Object, String)>, String> {
+        Ok(self
+            .find_inherited_with_owner(page_id, key)?
+            .map(|(obj, source, _)| (obj, source)))
+    }
+
     fn scan_resources(
         &mut self,
         dictionary: &Dictionary,
         object_id: Option<ObjectId>,
         page_index: u32,
-        path: &str,
+        scope: &str,
         depth: usize,
         stack: &mut HashSet<ObjectId>,
     ) {
@@ -510,29 +712,31 @@ impl<'a> InspectionScanner<'a> {
             }
         }
 
-        if let Some(color_spaces) = self.resolved_dictionary_entry(dictionary, b"ColorSpace", path)
+        if let Some(color_spaces) = self.resolved_dictionary_entry(dictionary, b"ColorSpace", scope)
         {
             for (name, object) in color_spaces.iter() {
+                let name_str = pdf_name(name);
                 self.scan_color_space(
                     object,
-                    Some(pdf_name(name)),
+                    Some(name_str.clone()),
                     page_index,
-                    &format!("{path}/ColorSpace/{}", pdf_name(name)),
+                    &format!("{scope}/ColorSpace/{name_str}"),
                     depth + 1,
                 );
             }
         }
-        if let Some(ext_g_states) = self.resolved_dictionary_entry(dictionary, b"ExtGState", path) {
-            for (_, object) in ext_g_states.iter() {
-                self.scan_ext_g_state(object, page_index);
+        if let Some(ext_g_states) = self.resolved_dictionary_entry(dictionary, b"ExtGState", scope)
+        {
+            for (name, object) in ext_g_states.iter() {
+                self.scan_ext_g_state(object, pdf_name(name), scope, page_index);
             }
         }
-        if let Some(fonts) = self.resolved_dictionary_entry(dictionary, b"Font", path) {
+        if let Some(fonts) = self.resolved_dictionary_entry(dictionary, b"Font", scope) {
             for (name, object) in fonts.iter() {
-                self.scan_font(object, pdf_name(name), page_index);
+                self.scan_font(object, pdf_name(name), scope, page_index);
             }
         }
-        if let Some(x_objects) = self.resolved_dictionary_entry(dictionary, b"XObject", path) {
+        if let Some(x_objects) = self.resolved_dictionary_entry(dictionary, b"XObject", scope) {
             for (name, object) in x_objects.iter() {
                 if self.xobjects_scanned >= MAX_XOBJECTS {
                     self.truncated = true;
@@ -542,14 +746,15 @@ impl<'a> InspectionScanner<'a> {
                 self.xobjects_scanned += 1;
                 self.scan_xobject(
                     object,
+                    &pdf_name(name),
                     page_index,
-                    &format!("{path}/XObject/{}", pdf_name(name)),
+                    scope,
                     depth + 1,
                     stack,
                 );
             }
         }
-        if let Some(patterns) = self.resolved_dictionary_entry(dictionary, b"Pattern", path) {
+        if let Some(patterns) = self.resolved_dictionary_entry(dictionary, b"Pattern", scope) {
             for (name, object) in patterns.iter() {
                 if self.patterns_scanned >= MAX_PATTERNS {
                     self.truncated = true;
@@ -559,14 +764,15 @@ impl<'a> InspectionScanner<'a> {
                 self.patterns_scanned += 1;
                 self.scan_pattern(
                     object,
+                    &pdf_name(name),
                     page_index,
-                    &format!("{path}/Pattern/{}", pdf_name(name)),
+                    scope,
                     depth + 1,
                     stack,
                 );
             }
         }
-        if let Some(shadings) = self.resolved_dictionary_entry(dictionary, b"Shading", path) {
+        if let Some(shadings) = self.resolved_dictionary_entry(dictionary, b"Shading", scope) {
             for (name, object) in shadings.iter() {
                 if self.shadings_scanned >= MAX_SHADINGS {
                     self.truncated = true;
@@ -576,8 +782,9 @@ impl<'a> InspectionScanner<'a> {
                 self.shadings_scanned += 1;
                 self.scan_shading(
                     object,
+                    &pdf_name(name),
                     page_index,
-                    &format!("{path}/Shading/{}", pdf_name(name)),
+                    scope,
                     depth + 1,
                 );
             }
@@ -619,7 +826,7 @@ impl<'a> InspectionScanner<'a> {
         path: &str,
         depth: usize,
     ) {
-        if self.color_spaces.len() >= MAX_COLOR_SPACES || depth > MAX_TRAVERSAL_DEPTH {
+        if depth > MAX_TRAVERSAL_DEPTH {
             self.truncated = true;
             return;
         }
@@ -637,9 +844,21 @@ impl<'a> InspectionScanner<'a> {
         let key = object_id
             .map(object_id_string)
             .unwrap_or_else(|| format!("{path}:{family}"));
-        let alternate = array
-            .and_then(|items| items.get(2))
-            .map(|item| color_space_family(item).0);
+        if !self.color_spaces.contains_key(&key) && self.color_spaces.len() >= MAX_COLOR_SPACES {
+            self.truncated = true;
+            return;
+        }
+        let alternate = array.and_then(|items| match family.as_str() {
+            "indexed" | "pattern" => items
+                .get(1)
+                .and_then(|item| self.resolve_object(item).ok())
+                .map(|(value, _)| color_space_family(&value).0),
+            "separation" | "device_n" | "n_channel" => items
+                .get(2)
+                .and_then(|item| self.resolve_object(item).ok())
+                .map(|(value, _)| color_space_family(&value).0),
+            _ => None,
+        });
         let entry = self
             .color_spaces
             .entry(key.clone())
@@ -651,22 +870,31 @@ impl<'a> InspectionScanner<'a> {
                 definitions: 0,
                 pages: BTreeSet::new(),
                 alternate: alternate.clone(),
+                usage_count: 0,
+                used_pages: BTreeSet::new(),
             });
         entry.references = entry.references.saturating_add(1);
         entry.definitions = entry.definitions.saturating_add(1);
         entry.pages.insert(page_index);
+        if entry.resource_name.is_none() {
+            entry.resource_name = resource_name.clone();
+        }
 
         if let Some(items) = array {
             if family == "icc_based" {
                 self.scan_icc(items.get(1), object_id);
             }
             if family == "separation" || family == "device_n" || family == "n_channel" {
-                self.scan_spot(items, object_id, family.clone(), page_index);
+                self.scan_spot(
+                    key,
+                    items,
+                    object_id,
+                    resource_name,
+                    family.clone(),
+                    page_index,
+                );
             }
-            if matches!(
-                family.as_str(),
-                "icc_based" | "indexed" | "separation" | "device_n" | "n_channel"
-            ) {
+            if matches!(family.as_str(), "separation" | "device_n" | "n_channel") {
                 if let Some(alternate_object) = items.get(2) {
                     self.scan_color_space(
                         alternate_object,
@@ -677,7 +905,7 @@ impl<'a> InspectionScanner<'a> {
                     );
                 }
             }
-            if family == "pattern" {
+            if matches!(family.as_str(), "indexed" | "pattern") {
                 if let Some(base) = items.get(1) {
                     self.scan_color_space(
                         base,
@@ -748,11 +976,20 @@ impl<'a> InspectionScanner<'a> {
 
     fn scan_spot(
         &mut self,
+        key: String,
         items: &[Object],
         object_id: Option<ObjectId>,
+        resource_name: Option<String>,
         family: String,
         page_index: u32,
     ) {
+        if let Some(existing) = self.spot_colors.get_mut(&key) {
+            existing.pages.insert(page_index);
+            if existing.resource_name.is_none() {
+                existing.resource_name = resource_name;
+            }
+            return;
+        }
         if self.spot_colors.len() >= MAX_SPOT_COLORS {
             self.truncated = true;
             return;
@@ -760,13 +997,15 @@ impl<'a> InspectionScanner<'a> {
         let names = if family == "separation" {
             items
                 .get(1)
-                .and_then(object_name)
+                .and_then(|value| self.resolve_object(value).ok())
+                .and_then(|(value, _)| object_name(&value))
                 .into_iter()
                 .collect::<Vec<_>>()
         } else {
             items
                 .get(1)
-                .and_then(|object| object.as_array().ok())
+                .and_then(|value| self.resolve_object(value).ok())
+                .and_then(|(value, _)| value.as_array().ok().cloned())
                 .map(|values| values.iter().filter_map(object_name).collect())
                 .unwrap_or_default()
         };
@@ -774,7 +1013,10 @@ impl<'a> InspectionScanner<'a> {
         if names.is_empty() {
             warnings.push("Colorant name is missing or malformed".to_string());
         }
-        let alternate = items.get(2).map(|value| color_space_family(value).0);
+        let alternate = items
+            .get(2)
+            .and_then(|value| self.resolve_object(value).ok())
+            .map(|(value, _)| color_space_family(&value).0);
         let tint_present = items
             .get(3)
             .is_some_and(|value| !matches!(value, Object::Null));
@@ -786,39 +1028,48 @@ impl<'a> InspectionScanner<'a> {
         }
         if names.iter().any(|name| {
             self.spot_colors
-                .iter()
+                .values()
                 .any(|existing| existing.colorant_names.contains(name))
         }) {
             warnings.push(
-                "Duplicate/conflicting colorant name observed; usage and tint behavior were not validated"
+                "Duplicate/conflicting colorant name observed; tint transform equivalence was not validated"
                     .to_string(),
             );
         }
-        self.spot_colors.push(SpotColorObservation {
-            object_id: object_id.map(object_id_string),
-            family,
-            contains_all: names.iter().any(|name| name == "All"),
-            contains_none: names.iter().any(|name| name == "None"),
-            colorant_names: names,
-            alternate_family: alternate,
-            tint_transform_present: tint_present,
-            attributes_present: items
-                .get(4)
-                .is_some_and(|value| !matches!(value, Object::Null)),
-            affected_pages: vec![page_index],
-            usage_status: "usage_not_checked".to_string(),
-            warnings,
-        });
+        let mut pages = BTreeSet::new();
+        pages.insert(page_index);
+        self.spot_colors.insert(
+            key,
+            MutableSpotColor {
+                object_id: object_id.map(object_id_string),
+                resource_name,
+                family,
+                contains_all: names.iter().any(|name| name == "All"),
+                contains_none: names.iter().any(|name| name == "None"),
+                colorant_names: names,
+                alternate_family: alternate,
+                tint_transform_present: tint_present,
+                attributes_present: items
+                    .get(4)
+                    .is_some_and(|value| !matches!(value, Object::Null)),
+                pages,
+                usage_count: 0,
+                used_pages: BTreeSet::new(),
+                warnings,
+            },
+        );
     }
 
     fn scan_xobject(
         &mut self,
         object: &Object,
+        name: &str,
         page_index: u32,
-        path: &str,
+        parent_scope: &str,
         depth: usize,
         stack: &mut HashSet<ObjectId>,
     ) {
+        let path = format!("{parent_scope}/XObject/{name}");
         let (resolved, object_id) = match self.resolve_object(object) {
             Ok(value) => value,
             Err(error) => {
@@ -837,17 +1088,23 @@ impl<'a> InspectionScanner<'a> {
             .ok()
             .and_then(object_name)
             .unwrap_or_default();
+        let xobj_prefix = object_id
+            .map(|id| format!("obj:{} {}", id.0, id.1))
+            .unwrap_or_else(|| path.clone());
         if subtype == "Form" {
             if let Ok(resources) = stream.dict.get(b"Resources") {
                 match self.resolve_object(resources) {
-                    Ok((Object::Dictionary(dictionary), resource_id)) => self.scan_resources(
-                        &dictionary,
-                        resource_id,
-                        page_index,
-                        path,
-                        depth,
-                        stack,
-                    ),
+                    Ok((Object::Dictionary(dictionary), resource_id)) => {
+                        let form_scope = resource_scope_key(resource_id, &xobj_prefix);
+                        self.scan_resources(
+                            &dictionary,
+                            resource_id,
+                            page_index,
+                            &form_scope,
+                            depth,
+                            stack,
+                        );
+                    }
                     Ok((_, _)) => self.warning(format!("{path}/Resources is not a dictionary")),
                     Err(error) => self.warning(format!("{path}/Resources: {error}")),
                 }
@@ -863,15 +1120,21 @@ impl<'a> InspectionScanner<'a> {
                             .and_then(|dict| dict.get(b"S").ok())
                             .and_then(object_name)
                     })
-                    .is_some_and(|name| name == "Transparency");
+                    .is_some_and(|group_s| group_s == "Transparency");
                 if is_transparency {
-                    self.push_transparency(TransparencyObservation {
-                        object_id: object_id.map(object_id_string),
-                        kind: "transparency_group".to_string(),
-                        keys: vec!["Group/S/Transparency".to_string()],
-                        affected_pages: vec![page_index],
-                        usage_status: "usage_not_checked".to_string(),
-                    });
+                    self.insert_transparency(
+                        xobject_transparency_key(
+                            "transparency_group",
+                            object_id,
+                            parent_scope,
+                            name,
+                        ),
+                        object_id.map(object_id_string),
+                        Some(name.to_string()),
+                        "transparency_group",
+                        vec!["Group/S/Transparency".to_string()],
+                        page_index,
+                    );
                 }
             }
         } else if subtype == "Image" {
@@ -880,7 +1143,7 @@ impl<'a> InspectionScanner<'a> {
                     color_space,
                     None,
                     page_index,
-                    &format!("{path}/ColorSpace"),
+                    &format!("{xobj_prefix}/ColorSpace"),
                     depth,
                 );
             }
@@ -890,13 +1153,14 @@ impl<'a> InspectionScanner<'a> {
                 .map(pdf_name)
                 .collect::<Vec<_>>();
             if !keys.is_empty() {
-                self.push_transparency(TransparencyObservation {
-                    object_id: object_id.map(object_id_string),
-                    kind: "image_mask".to_string(),
+                self.insert_transparency(
+                    xobject_transparency_key("image_mask", object_id, parent_scope, name),
+                    object_id.map(object_id_string),
+                    Some(name.to_string()),
+                    "image_mask",
                     keys,
-                    affected_pages: vec![page_index],
-                    usage_status: "usage_not_checked".to_string(),
-                });
+                    page_index,
+                );
             }
         }
     }
@@ -904,11 +1168,13 @@ impl<'a> InspectionScanner<'a> {
     fn scan_pattern(
         &mut self,
         object: &Object,
+        name: &str,
         page_index: u32,
-        path: &str,
+        parent_scope: &str,
         depth: usize,
         stack: &mut HashSet<ObjectId>,
     ) {
+        let path = format!("{parent_scope}/Pattern/{name}");
         let (resolved, object_id) = match self.resolve_object(object) {
             Ok(value) => value,
             Err(error) => {
@@ -924,26 +1190,56 @@ impl<'a> InspectionScanner<'a> {
                 return;
             }
         };
+        let pat_prefix = object_id
+            .map(|id| format!("obj:{} {}", id.0, id.1))
+            .unwrap_or_else(|| path.clone());
         if let Ok(resources) = dictionary.get(b"Resources") {
             if let Ok((Object::Dictionary(resources), resource_id)) = self.resolve_object(resources)
             {
+                let pat_scope = resource_scope_key(resource_id, &pat_prefix);
                 self.scan_resources(
                     &resources,
                     resource_id.or(object_id),
                     page_index,
-                    path,
+                    &pat_scope,
                     depth,
                     stack,
                 );
             }
         }
+        if let Ok(shading) = dictionary.get(b"Shading") {
+            self.scan_shading_object(
+                shading,
+                &format!("{pat_prefix}/Shading"),
+                page_index,
+                depth + 1,
+            );
+        }
     }
 
-    fn scan_shading(&mut self, object: &Object, page_index: u32, path: &str, depth: usize) {
-        let (resolved, _) = match self.resolve_object(object) {
+    fn scan_shading(
+        &mut self,
+        object: &Object,
+        name: &str,
+        page_index: u32,
+        parent_scope: &str,
+        depth: usize,
+    ) {
+        let fallback_prefix = format!("{parent_scope}/Shading/{name}");
+        self.scan_shading_object(object, &fallback_prefix, page_index, depth);
+    }
+
+    fn scan_shading_object(
+        &mut self,
+        object: &Object,
+        fallback_prefix: &str,
+        page_index: u32,
+        depth: usize,
+    ) {
+        let (resolved, shading_id) = match self.resolve_object(object) {
             Ok(value) => value,
             Err(error) => {
-                self.warning(format!("{path}: {error}"));
+                self.warning(format!("{fallback_prefix}: {error}"));
                 return;
             }
         };
@@ -952,18 +1248,27 @@ impl<'a> InspectionScanner<'a> {
             Object::Stream(value) => value.dict,
             _ => return,
         };
+        let sh_prefix = shading_id
+            .map(|id| format!("obj:{} {}", id.0, id.1))
+            .unwrap_or_else(|| fallback_prefix.to_string());
         if let Ok(color_space) = dictionary.get(b"ColorSpace") {
             self.scan_color_space(
                 color_space,
                 None,
                 page_index,
-                &format!("{path}/ColorSpace"),
+                &format!("{sh_prefix}/ColorSpace"),
                 depth,
             );
         }
     }
 
-    fn scan_ext_g_state(&mut self, object: &Object, page_index: u32) {
+    fn scan_ext_g_state(
+        &mut self,
+        object: &Object,
+        resource_name: String,
+        scope: &str,
+        page_index: u32,
+    ) {
         let (resolved, object_id) = match self.resolve_object(object) {
             Ok(value) => value,
             Err(_) => return,
@@ -985,21 +1290,25 @@ impl<'a> InspectionScanner<'a> {
         .map(pdf_name)
         .collect::<Vec<_>>();
         if !keys.is_empty() {
-            self.push_transparency(TransparencyObservation {
-                object_id: object_id.map(object_id_string),
-                kind: "ext_g_state".to_string(),
+            let key = ext_g_state_key(object_id, scope, &resource_name);
+            self.insert_transparency(
+                key,
+                object_id.map(object_id_string),
+                Some(resource_name),
+                "ext_g_state",
                 keys,
-                affected_pages: vec![page_index],
-                usage_status: "usage_not_checked".to_string(),
-            });
+                page_index,
+            );
         }
     }
 
-    fn scan_font(&mut self, object: &Object, resource_name: String, page_index: u32) {
-        if self.fonts.len() >= MAX_FONTS {
-            self.truncated = true;
-            return;
-        }
+    fn scan_font(
+        &mut self,
+        object: &Object,
+        resource_name: String,
+        scope: &str,
+        page_index: u32,
+    ) {
         let (resolved, object_id) = match self.resolve_object(object) {
             Ok(value) => value,
             Err(error) => {
@@ -1007,6 +1316,15 @@ impl<'a> InspectionScanner<'a> {
                 return;
             }
         };
+        let key = font_key(object_id, scope, &resource_name);
+        if let Some(existing) = self.fonts.get_mut(&key) {
+            existing.pages.insert(page_index);
+            return;
+        }
+        if self.fonts.len() >= MAX_FONTS {
+            self.truncated = true;
+            return;
+        }
         let Ok(dictionary) = resolved.as_dict() else {
             return;
         };
@@ -1044,7 +1362,22 @@ impl<'a> InspectionScanner<'a> {
                 })
                 .unwrap_or(false);
         let subset = base_font.as_deref().is_some_and(is_subset_name);
-        self.fonts.push(FontObservation { object_id: object_id.map(object_id_string), resource_name, subtype, base_font, embedded_stream_present: embedded, subset_name_indication: subset, affected_pages: vec![page_index], usage_status: "usage_not_checked".to_string(), warnings: vec!["Resource definition observed; glyph usage and embedding completeness were not checked".to_string()] });
+        let mut pages = BTreeSet::new();
+        pages.insert(page_index);
+        self.fonts.insert(
+            key,
+            MutableFont {
+                object_id: object_id.map(object_id_string),
+                resource_name,
+                subtype,
+                base_font,
+                embedded_stream_present: embedded,
+                subset_name_indication: subset,
+                pages,
+                usage_count: 0,
+                used_pages: BTreeSet::new(),
+            },
+        );
     }
 
     fn scan_output_intents(&mut self) {
@@ -1233,51 +1566,405 @@ fn read_bounded_prepress_pdf(
     Ok(bytes)
 }
 
-pub(crate) fn inspect_print_resources(
-    file_path: String,
-    password: Option<String>,
-    identity: PrepressResultIdentity,
-    cancellation: PrepressCancellation<'_>,
-) -> Result<PrintResourceInspectionReport, SessionJobOperationError> {
-    cancellation.check()?;
-    if password.is_some() {
-        return Err(SessionJobOperationError::failed_with_code(
-            "PRINT_INSPECTION_ENCRYPTED_INPUT_UNSUPPORTED",
-            "Print resource inspection encrypted session snapshot girdisini desteklemiyor",
-        ));
+enum PrepressDocumentLoad {
+    Loaded {
+        document: Box<Document>,
+        encrypted: bool,
+        encryption_status: &'static str,
+    },
+    EncryptedUnavailable {
+        encryption_status: &'static str,
+        warning: &'static str,
+        limitation: &'static str,
+    },
+}
+
+fn extract_pdf_header_version(bytes: &[u8]) -> String {
+    let prefix = &bytes[..bytes.len().min(1024)];
+    let Some(pos) = prefix.windows(5).position(|window| window == b"%PDF-") else {
+        return "unknown".to_string();
+    };
+    let rest = &prefix[pos + 5..];
+    let version: String = rest
+        .iter()
+        .take(8)
+        .take_while(|byte| byte.is_ascii_digit() || **byte == b'.')
+        .map(|byte| char::from(*byte))
+        .collect();
+    if version.is_empty() {
+        "unknown".to_string()
+    } else {
+        version
     }
-    let bytes = read_bounded_prepress_pdf(&file_path, MAX_PREPRESS_INPUT_BYTES)?;
-    let document = Document::load_mem(&bytes).map_err(|error| {
-        SessionJobOperationError::failed_with_code(
-            "PRINT_INSPECTION_PARSE_FAILED",
-            format!("Print resource inspection PDF snapshot'ını okuyamadı: {error}"),
-        )
-    })?;
-    let encrypted = crate::lopdf_compat::was_encrypted(&document);
-    let scanner = InspectionScanner::new(&document, cancellation).scan()?;
-    let mut page_boxes = scanner.page_boxes;
-    apply_pdfium_page_geometry(&file_path, &mut page_boxes, cancellation)?;
+}
+
+fn has_pdf_header(bytes: &[u8]) -> bool {
+    let prefix = &bytes[..bytes.len().min(1024)];
+    prefix.windows(5).any(|window| window == b"%PDF-")
+}
+
+fn encrypt_dict_is_unsupported(document: &Document) -> bool {
+    let Ok(encrypt_obj) = document.trailer.get(b"Encrypt") else {
+        return false;
+    };
+    let encrypt_dict = match encrypt_obj {
+        Object::Dictionary(dict) => Some(dict),
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        _ => None,
+    };
+    let Some(dict) = encrypt_dict else {
+        return true;
+    };
+    let filter_is_standard = dict
+        .get(b"Filter")
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .is_some_and(|name| name == b"Standard");
+    if !filter_is_standard {
+        return true;
+    }
+    let version = dict
+        .get(b"V")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(0);
+    !matches!(version, 1 | 2 | 4 | 5)
+}
+
+fn is_unsupported_encryption_handler(bytes: &[u8], options: lopdf::LoadOptions) -> bool {
+    match Document::load_mem_with_options(bytes, options) {
+        Ok(document) => document.is_encrypted() && encrypt_dict_is_unsupported(&document),
+        Err(lopdf::Error::Decryption(_) | lopdf::Error::Unimplemented(_)) => true,
+        Err(_) => false,
+    }
+}
+
+fn load_prepress_document(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<PrepressDocumentLoad, SessionJobOperationError> {
+    let options =
+        lopdf::LoadOptions::with_max_decompressed_size(MAX_PREPRESS_LOAD_DECOMPRESSED_BYTES);
+    match lopdf_compat::load_mem_with_options_and_credential(bytes, options.clone(), password) {
+        Ok(document) => {
+            let encrypted = lopdf_compat::was_encrypted(&document);
+            let encryption_status = if !encrypted {
+                "not_encrypted"
+            } else if password.is_none_or(str::is_empty) {
+                "decrypted_owner_only"
+            } else {
+                "decrypted_with_credential"
+            };
+            Ok(PrepressDocumentLoad::Loaded {
+                document: Box::new(document),
+                encrypted,
+                encryption_status,
+            })
+        }
+        Err(CredentialedLoadError::CredentialRequired) => {
+            if is_unsupported_encryption_handler(bytes, options) {
+                Ok(PrepressDocumentLoad::EncryptedUnavailable {
+                    encryption_status: "decryption_unsupported",
+                    warning: "Encrypted PDF uses an unsupported encryption handler or version; structural and content-stream inspection did not run",
+                    limitation: "Unsupported PDF encryption handler or version prevented decryption",
+                })
+            } else {
+                Ok(PrepressDocumentLoad::EncryptedUnavailable {
+                    encryption_status: "credential_required",
+                    warning: "Encrypted PDF requires a session credential; structural and content-stream inspection did not run",
+                    limitation: "Missing session credential prevented decryption of the encrypted snapshot",
+                })
+            }
+        }
+        Err(CredentialedLoadError::CredentialRejected) => {
+            if is_unsupported_encryption_handler(bytes, options) {
+                Ok(PrepressDocumentLoad::EncryptedUnavailable {
+                    encryption_status: "decryption_unsupported",
+                    warning: "Encrypted PDF uses an unsupported encryption handler or version; structural and content-stream inspection did not run",
+                    limitation: "Unsupported PDF encryption handler or version prevented decryption",
+                })
+            } else {
+                Ok(PrepressDocumentLoad::EncryptedUnavailable {
+                    encryption_status: "credential_rejected",
+                    warning: "Session credential could not decrypt the encrypted PDF; structural and content-stream inspection did not run",
+                    limitation: "Provided session credential was rejected during encrypted snapshot decryption",
+                })
+            }
+        }
+        Err(CredentialedLoadError::Parse) => {
+            if has_pdf_header(bytes) && is_unsupported_encryption_handler(bytes, options) {
+                return Ok(PrepressDocumentLoad::EncryptedUnavailable {
+                    encryption_status: "decryption_unsupported",
+                    warning: "Encrypted PDF uses an unsupported encryption handler or version; structural and content-stream inspection did not run",
+                    limitation: "Unsupported PDF encryption handler or version prevented decryption",
+                });
+            }
+            Err(SessionJobOperationError::failed_with_code(
+                "PRINT_INSPECTION_PARSE_FAILED",
+                "Print resource inspection PDF snapshot'ını okuyamadı",
+            ))
+        }
+    }
+}
+
+fn resolve_usage_status(
+    usage_count: u32,
+    used_pages: &BTreeSet<u32>,
+    affected_pages: &BTreeSet<u32>,
+    usage_stats: &content_usage::ContentUsageStats,
+) -> &'static str {
+    if usage_count > 0 && !used_pages.is_empty() {
+        return "used_in_content";
+    }
+    if usage_stats.globally_incomplete {
+        return "usage_incomplete";
+    }
+    if affected_pages.is_empty() {
+        return if usage_stats.is_incomplete() {
+            "usage_incomplete"
+        } else {
+            "defined_not_observed_used"
+        };
+    }
+    if affected_pages
+        .iter()
+        .any(|page| usage_stats.page_incomplete(*page))
+    {
+        "usage_incomplete"
+    } else {
+        "defined_not_observed_used"
+    }
+}
+
+fn build_undecryptable_report(
+    bytes: &[u8],
+    identity: PrepressResultIdentity,
+    encryption_status: &str,
+    warning: &str,
+    limitation: &str,
+) -> PrintResourceInspectionReport {
+    let not_inspected_areas = vec![
+        "catalog",
+        "page_dictionaries",
+        "inherited_resources",
+        "form_xobjects",
+        "image_xobjects",
+        "patterns",
+        "shadings",
+        "color_space",
+        "output_intents",
+        "font_resources",
+        "ext_g_state",
+        "page_boxes",
+        "content_stream_usage",
+        "inline_images",
+        "annotations",
+        "optional_content",
+        "external_references",
+    ];
+    let mut areas = vec![InspectionArea {
+        area: "encryption".to_string(),
+        status: "incomplete".to_string(),
+        limitation: Some(limitation.to_string()),
+    }];
+    for area in &not_inspected_areas {
+        areas.push(InspectionArea {
+            area: (*area).to_string(),
+            status: "not_inspected".to_string(),
+            limitation: Some(limitation.to_string()),
+        });
+    }
+    PrintResourceInspectionReport {
+        schema_version: PRINT_INSPECTION_SCHEMA_VERSION.to_string(),
+        inspection_version: PRINT_INSPECTION_VERSION.to_string(),
+        identity,
+        summary_status: "inspection_incomplete".to_string(),
+        document_facts: DocumentFacts {
+            pdf_version: extract_pdf_header_version(bytes),
+            page_count: 0,
+            encrypted: true,
+            encryption_status: encryption_status.to_string(),
+        },
+        color_spaces: Vec::new(),
+        icc_profiles: Vec::new(),
+        output_intents: Vec::new(),
+        spot_colors: Vec::new(),
+        transparency: Vec::new(),
+        fonts: Vec::new(),
+        page_boxes: Vec::new(),
+        coverage: InspectionCoverage {
+            inspected_areas: Vec::new(),
+            not_inspected_areas: not_inspected_areas
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            incomplete_areas: vec!["encryption".to_string()],
+            limitations: vec![
+                limitation.to_string(),
+                "No PDF/X conformance, print readiness, plate, RIP, or real ink claim is produced"
+                    .to_string(),
+            ],
+            resource_counts: ResourceCounts::default(),
+            pages_inspected: 0,
+            areas,
+        },
+        warnings: vec![warning.to_string()],
+        truncated: false,
+        conformance_claim: false,
+    }
+}
+
+fn build_inspection_report(
+    document_facts: DocumentFacts,
+    identity: PrepressResultIdentity,
+    scanner: InspectionScanner<'_>,
+    resource_graph_truncated: bool,
+    usage_stats: content_usage::ContentUsageStats,
+    page_boxes: Vec<PageBoxesObservation>,
+) -> PrintResourceInspectionReport {
     let color_spaces = scanner
         .color_spaces
         .into_iter()
-        .map(|(id, value)| ColorSpaceObservation {
-            id,
-            object_id: value.object_id,
-            resource_name: value.resource_name,
-            family: value.family,
-            definition_count: value.definitions,
-            reference_count: value.references,
-            affected_pages: value.pages.into_iter().collect(),
-            alternate_family: value.alternate,
-            usage_status: "usage_not_checked".to_string(),
+        .map(|(id, value)| {
+            let status = resolve_usage_status(
+                value.usage_count,
+                &value.used_pages,
+                &value.pages,
+                &usage_stats,
+            );
+            let (usage_count, used_pages) = if status == "used_in_content" {
+                (value.usage_count, value.used_pages.into_iter().collect())
+            } else {
+                (0, Vec::new())
+            };
+            ColorSpaceObservation {
+                id,
+                object_id: value.object_id,
+                resource_name: value.resource_name,
+                family: value.family,
+                definition_count: value.definitions,
+                reference_count: value.references,
+                affected_pages: value.pages.into_iter().collect(),
+                alternate_family: value.alternate,
+                usage_status: status.to_string(),
+                usage_count,
+                used_pages,
+            }
         })
         .collect::<Vec<_>>();
+
+    let spot_colors = scanner
+        .spot_colors
+        .into_values()
+        .map(|value| {
+            let status = resolve_usage_status(
+                value.usage_count,
+                &value.used_pages,
+                &value.pages,
+                &usage_stats,
+            );
+            let (usage_count, used_pages) = if status == "used_in_content" {
+                (value.usage_count, value.used_pages.into_iter().collect())
+            } else {
+                (0, Vec::new())
+            };
+            SpotColorObservation {
+                object_id: value.object_id,
+                resource_name: value.resource_name,
+                family: value.family,
+                colorant_names: value.colorant_names,
+                contains_all: value.contains_all,
+                contains_none: value.contains_none,
+                alternate_family: value.alternate_family,
+                tint_transform_present: value.tint_transform_present,
+                attributes_present: value.attributes_present,
+                affected_pages: value.pages.into_iter().collect(),
+                usage_status: status.to_string(),
+                usage_count,
+                used_pages,
+                warnings: value.warnings,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let transparency = scanner
+        .transparency
+        .into_values()
+        .map(|value| {
+            let status = resolve_usage_status(
+                value.usage_count,
+                &value.used_pages,
+                &value.pages,
+                &usage_stats,
+            );
+            let (usage_count, used_pages) = if status == "used_in_content" {
+                (value.usage_count, value.used_pages.into_iter().collect())
+            } else {
+                (0, Vec::new())
+            };
+            TransparencyObservation {
+                object_id: value.object_id,
+                resource_name: value.resource_name,
+                kind: value.kind,
+                keys: value.keys,
+                affected_pages: value.pages.into_iter().collect(),
+                usage_status: status.to_string(),
+                usage_count,
+                used_pages,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let fonts = scanner
+        .fonts
+        .into_values()
+        .map(|value| {
+            let status = resolve_usage_status(
+                value.usage_count,
+                &value.used_pages,
+                &value.pages,
+                &usage_stats,
+            );
+            let (usage_count, used_pages) = if status == "used_in_content" {
+                (value.usage_count, value.used_pages.into_iter().collect())
+            } else {
+                (0, Vec::new())
+            };
+            let warning = match status {
+                "used_in_content" => {
+                    "Font selected via Tf and painted in content stream; glyph-level subset completeness was not checked"
+                }
+                "usage_incomplete" => {
+                    "Font definition observed; content-stream usage inspection was incomplete on one or more affected pages"
+                }
+                _ => {
+                    "Font definition observed in resources; no text-painting usage observed in inspected content streams"
+                }
+            };
+            FontObservation {
+                object_id: value.object_id,
+                resource_name: value.resource_name,
+                subtype: value.subtype,
+                base_font: value.base_font,
+                embedded_stream_present: value.embedded_stream_present,
+                subset_name_indication: value.subset_name_indication,
+                affected_pages: value.pages.into_iter().collect(),
+                usage_status: status.to_string(),
+                usage_count,
+                used_pages,
+                warnings: vec![warning.to_string()],
+            }
+        })
+        .collect::<Vec<_>>();
+
     let unique_color_space_objects = color_spaces
         .iter()
         .filter_map(|item| item.object_id.as_deref())
         .collect::<BTreeSet<_>>()
         .len();
-    let inspected_areas = vec![
+
+    let usage_incomplete = usage_stats.is_incomplete();
+    let mut inspected_areas = vec![
         "catalog",
         "page_dictionaries",
         "inherited_resources",
@@ -1291,24 +1978,27 @@ pub(crate) fn inspect_print_resources(
         "ext_g_state",
         "page_boxes",
     ];
-    let not_inspected_areas = vec![
-        "content_stream_usage",
-        "inline_images",
-        "annotations",
-        "optional_content",
-        "external_references",
-    ];
+    if !usage_incomplete {
+        inspected_areas.push("content_stream_usage");
+        inspected_areas.push("inline_images");
+    }
+    let not_inspected_areas = vec!["annotations", "optional_content", "external_references"];
     let mut incomplete_areas = Vec::new();
-    if scanner.truncated {
+    if resource_graph_truncated {
         incomplete_areas.push("resource_graph");
     }
+    if usage_incomplete {
+        incomplete_areas.push("content_stream_usage");
+        incomplete_areas.push("inline_images");
+    }
+
     let limitations = vec![
-        "Resource definitions were inspected; visible content-stream usage was not resolved"
-            .to_string(),
+        "Content-stream usage inspection covers page /Contents, invoked Form XObjects, Patterns, Shadings, and inline images within strict budgets; visibility clipping, Type 3 CharProcs, annotation appearances, optional content (OCG), and external references are not evaluated".to_string(),
         "ICC inspection is limited to a bounded basic header observation".to_string(),
         "No PDF/X conformance, print readiness, plate, RIP, or real ink claim is produced"
             .to_string(),
     ];
+
     let resource_counts = ResourceCounts {
         visited_objects: scanner.visited_objects.len().min(u32::MAX as usize) as u32,
         resource_references: scanner.resource_references.min(u32::MAX as usize) as u32,
@@ -1323,10 +2013,15 @@ pub(crate) fn inspect_print_resources(
         unique_color_space_objects: unique_color_space_objects.min(u32::MAX as usize) as u32,
         icc_profiles: scanner.icc_profiles.len().min(u32::MAX as usize) as u32,
         output_intents: scanner.output_intents.len().min(u32::MAX as usize) as u32,
-        spot_colors: scanner.spot_colors.len().min(u32::MAX as usize) as u32,
-        fonts: scanner.fonts.len().min(u32::MAX as usize) as u32,
-        transparency_observations: scanner.transparency.len().min(u32::MAX as usize) as u32,
+        spot_colors: spot_colors.len().min(u32::MAX as usize) as u32,
+        fonts: fonts.len().min(u32::MAX as usize) as u32,
+        transparency_observations: transparency.len().min(u32::MAX as usize) as u32,
+        content_streams_inspected: usage_stats.streams_inspected.min(u32::MAX as usize) as u32,
+        content_operators_inspected: usage_stats.operators_inspected.min(u32::MAX as usize) as u32,
+        form_xobject_invocations: usage_stats.form_invocations.min(u32::MAX as usize) as u32,
+        inline_images: usage_stats.inline_images.min(u32::MAX as usize) as u32,
     };
+
     let mut areas = Vec::new();
     for area in &inspected_areas {
         areas.push(InspectionArea {
@@ -1335,50 +2030,65 @@ pub(crate) fn inspect_print_resources(
             limitation: None,
         });
     }
+    if usage_incomplete {
+        for area in ["content_stream_usage", "inline_images"] {
+            areas.push(InspectionArea {
+                area: area.to_string(),
+                status: "incomplete".to_string(),
+                limitation: Some(
+                    "Content-stream usage inspection hit a budget limit, cycle, or decode/parse error on one or more pages"
+                        .to_string(),
+                ),
+            });
+        }
+    }
     for area in &not_inspected_areas {
         areas.push(InspectionArea {
             area: (*area).to_string(),
             status: "not_inspected".to_string(),
-            limitation: Some("Usage-level inspection is not implemented".to_string()),
+            limitation: Some(
+                "Not inspected by bounded page/form content-stream scanner".to_string(),
+            ),
         });
     }
     areas.push(InspectionArea {
         area: "encryption".to_string(),
-        status: if encrypted { "incomplete" } else { "inspected" }.to_string(),
-        limitation: if encrypted {
-            Some("Encrypted structural inspection is unsupported".to_string())
+        status: "inspected".to_string(),
+        limitation: if document_facts.encrypted {
+            Some(
+                "Encrypted snapshot was decrypted inside the isolated worker; credentials are never written to reports or logs"
+                    .to_string(),
+            )
         } else {
             None
         },
     });
+
     let has_observations = !color_spaces.is_empty()
         || !scanner.output_intents.is_empty()
-        || !scanner.spot_colors.is_empty()
-        || !scanner.transparency.is_empty()
-        || !scanner.fonts.is_empty();
-    let summary_status = if scanner.truncated || !not_inspected_areas.is_empty() {
+        || !spot_colors.is_empty()
+        || !transparency.is_empty()
+        || !fonts.is_empty();
+    let summary_status = if scanner.truncated || !incomplete_areas.is_empty() {
         "inspection_incomplete"
     } else if has_observations {
         "findings_detected"
     } else {
         "no_findings_in_implemented_checks"
     };
-    let report = PrintResourceInspectionReport {
+
+    PrintResourceInspectionReport {
         schema_version: PRINT_INSPECTION_SCHEMA_VERSION.to_string(),
         inspection_version: PRINT_INSPECTION_VERSION.to_string(),
         identity,
         summary_status: summary_status.to_string(),
-        document_facts: DocumentFacts {
-            pdf_version: document.version.clone(),
-            page_count: document.get_pages().len().min(u32::MAX as usize) as u32,
-            encrypted,
-        },
+        document_facts,
         color_spaces,
         icc_profiles: scanner.icc_profiles,
         output_intents: scanner.output_intents,
-        spot_colors: scanner.spot_colors,
-        transparency: scanner.transparency,
-        fonts: scanner.fonts,
+        spot_colors,
+        transparency,
+        fonts,
         page_boxes,
         coverage: InspectionCoverage {
             inspected_areas: inspected_areas.into_iter().map(str::to_string).collect(),
@@ -1395,6 +2105,56 @@ pub(crate) fn inspect_print_resources(
         warnings: scanner.warnings,
         truncated: scanner.truncated,
         conformance_claim: false,
+    }
+}
+
+pub(crate) fn inspect_print_resources(
+    file_path: String,
+    password: Option<String>,
+    identity: PrepressResultIdentity,
+    cancellation: PrepressCancellation<'_>,
+) -> Result<PrintResourceInspectionReport, SessionJobOperationError> {
+    cancellation.check()?;
+    let bytes = read_bounded_prepress_pdf(&file_path, MAX_PREPRESS_INPUT_BYTES)?;
+    let report = match load_prepress_document(&bytes, password.as_deref())? {
+        PrepressDocumentLoad::EncryptedUnavailable {
+            encryption_status,
+            warning,
+            limitation,
+        } => build_undecryptable_report(&bytes, identity, encryption_status, warning, limitation),
+        PrepressDocumentLoad::Loaded {
+            document,
+            encrypted,
+            encryption_status,
+        } => {
+            let mut scanner = InspectionScanner::new(&document, cancellation).scan()?;
+            let resource_graph_truncated = scanner.truncated;
+            let usage_stats = content_usage::scan_document_content_usage(
+                &mut scanner,
+                content_usage::ContentUsageBudgets::default(),
+            )?;
+            let mut page_boxes = std::mem::take(&mut scanner.page_boxes);
+            apply_pdfium_page_geometry(
+                &file_path,
+                password.as_deref(),
+                &mut page_boxes,
+                cancellation,
+            )?;
+            let document_facts = DocumentFacts {
+                pdf_version: document.version.clone(),
+                page_count: document.get_pages().len().min(u32::MAX as usize) as u32,
+                encrypted,
+                encryption_status: encryption_status.to_string(),
+            };
+            build_inspection_report(
+                document_facts,
+                identity,
+                scanner,
+                resource_graph_truncated,
+                usage_stats,
+                page_boxes,
+            )
+        }
     };
     let report_bytes = serde_json::to_vec(&report).map_err(|error| {
         SessionJobOperationError::failed_with_code(
@@ -1720,13 +2480,14 @@ fn rgb_to_estimated_process(pixel: [u8; 4]) -> [f32; 4] {
 
 fn apply_pdfium_page_geometry(
     file_path: &str,
+    password: Option<&str>,
     boxes: &mut [PageBoxesObservation],
     cancellation: PrepressCancellation<'_>,
 ) -> Result<(), SessionJobOperationError> {
     cancellation.check()?;
     let pdfium = get_pdfium().map_err(SessionJobOperationError::from)?;
     let document =
-        open_pdfium_doc(&pdfium, file_path, None).map_err(SessionJobOperationError::from)?;
+        open_pdfium_doc(&pdfium, file_path, password).map_err(SessionJobOperationError::from)?;
     for (index, observation) in boxes.iter_mut().enumerate() {
         if index % 32 == 0 {
             cancellation.check()?;
@@ -2140,7 +2901,7 @@ mod tests {
         let embedded = |name: &str| {
             scanner
                 .fonts
-                .iter()
+                .values()
                 .find(|font| font.resource_name == name)
                 .unwrap()
                 .embedded_stream_present
@@ -2222,7 +2983,7 @@ mod tests {
         assert_eq!(scanner.spot_colors.len(), 2);
         assert!(scanner
             .spot_colors
-            .iter()
+            .values()
             .any(|spot| spot.contains_all && spot.contains_none));
     }
 
@@ -2346,15 +3107,16 @@ mod tests {
             .any(|item| item.family == "lab"));
         assert!(scanner
             .transparency
-            .iter()
+            .values()
             .any(|item| item.kind == "image_mask"));
         assert!(scanner
             .transparency
-            .iter()
+            .values()
             .any(|item| item.kind == "ext_g_state" && item.keys.contains(&"OPM".to_string())));
-        assert!(scanner.fonts[0].embedded_stream_present);
-        assert!(scanner.fonts[0].subset_name_indication);
-        assert!(scanner.spot_colors.iter().any(|item| item
+        let font = scanner.fonts.values().next().unwrap();
+        assert!(font.embedded_stream_present);
+        assert!(font.subset_name_indication);
+        assert!(scanner.spot_colors.values().any(|item| item
             .warnings
             .iter()
             .any(|warning| warning.contains("Duplicate/conflicting"))));
@@ -2473,6 +3235,1108 @@ mod tests {
         );
         assert!(
             matches!(result, Err(SessionJobOperationError::Failed(ref failure)) if failure.code == "PRINT_INSPECTION_INPUT_TOO_LARGE")
+        );
+    }
+
+    fn test_identity() -> PrepressResultIdentity {
+        PrepressResultIdentity {
+            session_id: "session-prepress-test".to_string(),
+            content_generation: 4,
+            physical_page_index: 0,
+            request_id: "req-prepress-test".to_string(),
+            methodology_version: PRINT_INSPECTION_VERSION.to_string(),
+        }
+    }
+
+    fn scan_and_build_report(
+        document: &Document,
+        budgets: content_usage::ContentUsageBudgets,
+    ) -> PrintResourceInspectionReport {
+        let mut scanner = InspectionScanner::new(document, PrepressCancellation::none())
+            .scan()
+            .unwrap();
+        let resource_graph_truncated = scanner.truncated;
+        let usage_stats = content_usage::scan_document_content_usage(&mut scanner, budgets).unwrap();
+        let page_boxes = std::mem::take(&mut scanner.page_boxes);
+        let document_facts = DocumentFacts {
+            pdf_version: document.version.clone(),
+            page_count: document.get_pages().len().min(u32::MAX as usize) as u32,
+            encrypted: false,
+            encryption_status: "not_encrypted".to_string(),
+        };
+        build_inspection_report(
+            document_facts,
+            test_identity(),
+            scanner,
+            resource_graph_truncated,
+            usage_stats,
+            page_boxes,
+        )
+    }
+
+    fn assert_usage_invariants(report: &PrintResourceInspectionReport) {
+        assert_eq!(report.schema_version, PRINT_INSPECTION_SCHEMA_VERSION);
+        assert_eq!(report.inspection_version, PRINT_INSPECTION_VERSION);
+        assert!(!report.conformance_claim);
+        if report.document_facts.encrypted {
+            assert_ne!(report.document_facts.encryption_status, "not_encrypted");
+        } else {
+            assert_eq!(report.document_facts.encryption_status, "not_encrypted");
+        }
+        for cs in &report.color_spaces {
+            if cs.usage_status == "used_in_content" {
+                assert!(cs.usage_count >= 1 && !cs.used_pages.is_empty(), "{cs:?}");
+            } else {
+                assert!(cs.usage_count == 0 && cs.used_pages.is_empty(), "{cs:?}");
+            }
+        }
+        for spot in &report.spot_colors {
+            if spot.usage_status == "used_in_content" {
+                assert!(
+                    spot.usage_count >= 1 && !spot.used_pages.is_empty(),
+                    "{spot:?}"
+                );
+            } else {
+                assert!(
+                    spot.usage_count == 0 && spot.used_pages.is_empty(),
+                    "{spot:?}"
+                );
+            }
+        }
+        for item in &report.transparency {
+            if item.usage_status == "used_in_content" {
+                assert!(
+                    item.usage_count >= 1 && !item.used_pages.is_empty(),
+                    "{item:?}"
+                );
+            } else {
+                assert!(
+                    item.usage_count == 0 && item.used_pages.is_empty(),
+                    "{item:?}"
+                );
+            }
+        }
+        for font in &report.fonts {
+            if font.usage_status == "used_in_content" {
+                assert!(
+                    font.usage_count >= 1 && !font.used_pages.is_empty(),
+                    "{font:?}"
+                );
+            } else {
+                assert!(
+                    font.usage_count == 0 && font.used_pages.is_empty(),
+                    "{font:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn content_usage_distinguishes_used_vs_defined_only_resources() {
+        let mut document = Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let catalog_id = document.new_object_id();
+
+        let spot_used_id = document.add_object(Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"PantoneUsed".to_vec()),
+            Object::Name(b"DeviceCMYK".to_vec()),
+            Object::Dictionary(dictionary! {}),
+        ]));
+        let spot_unused_id = document.add_object(Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"PantoneUnused".to_vec()),
+            Object::Name(b"DeviceCMYK".to_vec()),
+            Object::Dictionary(dictionary! {}),
+        ]));
+        let gs_used_id = document.add_object(dictionary! {
+            "CA" => 0.5,
+            "OP" => true,
+            "OPM" => 1,
+        });
+        let gs_unused_id = document.add_object(dictionary! {
+            "ca" => 0.25,
+            "BM" => "Multiply",
+        });
+        let font_used_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let font_tf_only_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Courier",
+        });
+        let font_unused_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+        });
+        let im_used_id = document.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceRGB",
+                "SMask" => Object::Null,
+            },
+            vec![0, 0, 0],
+        ));
+        let im_unused_id = document.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "SMask" => Object::Null,
+            },
+            vec![0],
+        ));
+        let sh_used_id = document.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => vec![Object::Name(b"Lab".to_vec()), Object::Dictionary(Dictionary::new())],
+        });
+        let sh_unused_id = document.add_object(dictionary! {
+            "ShadingType" => 2,
+            "ColorSpace" => vec![Object::Name(b"CalGray".to_vec()), Object::Dictionary(Dictionary::new())],
+        });
+
+        let content_bytes = b"\
+            q /GSUsed gs /SpotUsed cs 0.8 scn 0 0 10 10 re f Q\n\
+            0 0 0 1 k 1 0 0 RG 0 0 m 10 10 l S\n\
+            /ImUsed Do\n\
+            /ShUsed sh\n\
+            BT /FUsed 12 Tf (Hello) Tj [(World)] TJ (Next) ' 1 2 (Last) \" /FTfOnly 10 Tf ET\n";
+        let content_id = document.add_object(Stream::new(dictionary! {}, content_bytes.to_vec()));
+
+        let resources = dictionary! {
+            "ColorSpace" => dictionary! {
+                "SpotUsed" => spot_used_id,
+                "SpotUnused" => spot_unused_id,
+            },
+            "ExtGState" => dictionary! {
+                "GSUsed" => gs_used_id,
+                "GSUnused" => gs_unused_id,
+            },
+            "Font" => dictionary! {
+                "FUsed" => font_used_id,
+                "FTfOnly" => font_tf_only_id,
+                "FUnused" => font_unused_id,
+            },
+            "XObject" => dictionary! {
+                "ImUsed" => im_used_id,
+                "ImUnused" => im_unused_id,
+            },
+            "Shading" => dictionary! {
+                "ShUsed" => sh_used_id,
+                "ShUnused" => sh_unused_id,
+            },
+        };
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 300.into()],
+                "Resources" => resources,
+                "Contents" => content_id,
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        document.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+        );
+        document.trailer.set("Root", catalog_id);
+
+        let report = scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+        assert_usage_invariants(&report);
+        assert_eq!(report.summary_status, "findings_detected");
+        assert!(!report.truncated);
+        assert!(report
+            .coverage
+            .inspected_areas
+            .contains(&"content_stream_usage".to_string()));
+        assert!(report
+            .coverage
+            .inspected_areas
+            .contains(&"inline_images".to_string()));
+        assert!(report.coverage.incomplete_areas.is_empty());
+        assert!(report.coverage.resource_counts.content_streams_inspected >= 1);
+        assert!(report.coverage.resource_counts.content_operators_inspected >= 10);
+
+        let spot_used = report
+            .spot_colors
+            .iter()
+            .find(|s| s.colorant_names == vec!["PantoneUsed"])
+            .unwrap();
+        assert_eq!(spot_used.usage_status, "used_in_content");
+        assert_eq!(spot_used.usage_count, 1);
+        assert_eq!(spot_used.used_pages, vec![0]);
+
+        let spot_unused = report
+            .spot_colors
+            .iter()
+            .find(|s| s.colorant_names == vec!["PantoneUnused"])
+            .unwrap();
+        assert_eq!(spot_unused.usage_status, "defined_not_observed_used");
+        assert_eq!(spot_unused.usage_count, 0);
+
+        // Implicit k/RG color spaces have definition_count == 0 and usage_status == used_in_content.
+        let implicit_cmyk = report
+            .color_spaces
+            .iter()
+            .find(|cs| cs.id == "implicit:device_cmyk")
+            .unwrap();
+        assert_eq!(implicit_cmyk.definition_count, 0);
+        assert_eq!(implicit_cmyk.usage_status, "used_in_content");
+        assert_eq!(implicit_cmyk.affected_pages, vec![0]);
+        assert_eq!(implicit_cmyk.used_pages, vec![0]);
+
+        // Shading CS: Lab used, CalGray unused.
+        let lab = report
+            .color_spaces
+            .iter()
+            .find(|cs| cs.family == "lab")
+            .unwrap();
+        assert_eq!(lab.usage_status, "used_in_content");
+        let cal_gray = report
+            .color_spaces
+            .iter()
+            .find(|cs| cs.family == "cal_gray")
+            .unwrap();
+        assert_eq!(cal_gray.usage_status, "defined_not_observed_used");
+
+        // Transparency: GSUsed & ImUsed used; GSUnused & ImUnused defined_not_observed_used.
+        let find_t = |name: &str| {
+            report
+                .transparency
+                .iter()
+                .find(|t| t.resource_name.as_deref() == Some(name))
+                .unwrap()
+        };
+        assert_eq!(find_t("GSUsed").usage_status, "used_in_content");
+        assert_eq!(find_t("GSUnused").usage_status, "defined_not_observed_used");
+        assert_eq!(find_t("ImUsed").usage_status, "used_in_content");
+        assert_eq!(find_t("ImUnused").usage_status, "defined_not_observed_used");
+
+        // Fonts: FUsed painted 4 times (Tj, TJ, ', "); FTfOnly only selected via Tf; FUnused never referenced.
+        let find_f = |name: &str| {
+            report
+                .fonts
+                .iter()
+                .find(|f| f.resource_name == name)
+                .unwrap()
+        };
+        assert_eq!(find_f("FUsed").usage_status, "used_in_content");
+        assert_eq!(find_f("FUsed").usage_count, 4);
+        assert_eq!(find_f("FTfOnly").usage_status, "defined_not_observed_used");
+        assert_eq!(find_f("FUnused").usage_status, "defined_not_observed_used");
+    }
+
+    #[test]
+    fn content_usage_traces_form_xobject_invocations_and_ignores_uninvoked_forms() {
+        let mut document = Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let catalog_id = document.new_object_id();
+
+        let form_font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "FormFontUsed",
+        });
+        let unused_form_font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "FormFontUnused",
+        });
+        let form_spot_id = document.add_object(Object::Array(vec![
+            Object::Name(b"DeviceN".to_vec()),
+            Object::Array(vec![
+                Object::Name(b"Gold".to_vec()),
+                Object::Name(b"Silver".to_vec()),
+            ]),
+            Object::Name(b"DeviceCMYK".to_vec()),
+            Object::Dictionary(dictionary! {}),
+        ]));
+        let form_gs_id = document.add_object(dictionary! { "ca" => 0.4, "op" => true });
+
+        // Child form has no /Resources of its own; it inherits parent Form's resources.
+        let nested_form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 50.into(), 50.into()],
+            },
+            b"/FormGS gs /FormSpot cs 0.5 0.5 scn 0 0 10 10 re f".to_vec(),
+        ));
+        let invoked_form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! { "S" => "Transparency" },
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "FForm" => form_font_id },
+                    "ColorSpace" => dictionary! { "FormSpot" => form_spot_id },
+                    "ExtGState" => dictionary! { "FormGS" => form_gs_id },
+                    "XObject" => dictionary! { "Nested" => nested_form_id },
+                },
+            },
+            b"BT /FForm 10 Tf (InsideForm) Tj ET /Nested Do".to_vec(),
+        ));
+        let uninvoked_form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! { "S" => "Transparency" },
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "FNever" => unused_form_font_id },
+                },
+            },
+            b"BT /FNever 10 Tf (NeverDrawn) Tj ET".to_vec(),
+        ));
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"/FmUsed Do".to_vec()));
+
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! {
+                        "FmUsed" => invoked_form_id,
+                        "FmUnused" => uninvoked_form_id,
+                    },
+                },
+                "Contents" => content_id,
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        document.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+        );
+        document.trailer.set("Root", catalog_id);
+
+        let report = scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+        assert_usage_invariants(&report);
+        assert_eq!(report.coverage.resource_counts.form_xobject_invocations, 2);
+
+        let form_font = report
+            .fonts
+            .iter()
+            .find(|f| f.resource_name == "FForm")
+            .unwrap();
+        assert_eq!(form_font.usage_status, "used_in_content");
+        let never_font = report
+            .fonts
+            .iter()
+            .find(|f| f.resource_name == "FNever")
+            .unwrap();
+        assert_eq!(never_font.usage_status, "defined_not_observed_used");
+
+        let form_spot = report
+            .spot_colors
+            .iter()
+            .find(|s| s.colorant_names == vec!["Gold", "Silver"])
+            .unwrap();
+        assert_eq!(form_spot.usage_status, "used_in_content");
+
+        let fm_used_group = report
+            .transparency
+            .iter()
+            .find(|t| t.resource_name.as_deref() == Some("FmUsed"))
+            .unwrap();
+        assert_eq!(fm_used_group.usage_status, "used_in_content");
+        let fm_unused_group = report
+            .transparency
+            .iter()
+            .find(|t| t.resource_name.as_deref() == Some("FmUnused"))
+            .unwrap();
+        assert_eq!(fm_unused_group.usage_status, "defined_not_observed_used");
+        let form_gs = report
+            .transparency
+            .iter()
+            .find(|t| t.resource_name.as_deref() == Some("FormGS"))
+            .unwrap();
+        assert_eq!(form_gs.usage_status, "used_in_content");
+    }
+
+    #[test]
+    fn content_usage_tracks_inline_images_indexed_spot_and_q_stack_isolation() {
+        let mut document = Document::with_version("1.7");
+        let pages_id = document.new_object_id();
+        let page_id = document.new_object_id();
+        let catalog_id = document.new_object_id();
+
+        let inline_spot_id = document.add_object(Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"InlineSpot".to_vec()),
+            Object::Name(b"DeviceCMYK".to_vec()),
+            Object::Dictionary(dictionary! {}),
+        ]));
+        let q_isolated_spot_id = document.add_object(Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"IsolatedSpot".to_vec()),
+            Object::Name(b"DeviceCMYK".to_vec()),
+            Object::Dictionary(dictionary! {}),
+        ]));
+        let indexed_base_spot_id = document.add_object(Object::Array(vec![
+            Object::Name(b"Separation".to_vec()),
+            Object::Name(b"IndexedBaseSpot".to_vec()),
+            Object::Name(b"DeviceCMYK".to_vec()),
+            Object::Dictionary(dictionary! {}),
+        ]));
+        let indexed_cs_id = document.add_object(Object::Array(vec![
+            Object::Name(b"Indexed".to_vec()),
+            Object::Reference(indexed_base_spot_id),
+            1.into(),
+            Object::String(vec![0, 255], lopdf::StringFormat::Literal),
+        ]));
+
+        // q /IsolatedSpot cs Q 0.5 scn -> Q discards /IsolatedSpot before scn!
+        let mut content_bytes =
+            b"q /IsolatedSpot cs Q 0.5 scn /IdxSpot cs 1 scn 0 0 5 5 re f\n".to_vec();
+        content_bytes.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /CMYK ID \x00\x00\x00\x00\nEI\n");
+        content_bytes.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /InlineSpot ID \x7f\nEI\n");
+        let content_id = document.add_object(Stream::new(dictionary! {}, content_bytes));
+
+        document.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Group" => dictionary! { "S" => "Transparency" },
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! {
+                        "InlineSpot" => inline_spot_id,
+                        "IsolatedSpot" => q_isolated_spot_id,
+                        "IdxSpot" => indexed_cs_id,
+                    },
+                },
+                "Contents" => content_id,
+            }),
+        );
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        document.objects.insert(
+            catalog_id,
+            Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+        );
+        document.trailer.set("Root", catalog_id);
+
+        let report = scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+        assert_usage_invariants(&report);
+        assert_eq!(report.coverage.resource_counts.inline_images, 2);
+
+        let spot_status = |name: &str| {
+            report
+                .spot_colors
+                .iter()
+                .find(|s| s.colorant_names == vec![name])
+                .unwrap()
+                .usage_status
+                .clone()
+        };
+        assert_eq!(spot_status("InlineSpot"), "used_in_content");
+        assert_eq!(spot_status("IndexedBaseSpot"), "used_in_content");
+        assert_eq!(spot_status("IsolatedSpot"), "defined_not_observed_used");
+
+        assert!(report
+            .color_spaces
+            .iter()
+            .any(|cs| cs.id == "implicit:device_cmyk" && cs.usage_status == "used_in_content"));
+        // Page /Group /S /Transparency marked used because page painted.
+        assert!(report
+            .transparency
+            .iter()
+            .any(|t| t.kind == "transparency_group" && t.usage_status == "used_in_content"));
+    }
+
+    #[test]
+    fn content_usage_fails_closed_on_form_cycle_depth_flate_bomb_and_operator_budget() {
+        // 1. Form XObject Do cycle.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let form_a = document.new_object_id();
+            let form_b = document.new_object_id();
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "CycleFont",
+            });
+            document.objects.insert(
+                form_a,
+                Object::Stream(Stream::new(
+                    dictionary! {
+                        "Subtype" => "Form",
+                        "Resources" => dictionary! { "XObject" => dictionary! { "B" => form_b } },
+                    },
+                    b"/B Do".to_vec(),
+                )),
+            );
+            document.objects.insert(
+                form_b,
+                Object::Stream(Stream::new(
+                    dictionary! {
+                        "Subtype" => "Form",
+                        "Resources" => dictionary! { "XObject" => dictionary! { "A" => form_a } },
+                    },
+                    b"/A Do".to_vec(),
+                )),
+            );
+            let content_id = document.add_object(Stream::new(dictionary! {}, b"/A Do".to_vec()));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "XObject" => dictionary! { "A" => form_a },
+                        "Font" => dictionary! { "F1" => font_id },
+                    },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let report =
+                scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+            assert_usage_invariants(&report);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert!(report
+                .coverage
+                .incomplete_areas
+                .contains(&"content_stream_usage".to_string()));
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+            assert!(report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Form XObject Do cycle")));
+        }
+
+        // 2. FlateDecode bomb (decompresses beyond max_stream_bytes).
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "BombFont",
+            });
+            let bomb_payload = vec![b' '; 64 * 1024];
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bomb_payload, 6);
+            let content_id = document.add_object(Stream::new(
+                dictionary! { "Filter" => "FlateDecode" },
+                compressed,
+            ));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let tight_budgets = content_usage::ContentUsageBudgets {
+                max_stream_bytes: 1024,
+                ..Default::default()
+            };
+            let report = scan_and_build_report(&document, tight_budgets);
+            assert_usage_invariants(&report);
+            assert!(report.truncated);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert!(report
+                .coverage
+                .incomplete_areas
+                .contains(&"content_stream_usage".to_string()));
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+        }
+
+        // 3. Operator budget exceeded.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "OpBudgetFont",
+            });
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                b"q Q q Q q Q q Q q Q BT /F1 12 Tf (Late) Tj ET".to_vec(),
+            ));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let tight_budgets = content_usage::ContentUsageBudgets {
+                max_operators_per_stream: 4,
+                ..Default::default()
+            };
+            let report = scan_and_build_report(&document, tight_budgets);
+            assert_usage_invariants(&report);
+            assert!(report.truncated);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+        }
+
+        // 4. Form recursion depth limit exceeded (depth > max_form_depth).
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let leaf_font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "DeepFont",
+            });
+            let f3 = document.add_object(Stream::new(
+                dictionary! {
+                    "Subtype" => "Form",
+                    "Resources" => dictionary! { "Font" => dictionary! { "FDeep" => leaf_font_id } },
+                },
+                b"BT /FDeep 10 Tf (Deep) Tj ET".to_vec(),
+            ));
+            let f2 = document.add_object(Stream::new(
+                dictionary! {
+                    "Subtype" => "Form",
+                    "Resources" => dictionary! { "XObject" => dictionary! { "F3" => f3 } },
+                },
+                b"/F3 Do".to_vec(),
+            ));
+            let f1 = document.add_object(Stream::new(
+                dictionary! {
+                    "Subtype" => "Form",
+                    "Resources" => dictionary! { "XObject" => dictionary! { "F2" => f2 } },
+                },
+                b"/F2 Do".to_vec(),
+            ));
+            let content_id = document.add_object(Stream::new(dictionary! {}, b"/F1 Do".to_vec()));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! { "XObject" => dictionary! { "F1" => f1 } },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let tight_budgets = content_usage::ContentUsageBudgets {
+                max_form_depth: 2,
+                ..Default::default()
+            };
+            let report = scan_and_build_report(&document, tight_budgets);
+            assert_usage_invariants(&report);
+            assert!(report.truncated);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+        }
+
+        // 5. Strict parse error on malformed content stream fails closed.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "BrokenStreamFont",
+            });
+            let content_id =
+                document.add_object(Stream::new(dictionary! {}, b"<<< broken [ (unclosed".to_vec()));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let report =
+                scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+            assert_usage_invariants(&report);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert!(report
+                .coverage
+                .incomplete_areas
+                .contains(&"content_stream_usage".to_string()));
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+        }
+
+        // 6. Cyclic /Indexed ColorSpace referenced in content stream fails closed without stack overflow.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let cyclic_cs_id = document.new_object_id();
+            let font_id = document.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "CyclicCsFont",
+            });
+            document.objects.insert(
+                cyclic_cs_id,
+                Object::Array(vec![
+                    Object::Name(b"Indexed".to_vec()),
+                    Object::Reference(cyclic_cs_id),
+                    1.into(),
+                    Object::String(vec![0], lopdf::StringFormat::Literal),
+                ]),
+            );
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                b"/CSCycle cs 0 scn 0 0 10 10 re f".to_vec(),
+            ));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "ColorSpace" => dictionary! { "CSCycle" => cyclic_cs_id },
+                        "Font" => dictionary! { "F1" => font_id },
+                    },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let report =
+                scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+            assert_usage_invariants(&report);
+            assert!(report.truncated);
+            assert_eq!(report.summary_status, "inspection_incomplete");
+            assert!(report
+                .coverage
+                .incomplete_areas
+                .contains(&"content_stream_usage".to_string()));
+            assert_eq!(report.fonts[0].usage_status, "usage_incomplete");
+            assert!(report
+                .warnings
+                .iter()
+                .any(|w| w.contains("cyclic ColorSpace")));
+        }
+
+        // 7. Sequential custom-CS and filtered inline images resolve monotonically in a single pass.
+        {
+            let mut document = Document::with_version("1.7");
+            let pages_id = document.new_object_id();
+            let page_id = document.new_object_id();
+            let catalog_id = document.new_object_id();
+            let spot_a = document.add_object(Object::Array(vec![
+                Object::Name(b"Separation".to_vec()),
+                Object::Name(b"SpotFirst".to_vec()),
+                Object::Name(b"DeviceCMYK".to_vec()),
+                Object::Dictionary(dictionary! {}),
+            ]));
+            let spot_b = document.add_object(Object::Array(vec![
+                Object::Name(b"Separation".to_vec()),
+                Object::Name(b"SpotSecond".to_vec()),
+                Object::Name(b"DeviceCMYK".to_vec()),
+                Object::Dictionary(dictionary! {}),
+            ]));
+            let mut stream = Vec::new();
+            stream.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /SpotA ID \x11\nEI\n");
+            stream.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /RGB ID \x01\x02\x03\nEI\n");
+            stream.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 /CS /SpotB /F /AHx ID 7f>\nEI\n");
+            let content_id = document.add_object(Stream::new(dictionary! {}, stream));
+            document.objects.insert(
+                page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Page",
+                    "Parent" => pages_id,
+                    "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                    "Resources" => dictionary! {
+                        "ColorSpace" => dictionary! { "SpotA" => spot_a, "SpotB" => spot_b },
+                    },
+                    "Contents" => content_id,
+                }),
+            );
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1,
+                }),
+            );
+            document.objects.insert(
+                catalog_id,
+                Object::Dictionary(dictionary! { "Type" => "Catalog", "Pages" => pages_id }),
+            );
+            document.trailer.set("Root", catalog_id);
+
+            let report =
+                scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+            assert_usage_invariants(&report);
+            assert_eq!(report.summary_status, "findings_detected");
+            assert_eq!(report.coverage.resource_counts.inline_images, 3);
+            assert!(report
+                .spot_colors
+                .iter()
+                .all(|s| s.usage_status == "used_in_content"));
+            assert!(report
+                .color_spaces
+                .iter()
+                .any(|cs| cs.id == "implicit:device_rgb" && cs.usage_status == "used_in_content"));
+        }
+    }
+
+    #[test]
+    fn inspect_print_resources_handles_owner_only_user_password_and_fail_closed_encryption() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Owner-only encrypted PDF (empty user password): decrypted cleanly with password = None.
+        let owner_only_path = dir.path().join("owner-only.pdf");
+        std::fs::write(&owner_only_path, lopdf_compat::owner_only_encrypted_pdf(2)).unwrap();
+        let owner_report = inspect_print_resources(
+            owner_only_path.to_string_lossy().into_owned(),
+            None,
+            test_identity(),
+            PrepressCancellation::none(),
+        )
+        .unwrap();
+        assert_usage_invariants(&owner_report);
+        assert!(owner_report.document_facts.encrypted);
+        assert_eq!(
+            owner_report.document_facts.encryption_status,
+            "decrypted_owner_only"
+        );
+        assert_eq!(owner_report.document_facts.page_count, 2);
+        assert_eq!(owner_report.page_boxes.len(), 2);
+
+        // 2. User-password encrypted PDF fixture.
+        let fixture_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/sanitization/encrypted.pdf");
+        let fixture_str = fixture_path.to_string_lossy().into_owned();
+
+        // 2a. Valid credential succeeds end-to-end and never leaks password/path.
+        let decrypted_report = inspect_print_resources(
+            fixture_str.clone(),
+            Some("fixture-password".to_string()),
+            test_identity(),
+            PrepressCancellation::none(),
+        )
+        .unwrap();
+        assert_usage_invariants(&decrypted_report);
+        assert!(decrypted_report.document_facts.encrypted);
+        assert_eq!(
+            decrypted_report.document_facts.encryption_status,
+            "decrypted_with_credential"
+        );
+        assert!(decrypted_report.document_facts.page_count >= 1);
+        assert!(!decrypted_report.page_boxes.is_empty());
+        let serialized_ok = serde_json::to_string(&decrypted_report).unwrap();
+        assert!(!serialized_ok.contains("fixture-password"));
+        assert!(!serialized_ok.contains(&fixture_str));
+
+        // 2b. Missing credential fails closed with explicit encrypted report.
+        let missing_report = inspect_print_resources(
+            fixture_str.clone(),
+            None,
+            test_identity(),
+            PrepressCancellation::none(),
+        )
+        .unwrap();
+        assert_usage_invariants(&missing_report);
+        assert_eq!(missing_report.summary_status, "inspection_incomplete");
+        assert!(missing_report.document_facts.encrypted);
+        assert_eq!(
+            missing_report.document_facts.encryption_status,
+            "credential_required"
+        );
+        assert_eq!(missing_report.document_facts.page_count, 0);
+        assert_eq!(
+            missing_report.coverage.incomplete_areas,
+            vec!["encryption".to_string()]
+        );
+
+        // 2c. Wrong credential fails closed without leaking rejected password.
+        let rejected_report = inspect_print_resources(
+            fixture_str.clone(),
+            Some("wrong-secret-password".to_string()),
+            test_identity(),
+            PrepressCancellation::none(),
+        )
+        .unwrap();
+        assert_usage_invariants(&rejected_report);
+        assert_eq!(rejected_report.summary_status, "inspection_incomplete");
+        assert!(rejected_report.document_facts.encrypted);
+        assert_eq!(
+            rejected_report.document_facts.encryption_status,
+            "credential_rejected"
+        );
+        assert_eq!(
+            rejected_report.coverage.incomplete_areas,
+            vec!["encryption".to_string()]
+        );
+        let serialized_rejected = serde_json::to_string(&rejected_report).unwrap();
+        assert!(!serialized_rejected.contains("wrong-secret-password"));
+        assert!(!serialized_rejected.contains(&fixture_str));
+
+        // 3. Unsupported encryption handler (e.g. Adobe.PubSec) -> decryption_unsupported fail-closed.
+        let mut unsupported_doc = Document::with_version("1.7");
+        let pages_id = unsupported_doc.new_object_id();
+        let page_id = unsupported_doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+        });
+        unsupported_doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1,
+            }),
+        );
+        let catalog_id =
+            unsupported_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        let encrypt_id = unsupported_doc.add_object(dictionary! {
+            "Filter" => "Adobe.PubSec",
+            "V" => 4,
+        });
+        unsupported_doc.trailer.set("Root", catalog_id);
+        unsupported_doc.trailer.set("Encrypt", encrypt_id);
+        let unsupported_path = dir.path().join("unsupported-enc.pdf");
+        let mut raw = Vec::new();
+        unsupported_doc.save_to(&mut raw).unwrap();
+        std::fs::write(&unsupported_path, raw).unwrap();
+
+        let unsupported_report = inspect_print_resources(
+            unsupported_path.to_string_lossy().into_owned(),
+            Some("never-leak-this".to_string()),
+            test_identity(),
+            PrepressCancellation::none(),
+        )
+        .unwrap();
+        assert_usage_invariants(&unsupported_report);
+        assert_eq!(unsupported_report.summary_status, "inspection_incomplete");
+        assert!(unsupported_report.document_facts.encrypted);
+        assert_eq!(
+            unsupported_report.document_facts.encryption_status,
+            "decryption_unsupported"
+        );
+        assert_eq!(unsupported_report.document_facts.pdf_version, "1.7");
+        assert_eq!(unsupported_report.document_facts.page_count, 0);
+        assert_eq!(
+            unsupported_report.coverage.incomplete_areas,
+            vec!["encryption".to_string()]
+        );
+        let serialized_unsupported = serde_json::to_string(&unsupported_report).unwrap();
+        assert!(!serialized_unsupported.contains("never-leak-this"));
+
+        // 4. Plain non-PDF corrupted bytes still return typed PRINT_INSPECTION_PARSE_FAILED.
+        let invalid_path = dir.path().join("corrupt.pdf");
+        std::fs::write(&invalid_path, b"not-a-pdf-at-all").unwrap();
+        let invalid_result = inspect_print_resources(
+            invalid_path.to_string_lossy().into_owned(),
+            None,
+            test_identity(),
+            PrepressCancellation::none(),
+        );
+        assert!(
+            matches!(invalid_result, Err(SessionJobOperationError::Failed(ref failure)) if failure.code == "PRINT_INSPECTION_PARSE_FAILED")
         );
     }
 }

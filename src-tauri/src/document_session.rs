@@ -18097,7 +18097,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn encrypted_lopdf_prepress_paths_return_typed_unsupported_without_credential_leak() {
+    async fn encrypted_lopdf_prepress_paths_inspect_with_session_credential_without_credential_leak(
+    ) {
         let documents = tempfile::tempdir().unwrap();
         let store = DocumentSessionStore::initialize().unwrap();
         let session_id = open_encrypted_test_session(&store, &documents);
@@ -18107,29 +18108,38 @@ mod tests {
                 &Uuid::new_v4().to_string(),
                 &session_id,
                 1,
-                move |context| {
-                    crate::job_worker::run_job(
-                        &context,
-                        crate::job_worker::JobCommand::InspectPrintResources {
-                            content_generation: 1,
-                            physical_page_index: 0,
-                            request_id: "inspection-request".to_string(),
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .map(|_| ())
+                move |context| match crate::job_worker::run_job(
+                    &context,
+                    crate::job_worker::JobCommand::InspectPrintResources {
+                        content_generation: 1,
+                        physical_page_index: 0,
+                        request_id: "inspection-request".to_string(),
+                    },
+                    Duration::from_secs(30),
+                )? {
+                    crate::job_worker::JobResult::PrintResourceInspection(report) => Ok(report),
+                    _ => Err(SessionJobOperationError::failed(
+                        "unexpected inspection result",
+                    )),
                 },
             )
             .await
             .unwrap();
         let serialized = serde_json::to_string(&inspection).unwrap();
-        assert!(matches!(
-            inspection,
-            SessionJobOutcome::Failed {
-                error: SessionJobFailure { ref code, .. },
-                ..
-            } if code == "PRINT_INSPECTION_ENCRYPTED_INPUT_UNSUPPORTED"
-        ));
+        let SessionJobOutcome::Completed { value: report, .. } = inspection else {
+            panic!("expected encrypted print resource inspection to complete");
+        };
+        assert_eq!(
+            report.schema_version,
+            crate::prepress::PRINT_INSPECTION_SCHEMA_VERSION
+        );
+        assert!(report.document_facts.encrypted);
+        assert_eq!(
+            report.document_facts.encryption_status,
+            "decrypted_with_credential"
+        );
+        assert!(report.document_facts.page_count >= 1);
+        assert!(!report.conformance_claim);
         assert!(!serialized.contains("fixture-password"));
         assert!(!serialized.contains(&store.instance_dir.to_string_lossy().to_string()));
         assert!(store.job_registry.lock().active.is_empty());
