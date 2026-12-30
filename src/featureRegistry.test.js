@@ -154,6 +154,17 @@ describe("feature policy", () => {
     expect(getFeature("batch_processing").warning).toMatch(/Parola isteyen dosyalar atlanır/);
   });
 
+  it("describes bounded content-stream usage inspection and encrypted PDF limits accurately for print_resource_inspection", () => {
+    const inspection = getFeaturePresentation("print_resource_inspection", productionMac);
+    expect(inspection.status).toBe("experimental");
+    expect(inspection.runnable).toBe(true);
+    expect(inspection.visible).toBe(true);
+    expect(inspection.badge).toBe("EXPERIMENTAL");
+    for (const phrase of ["içerik akışı", "Form XObject", "şifreli PDF", "RIP/CMM", "PDF/X uygunluğu garanti edilmez"]) {
+      expect(inspection.warning).toContain(phrase);
+    }
+  });
+
   it("describes text + visual comparison limits accurately for document_compare", () => {
     const compare = getFeaturePresentation("document_compare", productionMac);
     expect(compare.status).toBe("experimental");

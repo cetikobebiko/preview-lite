@@ -279,7 +279,7 @@ const RAW_FEATURES = [
     label: "Print resource inspection",
     status: "experimental",
     enabled: true,
-    warning: "Yalnız listelenen PDF kaynaklarını ve dictionary yapılarını inceler. Kullanım, baskı sonucu veya PDF/X uygunluğu garanti edilmez.",
+    warning: "PDF kaynak sözlüklerini ve sınırlı içerik akışı kullanımlarını (Form XObject ve satır içi görseller dahil; sahip/oturum parolalı şifreli PDF'lerde çözülebilen yapılar) inceler. Açıklamalar, katman görünürlüğü (OCG), kırpma/görünürlük, RIP/CMM çıktısı, baskı sonucu veya PDF/X uygunluğu garanti edilmez.",
     platform: ALL_DESKTOP_PLATFORMS,
     documentation: "docs/engineering/feature-matrix.md#prepress--pdf-x",
   },

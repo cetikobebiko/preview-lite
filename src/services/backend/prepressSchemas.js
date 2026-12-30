@@ -1,4 +1,5 @@
-const REPORT_SCHEMA = "print-resource-inspection/1";
+const REPORT_SCHEMA = "print-resource-inspection/2";
+const REPORT_INSPECTION_VERSION = "print-resource-inspection/2.0";
 const PREVIEW_SCHEMA = "rgb-derived-print-preview/1";
 const PREVIEW_METHODOLOGY = "naive-rgb-to-cmyk/1";
 const SUMMARY_STATUSES = new Set([
@@ -6,6 +7,25 @@ const SUMMARY_STATUSES = new Set([
   "no_findings_in_implemented_checks",
   "inspection_incomplete",
   "inspection_failed",
+]);
+const USAGE_STATUSES = new Set([
+  "used_in_content",
+  "defined_not_observed_used",
+  "usage_incomplete",
+  "usage_not_checked",
+]);
+const ENCRYPTION_STATUSES = new Set([
+  "not_encrypted",
+  "decrypted_owner_only",
+  "decrypted_with_credential",
+  "credential_required",
+  "credential_rejected",
+  "decryption_unsupported",
+]);
+const UNDECRYPTED_ENCRYPTION_STATUSES = new Set([
+  "credential_required",
+  "credential_rejected",
+  "decryption_unsupported",
 ]);
 const COLOR_SPACE_FAMILIES = new Set([
   "device_gray", "device_rgb", "device_cmyk", "cal_gray", "cal_rgb", "lab",
@@ -23,7 +43,7 @@ const MAX_ICC_PROFILES = 256;
 const MAX_OUTPUT_INTENTS = 64;
 const MAX_SPOT_COLORS = 4_096;
 const MAX_FONTS = 20_000;
-const MAX_FINDINGS = 4_096;
+const MAX_TRANSPARENCY_OBSERVATIONS = 20_000;
 
 const fail = (message) => {
   const error = new Error(`Geçersiz print inspection/preview yanıtı: ${message}`);
@@ -64,6 +84,19 @@ const boundedArray = (value, name, max) => {
   return result;
 };
 const affectedPages = (value, name) => boundedArray(value, name, MAX_REPORT_PAGES).map((page, index) => integer(page, `${name}[${index}]`, 0, MAX_REPORT_PAGES - 1));
+
+function validateUsage(entry, name) {
+  if (!USAGE_STATUSES.has(entry.usageStatus)) fail(`${name}.usageStatus desteklenmiyor`);
+  const usageCount = integer(entry.usageCount, `${name}.usageCount`);
+  const usedPages = affectedPages(entry.usedPages, `${name}.usedPages`);
+  if (entry.usageStatus === "used_in_content") {
+    if (usageCount < 1 || usedPages.length < 1) {
+      fail(`${name}: used_in_content için usageCount >= 1 ve usedPages boş olmamalıdır`);
+    }
+  } else if (usageCount !== 0 || usedPages.length !== 0) {
+    fail(`${name}: ${entry.usageStatus} için usageCount 0 ve usedPages boş olmalıdır`);
+  }
+}
 
 function validateIdentity(identity, expected) {
   object(identity, "identity");
@@ -114,7 +147,7 @@ function validateDimensions(value) {
 export function validatePrintResourceInspectionReport(value, expected) {
   object(value, "report");
   if (value.schemaVersion !== REPORT_SCHEMA) fail(`bilinmeyen inspection schema: ${value.schemaVersion}`);
-  if (string(value.inspectionVersion, "inspectionVersion") !== "print-resource-inspection/1.0") fail("inspectionVersion desteklenmiyor");
+  if (string(value.inspectionVersion, "inspectionVersion") !== REPORT_INSPECTION_VERSION) fail("inspectionVersion desteklenmiyor");
   validateIdentity(value.identity, expected);
   if (value.identity.methodologyVersion !== value.inspectionVersion) fail("inspection identity methodologyVersion eşleşmiyor");
   if (!SUMMARY_STATUSES.has(value.summaryStatus)) fail("summaryStatus bilinmiyor");
@@ -122,18 +155,27 @@ export function validatePrintResourceInspectionReport(value, expected) {
   object(value.documentFacts, "documentFacts");
   string(value.documentFacts.pdfVersion, "documentFacts.pdfVersion");
   integer(value.documentFacts.pageCount, "documentFacts.pageCount", 0, MAX_REPORT_PAGES);
-  bool(value.documentFacts.encrypted, "documentFacts.encrypted");
+  const encrypted = bool(value.documentFacts.encrypted, "documentFacts.encrypted");
+  const encryptionStatus = string(value.documentFacts.encryptionStatus, "documentFacts.encryptionStatus");
+  if (!ENCRYPTION_STATUSES.has(encryptionStatus)) fail("documentFacts.encryptionStatus bilinmiyor");
+  if (!encrypted && encryptionStatus !== "not_encrypted") {
+    fail("encrypted false iken encryptionStatus not_encrypted olmalıdır");
+  }
+  if (encrypted && encryptionStatus === "not_encrypted") {
+    fail("encrypted true iken encryptionStatus not_encrypted olamaz");
+  }
   boundedArray(value.colorSpaces, "colorSpaces", MAX_COLOR_SPACES).forEach((entry, index) => {
-    object(entry, `colorSpaces[${index}]`);
-    string(entry.id, `colorSpaces[${index}].id`);
-    optionalString(entry.objectId, `colorSpaces[${index}].objectId`);
-    optionalString(entry.resourceName, `colorSpaces[${index}].resourceName`);
-    if (!COLOR_SPACE_FAMILIES.has(entry.family)) fail(`colorSpaces[${index}].family bilinmiyor`);
-    integer(entry.definitionCount, `colorSpaces[${index}].definitionCount`);
-    integer(entry.referenceCount, `colorSpaces[${index}].referenceCount`);
-    affectedPages(entry.affectedPages, `colorSpaces[${index}].affectedPages`);
-    optionalString(entry.alternateFamily, `colorSpaces[${index}].alternateFamily`);
-    if (entry.usageStatus !== "usage_not_checked") fail("color-space usageStatus desteklenmiyor");
+    const name = `colorSpaces[${index}]`;
+    object(entry, name);
+    string(entry.id, `${name}.id`);
+    optionalString(entry.objectId, `${name}.objectId`);
+    optionalString(entry.resourceName, `${name}.resourceName`);
+    if (!COLOR_SPACE_FAMILIES.has(entry.family)) fail(`${name}.family bilinmiyor`);
+    integer(entry.definitionCount, `${name}.definitionCount`);
+    integer(entry.referenceCount, `${name}.referenceCount`);
+    affectedPages(entry.affectedPages, `${name}.affectedPages`);
+    optionalString(entry.alternateFamily, `${name}.alternateFamily`);
+    validateUsage(entry, name);
   });
   boundedArray(value.iccProfiles, "iccProfiles", MAX_ICC_PROFILES).forEach((entry, index) => {
     object(entry, `iccProfiles[${index}]`);
@@ -158,35 +200,40 @@ export function validatePrintResourceInspectionReport(value, expected) {
     stringArray(entry.warnings, `outputIntents[${index}].warnings`);
   });
   boundedArray(value.spotColors, "spotColors", MAX_SPOT_COLORS).forEach((entry, index) => {
-    object(entry, `spotColors[${index}]`);
-    optionalString(entry.objectId, `spotColors[${index}].objectId`);
+    const name = `spotColors[${index}]`;
+    object(entry, name);
+    optionalString(entry.objectId, `${name}.objectId`);
+    optionalString(entry.resourceName, `${name}.resourceName`);
     if (!new Set(["separation", "device_n", "n_channel"]).has(entry.family)) fail("spot family desteklenmiyor");
-    stringArray(entry.colorantNames, `spotColors[${index}].colorantNames`);
-    for (const key of ["containsAll", "containsNone", "tintTransformPresent", "attributesPresent"]) bool(entry[key], `spotColors[${index}].${key}`);
-    optionalString(entry.alternateFamily, `spotColors[${index}].alternateFamily`);
-    affectedPages(entry.affectedPages, `spotColors[${index}].affectedPages`);
-    if (entry.usageStatus !== "usage_not_checked") fail("spot usageStatus desteklenmiyor");
-    stringArray(entry.warnings, `spotColors[${index}].warnings`);
+    stringArray(entry.colorantNames, `${name}.colorantNames`);
+    for (const key of ["containsAll", "containsNone", "tintTransformPresent", "attributesPresent"]) bool(entry[key], `${name}.${key}`);
+    optionalString(entry.alternateFamily, `${name}.alternateFamily`);
+    affectedPages(entry.affectedPages, `${name}.affectedPages`);
+    validateUsage(entry, name);
+    stringArray(entry.warnings, `${name}.warnings`);
   });
-  boundedArray(value.transparency, "transparency", MAX_FINDINGS).forEach((entry, index) => {
-    object(entry, `transparency[${index}]`);
-    optionalString(entry.objectId, `transparency[${index}].objectId`);
-    string(entry.kind, `transparency[${index}].kind`);
-    stringArray(entry.keys, `transparency[${index}].keys`);
-    affectedPages(entry.affectedPages, `transparency[${index}].affectedPages`);
-    if (entry.usageStatus !== "usage_not_checked") fail("transparency usageStatus desteklenmiyor");
+  boundedArray(value.transparency, "transparency", MAX_TRANSPARENCY_OBSERVATIONS).forEach((entry, index) => {
+    const name = `transparency[${index}]`;
+    object(entry, name);
+    optionalString(entry.objectId, `${name}.objectId`);
+    optionalString(entry.resourceName, `${name}.resourceName`);
+    string(entry.kind, `${name}.kind`);
+    stringArray(entry.keys, `${name}.keys`);
+    affectedPages(entry.affectedPages, `${name}.affectedPages`);
+    validateUsage(entry, name);
   });
   boundedArray(value.fonts, "fonts", MAX_FONTS).forEach((entry, index) => {
-    object(entry, `fonts[${index}]`);
-    optionalString(entry.objectId, `fonts[${index}].objectId`);
-    string(entry.resourceName, `fonts[${index}].resourceName`);
-    optionalString(entry.subtype, `fonts[${index}].subtype`);
-    optionalString(entry.baseFont, `fonts[${index}].baseFont`);
-    bool(entry.embeddedStreamPresent, `fonts[${index}].embeddedStreamPresent`);
-    bool(entry.subsetNameIndication, `fonts[${index}].subsetNameIndication`);
-    affectedPages(entry.affectedPages, `fonts[${index}].affectedPages`);
-    if (entry.usageStatus !== "usage_not_checked") fail("font usageStatus desteklenmiyor");
-    stringArray(entry.warnings, `fonts[${index}].warnings`);
+    const name = `fonts[${index}]`;
+    object(entry, name);
+    optionalString(entry.objectId, `${name}.objectId`);
+    string(entry.resourceName, `${name}.resourceName`);
+    optionalString(entry.subtype, `${name}.subtype`);
+    optionalString(entry.baseFont, `${name}.baseFont`);
+    bool(entry.embeddedStreamPresent, `${name}.embeddedStreamPresent`);
+    bool(entry.subsetNameIndication, `${name}.subsetNameIndication`);
+    affectedPages(entry.affectedPages, `${name}.affectedPages`);
+    validateUsage(entry, name);
+    stringArray(entry.warnings, `${name}.warnings`);
   });
   boundedArray(value.pageBoxes, "pageBoxes", MAX_REPORT_PAGES).forEach((page, index) => {
     object(page, `pageBoxes[${index}]`);
@@ -209,15 +256,41 @@ export function validatePrintResourceInspectionReport(value, expected) {
   for (const name of ["inspectedAreas", "notInspectedAreas", "incompleteAreas", "limitations"]) stringArray(coverage[name], `coverage.${name}`);
   integer(coverage.pagesInspected, "coverage.pagesInspected");
   object(coverage.resourceCounts, "coverage.resourceCounts");
-  for (const key of ["visitedObjects", "resourceReferences", "xobjects", "patterns", "shadings", "colorSpaceDefinitions", "uniqueColorSpaceObjects", "iccProfiles", "outputIntents", "spotColors", "fonts", "transparencyObservations"]) {
+  for (const key of [
+    "visitedObjects",
+    "resourceReferences",
+    "xobjects",
+    "patterns",
+    "shadings",
+    "colorSpaceDefinitions",
+    "uniqueColorSpaceObjects",
+    "iccProfiles",
+    "outputIntents",
+    "spotColors",
+    "fonts",
+    "transparencyObservations",
+    "contentStreamsInspected",
+    "contentOperatorsInspected",
+    "formXobjectInvocations",
+    "inlineImages",
+  ]) {
     integer(coverage.resourceCounts[key], `coverage.resourceCounts.${key}`);
   }
   array(coverage.areas, "coverage.areas").forEach((entry) => {
     object(entry, "coverage.area");
     string(entry.area, "coverage.area.area");
     if (!COVERAGE_STATUSES.has(entry.status)) fail("coverage area status bilinmiyor");
+    if (entry.limitation !== undefined) optionalString(entry.limitation, "coverage.area.limitation");
   });
   bool(value.truncated, "truncated");
+  if (UNDECRYPTED_ENCRYPTION_STATUSES.has(encryptionStatus)) {
+    if (value.summaryStatus !== "inspection_incomplete") {
+      fail("çözülemeyen şifreli belge raporu inspection_incomplete olmalıdır");
+    }
+    if (!coverage.incompleteAreas.includes("encryption")) {
+      fail("çözülemeyen şifreli belge raporunda coverage.incompleteAreas encryption içermelidir");
+    }
+  }
   return value;
 }
 
