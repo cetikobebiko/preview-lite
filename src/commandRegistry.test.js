@@ -182,4 +182,37 @@ describe("Command Palette policy", () => {
       runnable: false,
     });
   });
+
+  it("exposes speak-page and stop-speak as runnable on macOS, Windows, and Linux and hides them on unknown platforms", async () => {
+    const speakCmd = getCommandById("speak-page");
+    const stopCmd = getCommandById("stop-speak");
+    expect(speakCmd).toMatchObject({ id: "speak-page", featureId: "text_to_speech" });
+    expect(stopCmd).toMatchObject({ id: "stop-speak", featureId: "text_to_speech" });
+
+    for (const platform of ["macos", "windows", "linux"]) {
+      const ctx = { build: "production", platform };
+      expect(getCommandPresentation(speakCmd, ctx)).toMatchObject({
+        visible: true,
+        runnable: true,
+        status: "experimental",
+        badge: "EXPERIMENTAL",
+      });
+      expect(getCommandPresentation(stopCmd, ctx)).toMatchObject({
+        visible: true,
+        runnable: true,
+      });
+      const ids = filterCommands("Sesli", ctx).map((command) => command.id);
+      expect(ids).toContain("speak-page");
+      expect(ids).toContain("stop-speak");
+    }
+
+    const onSelect = vi.fn();
+    await selectCommand(speakCmd, { build: "production", platform: "linux" }, onSelect);
+    expect(onSelect).toHaveBeenCalledWith("speak-page");
+
+    expect(getCommandPresentation(speakCmd, { build: "production", platform: "unknown" })).toMatchObject({
+      visible: false,
+      runnable: false,
+    });
+  });
 });

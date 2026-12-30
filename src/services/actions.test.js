@@ -87,7 +87,10 @@ describe("feature-aware backend actions", () => {
   });
 
   it.each([
-    ["speech", () => speakTextAction("hello", "Yelda", productionMac), backend.speakText, ["hello", "Yelda"]],
+    ["speech (macOS)", () => speakTextAction("hello", "Yelda", productionMac), backend.speakText, ["hello", "Yelda"]],
+    ["speech (Linux default voice)", () => speakTextAction("merhaba", null, { build: "production", platform: "linux" }), backend.speakText, ["merhaba", null]],
+    ["speech (Linux explicit voice)", () => speakTextAction("merhaba", "tr", { build: "production", platform: "linux" }), backend.speakText, ["merhaba", "tr"]],
+    ["speech (Windows)", () => speakTextAction("hello", null, { build: "production", platform: "windows" }), backend.speakText, ["hello", null]],
     ["PDF share", () => shareFileMacosAction("sid", 3, productionMac), backend.shareFileMacos, ["sid", 3]],
     ["external-file share", () => shareExternalFileMacosAction("/a.png", productionMac), backend.shareExternalFileMacos, ["/a.png"]],
     ["Vision OCR", () => performOcrOnPageAction("sid", 3, 2, productionMac), backend.performOcrOnPage, ["sid", 3, 2]],
@@ -122,6 +125,14 @@ describe("feature-aware backend actions", () => {
       }),
     ).rejects.toBeInstanceOf(FeatureUnavailableError);
     expect(backend.performOcrOnImage).not.toHaveBeenCalled();
+
+    await expect(
+      speakTextAction("merhaba", null, {
+        build: "production",
+        platform: "unknown",
+      }),
+    ).rejects.toBeInstanceOf(FeatureUnavailableError);
+    expect(backend.speakText).not.toHaveBeenCalled();
   });
 });
 

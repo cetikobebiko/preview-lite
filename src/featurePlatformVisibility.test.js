@@ -27,6 +27,21 @@ describe("platform-limited feature visibility", () => {
     expect(isFeatureRunnable("macos_share", context)).toBe(false);
   });
 
+  it.each(["macos", "windows", "linux"])(
+    "shows and runs text_to_speech on %s in production",
+    (platform) => {
+      const context = { build: "production", platform };
+      expect(isFeatureVisible("text_to_speech", context)).toBe(true);
+      expect(isFeatureRunnable("text_to_speech", context)).toBe(true);
+    },
+  );
+
+  it("hides and blocks text_to_speech on an unknown platform", () => {
+    const context = { build: "production", platform: "unknown" };
+    expect(isFeatureVisible("text_to_speech", context)).toBe(false);
+    expect(isFeatureRunnable("text_to_speech", context)).toBe(false);
+  });
+
   it("shows a platform-compatible mock disabled in development", () => {
     const presentation = getFeatureRecordPresentation({
       id: "synthetic_mock",
