@@ -179,6 +179,13 @@
   box-shadow: var(--page-shadow);
 }
 
+/* Smart Dark Mode: PDF pages invert RGBA pixels inside paintBufferToCanvas(colorMode="dark"),
+   keeping overlays un-inverted. Standalone image canvases use CSS inversion scoped solely to .page-wrapper > canvas. */
+.canvas-container.smart-dark-mode .page-wrapper > canvas {
+  background: #121214;
+  filter: invert(0.92) hue-rotate(180deg);
+}
+
 .toast-notification {
   position: fixed;
   top: 64px;

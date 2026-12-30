@@ -161,6 +161,7 @@
   // Worker page size (pt, page /Rotate applied); null until loaded or when unavailable.
   let pageSizePt = $state.raw(null);
   let pageSizeRequestKey = "";
+  let observedSessionId = "";
   let paintedDocumentKey = $state("");
   // Rendered CSS height minus the container height just before the paint (layout shift).
   let placeholderHeightDelta = $state(null);
@@ -344,6 +345,18 @@
     }
   });
 
+  // Belge oturumu değiştiğinde önceki belgenin piksellerini ve açık render isteğini anında temizle.
+  $effect.pre(() => {
+    const session = sessionId;
+    if (session !== observedSessionId) {
+      const hadPreviousSession = observedSessionId !== "";
+      observedSessionId = session;
+      if (hadPreviousSession) {
+        untrack(resetRenderForSessionChange);
+      }
+    }
+  });
+
   // Render anahtarı temizlendiğinde veya değiştiğinde görünür sayfayı yeniden çiz.
   // No new render during a zoom gesture: zooming out under the CSS transform brings many more
   // pages into the buffer, and each would be rendered at the old, larger scale (~128 MB per A4
@@ -359,8 +372,9 @@
       desiredRenderKey !== failedRenderKey
     ) {
       untrack(() => {
-        const shouldDebounce = paintedRenderKey && lastRenderedScale !== scale;
-        cssScale = lastRenderedScale > 0 ? scale / lastRenderedScale : 1.0;
+        const sameDocument = paintedDocumentKey === documentKey;
+        const shouldDebounce = Boolean(paintedRenderKey && sameDocument && lastRenderedScale !== scale);
+        cssScale = sameDocument && lastRenderedScale > 0 ? scale / lastRenderedScale : 1.0;
         queuePageRender({
           key: desiredRenderKey,
           session: sessionId,
@@ -668,6 +682,28 @@
     pageFailureRegistry.clearPage(identity, ["render"]);
   }
 
+  function resetRenderForSessionChange() {
+    if (zoomDebounceTimer) clearTimeout(zoomDebounceTimer);
+    zoomDebounceTimer = null;
+    renderCoordinator.cancelActive("document_switch");
+    renderRequestId += 1;
+    pendingRenderKey = "";
+    paintedRenderKey = "";
+    paintedSessionId = "";
+    paintedPageIndex = -1;
+    paintedDocumentKey = "";
+    failedRenderKey = "";
+    lastRenderedScale = 0;
+    cssScale = 1.0;
+    renderErrorMsg = "";
+    isRendering = false;
+
+    if (canvasRef) {
+      canvasRef.width = 1;
+      canvasRef.height = 1;
+    }
+  }
+
   function cleanupMemory() {
     if (zoomDebounceTimer) clearTimeout(zoomDebounceTimer);
     zoomDebounceTimer = null;
@@ -812,6 +848,7 @@
   id={`page-${pageIndex}`}
   style="height: {cachedHeight}px; min-height: {cachedHeight}px;"
   aria-hidden={isSinglePageMode && !shouldRender ? "true" : undefined}
+  data-color-mode={colorMode}
   data-placeholder-height-delta={placeholderHeightDelta ?? undefined}
 >
   {#if shouldRender}
@@ -1230,5 +1267,29 @@
     background: rgba(255, 85, 0, 0.48);
     outline: 1px solid var(--primary);
     outline-offset: -1px;
+  }
+
+  /* Smart Dark Mode: PDF canvas pixels are inverted in paintBufferToCanvas(colorMode="dark");
+     no CSS filter is applied to overlays, while dark surfaces and screen-blended highlights keep contrast intact. */
+  .pdf-page-container[data-color-mode="dark"] .pdf-image-wrapper {
+    background: #121214;
+    outline-color: rgb(255 255 255 / 0.14);
+  }
+  .pdf-page-container[data-color-mode="dark"] .pdf-canvas {
+    background: #000000;
+  }
+  .pdf-page-container[data-color-mode="dark"] .page-loading-state,
+  .pdf-page-container[data-color-mode="dark"] .loading-skeleton {
+    background: #121214;
+    color: #a1a1aa;
+  }
+  .pdf-page-container[data-color-mode="dark"] .highlight-rect {
+    background: rgba(250, 204, 21, 0.36);
+    mix-blend-mode: screen;
+  }
+  .pdf-page-container[data-color-mode="dark"] .highlight-rect.is-active {
+    background: rgba(255, 115, 30, 0.56);
+    outline: 1px solid #fb923c;
+    mix-blend-mode: screen;
   }
 </style>

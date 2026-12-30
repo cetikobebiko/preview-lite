@@ -108,15 +108,24 @@ export function createViewerNavigationController({ viewer, viewerController, isP
     // Spreads regroup the rows, so the page under the viewport centre is kept in place.
     await preserveViewportAnchor(() => {
       viewer.isBookMode = !viewer.isBookMode;
-      if (viewer.isBookMode) viewer.isSinglePageMode = false;
+      if (viewer.isBookMode) {
+        viewer.isSinglePageMode = false;
+        if ("isSplitView" in viewer) viewer.isSplitView = false;
+      }
       viewer.renderGenerationId += 1;
     });
     await tick(); render(); onToast(viewer.isBookMode ? "Kitap Modu Aktif" : "Sürekli Kaydırma Modu Aktif");
   }
   async function toggleSinglePageMode() {
-    viewer.isSinglePageMode = !viewer.isSinglePageMode;
-    if (viewer.isSinglePageMode) viewer.isBookMode = false;
-    viewer.renderGenerationId += 1;
+    // Leaving book mode regroups spread rows back to single pages, so keep the viewport anchor.
+    await preserveViewportAnchor(() => {
+      viewer.isSinglePageMode = !viewer.isSinglePageMode;
+      if (viewer.isSinglePageMode) {
+        viewer.isBookMode = false;
+        if ("isSplitView" in viewer) viewer.isSplitView = false;
+      }
+      viewer.renderGenerationId += 1;
+    });
     await tick(); render(); onToast(viewer.isSinglePageMode ? "Tek Sayfa Modu Aktif" : "Sürekli Kaydırma Modu Aktif");
   }
   function stepPage(delta) {
