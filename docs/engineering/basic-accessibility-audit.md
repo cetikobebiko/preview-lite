@@ -82,7 +82,7 @@ The number tree is bounded and checks `Nums`, `Kids`, non-negative and duplicate
 - Reports unbalanced `BMC`/`BDC`..`EMC`, invalid/negative/nested MCIDs, MCIDs inside `/Artifact`, duplicate MCIDs on a page, orphan content MCIDs (in stream but absent from `StructTreeRoot`), missing content MCIDs (referenced by `StructTreeRoot` `/K` or `MCR` but absent from the page stream), unmarked painting operators outside both an MCID and `/Artifact`, and `ParentTree` `/Nums` ↔ `/StructParents` ↔ `StructElem` mismatches.
 - Non-MCID `BMC`/`BDC` scopes (such as `/Span` or `/OC`) nested inside an active MCID remain valid; painting inside a non-MCID scope outside any MCID or `/Artifact` is still flagged as unmarked content.
 - Distinguishes `/Image` vs `/Form` XObjects on `Do`: an unmarked `/Image` XObject is a finding; unmarked `/Form` XObject streams or `MCR /Stm` streams that are not fully traversed fail closed as `indeterminate` + `incompleteCheckIds` (never a false pass or false fail).
-- Budget exhaustion, cooperative deadline expiry, or malformed/undecodable content streams set `indeterminate`, add the check to `incompleteCheckIds`, set `truncated: true`, and yield `audit_incomplete`.
+- Budget exhaustion or cooperative deadline expiry sets `indeterminate`, adds the check to `incompleteCheckIds`, sets `truncated: true`, and yields `audit_incomplete`. Malformed or undecodable content streams likewise fail closed to `indeterminate`, `incompleteCheckIds`, and `audit_incomplete` (without setting `truncated: true`).
 - A passing `structure.content-association` result verifies only structural MCID pairing in scanned page streams; it is not a human reading-order verification.
 
 ## Figures, annotations, forms and text
