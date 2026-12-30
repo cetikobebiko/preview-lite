@@ -1,3 +1,18 @@
+export function createInitialReadingAnalyticsState() {
+  return {
+    documentPath: "",
+    sessionSeconds: 0,
+    totalSeconds: 0,
+    sessionCount: 0,
+    visitedPageCount: 0,
+    sessionVisitedPageCount: 0,
+    status: "paused",
+    pauseReason: "no_document",
+    lastReadAt: null,
+    isPersisted: false,
+  };
+}
+
 export function createInitialBionicReadingState() {
   return {
     mode: "current",
@@ -57,6 +72,7 @@ export function createViewerState() {
     // Standalone image identity (path + orientation) whose text documentTextContext holds; "" when empty or PDF.
     documentTextImageKey: "",
     readingTimeSeconds: 0,
+    readingAnalytics: createInitialReadingAnalyticsState(),
     bionicText: "",
     // { pageNumber: number | null, scope?: "pdf" | "image" | "all" | "range", method: "pdf" | "ocr" | "empty" | "mixed" } describing where bionicText came from.
     bionicSource: null,
@@ -107,6 +123,7 @@ export function createViewerState() {
     get documentTextPageIndex() { return state.documentTextPageIndex; }, set documentTextPageIndex(value) { state.documentTextPageIndex = value; },
     get documentTextImageKey() { return state.documentTextImageKey; }, set documentTextImageKey(value) { state.documentTextImageKey = value; },
     get readingTimeSeconds() { return state.readingTimeSeconds; }, set readingTimeSeconds(value) { state.readingTimeSeconds = value; },
+    get readingAnalytics() { return state.readingAnalytics; }, set readingAnalytics(value) { state.readingAnalytics = value; },
     get bionicText() { return state.bionicText; }, set bionicText(value) { state.bionicText = value; },
     get bionicSource() { return state.bionicSource; }, set bionicSource(value) { state.bionicSource = value; },
     get bionicReading() { return state.bionicReading; }, set bionicReading(value) { state.bionicReading = value; },

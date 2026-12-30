@@ -18,12 +18,11 @@ export function createApplicationLifecycleController({
   onOpenFile,
   onToast,
   onError,
-  isDocumentOpen,
+  readingAnalytics = null,
   initializeConfig = initConfig,
   getRecentFiles = getConfigRecentFiles,
   listenToDragDrop = onDragDropEvent,
 }) {
-  let interval = null;
   let unlistenDragDrop = null;
   let lifecycleEpoch = 0;
   let activeStart = null;
@@ -61,9 +60,9 @@ export function createApplicationLifecycleController({
   function installRuntime(epoch) {
     if (!isCurrent(epoch)) return { status: "stopped" };
     restoreSettings();
+    readingAnalytics?.start?.();
     const recent = getRecentFiles()?.[0];
     if (recent) void onOpenFile(recent);
-    interval = setInterval(() => { if (isDocumentOpen()) viewer.readingTimeSeconds += 1; }, 1000);
     subscribeDragDrop(epoch);
     running = true;
     return { status: "started" };
@@ -144,7 +143,7 @@ export function createApplicationLifecycleController({
     lifecycleEpoch += 1;
     unlistenDragDrop?.(); unlistenDragDrop = null;
     ui.isDraggingFileOver = false;
-    if (interval !== null) clearInterval(interval); interval = null;
+    void readingAnalytics?.stop?.();
   }
   return Object.freeze({ start, stop, saveViewerSettings });
 }

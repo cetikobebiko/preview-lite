@@ -21,7 +21,7 @@ describe("applicationLifecycleController", () => {
       onOpenFile: vi.fn(),
       onToast: vi.fn(),
       onError: vi.fn(),
-      isDocumentOpen: () => false,
+      readingAnalytics: { start: vi.fn(), stop: vi.fn() },
       initializeConfig: async () => {},
       getRecentFiles: () => [],
       listenToDragDrop: async () => vi.fn(),
@@ -112,7 +112,8 @@ describe("applicationLifecycleController", () => {
     const getRecentFiles = vi.fn(() => ["recent.pdf"]);
     const listenToDragDrop = vi.fn(async () => vi.fn());
     const onOpenFile = vi.fn();
-    const controller = createController({ initializeConfig, getRecentFiles, listenToDragDrop, onOpenFile });
+    const readingAnalytics = { start: vi.fn(), stop: vi.fn() };
+    const controller = createController({ initializeConfig, getRecentFiles, listenToDragDrop, onOpenFile, readingAnalytics });
 
     const starting = controller.start();
     await Promise.resolve();
@@ -123,6 +124,23 @@ describe("applicationLifecycleController", () => {
     expect(getRecentFiles).not.toHaveBeenCalled();
     expect(onOpenFile).not.toHaveBeenCalled();
     expect(listenToDragDrop).not.toHaveBeenCalled();
+    expect(readingAnalytics.start).not.toHaveBeenCalled();
+  });
+
+  it("starts reading analytics only after initializeConfig resolves and stops it on stop", async () => {
+    const order = [];
+    const initializeConfig = vi.fn(async () => { order.push("initConfig"); });
+    const readingAnalytics = {
+      start: vi.fn(() => { order.push("analytics.start"); }),
+      stop: vi.fn(() => { order.push("analytics.stop"); }),
+    };
+    const controller = createController({ initializeConfig, readingAnalytics });
+
+    await controller.start();
+    expect(order).toEqual(["initConfig", "analytics.start"]);
+
+    controller.stop();
+    expect(order).toEqual(["initConfig", "analytics.start", "analytics.stop"]);
   });
 
   it("disposes a native listener that resolves after stop", async () => {

@@ -75,4 +75,58 @@ describe("applicationRuntime", () => {
     const plainDiv = document.createElement("div");
     expect(isInteractiveKeyboardTarget(plainDiv)).toBe(false);
   });
+
+  it("flushes reading analytics before closing document sessions on window close without blocking on flush failure", async () => {
+    const order = [];
+    let capturedWindowOptions = null;
+    const analytics = {
+      start: vi.fn(),
+      stop: vi.fn(),
+      flush: vi.fn(async () => {
+        order.push("analytics-flush");
+        throw new Error("config write failed");
+      }),
+    };
+    const closeAllDocumentSessions = vi.fn(async () => {
+      order.push("close-all-sessions");
+    });
+
+    const runtime = createApplicationRuntime({
+      viewer: { pageOrder: [], activeImageSourcePath: "" },
+      ui: { togglePanel: vi.fn(), isModalOpen: vi.fn(), closeModal: vi.fn(), openModal: vi.fn(), setPanel: vi.fn() },
+      documentSession: { active: null, activeSessionId: null, contentGeneration: 1, closeSession: vi.fn() },
+      asyncPrompt: { request: vi.fn(), cancel: vi.fn() },
+      presentationController: { showToast: vi.fn(), setError: vi.fn(), destroy: vi.fn() },
+      documentRuntime: {
+        activeDisplayPath: "",
+        openFile: vi.fn(), selectFile: vi.fn(), save: vi.fn(), saveAs: vi.fn(),
+        lifecycleController: { destroy: vi.fn() },
+        coordinator: { stop: vi.fn(async () => ({ status: "stopped" })) },
+        transitionApi: { closeAllDocumentSessions },
+        chooseDocumentTransition: vi.fn(),
+      },
+      viewerRuntime: {
+        navigation: { jumpToPage: vi.fn(), adjustZoom: vi.fn(), goToNextPage: vi.fn(), goToPrevPage: vi.fn() },
+        start: vi.fn(), stop: vi.fn(), deactivatePdf: vi.fn(async () => {}),
+      },
+      featureRuntime: { runUiAction: vi.fn(), start: vi.fn(), destroy: vi.fn() },
+      callbacks: {}, getViewerArea: () => ({}), setMounted: vi.fn(),
+      windowApi: {},
+      createAnalyticsController: () => analytics,
+      createLifecycleController: (opts) => {
+        expect(opts.readingAnalytics).toBe(analytics);
+        return { start: vi.fn(async () => {}), stop: vi.fn(), saveViewerSettings: vi.fn() };
+      },
+      createWindowController: (opts) => {
+        capturedWindowOptions = opts;
+        return { start: vi.fn(async () => {}), destroy: vi.fn() };
+      },
+      createKeyboard: () => ({ handleKeyDown: vi.fn() }),
+      pluginHookBindings: { configure: vi.fn(), prime: vi.fn(async () => {}) },
+    });
+
+    expect(runtime.readingAnalytics).toBe(analytics);
+    await expect(capturedWindowOptions.closeAllDocumentSessions()).resolves.toBeUndefined();
+    expect(order).toEqual(["analytics-flush", "close-all-sessions"]);
+  });
 });

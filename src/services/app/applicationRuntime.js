@@ -2,6 +2,7 @@ import { getCurrentWindow } from "../platform/window.js";
 import { aiController } from "./aiController.js";
 import { createApplicationLifecycleController } from "./applicationLifecycleController.js";
 import { createKeyboardController } from "./keyboardController.js";
+import { createReadingAnalyticsController } from "./readingAnalyticsController.js";
 import { parsePageInput } from "./viewerNavigationModel.js";
 import { configurePluginHookDispatcher, primePluginCommands } from "./pluginHookDispatcher.js";
 import { createWindowLifecycleController } from "./windowLifecycleController.js";
@@ -47,6 +48,7 @@ export function createApplicationRuntime({
   setMounted,
   windowApi = getCurrentWindow(),
   createLifecycleController = createApplicationLifecycleController,
+  createAnalyticsController = createReadingAnalyticsController,
   createWindowController = createWindowLifecycleController,
   confirmBatchStop = confirmRunningBatchStop,
   createKeyboard = createKeyboardController,
@@ -77,13 +79,18 @@ export function createApplicationRuntime({
     },
   });
 
+  const readingAnalytics = createAnalyticsController({
+    viewer,
+    onError: (message, error) => console.warn(message, error),
+  });
+
   const lifecycleController = createLifecycleController({
     viewer,
     ui,
     onOpenFile: documentRuntime.openFile,
     onToast: presentationController.showToast,
     onError: (message, error) => console.warn(message, error),
-    isDocumentOpen: () => Boolean(documentSession.active || viewer.activeImageSourcePath),
+    readingAnalytics,
   });
   callbacks.saveSettings = lifecycleController.saveViewerSettings;
 
@@ -98,7 +105,10 @@ export function createApplicationRuntime({
     discardTransition: transitions.discardTransition,
     cancelTransition: transitions.cancelTransition,
     closeSession: (sessionId) => documentSession.closeSession(sessionId),
-    closeAllDocumentSessions: transitions.closeAllDocumentSessions,
+    closeAllDocumentSessions: async () => {
+      await Promise.resolve(readingAnalytics.flush?.()).catch(() => {});
+      return transitions.closeAllDocumentSessions();
+    },
     confirmBatchStop: () => confirmBatchStop(),
     onError: (error) => presentationController.setError("Pencere kapatılamadı: " + error.toString()),
   });
@@ -178,6 +188,7 @@ export function createApplicationRuntime({
     mount,
     handleKeyDown: keyboardController.handleKeyDown,
     saveViewerSettings: lifecycleController.saveViewerSettings,
+    readingAnalytics,
     windowLifecycleController,
   });
 }
