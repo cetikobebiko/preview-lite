@@ -6349,7 +6349,7 @@ mod tests {
         // User-password encrypted snapshot.
         let enc_snapshot = dir.path().join("encrypted.pdf");
         fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sanitization/encrypted.pdf"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/encrypted.pdf"),
             &enc_snapshot,
         )
         .unwrap();
