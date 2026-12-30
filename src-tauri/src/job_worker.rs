@@ -6082,63 +6082,40 @@ mod tests {
     fn extract_pages_text_preserves_rotated_cropped_and_empty_scanned_pages() {
         let dir = tempfile::tempdir().unwrap();
 
-        // 1. Rotated pages preserve canonical PDFium full_page_text.
-        let rotated = dir.path().join("rotations.pdf");
+        // 1. Rotated (/Rotate 90), offset/inverted CropBox, and /UserUnit 2 pages preserve
+        //    canonical PDFium full_page_text (page-boxes.pdf has 4 pages: "Box one".."Box four").
+        let page_boxes = dir.path().join("page-boxes.pdf");
         fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/redaction/rotations.pdf"),
-            &rotated,
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/page-boxes.pdf"),
+            &page_boxes,
         )
         .unwrap();
-        let JobResult::ExtractedPagesText(rotated_result) = execute_command(
+        let JobResult::ExtractedPagesText(boxes_result) = execute_command(
             dir.path(),
-            &rotated,
+            &page_boxes,
             None,
-            "extract-rotated",
+            "extract-rotated-cropped",
             "extract-session",
             JobCommand::ExtractPagesText { pages: vec![] },
         )
         .unwrap() else {
             panic!("expected ExtractedPagesText");
         };
-        assert!(rotated_result.total_page_count >= 1);
-        assert_eq!(
-            rotated_result.pages.len(),
-            rotated_result.total_page_count as usize
-        );
-        for page in &rotated_result.pages {
+        assert_eq!(boxes_result.total_page_count, 4);
+        assert_eq!(boxes_result.pages.len(), 4);
+        for (index, expected) in ["Box one", "Box two", "Box three", "Box four"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(boxes_result.pages[index].page_index, index as u32);
             assert!(
-                !page.text.trim().is_empty(),
-                "rotated page {} should retain extracted text",
-                page.page_index
+                boxes_result.pages[index].text.contains(expected),
+                "page {index} expected {expected:?}, got {:?}",
+                boxes_result.pages[index].text
             );
         }
 
-        // 2. Cropped / non-origin CropBox pages preserve canonical PDFium full_page_text.
-        let cropped = dir.path().join("cropbox.pdf");
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/redaction/cropbox-mediabox-diff.pdf"),
-            &cropped,
-        )
-        .unwrap();
-        let JobResult::ExtractedPagesText(cropped_result) = execute_command(
-            dir.path(),
-            &cropped,
-            None,
-            "extract-cropped",
-            "extract-session",
-            JobCommand::ExtractPagesText { pages: vec![] },
-        )
-        .unwrap() else {
-            panic!("expected ExtractedPagesText");
-        };
-        assert!(cropped_result.total_page_count >= 1);
-        assert!(cropped_result
-            .pages
-            .iter()
-            .any(|page| !page.text.trim().is_empty()));
-
-        // 3. Scanned & blank pages are preserved as empty strings rather than dropped.
+        // 2. Scanned & blank pages are preserved as empty strings rather than dropped.
         let scanned = dir.path().join("scanned-turkish.pdf");
         fs::copy(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf/scanned-turkish.pdf"),
