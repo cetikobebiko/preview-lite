@@ -1,4 +1,6 @@
 <script>
+  import { untrack } from "svelte";
+
   const BASE_RULER_HEIGHT = 44;
   const MIN_RULER_HEIGHT = 24;
   const MAX_RULER_HEIGHT = 220;
@@ -79,13 +81,15 @@
   $effect(() => {
     if (!isActive || typeof window === "undefined") return;
 
-    const currentHeight = readViewportHeight();
-    viewportHeight = currentHeight;
-    if (!hasUserPosition) {
-      mouseY = Math.round(currentHeight / 2);
-    } else {
-      mouseY = clamp(mouseY, 0, currentHeight);
-    }
+    untrack(() => {
+      const currentHeight = readViewportHeight();
+      viewportHeight = currentHeight;
+      if (!hasUserPosition) {
+        mouseY = Math.round(currentHeight / 2);
+      } else {
+        mouseY = clamp(mouseY, 0, currentHeight);
+      }
+    });
 
     const handlePointerMove = (event) => {
       if (typeof event?.clientY !== "number" || !Number.isFinite(event.clientY)) return;

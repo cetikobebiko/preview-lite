@@ -73,6 +73,24 @@ describe("ReadingRuler", () => {
     expect(removeSpy).toHaveBeenCalledWith("resize", expect.any(Function));
     expect(removeSpy).toHaveBeenCalledWith("keydown", expect.any(Function), true);
 
+    // Re-activating after user pointer movement must not track mouseY or re-attach listeners on moves
+    await rerender({ isActive: true, scale: 1.0 });
+    await tick();
+    await fireEvent.mouseMove(window, { clientY: 220 });
+    await rerender({ isActive: false, scale: 1.0 });
+    await tick();
+    await rerender({ isActive: true, scale: 1.0 });
+    await tick();
+
+    addSpy.mockClear();
+    removeSpy.mockClear();
+    await fireEvent.mouseMove(window, { clientY: 260 });
+    await fireEvent.pointerMove(window, { clientY: 310 });
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    await tick();
+    expect(addSpy).not.toHaveBeenCalled();
+    expect(removeSpy).not.toHaveBeenCalled();
+
     unmount();
   });
 
