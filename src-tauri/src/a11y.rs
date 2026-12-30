@@ -1,3 +1,8 @@
+mod mcid;
+mod semantics;
+#[cfg(test)]
+mod tests_m35;
+
 use lopdf::{decode_text_string, Dictionary, Document, Object, ObjectId};
 use quick_xml::{events::Event, name::ResolveResult, reader::NsReader};
 use serde::{Deserialize, Serialize};
@@ -5,24 +10,38 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub const ACCESSIBILITY_AUDIT_SCHEMA_VERSION: &str = "accessibility-audit/2";
-pub const ACCESSIBILITY_AUDIT_VERSION: &str = "basic-accessibility-audit/1";
+pub const ACCESSIBILITY_AUDIT_VERSION: &str = "basic-accessibility-audit/2";
 pub const ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION: &str = "accessibility-structure/1";
 
 const MAX_STRUCTURE_DEPTH: usize = 128;
 const MAX_STRUCTURE_NODES: usize = 10_000;
 const MAX_VISITED_STRUCTURE_OBJECTS: usize = 8_192;
-const MAX_CHILDREN_PER_NODE: usize = 4_096;
-const MAX_EVIDENCE_PER_CHECK: usize = 32;
+pub(super) const MAX_CHILDREN_PER_NODE: usize = 4_096;
+pub(super) const MAX_EVIDENCE_PER_CHECK: usize = 32;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_CHARS: usize = 512;
+const MAX_PREVIEW_BYTES: usize = 2048;
+const MAX_MESSAGE_BYTES: usize = 2048;
 const MAX_XMP_BYTES: usize = 1024 * 1024;
 const MAX_REPORT_BYTES: usize = 1024 * 1024;
 const MAX_PDF_OBJECTS: usize = 100_000;
 const MAX_ROLE_MAP_ENTRIES: usize = 4_096;
 const MAX_PARENT_TREE_ENTRIES: usize = 50_000;
 const MAX_NUMBER_TREE_DEPTH: usize = 64;
-const MAX_REFERENCE_HOPS: usize = 32;
-const COOPERATIVE_DEADLINE: Duration = Duration::from_secs(12);
+pub(super) const MAX_REFERENCE_HOPS: usize = 32;
+pub(super) const MAX_CONTENT_PAGES: usize = 512;
+pub(super) const MAX_CONTENT_STREAMS_PER_PAGE: usize = 128;
+pub(super) const MAX_CONTENT_STREAM_BYTES_PER_PAGE: usize = 4 * 1024 * 1024;
+pub(super) const MAX_TOTAL_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CONTENT_OPERATORS_PER_PAGE: usize = 250_000;
+pub(super) const MAX_MARK_DEPTH: usize = 256;
+pub(super) const MAX_MCIDS_PER_PAGE: usize = 16_384;
+pub(super) const MAX_ANNOTS_PER_PAGE: usize = 4_096;
+pub(super) const MAX_TOTAL_ANNOTS: usize = 20_000;
+pub(super) const MAX_FORM_FIELD_DEPTH: usize = 64;
+pub(super) const MAX_ACROFORM_FIELDS: usize = 10_000;
+const MAX_WARNINGS: usize = 256;
+pub(super) const COOPERATIVE_DEADLINE: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -300,19 +319,80 @@ struct PendingNode {
     ancestors: HashSet<ObjectId>,
 }
 
-fn object_id_string(id: ObjectId) -> String {
+#[derive(Clone)]
+struct ParentElemContext {
+    object_id: Option<ObjectId>,
+    path: String,
+    page_id: Option<ObjectId>,
+    alt_text_state: AccessibilityTextState,
+}
+
+pub(super) struct StructureElementInfo {
+    pub(super) path: String,
+    pub(super) raw_type: Option<String>,
+    pub(super) mapped_type: Option<String>,
+    pub(super) alt_text_state: AccessibilityTextState,
+}
+
+#[derive(Clone)]
+pub(super) struct ObjrReferenceInfo {
+    pub(super) target_obj_id: ObjectId,
+    pub(super) objr_page_id: Option<ObjectId>,
+    pub(super) owner_elem_id: Option<ObjectId>,
+    pub(super) owner_path: String,
+    pub(super) owner_page_id: Option<ObjectId>,
+    pub(super) owner_alt_state: AccessibilityTextState,
+}
+
+pub(super) struct StructMcidOwner {
+    pub(super) owner_elem_id: Option<ObjectId>,
+    pub(super) owner_path: String,
+}
+
+#[derive(Default)]
+pub(super) struct StructureAuditIndex {
+    pub(super) elements_by_id: HashMap<ObjectId, StructureElementInfo>,
+    pub(super) mcids_by_page: HashMap<ObjectId, HashMap<i64, Vec<StructMcidOwner>>>,
+    pub(super) mcids_without_page: Vec<(String, Option<ObjectId>, i64)>,
+    pub(super) mcr_with_stm: Vec<(String, Option<ObjectId>)>,
+    pub(super) objr_by_target: HashMap<ObjectId, Vec<ObjrReferenceInfo>>,
+    pub(super) all_objrs: Vec<ObjrReferenceInfo>,
+}
+
+pub(super) fn object_id_string(id: ObjectId) -> String {
     format!("{} {} R", id.0, id.1)
 }
 
-fn bounded_preview(value: &str) -> String {
-    value
+pub(super) fn bounded_preview(value: &str) -> String {
+    let mut out = String::new();
+    for (chars, ch) in value
         .chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
-        .take(MAX_PREVIEW_CHARS)
-        .collect()
+        .enumerate()
+    {
+        if chars >= MAX_PREVIEW_CHARS || out.len() + ch.len_utf8() > MAX_PREVIEW_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
-fn text_value(object: Option<&Object>) -> (AccessibilityTextState, Option<String>) {
+pub(super) fn bounded_message(value: String) -> String {
+    let mut out = String::new();
+    for ch in value
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+    {
+        if out.len() + ch.len_utf8() > MAX_MESSAGE_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn text_value(object: Option<&Object>) -> (AccessibilityTextState, Option<String>) {
     let Some(object) = object else {
         return (AccessibilityTextState::Missing, None);
     };
@@ -336,7 +416,7 @@ fn text_value(object: Option<&Object>) -> (AccessibilityTextState, Option<String
     }
 }
 
-fn name_value(object: Option<&Object>) -> Option<String> {
+pub(super) fn name_value(object: Option<&Object>) -> Option<String> {
     object
         .and_then(|value| value.as_name().ok())
         .map(|value| bounded_preview(&String::from_utf8_lossy(value)))
@@ -353,7 +433,46 @@ fn resolve_object(doc: &Document, object: &Object) -> Result<(Object, Option<Obj
     }
 }
 
-fn direct_dictionary<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
+pub(super) fn resolve_object_chain<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
+    let mut current = object;
+    let mut visited = HashSet::new();
+    for _ in 0..=MAX_REFERENCE_HOPS {
+        match current {
+            Object::Reference(id) => {
+                if !visited.insert(*id) {
+                    return None;
+                }
+                current = doc.objects.get(id)?;
+            }
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+fn resolve_object_chain_with_id<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> Option<(&'a Object, Option<ObjectId>)> {
+    let mut current = object;
+    let mut last_id = None;
+    let mut visited = HashSet::new();
+    for _ in 0..=MAX_REFERENCE_HOPS {
+        match current {
+            Object::Reference(id) => {
+                if !visited.insert(*id) {
+                    return None;
+                }
+                last_id = Some(*id);
+                current = doc.objects.get(id)?;
+            }
+            other => return Some((other, last_id)),
+        }
+    }
+    None
+}
+
+pub(super) fn direct_dictionary<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
     let mut current = object;
     let mut visited = HashSet::new();
     for _ in 0..=MAX_REFERENCE_HOPS {
@@ -404,6 +523,9 @@ fn build_node(
     pending: PendingNode,
     budget: &mut TraversalBudget,
     page_indices: &HashMap<ObjectId, u32>,
+    role_map: &HashMap<String, String>,
+    parent_elem: Option<&ParentElemContext>,
+    index: &mut StructureAuditIndex,
 ) -> AccessibilityStructureNode {
     let occurrence_id = pending
         .object_id
@@ -427,7 +549,32 @@ fn build_node(
             None,
         );
         node.mcid = Some(mcid);
+        let inherited_pg = parent_elem.and_then(|parent| parent.page_id);
+        node.page_index = inherited_pg.and_then(|id| page_indices.get(&id).copied());
         node.association_status = "partial".to_string();
+        if mcid < 0 {
+            node.findings
+                .push(format!("Structure child has negative MCID {}", mcid));
+        } else if let Some(pg_id) = inherited_pg {
+            index
+                .mcids_by_page
+                .entry(pg_id)
+                .or_default()
+                .entry(mcid)
+                .or_default()
+                .push(StructMcidOwner {
+                    owner_elem_id: parent_elem.and_then(|parent| parent.object_id),
+                    owner_path: parent_elem
+                        .map(|parent| parent.path.clone())
+                        .unwrap_or_else(|| pending.path.clone()),
+                });
+        } else {
+            index.mcids_without_page.push((
+                pending.path.clone(),
+                parent_elem.and_then(|parent| parent.object_id),
+                mcid,
+            ));
+        }
         return node;
     }
     let Some(dictionary) = direct_dictionary(doc, &pending.object) else {
@@ -451,6 +598,10 @@ fn build_node(
     let (actual_text_state, actual_text_preview) = text_value(dictionary.get(b"ActualText").ok());
     let (language_state, language_preview) = text_value(dictionary.get(b"Lang").ok());
     let mcid = dictionary.get(b"MCID").and_then(Object::as_i64).ok();
+    let own_page_id = dictionary
+        .get(b"Pg")
+        .and_then(Object::as_reference)
+        .ok();
     let mut findings = Vec::new();
     let mut children = Vec::new();
     if matches!(kind, AccessibilityStructureNodeKind::MarkedContentReference) {
@@ -465,6 +616,35 @@ fn build_node(
                 ));
             }
         }
+        if dictionary.has(b"Stm") {
+            index
+                .mcr_with_stm
+                .push((pending.path.clone(), pending.object_id));
+        } else if let Some(mcid_val) = mcid {
+            let effective_pg = own_page_id.or_else(|| parent_elem.and_then(|parent| parent.page_id));
+            if mcid_val < 0 {
+                findings.push(format!("MCR has negative MCID {}", mcid_val));
+            } else if let Some(pg_id) = effective_pg {
+                index
+                    .mcids_by_page
+                    .entry(pg_id)
+                    .or_default()
+                    .entry(mcid_val)
+                    .or_default()
+                    .push(StructMcidOwner {
+                        owner_elem_id: parent_elem.and_then(|parent| parent.object_id),
+                        owner_path: parent_elem
+                            .map(|parent| parent.path.clone())
+                            .unwrap_or_else(|| pending.path.clone()),
+                    });
+            } else {
+                index.mcids_without_page.push((
+                    pending.path.clone(),
+                    parent_elem.and_then(|parent| parent.object_id),
+                    mcid_val,
+                ));
+            }
+        }
     }
     if matches!(kind, AccessibilityStructureNodeKind::ObjectReference) {
         match dictionary.get(b"Obj") {
@@ -472,10 +652,48 @@ fn build_node(
                 "OBJR has dangling Obj reference {}",
                 object_id_string(*id)
             )),
-            Ok(Object::Reference(_)) => {}
+            Ok(Object::Reference(id)) => {
+                let info = ObjrReferenceInfo {
+                    target_obj_id: *id,
+                    objr_page_id: own_page_id,
+                    owner_elem_id: parent_elem.and_then(|parent| parent.object_id),
+                    owner_path: parent_elem
+                        .map(|parent| parent.path.clone())
+                        .unwrap_or_else(|| pending.path.clone()),
+                    owner_page_id: parent_elem.and_then(|parent| parent.page_id),
+                    owner_alt_state: parent_elem
+                        .map_or(AccessibilityTextState::Missing, |parent| parent.alt_text_state),
+                };
+                index.objr_by_target.entry(*id).or_default().push(info.clone());
+                index.all_objrs.push(info);
+            }
             _ => findings.push("OBJR is missing a resolvable Obj reference".to_string()),
         }
     }
+    let current_parent_ctx = if matches!(kind, AccessibilityStructureNodeKind::StructureElement) {
+        let mapped_for_index = raw_type
+            .as_deref()
+            .map(|raw| resolve_mapped_role_name(raw, role_map));
+        if let Some(id) = pending.object_id {
+            index
+                .elements_by_id
+                .entry(id)
+                .or_insert_with(|| StructureElementInfo {
+                    path: pending.path.clone(),
+                    raw_type: raw_type.clone(),
+                    mapped_type: mapped_for_index,
+                    alt_text_state,
+                });
+        }
+        Some(ParentElemContext {
+            object_id: pending.object_id,
+            path: pending.path.clone(),
+            page_id: own_page_id,
+            alt_text_state,
+        })
+    } else {
+        None
+    };
     if matches!(
         kind,
         AccessibilityStructureNodeKind::StructureElement
@@ -496,8 +714,8 @@ fn build_node(
                 }
                 value => vec![value],
             };
-            for (index, candidate) in candidates.into_iter().enumerate() {
-                let child_path = format!("{}/K[{}]", pending.path, index);
+            for (index_pos, candidate) in candidates.into_iter().enumerate() {
+                let child_path = format!("{}/K[{}]", pending.path, index_pos);
                 match resolve_object(doc, candidate) {
                     Ok((object, object_id)) => {
                         if let Some(id) = object_id {
@@ -531,6 +749,9 @@ fn build_node(
                             },
                             budget,
                             page_indices,
+                            role_map,
+                            current_parent_ctx.as_ref().or(parent_elem),
+                            index,
                         ));
                     }
                     Err(message) => {
@@ -555,11 +776,7 @@ fn build_node(
         raw_type: raw_type.clone(),
         mapped_type: raw_type,
         object_id: pending.object_id.map(object_id_string),
-        page_index: dictionary
-            .get(b"Pg")
-            .and_then(Object::as_reference)
-            .ok()
-            .and_then(|id| page_indices.get(&id).copied()),
+        page_index: own_page_id.and_then(|id| page_indices.get(&id).copied()),
         mcid,
         alt_text_state,
         alt_text_preview,
@@ -598,17 +815,26 @@ fn catalog(doc: &Document) -> Result<&Dictionary, String> {
 pub(crate) fn inspect_structure_tree_from_document(
     doc: &Document,
 ) -> Result<AccessibilityStructureInspection, String> {
+    inspect_structure_tree_with_index(doc).map(|(inspection, _)| inspection)
+}
+
+fn inspect_structure_tree_with_index(
+    doc: &Document,
+) -> Result<(AccessibilityStructureInspection, StructureAuditIndex), String> {
     let catalog = catalog(doc)?;
     let Some(root_object) = catalog.get(b"StructTreeRoot").ok() else {
-        return Ok(AccessibilityStructureInspection {
-            schema_version: ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION.to_string(),
-            inspection_version: "bounded-structure-inspection/1".to_string(),
-            root: None,
-            findings: vec!["Structure tree root is missing".to_string()],
-            warnings: Vec::new(),
-            truncated: false,
-            limitations: structure_limitations(),
-        });
+        return Ok((
+            AccessibilityStructureInspection {
+                schema_version: ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION.to_string(),
+                inspection_version: "bounded-structure-inspection/1".to_string(),
+                root: None,
+                findings: vec!["Structure tree root is missing".to_string()],
+                warnings: Vec::new(),
+                truncated: false,
+                limitations: structure_limitations(),
+            },
+            StructureAuditIndex::default(),
+        ));
     };
     let (root_object, root_id) = resolve_object(doc, root_object)?;
     let mut budget = TraversalBudget::new();
@@ -617,6 +843,8 @@ pub(crate) fn inspect_structure_tree_from_document(
         .into_iter()
         .filter_map(|(number, id)| number.checked_sub(1).map(|index| (id, index)))
         .collect::<HashMap<_, _>>();
+    let (role_map, role_findings, role_truncated) = role_map_from_root(doc, catalog);
+    let mut index = StructureAuditIndex::default();
     let mut root = build_node(
         doc,
         PendingNode {
@@ -628,9 +856,11 @@ pub(crate) fn inspect_structure_tree_from_document(
         },
         &mut budget,
         &page_indices,
+        &role_map,
+        None,
+        &mut index,
     );
     root.kind = AccessibilityStructureNodeKind::DocumentRoot;
-    let (role_map, role_findings, role_truncated) = role_map_from_root(doc, catalog);
     apply_role_mapping(&mut root, &role_map);
     root.findings.extend(role_findings);
     if role_truncated {
@@ -640,20 +870,23 @@ pub(crate) fn inspect_structure_tree_from_document(
             .push("RoleMap inspection was truncated".to_string());
     }
     let findings = collect_structure_findings(&root);
-    Ok(AccessibilityStructureInspection {
-        schema_version: ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION.to_string(),
-        inspection_version: "bounded-structure-inspection/1".to_string(),
-        root: Some(root),
-        findings,
-        warnings: budget.warnings,
-        truncated: budget.truncated,
-        limitations: structure_limitations(),
-    })
+    Ok((
+        AccessibilityStructureInspection {
+            schema_version: ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION.to_string(),
+            inspection_version: "bounded-structure-inspection/1".to_string(),
+            root: Some(root),
+            findings,
+            warnings: budget.warnings,
+            truncated: budget.truncated,
+            limitations: structure_limitations(),
+        },
+        index,
+    ))
 }
 
 fn structure_limitations() -> Vec<String> {
     vec![
-        "Full marked-content sequence validation across page and Form XObject content streams is not implemented".to_string(),
+        "Page-level marked-content MCID sequences are audited, while nested Form XObject inner streams and MCR /Stm references remain partial/uninspected".to_string(),
         "PDF/UA-2 namespace and MathML semantics are only inventoried, not fully validated".to_string(),
     ]
 }
@@ -773,6 +1006,24 @@ fn is_common_standard_structure_type(value: &str) -> bool {
     )
 }
 
+fn resolve_mapped_role_name(raw: &str, role_map: &HashMap<String, String>) -> String {
+    if is_common_standard_structure_type(raw) {
+        return raw.to_string();
+    }
+    let mut current = raw.to_string();
+    let mut seen = HashSet::new();
+    while let Some(target) = role_map.get(&current) {
+        if !seen.insert(current.clone()) || seen.len() > MAX_ROLE_MAP_ENTRIES {
+            break;
+        }
+        current = target.clone();
+        if is_common_standard_structure_type(&current) {
+            return current;
+        }
+    }
+    "unmapped".to_string()
+}
+
 fn apply_role_mapping(node: &mut AccessibilityStructureNode, role_map: &HashMap<String, String>) {
     if matches!(node.kind, AccessibilityStructureNodeKind::StructureElement) {
         match node.raw_type.clone() {
@@ -828,7 +1079,7 @@ fn role_mapping_findings(root: Option<&AccessibilityStructureNode>) -> Vec<Acces
             {
                 let mut item = evidence(finding.clone());
                 item.object_id = node.object_id.clone();
-                item.structure_path = Some(node.id.clone());
+                item.structure_path = Some(bounded_message(node.id.clone()));
                 result.push(item);
                 if result.len() >= MAX_EVIDENCE_PER_CHECK {
                     return result;
@@ -840,18 +1091,86 @@ fn role_mapping_findings(root: Option<&AccessibilityStructureNode>) -> Vec<Acces
     result
 }
 
-struct ParentTreeInspection {
-    result: AccessibilityCheckResult,
-    evidence: Vec<AccessibilityEvidence>,
-    truncated: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ParentTreeArrayItem {
+    StructElem(ObjectId),
+    Null,
+    Invalid,
 }
 
-fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspection {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ParentTreeEntry {
+    Array(Vec<ParentTreeArrayItem>),
+    StructElem(ObjectId),
+    DirectDict,
+    Null,
+    Invalid,
+}
+
+pub(super) struct ParentTreeInspection {
+    pub(super) result: AccessibilityCheckResult,
+    pub(super) evidence: Vec<AccessibilityEvidence>,
+    pub(super) truncated: bool,
+    pub(super) entries: HashMap<i64, ParentTreeEntry>,
+}
+
+fn parse_parent_tree_array(
+    doc: &Document,
+    items: &[Object],
+    findings: &mut Vec<AccessibilityEvidence>,
+    truncated: &mut bool,
+) -> ParentTreeEntry {
+    if items.len() > MAX_MCIDS_PER_PAGE {
+        *truncated = true;
+        if findings.len() < MAX_EVIDENCE_PER_CHECK {
+            findings.push(evidence(format!(
+                "ParentTree array length {} exceeds limit {}",
+                items.len(),
+                MAX_MCIDS_PER_PAGE
+            )));
+        }
+    }
+    let mut parsed = Vec::with_capacity(items.len().min(MAX_MCIDS_PER_PAGE));
+    for item in items.iter().take(MAX_MCIDS_PER_PAGE) {
+        match item {
+            Object::Reference(id) => {
+                if doc.get_object(*id).is_err() {
+                    if findings.len() < MAX_EVIDENCE_PER_CHECK {
+                        findings.push(evidence(format!(
+                            "Dangling ParentTree array value {}",
+                            object_id_string(*id)
+                        )));
+                    }
+                    parsed.push(ParentTreeArrayItem::Invalid);
+                } else {
+                    parsed.push(ParentTreeArrayItem::StructElem(*id));
+                }
+            }
+            Object::Null => parsed.push(ParentTreeArrayItem::Null),
+            _ => {
+                if findings.len() < MAX_EVIDENCE_PER_CHECK {
+                    findings.push(evidence(
+                        "ParentTree array value is neither a reference nor null",
+                    ));
+                }
+                parsed.push(ParentTreeArrayItem::Invalid);
+            }
+        }
+    }
+    ParentTreeEntry::Array(parsed)
+}
+
+fn inspect_parent_tree(
+    doc: &Document,
+    catalog: &Dictionary,
+    started: Instant,
+) -> ParentTreeInspection {
     let Some(root) = structure_root_dictionary(doc, catalog) else {
         return ParentTreeInspection {
             result: AccessibilityCheckResult::NotApplicable,
             evidence: Vec::new(),
             truncated: false,
+            entries: HashMap::new(),
         };
     };
     let Some(parent_tree) = root.get(b"ParentTree").ok() else {
@@ -859,15 +1178,24 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
             result: AccessibilityCheckResult::Fail,
             evidence: vec![evidence("StructTreeRoot ParentTree is missing")],
             truncated: false,
+            entries: HashMap::new(),
         };
     };
     let mut stack = vec![(parent_tree.clone(), 0usize)];
     let mut visited = HashSet::new();
     let mut keys = HashSet::new();
+    let mut parent_entries: HashMap<i64, ParentTreeEntry> = HashMap::new();
     let mut findings = Vec::new();
     let mut entries = 0usize;
     let mut truncated = false;
     while let Some((candidate, depth)) = stack.pop() {
+        if started.elapsed() >= COOPERATIVE_DEADLINE {
+            findings.push(evidence(
+                "Accessibility inspection cooperative deadline reached",
+            ));
+            truncated = true;
+            break;
+        }
         if depth > MAX_NUMBER_TREE_DEPTH {
             findings.push(evidence("ParentTree number-tree depth limit reached"));
             truncated = true;
@@ -894,13 +1222,17 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
             continue;
         };
         if let Ok(nums) = dictionary.get(b"Nums") {
-            let Ok(values) = nums.as_array() else {
+            let Ok(values) = resolve_object_chain(doc, nums)
+                .unwrap_or(nums)
+                .as_array()
+            else {
                 findings.push(evidence("ParentTree Nums is not an array"));
                 continue;
             };
             if values.len() % 2 != 0 {
                 findings.push(evidence("ParentTree Nums has an odd item count"));
             }
+            let mut prev_key: Option<i64> = None;
             for pair in values.chunks(2) {
                 if pair.len() != 2 {
                     break;
@@ -914,48 +1246,85 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
                     truncated = true;
                     break;
                 }
-                match pair[0].as_i64() {
+                let parsed_key = match pair[0].as_i64() {
                     Ok(key) if key >= 0 => {
-                        if !keys.insert(key) {
+                        if let Some(prev) = prev_key {
+                            if key < prev && findings.len() < MAX_EVIDENCE_PER_CHECK {
+                                findings.push(evidence(format!(
+                                    "ParentTree Nums key {} is out of ascending order after {}",
+                                    key, prev
+                                )));
+                            }
+                        }
+                        prev_key = Some(key);
+                        if !keys.insert(key) && findings.len() < MAX_EVIDENCE_PER_CHECK {
                             findings
                                 .push(evidence(format!("ParentTree key {} is duplicated", key)));
                         }
+                        Some(key)
                     }
-                    _ => findings.push(evidence("ParentTree key is not a non-negative integer")),
-                }
-                match &pair[1] {
-                    Object::Reference(id) if doc.get_object(*id).is_err() => {
-                        findings.push(evidence(format!(
-                            "Dangling ParentTree value {}",
-                            object_id_string(*id)
-                        )))
+                    _ => {
+                        if findings.len() < MAX_EVIDENCE_PER_CHECK {
+                            findings.push(evidence(
+                                "ParentTree key is not a non-negative integer",
+                            ));
+                        }
+                        None
                     }
-                    Object::Array(items) => {
-                        for item in items {
-                            if let Object::Reference(id) = item {
-                                if doc.get_object(*id).is_err() {
-                                    findings.push(evidence(format!(
-                                        "Dangling ParentTree array value {}",
-                                        object_id_string(*id)
-                                    )));
-                                }
-                            } else if !matches!(item, Object::Null) {
+                };
+                let entry_value = match &pair[1] {
+                    Object::Reference(id) => match resolve_object_chain_with_id(doc, &pair[1]) {
+                        None => {
+                            if findings.len() < MAX_EVIDENCE_PER_CHECK {
+                                findings.push(evidence(format!(
+                                    "Dangling ParentTree value {}",
+                                    object_id_string(*id)
+                                )));
+                            }
+                            ParentTreeEntry::Invalid
+                        }
+                        Some((Object::Array(items), _)) => {
+                            parse_parent_tree_array(doc, items, &mut findings, &mut truncated)
+                        }
+                        Some((Object::Dictionary(_), resolved_id)) => resolved_id
+                            .map(ParentTreeEntry::StructElem)
+                            .unwrap_or(ParentTreeEntry::DirectDict),
+                        Some((Object::Null, _)) => ParentTreeEntry::Null,
+                        Some(_) => {
+                            if findings.len() < MAX_EVIDENCE_PER_CHECK {
                                 findings.push(evidence(
-                                    "ParentTree array value is neither a reference nor null",
+                                    "ParentTree value has an unsupported type",
                                 ));
                             }
+                            ParentTreeEntry::Invalid
                         }
+                    },
+                    Object::Array(items) => {
+                        parse_parent_tree_array(doc, items, &mut findings, &mut truncated)
                     }
-                    Object::Reference(_) | Object::Null => {}
-                    _ => findings.push(evidence("ParentTree value has an unsupported type")),
+                    Object::Dictionary(_) => ParentTreeEntry::DirectDict,
+                    Object::Null => ParentTreeEntry::Null,
+                    _ => {
+                        if findings.len() < MAX_EVIDENCE_PER_CHECK {
+                            findings
+                                .push(evidence("ParentTree value has an unsupported type"));
+                        }
+                        ParentTreeEntry::Invalid
+                    }
+                };
+                if let Some(key) = parsed_key {
+                    parent_entries.entry(key).or_insert(entry_value);
                 }
-                if findings.len() >= MAX_EVIDENCE_PER_CHECK || truncated {
+                if truncated {
                     break;
                 }
             }
         }
         if let Ok(kids) = dictionary.get(b"Kids") {
-            match kids.as_array() {
+            match resolve_object_chain(doc, kids)
+                .unwrap_or(kids)
+                .as_array()
+            {
                 Ok(values) => {
                     if values.len() > MAX_CHILDREN_PER_NODE {
                         findings.push(evidence(format!(
@@ -969,6 +1338,7 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
                         values
                             .iter()
                             .take(MAX_CHILDREN_PER_NODE)
+                            .rev()
                             .cloned()
                             .map(|value| (value, depth + 1)),
                     );
@@ -976,55 +1346,133 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
                 Err(_) => findings.push(evidence("ParentTree Kids is not an array")),
             }
         }
-        if findings.len() >= MAX_EVIDENCE_PER_CHECK || truncated {
+        if truncated {
             break;
         }
     }
 
-    for (page_number, page_id) in doc.get_pages() {
+    let pages = doc.get_pages();
+    if pages.len() > MAX_CONTENT_PAGES {
+        truncated = true;
+        if findings.len() < MAX_EVIDENCE_PER_CHECK {
+            findings.push(evidence(format!(
+                "Page count {} exceeds the {} ParentTree page verification limit",
+                pages.len(),
+                MAX_CONTENT_PAGES
+            )));
+        }
+    }
+    for (page_number, page_id) in pages.into_iter().take(MAX_CONTENT_PAGES) {
+        if truncated || findings.len() >= MAX_EVIDENCE_PER_CHECK {
+            break;
+        }
         let Ok(page) = doc.get_dictionary(page_id) else {
             continue;
         };
         if let Ok(value) = page.get(b"StructParents") {
-            match value.as_i64() {
-                Ok(key) if key >= 0 && keys.contains(&key) => {}
-                Ok(key) if key >= 0 => {
-                    let mut item = evidence(format!(
-                        "Page StructParents key {} has no ParentTree entry",
-                        key
-                    ));
-                    item.page_index = page_number.checked_sub(1);
-                    findings.push(item);
-                }
+            match resolve_object_chain(doc, value)
+                .unwrap_or(value)
+                .as_i64()
+            {
+                Ok(key) if key >= 0 => match parent_entries.get(&key) {
+                    Some(ParentTreeEntry::Array(_)) => {}
+                    Some(_) => {
+                        let mut item = evidence(format!(
+                            "Page StructParents key {} does not resolve to a ParentTree array",
+                            key
+                        ));
+                        item.page_index = page_number.checked_sub(1);
+                        item.field = Some("/StructParents".to_string());
+                        findings.push(item);
+                    }
+                    None => {
+                        let mut item = evidence(format!(
+                            "Page StructParents key {} has no ParentTree entry",
+                            key
+                        ));
+                        item.page_index = page_number.checked_sub(1);
+                        item.field = Some("/StructParents".to_string());
+                        findings.push(item);
+                    }
+                },
                 _ => findings.push(evidence("Page StructParents is not a non-negative integer")),
             }
         }
+        for (xobj_name, sp_res) in mcid::form_xobject_struct_parents(doc, page_id) {
+            if findings.len() >= MAX_EVIDENCE_PER_CHECK {
+                break;
+            }
+            match sp_res {
+                Ok(key) => match parent_entries.get(&key) {
+                    Some(ParentTreeEntry::Array(_)) => {}
+                    Some(_) => {
+                        let mut item = evidence(format!(
+                            "Form XObject /{} StructParents key {} does not resolve to a ParentTree array",
+                            xobj_name, key
+                        ));
+                        item.page_index = page_number.checked_sub(1);
+                        item.field = Some("/StructParents".to_string());
+                        findings.push(item);
+                    }
+                    None => {
+                        let mut item = evidence(format!(
+                            "Form XObject /{} StructParents key {} has no ParentTree entry",
+                            xobj_name, key
+                        ));
+                        item.page_index = page_number.checked_sub(1);
+                        item.field = Some("/StructParents".to_string());
+                        findings.push(item);
+                    }
+                },
+                Err(()) => {
+                    let mut item = evidence(format!(
+                        "Form XObject /{} StructParents is not a non-negative integer",
+                        xobj_name
+                    ));
+                    item.page_index = page_number.checked_sub(1);
+                    item.field = Some("/StructParents".to_string());
+                    findings.push(item);
+                }
+            }
+        }
         if let Ok(annots) = page.get(b"Annots") {
-            let annotation_objects = match annots {
-                Object::Array(values) => Some(values.as_slice()),
-                Object::Reference(id) => doc
-                    .get_object(*id)
-                    .ok()
-                    .and_then(|value| value.as_array().ok())
-                    .map(Vec::as_slice),
+            let annotation_objects = match resolve_object_chain(doc, annots) {
+                Some(Object::Array(values)) => Some(values.as_slice()),
                 _ => None,
             };
             if let Some(annotation_objects) = annotation_objects {
-                for annotation in annotation_objects {
+                for annotation in annotation_objects.iter().take(MAX_ANNOTS_PER_PAGE) {
                     let Some(dictionary) = direct_dictionary(doc, annotation) else {
                         continue;
                     };
                     if let Ok(value) = dictionary.get(b"StructParent") {
-                        match value.as_i64() {
-                            Ok(key) if key >= 0 && keys.contains(&key) => {}
-                            Ok(key) if key >= 0 => {
-                                let mut item = evidence(format!(
-                                    "Annotation StructParent key {} has no ParentTree entry",
-                                    key
-                                ));
-                                item.page_index = page_number.checked_sub(1);
-                                findings.push(item);
-                            }
+                        match resolve_object_chain(doc, value)
+                            .unwrap_or(value)
+                            .as_i64()
+                        {
+                            Ok(key) if key >= 0 => match parent_entries.get(&key) {
+                                Some(
+                                    ParentTreeEntry::StructElem(_) | ParentTreeEntry::DirectDict,
+                                ) => {}
+                                Some(_) => {
+                                    let mut item = evidence(format!(
+                                        "Annotation StructParent key {} does not resolve to a StructElem dictionary",
+                                        key
+                                    ));
+                                    item.page_index = page_number.checked_sub(1);
+                                    item.field = Some("/StructParent".to_string());
+                                    findings.push(item);
+                                }
+                                None => {
+                                    let mut item = evidence(format!(
+                                        "Annotation StructParent key {} has no ParentTree entry",
+                                        key
+                                    ));
+                                    item.page_index = page_number.checked_sub(1);
+                                    item.field = Some("/StructParent".to_string());
+                                    findings.push(item);
+                                }
+                            },
                             _ => findings.push(evidence(
                                 "Annotation StructParent is not a non-negative integer",
                             )),
@@ -1035,9 +1483,6 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
                     }
                 }
             }
-        }
-        if findings.len() >= MAX_EVIDENCE_PER_CHECK {
-            break;
         }
     }
     ParentTreeInspection {
@@ -1050,6 +1495,7 @@ fn inspect_parent_tree(doc: &Document, catalog: &Dictionary) -> ParentTreeInspec
         },
         evidence: findings,
         truncated,
+        entries: parent_entries,
     }
 }
 
@@ -1092,7 +1538,11 @@ fn xmp_facts(doc: &Document, catalog: &Dictionary) -> XmpFacts {
             }
         }
         Err(error) => {
-            let warning = if error.to_string().to_ascii_lowercase().contains("limit") {
+            let warning = if matches!(
+                error,
+                lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })
+            ) || error.to_string().to_ascii_lowercase().contains("limit")
+            {
                 "Decoded XMP exceeds the audit limit"
             } else {
                 "XMP stream could not be decoded"
@@ -1182,7 +1632,7 @@ fn parse_xmp(xml: &str) -> XmpFacts {
     facts
 }
 
-fn standard(standard: &str, clause: &str) -> AccessibilityStandardReference {
+pub(super) fn standard(standard: &str, clause: &str) -> AccessibilityStandardReference {
     AccessibilityStandardReference {
         standard: standard.to_string(),
         clause: clause.to_string(),
@@ -1191,7 +1641,7 @@ fn standard(standard: &str, clause: &str) -> AccessibilityStandardReference {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check(
+pub(super) fn check(
     id: &str,
     title: &str,
     category: &str,
@@ -1216,18 +1666,18 @@ fn check(
     }
 }
 
-fn evidence(message: impl Into<String>) -> AccessibilityEvidence {
+pub(super) fn evidence(message: impl Into<String>) -> AccessibilityEvidence {
     AccessibilityEvidence {
         object_id: None,
         page_index: None,
         structure_path: None,
         field: None,
-        message: message.into(),
+        message: bounded_message(message.into()),
         value_preview: None,
     }
 }
 
-fn has_nonempty_text(state: AccessibilityTextState) -> bool {
+pub(super) fn has_nonempty_text(state: AccessibilityTextState) -> bool {
     state == AccessibilityTextState::Present
 }
 
@@ -1297,17 +1747,22 @@ pub(crate) fn valid_language_tag(value: Option<&str>) -> bool {
 }
 
 pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAuditReport {
-    let inspection = inspect_structure_tree_from_document(doc).unwrap_or_else(|message| {
-        AccessibilityStructureInspection {
-            schema_version: ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION.to_string(),
-            inspection_version: "bounded-structure-inspection/1".to_string(),
-            root: None,
-            findings: vec![message],
-            warnings: Vec::new(),
-            truncated: false,
-            limitations: structure_limitations(),
-        }
-    });
+    let audit_started = Instant::now();
+    let (inspection, structure_index) =
+        inspect_structure_tree_with_index(doc).unwrap_or_else(|message| {
+            (
+                AccessibilityStructureInspection {
+                    schema_version: ACCESSIBILITY_STRUCTURE_SCHEMA_VERSION.to_string(),
+                    inspection_version: "bounded-structure-inspection/1".to_string(),
+                    root: None,
+                    findings: vec![message],
+                    warnings: Vec::new(),
+                    truncated: false,
+                    limitations: structure_limitations(),
+                },
+                StructureAuditIndex::default(),
+            )
+        });
     let catalog = catalog(doc).ok();
     let xmp = catalog
         .map(|value| xmp_facts(doc, value))
@@ -1613,17 +2068,31 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
         vec!["PDF/UA-2 namespace semantics are not fully implemented".to_string()],
     ));
     let parent_tree = catalog
-        .map(|value| inspect_parent_tree(doc, value))
+        .map(|value| inspect_parent_tree(doc, value, audit_started))
         .unwrap_or(ParentTreeInspection {
             result: AccessibilityCheckResult::Indeterminate,
             evidence: vec![evidence("Catalog could not be read")],
             truncated: false,
+            entries: HashMap::new(),
         });
     let parent_tree_truncated = parent_tree.truncated;
-    checks.push(check("structure.parent-tree", "Parent tree associations", "structure", parent_tree.result,
-        AccessibilitySeverity::Major, AccessibilityAutomation::Machine, parent_tree.evidence,
-        vec![standard("ISO 32000-1 / ISO 32000-2", "Parent tree and structure associations")],
-        vec!["This check validates the number-tree and declared StructParent(s) lookups, not full content-stream MCID sequences".to_string()]));
+    checks.push(check(
+        "structure.parent-tree",
+        "Parent tree associations",
+        "structure",
+        parent_tree.result,
+        AccessibilitySeverity::Major,
+        AccessibilityAutomation::Machine,
+        parent_tree.evidence.clone(),
+        vec![standard(
+            "ISO 32000-1 / ISO 32000-2",
+            "Parent tree and structure associations",
+        )],
+        vec![
+            "Validates number-tree integrity, /Nums ordering, page/Form XObject /StructParents arrays, and annotation /StructParent StructElem lookups"
+                .to_string(),
+        ],
+    ));
     let (figures, invalid_figures) = count_figure_states(inspection.root.as_ref());
     checks.push(check(
         "structure.figure-alternative-description",
@@ -1648,12 +2117,30 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
         ],
         vec!["Alternative-description quality and context require human review".to_string()],
     ));
+
+    let content_assoc = mcid::audit_content_associations(
+        doc,
+        facts.has_structure_tree,
+        inspection.truncated,
+        &structure_index,
+        &parent_tree,
+        audit_started,
+    );
+    checks.push(content_assoc.check);
+
+    let semantics_audit = semantics::audit_annotations_and_forms(
+        doc,
+        catalog,
+        facts.has_structure_tree,
+        inspection.truncated,
+        &structure_index,
+        &parent_tree,
+        audit_started,
+    );
+    checks.extend(semantics_audit.annotation_checks);
+    checks.extend(semantics_audit.form_checks);
+
     for (id, title, category) in [
-        (
-            "structure.content-association",
-            "Marked-content associations",
-            "structure",
-        ),
         (
             "structure.heading-consistency",
             "Heading structure",
@@ -1664,33 +2151,6 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
             "structure.table-consistency",
             "Table structure",
             "structure",
-        ),
-        (
-            "annotations.structure-association",
-            "Annotation structure associations",
-            "annotations",
-        ),
-        (
-            "annotations.inventory",
-            "Annotation inventory",
-            "annotations",
-        ),
-        (
-            "annotations.tab-order",
-            "Page annotation tab order",
-            "annotations",
-        ),
-        (
-            "annotations.alternative-description",
-            "Annotation alternative descriptions",
-            "annotations",
-        ),
-        ("forms.inventory", "Interactive form inventory", "forms"),
-        ("forms.accessible-name", "Form accessible names", "forms"),
-        (
-            "forms.widget-association",
-            "Form widget structure associations",
-            "forms",
         ),
         ("text.availability", "Extractable text availability", "text"),
         ("text.unicode-mapping", "Unicode character mapping", "text"),
@@ -1726,17 +2186,33 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
         .map(|item| item.id.clone())
         .collect::<Vec<_>>();
     let mut incomplete_check_ids = Vec::new();
+    let mut push_incomplete = |id: &str| {
+        if !incomplete_check_ids.iter().any(|existing| existing == id) {
+            incomplete_check_ids.push(id.to_string());
+        }
+    };
+    for item in &checks {
+        if item.result == AccessibilityCheckResult::Indeterminate {
+            push_incomplete(&item.id);
+        }
+    }
     if inspection.truncated {
-        incomplete_check_ids.push("structure.integrity".to_string());
+        push_incomplete("structure.integrity");
     }
     if parent_tree_truncated {
-        incomplete_check_ids.push("structure.parent-tree".to_string());
+        push_incomplete("structure.parent-tree");
+    }
+    if content_assoc.incomplete {
+        push_incomplete("structure.content-association");
+    }
+    for id in &semantics_audit.incomplete_ids {
+        push_incomplete(id);
     }
     if doc.objects.len() > MAX_PDF_OBJECTS {
-        incomplete_check_ids.push("document.pdf-version".to_string());
+        push_incomplete("document.pdf-version");
     }
     if facts.xmp_title == AccessibilityTextState::Invalid {
-        incomplete_check_ids.push("metadata.document-title".to_string());
+        push_incomplete("metadata.document-title");
     }
     if matches!(
         profile,
@@ -1744,9 +2220,13 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
             | AccessibilityReferenceProfile::Undetermined
             | AccessibilityReferenceProfile::UnsupportedPdfVersion
     ) {
-        incomplete_check_ids.push("document.pdf-version".to_string());
+        push_incomplete("document.pdf-version");
     }
-    let incomplete = !incomplete_check_ids.is_empty();
+    let truncated = inspection.truncated
+        || parent_tree_truncated
+        || content_assoc.truncated
+        || semantics_audit.truncated;
+    let incomplete = !incomplete_check_ids.is_empty() || truncated;
     let findings = checks.iter().any(|item| {
         matches!(
             item.result,
@@ -1760,15 +2240,32 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
     } else {
         AccessibilitySummaryStatus::NoFindingsInImplementedChecks
     };
-    let mut warnings = inspection.warnings.clone();
+    let mut warnings = Vec::new();
+    let mut push_warning = |warning: String| {
+        let bounded = bounded_message(warning);
+        if warnings.len() < MAX_WARNINGS.saturating_sub(1)
+            && !warnings.iter().any(|existing| existing == &bounded)
+        {
+            warnings.push(bounded);
+        }
+    };
+    for warning in &inspection.warnings {
+        push_warning(warning.clone());
+    }
+    for warning in content_assoc.warnings {
+        push_warning(warning);
+    }
+    for warning in semantics_audit.warnings {
+        push_warning(warning);
+    }
     if doc.objects.len() > MAX_PDF_OBJECTS {
-        warnings.push(format!(
+        push_warning(format!(
             "PDF object count exceeds the {} audit limit",
             MAX_PDF_OBJECTS
         ));
     }
     if let Some(warning) = xmp.warning {
-        warnings.push(warning);
+        push_warning(warning);
     }
     warnings.push(
         "This basic audit does not establish PDF/UA conformance or document accessibility"
@@ -1801,15 +2298,21 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
                 },
                 AccessibilityCategoryCoverage {
                     category: "annotations".to_string(),
-                    status: "not_checked".to_string(),
+                    status: "partial".to_string(),
                     limitations: vec![
-                        "Detailed annotation semantics are not implemented".to_string()
+                        "Annotation appearance/visual correlation with PDFium is not implemented"
+                            .to_string(),
+                        "Link purpose and description quality require human review".to_string(),
                     ],
                 },
                 AccessibilityCategoryCoverage {
                     category: "forms".to_string(),
-                    status: "not_checked".to_string(),
-                    limitations: vec!["Detailed form semantics are not implemented".to_string()],
+                    status: "partial".to_string(),
+                    limitations: vec![
+                        "Dynamic and hybrid XFA form semantics are not supported".to_string(),
+                        "Form instructions, error handling, and keyboard order require human review"
+                            .to_string(),
+                    ],
                 },
                 AccessibilityCategoryCoverage {
                     category: "text".to_string(),
@@ -1833,7 +2336,7 @@ pub(crate) fn audit_accessibility_document(doc: &Document) -> AccessibilityAudit
         },
         human_review,
         warnings,
-        truncated: inspection.truncated || parent_tree_truncated,
+        truncated,
     };
     enforce_report_size(&mut report, MAX_REPORT_BYTES);
     report
@@ -2742,19 +3245,25 @@ mod tests {
             .human_review
             .iter()
             .any(|item| item.id == "human.color-contrast"));
+        assert_eq!(report.coverage.implemented_check_ids.len(), 20);
+        assert_eq!(report.coverage.not_implemented_check_ids.len(), 6);
+        assert_eq!(
+            report.coverage.machine_check_count as usize,
+            report.coverage.implemented_check_ids.len()
+        );
         assert!(
             report
                 .coverage
                 .categories
                 .iter()
                 .any(|category| category.category == "annotations"
-                    && category.status == "not_checked")
+                    && category.status == "partial")
         );
         assert!(report
             .coverage
             .categories
             .iter()
-            .any(|category| category.category == "forms" && category.status == "not_checked"));
+            .any(|category| category.category == "forms" && category.status == "partial"));
         assert!(report
             .coverage
             .categories
