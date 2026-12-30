@@ -225,3 +225,147 @@ describe("A11yPanel structure-tag action (Prompt 13A)", () => {
     expect(readOnly.queryByText("Add structure tags…")).toBeNull();
   });
 });
+
+describe("A11yPanel MCID, annotation and form semantics (Madde 35)", () => {
+  it("renders structured evidence as safe plain text, filters checks, and separates indeterminate/not_checked/human_review", async () => {
+    const value = report("audit_incomplete");
+    value.auditVersion = "basic-accessibility-audit/2";
+    value.truncated = true;
+    value.checks = [
+      {
+        id: "structure.content-association",
+        title: "Marked-content associations",
+        category: "structure",
+        result: "fail",
+        severity: "major",
+        automation: "machine",
+        evidence: [{
+          objectId: "12 0 R",
+          pageIndex: 1,
+          structurePath: "StructTreeRoot/K[0]",
+          field: "MCID",
+          message: "Orphan content MCID 4 not referenced by StructTreeRoot",
+          valuePreview: "<script>alert(1)</script>",
+        }],
+        standardReferences: [{ standard: "ISO 14289-1:2014", clause: "7.1", referenceType: "derived_requirement" }],
+        conformanceClaim: false,
+        notes: [],
+      },
+      {
+        id: "annotations.tab-order",
+        title: "Page annotation tab order",
+        category: "annotations",
+        result: "fail",
+        severity: "major",
+        automation: "machine",
+        evidence: [{
+          objectId: "4 0 R",
+          pageIndex: 0,
+          structurePath: null,
+          field: "/Tabs",
+          message: "Page does not specify /Tabs /S",
+          valuePreview: "/R",
+        }],
+        standardReferences: [],
+        conformanceClaim: false,
+        notes: [],
+      },
+      {
+        id: "forms.inventory",
+        title: "Interactive form inventory",
+        category: "forms",
+        result: "indeterminate",
+        severity: "info",
+        automation: "machine",
+        evidence: [{
+          objectId: null,
+          pageIndex: null,
+          structurePath: null,
+          field: "/XFA",
+          message: "XFA form detected; semantic checks are incomplete",
+          valuePreview: null,
+        }],
+        standardReferences: [],
+        conformanceClaim: false,
+        notes: [],
+      },
+      {
+        id: "forms.tab-order",
+        title: "Form page tab order",
+        category: "forms",
+        result: "pass",
+        severity: "major",
+        automation: "machine",
+        evidence: [],
+        standardReferences: [],
+        conformanceClaim: false,
+        notes: [],
+      },
+      {
+        id: "text.availability",
+        title: "Extractable text availability",
+        category: "text",
+        result: "not_checked",
+        severity: "info",
+        automation: "machine",
+        evidence: [],
+        standardReferences: [],
+        conformanceClaim: false,
+        notes: ["Explicitly outside implemented machine-check coverage"],
+      },
+    ];
+    value.coverage = {
+      implementedCheckIds: ["structure.content-association", "annotations.tab-order", "forms.inventory", "forms.tab-order"],
+      notImplementedCheckIds: ["text.availability"],
+      incompleteCheckIds: ["forms.inventory"],
+      categories: [
+        { category: "structure", status: "partial", limitations: ["Nested Form XObject content streams are not fully traversed"] },
+        { category: "annotations", status: "partial", limitations: ["Link purpose requires human review"] },
+        { category: "forms", status: "partial", limitations: ["XFA form semantics are not supported"] },
+        { category: "text", status: "not_checked", limitations: ["Text availability is not implemented"] },
+      ],
+      limitations: ["Human review is required"],
+    };
+    value.humanReview = [
+      { id: "human.link-purpose", title: "Link purpose", category: "annotations", result: "human_review_required", applies: true, notes: ["Verify link text describes destination"] },
+    ];
+    auditSessionAccessibility.mockResolvedValue(value);
+    getSessionStructureTree.mockResolvedValue(structure());
+
+    const view = render(A11yPanel, { props: { sessionId: "m35", contentGeneration: 3 } });
+    await waitFor(() => expect(view.getByText("Audit incomplete")).toBeTruthy());
+    expect(view.getByText("Indeterminate: 1")).toBeTruthy();
+    expect(view.getByTestId("a11y-truncated-notice")).toBeTruthy();
+
+    await fireEvent.click(view.getByRole("tab", { name: "Checks" }));
+    expect(view.getByText(/Page 2 · Field MCID · Object 12 0 R · StructTreeRoot\/K\[0\]/)).toBeTruthy();
+    expect(view.getByText("<script>alert(1)</script>")).toBeTruthy();
+    expect(view.container.querySelector("script")).toBeNull();
+    expect(view.getByText(/Page 1 · Field \/Tabs · Object 4 0 R/)).toBeTruthy();
+
+    await fireEvent.click(view.getByRole("button", { name: "Not checked" }));
+    expect(view.getByText("Extractable text availability")).toBeTruthy();
+    expect(view.queryByText("Marked-content associations")).toBeNull();
+
+    await fireEvent.click(view.getByRole("button", { name: "Indeterminate" }));
+    expect(view.getByText("Interactive form inventory")).toBeTruthy();
+    expect(view.queryByText("Form page tab order")).toBeNull();
+
+    await fireEvent.click(view.getByRole("button", { name: "All" }));
+    await fireEvent.click(view.getByRole("button", { name: "Forms" }));
+    expect(view.getByText("Interactive form inventory")).toBeTruthy();
+    expect(view.getByText("Form page tab order")).toBeTruthy();
+    expect(view.queryByText("Page annotation tab order")).toBeNull();
+
+    await fireEvent.click(view.getByRole("tab", { name: "Coverage" }));
+    expect(view.getByText("Audit version: basic-accessibility-audit/2")).toBeTruthy();
+    expect(view.getByText("Incomplete checks")).toBeTruthy();
+    expect(view.getByText("forms.inventory")).toBeTruthy();
+    expect(view.getByText("XFA form semantics are not supported")).toBeTruthy();
+    expect(view.getByText("Nested Form XObject content streams are not fully traversed")).toBeTruthy();
+    expect(view.getByText("Audit output was truncated by a safety budget.")).toBeTruthy();
+
+    await fireEvent.click(view.getByRole("tab", { name: "Review" }));
+    expect(view.getByText("Verify link text describes destination")).toBeTruthy();
+  });
+});

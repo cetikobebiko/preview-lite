@@ -38,7 +38,12 @@ describe("basic accessibility audit architecture", () => {
     expect(session).not.toMatch(/fn validate_session_pdf_ua|fn update_session_alt_text/);
     expect(ipc).not.toMatch(/ValidatePdfUa|PdfUaValidation/);
     expect(panel).not.toMatch(/report\.score|\/100|Screen Reader Preview|Save Changes|Auto-Tag/);
+    expect(panel).not.toMatch(/\{@html\b|^\s*\$:|export\s+let\b/m);
     expect(tree).not.toMatch(/draggable|dragstart|dragover|drop|nodeReorder|canReorder/);
+    expect(tree).not.toMatch(/\{@html\b|^\s*\$:|export\s+let\b/m);
+    const schemas = read("src/features/accessibility/accessibilitySchemas.js");
+    expect(schemas).toMatch(/conformanceClaim !== false/);
+    expect(schemas).toMatch(/categoryStatuses/);
     expect(existsSync(resolve(root, "src/components/ReadingOrderOverlay.svelte"))).toBe(false);
     expect(workspacePanels).toMatch(/ui\.panels\.a11y && isPdf/);
   });

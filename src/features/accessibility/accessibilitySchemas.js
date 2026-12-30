@@ -20,6 +20,7 @@ const results = new Set(["pass", "fail", "warning", "not_applicable", "not_check
 const severities = new Set(["info", "minor", "major", "critical"]);
 const automations = new Set(["machine", "mixed", "human"]);
 const textStates = new Set(["missing", "empty", "whitespace_only", "present", "invalid"]);
+const categoryStatuses = new Set(["implemented", "partial", "incomplete", "not_checked"]);
 const nodeKinds = new Set(["document_root", "structure_element", "marked_content_reference", "object_reference", "mcid", "unknown"]);
 
 function fail(path, message) { throw new TypeError(`${path}: ${message}`); }
@@ -101,18 +102,36 @@ export function normalizeAccessibilityAuditReport(raw) {
   const report = object(raw, "report", ["schemaVersion", "auditVersion", "referenceProfile", "summaryStatus", "documentFacts", "checks", "coverage", "humanReview", "warnings", "truncated"]);
   if (report.schemaVersion !== ACCESSIBILITY_AUDIT_SCHEMA_VERSION) fail("report.schemaVersion", "unknown schema version");
   const checks = array(report.checks, "report.checks", ACCESSIBILITY_LIMITS.checks).map(normalizeCheck);
-  const ids = new Set(checks.map((item) => item.id));
-  if (ids.size !== checks.length) fail("report.checks", "duplicate check id");
+  const checkById = new Map(checks.map((item) => [item.id, item]));
+  if (checkById.size !== checks.length) fail("report.checks", "duplicate check id");
   const coverage = object(report.coverage, "report.coverage", ["implementedCheckIds", "notImplementedCheckIds", "incompleteCheckIds", "machineCheckCount", "humanReviewCount", "categories", "limitations"]);
+  const coverageSets = {};
   for (const [key, limit] of [["implementedCheckIds", 128], ["notImplementedCheckIds", 128], ["incompleteCheckIds", 128]]) {
-    array(coverage[key], `report.coverage.${key}`, limit).forEach((id, i) => { string(id, `report.coverage.${key}[${i}]`); if (!ids.has(id)) fail(`report.coverage.${key}[${i}]`, "unknown check id"); });
+    const seen = new Set();
+    array(coverage[key], `report.coverage.${key}`, limit).forEach((id, i) => {
+      string(id, `report.coverage.${key}[${i}]`);
+      if (!checkById.has(id)) fail(`report.coverage.${key}[${i}]`, "unknown check id");
+      if (seen.has(id)) fail(`report.coverage.${key}[${i}]`, "duplicate check id");
+      seen.add(id);
+    });
+    coverageSets[key] = seen;
+  }
+  for (const id of coverageSets.notImplementedCheckIds) {
+    if (coverageSets.implementedCheckIds.has(id)) fail("report.coverage.notImplementedCheckIds", `overlapping check id: ${id}`);
+    if (checkById.get(id).result !== "not_checked") fail("report.coverage.notImplementedCheckIds", `check ${id} is not marked not_checked`);
+  }
+  for (const id of coverageSets.implementedCheckIds) {
+    if (checkById.get(id).result === "not_checked") fail("report.coverage.implementedCheckIds", `check ${id} is not_checked`);
+  }
+  if (coverageSets.implementedCheckIds.size + coverageSets.notImplementedCheckIds.size !== checks.length) {
+    fail("report.coverage", "implemented and not-implemented check lists must partition all checks");
   }
   const categories = array(coverage.categories, "report.coverage.categories", 32).map((rawCategory, index) => {
     const path = `report.coverage.categories[${index}]`;
     const category = object(rawCategory, path, ["category", "status", "limitations"]);
     return Object.freeze({
       category: string(category.category, `${path}.category`),
-      status: string(category.status, `${path}.status`),
+      status: enumValue(category.status, `${path}.status`, categoryStatuses),
       limitations: Object.freeze(array(category.limitations, `${path}.limitations`, 32).map((item, i) => string(item, `${path}.limitations[${i}]`))),
     });
   });
@@ -126,6 +145,7 @@ export function normalizeAccessibilityAuditReport(raw) {
     if (item.result !== "human_review_required") fail(`${path}.result`, "must require human review");
     return Object.freeze({ id: string(item.id, `${path}.id`), title: string(item.title, `${path}.title`), category: string(item.category, `${path}.category`), result: item.result, applies: bool(item.applies, `${path}.applies`), notes: Object.freeze(array(item.notes, `${path}.notes`, 32).map((note, i) => string(note, `${path}.notes[${i}]`))) });
   });
+  if (coverage.humanReviewCount !== humanReview.length) fail("report.coverage.humanReviewCount", "human review count mismatch");
   return Object.freeze({
     schemaVersion: report.schemaVersion, auditVersion: string(report.auditVersion, "report.auditVersion"),
     referenceProfile: enumValue(report.referenceProfile, "report.referenceProfile", profiles), summaryStatus: enumValue(report.summaryStatus, "report.summaryStatus", summaries),
