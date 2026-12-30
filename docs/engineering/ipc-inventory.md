@@ -27,6 +27,28 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-30, Item 33 (Bionic Reading — Whole-Document & Multi-Page Support):
+> - A new session-native, cancellable snapshot job command
+>   `extract_session_pages_text(jobId, sessionId, expectedContentGeneration, pages: u32[])`
+>   (`extractSessionPagesText`, wrapper in `src/services/backend/session.js` returning a cancellable
+>   `runSessionJob` handle `{ jobId, promise, cancel }`) extracts structured per-page text inside the
+>   ephemeral job worker (`JobCommand::ExtractPagesText`, `copy_jobs::produce_pages_text`) using
+>   canonical PDFium `full_page_text` on the immutable session snapshot (preserving encrypted session
+>   credential forwarding and generation checks).
+> - Payload `pages` uses 0-based physical PDF page indices: `[]` extracts all pages `0..totalPageCount`;
+>   non-empty preserves the requested order (supporting viewer `pageOrder` remapping, chunked pagination,
+>   and custom page ranges) and preserves blank/scanned pages as `{ pageIndex, text: "" }` without injecting
+>   `--- Sayfa N ---` delimiters.
+> - Returns `SessionJobOutcome<ExtractedPagesText>` with camelCase JSON
+>   `{ totalPageCount: number, pages: [{ pageIndex: number, text: string }] }`.
+> - Limits & cancellation: enforces `MAX_JOB_PAGES = 10_000` (`SESSION_JOB_INPUT_LIMIT_EXCEEDED` for
+>   explicit `pages.len() > 10_000`; `SESSION_JOB_OUTPUT_LIMIT_EXCEEDED` for empty `pages` on >10,000-page
+>   PDFs), cumulative `MAX_JOB_TEXT_CHARS = 32 * 1024 * 1024` and `MAX_JOB_TEXT_BYTES = 64 * 1024 * 1024`
+>   (`SESSION_JOB_OUTPUT_LIMIT_EXCEEDED`, no silent truncation), `SESSION_JOB_INVALID_PAGE` for out-of-range
+>   indices, and cooperative per-page cancellation via `cancel_session_job` (`SessionJobOutcome::Cancelled`).
+> - Existing `export_session_text_content`, `export_session_text_to_file`, and standalone image Vision OCR
+>   Bionic Reading (`perform_ocr_on_image`) remain 100% unchanged.
+
 > Current-state note — 2026-12-30, Item 32 (Text-to-Speech — Linux Support):
 > - `speak_text(text: String, voice: Option<String>) -> SpeechStarted { generation, voice, voice_fallback, cancelled }`
 >   (`speakText`) and `stop_speaking() -> ()` (`stopSpeaking`) keep their exact wire signatures and

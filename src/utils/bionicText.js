@@ -1,4 +1,5 @@
 export const BIONIC_EMPTY_MESSAGE = "Metin yüklenmedi...";
+export const BIONIC_EMPTY_PAGE_MESSAGE = "Bu sayfada gömülü metin yok.";
 export const BIONIC_BOLD_RATIO = 0.4;
 
 const graphemeSegmenter =
@@ -33,4 +34,12 @@ export function toBionicLines(rawText) {
   return String(rawText)
     .split("\n")
     .map((line) => line.split(" ").map(splitBionicWord));
+}
+
+// Formats a PDF page heading with optional PDF page label (e.g. "Sayfa 3 (iii)").
+export function formatBionicPageHeading(pageNumber, pageLabel = "") {
+  const base = `Sayfa ${pageNumber}`;
+  const trimmedLabel = typeof pageLabel === "string" ? pageLabel.trim() : "";
+  if (!trimmedLabel || trimmedLabel === String(pageNumber)) return base;
+  return `${base} (${trimmedLabel})`;
 }

@@ -1121,6 +1121,14 @@ export const CONTRACTS = Object.freeze({
     pages: arrayOf(u32Type),
     format: stringType,
   }),
+  // Structured per-page PDFium text extraction inside the ephemeral job worker; `pages` empty
+  // extracts all pages, non-empty preserves requested order and keeps scanned/blank pages as "".
+  extractSessionPagesText: command("extract_session_pages_text", {
+    jobId: renderIdentifierType,
+    sessionId: renderIdentifierType,
+    expectedContentGeneration: safeIntegerType,
+    pages: arrayOf(u32Type),
+  }),
   // Rust writes the file through document_io::write_atomically; the target must be .txt or .md.
   exportSessionTextToFile: command("export_session_text_to_file", {
     jobId: renderIdentifierType,

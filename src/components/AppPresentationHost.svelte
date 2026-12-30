@@ -1,4 +1,5 @@
 <script>
+  import { untrack } from "svelte";
   import ReadingRuler from "./ReadingRuler.svelte";
   import BionicReadingModal from "./BionicReadingModal.svelte";
   import AnalyticsModal from "./AnalyticsModal.svelte";
@@ -25,7 +26,7 @@
     permissionDeniedReason,
   } from "../services/documentPermissions.js";
 
-  let { ui, viewer, documentSession, featureUi, activePdfDisplayPath, fileName, onToast, onSessionMutation, onOpenFile = null } = $props();
+  let { ui, viewer, documentSession, featureUi, activePdfDisplayPath, fileName, bionicReading = null, onToast, onSessionMutation, onOpenFile = null } = $props();
 
   const permissions = $derived(getDocumentPermissions(documentSession.active));
   const encrypted = $derived(isEncryptedSession(documentSession.active));
@@ -44,6 +45,18 @@
       : "",
   );
   const physicalPageIndex = $derived(viewer.pageOrder[viewer.currentPageIndex] ?? viewer.currentPageIndex);
+
+  $effect(() => {
+    documentSession.activeSessionId;
+    documentSession.contentGeneration;
+    viewer.activeImageSourcePath;
+    viewer.rotation;
+    viewer.flipH;
+    viewer.flipV;
+    untrack(() => {
+      bionicReading?.reconcileContext?.();
+    });
+  });
 </script>
 
 {#if ui.isModalOpen("export")}<ExportModal sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration} maxPages={viewer.pageOrder.length} pageOrder={viewer.pageOrder} onclose={() => ui.closeModal("export")} onsuccess={(message) => onToast(message)} />{/if}
@@ -64,5 +77,22 @@
 {#if ui.isModalOpen("signature_settings") && featureUi("signature_settings").runnable}<SignatureSettingsModal onsaved={() => onToast("İmza ayarları kaydedildi.")} onclose={() => { const returnTo = ui.activeModal?.props?.returnTo; ui.closeModal("signature_settings"); if (returnTo) ui.openModal(returnTo); }} />{/if}
 {#if ui.isModalOpen("batch") && featureUi("batch_processing").visible}<BatchProcessingModal {onToast} onclose={() => ui.closeModal("batch")} />{/if}
 {#if ui.isModalOpen("xfdf") && documentSession.activeSessionId}<XfdfModal sessionId={documentSession.activeSessionId} contentGeneration={documentSession.contentGeneration} {fileName} editable={canAnnotate || canFillForms} {canAnnotate} {canFillForms} onexported={(message) => onToast(message)} onimported={(snapshot, message) => { onToast(message); onSessionMutation(snapshot); }} onclose={() => ui.closeModal("xfdf")} />{/if}
-<BionicReadingModal isOpen={ui.isModalOpen("bionic")} text={viewer.bionicText} source={viewer.bionicSource} onclose={() => ui.closeModal("bionic")} />
+<BionicReadingModal
+  isOpen={ui.isModalOpen("bionic")}
+  text={viewer.bionicText}
+  source={viewer.bionicSource}
+  reading={viewer.bionicReading}
+  canRunOcr={featureUi("macos_vision_ocr").runnable}
+  onSelectScope={(scope) => void bionicReading?.setScope?.(scope)}
+  onApplyRange={(rangeText) => void bionicReading?.applyPageRange?.(rangeText)}
+  onLoadMore={() => void bionicReading?.loadMorePages?.()}
+  onNavigatePage={(displayIndex) => void bionicReading?.goToSinglePage?.(displayIndex)}
+  onJumpToPage={(displayIndex) => bionicReading?.jumpToPage?.(displayIndex)}
+  onRunPageOcr={(displayIndex) => void bionicReading?.runPageOcr?.(displayIndex)}
+  onCancelLoading={() => bionicReading?.cancelLoading?.()}
+  onclose={() => {
+    bionicReading?.close?.();
+    ui.closeModal("bionic");
+  }}
+/>
 <AnalyticsModal isOpen={ui.isModalOpen("analytics")} {fileName} totalPages={viewer.pageOrder.length} currentPage={viewer.currentPageIndex + 1} readingTimeSeconds={viewer.readingTimeSeconds} scale={viewer.scale} onclose={() => ui.closeModal("analytics")} />
