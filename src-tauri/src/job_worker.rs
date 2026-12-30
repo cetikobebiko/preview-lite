@@ -6308,4 +6308,128 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, "SESSION_JOB_PDF_OPEN_FAILED");
     }
+
+    #[test]
+    fn inspect_print_resources_worker_handles_owner_only_and_user_password_encrypted_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Owner-only encrypted snapshot (no credential needed).
+        let owner_snapshot = dir.path().join("owner-only.pdf");
+        fs::write(
+            &owner_snapshot,
+            crate::lopdf_compat::owner_only_encrypted_pdf(1),
+        )
+        .unwrap();
+        let JobResult::PrintResourceInspection(owner_report) = execute_command(
+            dir.path(),
+            &owner_snapshot,
+            None,
+            "inspect-owner",
+            "inspect-session",
+            JobCommand::InspectPrintResources {
+                content_generation: 2,
+                physical_page_index: 0,
+                request_id: "req-owner".to_string(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected PrintResourceInspection");
+        };
+        assert_eq!(
+            owner_report.schema_version,
+            crate::prepress::PRINT_INSPECTION_SCHEMA_VERSION
+        );
+        assert!(owner_report.document_facts.encrypted);
+        assert_eq!(
+            owner_report.document_facts.encryption_status,
+            "decrypted_owner_only"
+        );
+        assert!(!owner_report.conformance_claim);
+
+        // User-password encrypted snapshot.
+        let enc_snapshot = dir.path().join("encrypted.pdf");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sanitization/encrypted.pdf"),
+            &enc_snapshot,
+        )
+        .unwrap();
+
+        // Valid credential.
+        let JobResult::PrintResourceInspection(ok_report) = execute_command(
+            dir.path(),
+            &enc_snapshot,
+            Some("fixture-password"),
+            "inspect-enc-ok",
+            "inspect-session",
+            JobCommand::InspectPrintResources {
+                content_generation: 2,
+                physical_page_index: 0,
+                request_id: "req-enc-ok".to_string(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected PrintResourceInspection");
+        };
+        assert!(ok_report.document_facts.encrypted);
+        assert_eq!(
+            ok_report.document_facts.encryption_status,
+            "decrypted_with_credential"
+        );
+        assert!(ok_report.document_facts.page_count >= 1);
+        let serialized_ok = serde_json::to_string(&ok_report).unwrap();
+        assert!(!serialized_ok.contains("fixture-password"));
+        assert!(!serialized_ok.contains(&enc_snapshot.to_string_lossy().to_string()));
+
+        // Missing credential -> fail-closed encrypted report.
+        let JobResult::PrintResourceInspection(missing_report) = execute_command(
+            dir.path(),
+            &enc_snapshot,
+            None,
+            "inspect-enc-missing",
+            "inspect-session",
+            JobCommand::InspectPrintResources {
+                content_generation: 2,
+                physical_page_index: 0,
+                request_id: "req-enc-missing".to_string(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected PrintResourceInspection");
+        };
+        assert_eq!(missing_report.summary_status, "inspection_incomplete");
+        assert!(missing_report.document_facts.encrypted);
+        assert_eq!(
+            missing_report.document_facts.encryption_status,
+            "credential_required"
+        );
+        assert_eq!(
+            missing_report.coverage.incomplete_areas,
+            vec!["encryption".to_string()]
+        );
+
+        // Wrong credential -> fail-closed without password leak.
+        let JobResult::PrintResourceInspection(wrong_report) = execute_command(
+            dir.path(),
+            &enc_snapshot,
+            Some("wrong-worker-secret"),
+            "inspect-enc-wrong",
+            "inspect-session",
+            JobCommand::InspectPrintResources {
+                content_generation: 2,
+                physical_page_index: 0,
+                request_id: "req-enc-wrong".to_string(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected PrintResourceInspection");
+        };
+        assert_eq!(wrong_report.summary_status, "inspection_incomplete");
+        assert!(wrong_report.document_facts.encrypted);
+        assert_eq!(
+            wrong_report.document_facts.encryption_status,
+            "credential_rejected"
+        );
+        let serialized_wrong = serde_json::to_string(&wrong_report).unwrap();
+        assert!(!serialized_wrong.contains("wrong-worker-secret"));
+    }
 }
