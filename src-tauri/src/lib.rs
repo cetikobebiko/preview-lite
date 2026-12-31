@@ -2007,6 +2007,8 @@ pub fn run() {
             document_session::export_session_text_to_file,
             app_config::read_app_config,
             app_config::write_app_config,
+            app_config::check_recent_files_status,
+            app_config::relocate_recent_file,
             document_session::print_session_pdf,
             document_session::inspect_session_print_resources,
             document_session::generate_session_rgb_derived_coverage_preview,
