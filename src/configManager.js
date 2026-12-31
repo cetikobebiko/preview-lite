@@ -1,6 +1,13 @@
-import { readAppConfig, writeAppConfig } from './services/backend/platform.js';
+import {
+  checkRecentFilesStatus as backendCheckRecentFilesStatus,
+  readAppConfig,
+  relocateRecentFile as backendRelocateRecentFile,
+  writeAppConfig,
+} from './services/backend/platform.js';
 
-const MAX_RECENT_FILES = 20;
+export const MAX_RECENT_FILES = 20;
+export const MAX_STATUS_CHECK_PATHS = 64;
+export const MAX_RECENT_PATH_LENGTH = 4096;
 // Belge başına görünüm durumu (sayfa, zoom) ve okuma analitiği için üst sınır;
 // en uzun süredir güncellenmeyen düşer.
 export const MAX_DOCUMENT_STATES = 200;
@@ -10,15 +17,37 @@ export const MAX_TRACKED_PAGE_INDEX = 100_000;
 export const MAX_VISITED_PAGE_SEGMENTS = 64;
 export const MAX_VISITED_PAGE_RANGES_LENGTH = 256;
 
+const VALID_RECENT_FILE_STATUSES = new Set(["exists", "missing", "unreadable"]);
+
 let configCache = {
   recentFiles: [],
   documentStates: {}
 };
 
 let isInitialized = false;
-// Yazımlar sıraya girer ve her biri yazıldığı anki önbelleği taşır: daha eski bir anlık
-// görüntü, sonra başlayan bir yazımın üzerine düşemez. Atomiklik Rust tarafındadır.
+// Yazımlar ve relocate işlemleri sıraya girer ve her yazım o anki önbelleği taşır: daha eski bir
+// anlık görüntü, sonra başlayan bir yazımın veya relocate sonucunun üzerine düşemez. Atomiklik Rust tarafındadır.
 let saveQueue = Promise.resolve();
+const recentFilesListeners = new Set();
+
+function notifyRecentFilesListeners() {
+  const snapshot = getConfigRecentFiles();
+  for (const listener of recentFilesListeners) {
+    try {
+      listener(snapshot);
+    } catch (error) {
+      console.error("Recent files listener error:", error);
+    }
+  }
+}
+
+export function subscribeRecentFiles(listener) {
+  if (typeof listener !== "function") return () => {};
+  recentFilesListeners.add(listener);
+  return () => {
+    recentFilesListeners.delete(listener);
+  };
+}
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -192,20 +221,54 @@ export function normalizeReadingAnalyticsEntry(raw) {
   };
 }
 
+function isValidPathString(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.trim().length > 0 &&
+    value.length <= MAX_RECENT_PATH_LENGTH
+  );
+}
+
+function sanitizeRecentFiles() {
+  const raw = Array.isArray(configCache.recentFiles) ? configCache.recentFiles : [];
+  const seen = new Set();
+  const cleaned = [];
+  for (const item of raw) {
+    if (!isValidPathString(item) || seen.has(item)) continue;
+    seen.add(item);
+    cleaned.push(item);
+    if (cleaned.length >= MAX_RECENT_FILES) break;
+  }
+  configCache.recentFiles = cleaned;
+}
+
+function applyLoadedConfig(parsed) {
+  const next = { recentFiles: [], documentStates: {}, ...parsed };
+  delete next._privatePathsVault;
+  configCache = next;
+  sanitizeRecentFiles();
+  trimDocumentStates();
+  trimReadingAnalytics();
+}
+
 export async function initConfig() {
   if (isInitialized) return;
   try {
-    // Rust geçerli bir JSON nesnesi ya da null döndürür; okunamayan dosya kenara alınmıştır.
+    // Rust geçerli bir JSON nesnesi ya da null döndürür; şifreli zarfı backend şeffaf çözer,
+    // okunamayan veya kurcalanmış dosya kenara alınmıştır.
     const text = await readAppConfig();
     if (text) {
       const parsed = JSON.parse(text);
       if (isPlainObject(parsed)) {
-        configCache = { ...configCache, ...parsed };
+        applyLoadedConfig(parsed);
       }
     }
+    sanitizeRecentFiles();
     trimDocumentStates();
     trimReadingAnalytics();
     isInitialized = true;
+    notifyRecentFilesListeners();
   } catch (error) {
     console.error("Config init error:", error);
   }
@@ -213,23 +276,118 @@ export async function initConfig() {
 
 export function saveConfig() {
   saveQueue = saveQueue
-    .then(() => writeAppConfig(JSON.stringify(configCache, null, 2)))
+    .then(() => {
+      const payload = { ...configCache };
+      delete payload._privatePathsVault;
+      return writeAppConfig(JSON.stringify(payload, null, 2));
+    })
     .catch((error) => console.error("Config save error:", error));
   return saveQueue;
 }
 
 export function getConfigRecentFiles() {
-  return configCache.recentFiles || [];
+  return Array.isArray(configCache.recentFiles) ? [...configCache.recentFiles] : [];
 }
 
 export async function addRecentFile(filePath) {
-  if (!configCache.recentFiles) configCache.recentFiles = [];
-  configCache.recentFiles = configCache.recentFiles.filter(f => f !== filePath);
+  if (!isValidPathString(filePath)) return;
+  if (!Array.isArray(configCache.recentFiles)) configCache.recentFiles = [];
+  configCache.recentFiles = configCache.recentFiles.filter((f) => f !== filePath);
   configCache.recentFiles.unshift(filePath);
   if (configCache.recentFiles.length > MAX_RECENT_FILES) {
     configCache.recentFiles.pop();
   }
+  notifyRecentFilesListeners();
   await saveConfig();
+}
+
+export async function checkRecentFilesStatus(paths = getConfigRecentFiles()) {
+  const list = Array.isArray(paths) ? paths : [];
+  const validPaths = list.filter(isValidPathString).slice(0, MAX_STATUS_CHECK_PATHS);
+  if (validPaths.length === 0) return [];
+  const raw = await backendCheckRecentFilesStatus(validPaths);
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => ({
+    path: typeof entry?.path === "string" ? entry.path : "",
+    status: VALID_RECENT_FILE_STATUSES.has(entry?.status) ? entry.status : "unreadable",
+    sizeBytes: typeof entry?.sizeBytes === "number" && Number.isFinite(entry.sizeBytes) ? entry.sizeBytes : null,
+    modifiedUnixMs: typeof entry?.modifiedUnixMs === "number" && Number.isFinite(entry.modifiedUnixMs) ? entry.modifiedUnixMs : null,
+  }));
+}
+
+export async function removeRecentFile(filePath) {
+  if (!isValidPathString(filePath) || !Array.isArray(configCache.recentFiles)) return false;
+  const before = configCache.recentFiles.length;
+  configCache.recentFiles = configCache.recentFiles.filter((f) => f !== filePath);
+  if (configCache.recentFiles.length === before) return false;
+  notifyRecentFilesListeners();
+  await saveConfig();
+  return true;
+}
+
+export async function pruneMissingRecentFiles(missingPaths = null) {
+  const current = getConfigRecentFiles();
+  if (current.length === 0) return { removed: [], remaining: [] };
+  let pathsToRemove;
+  if (missingPaths === null || missingPaths === undefined) {
+    const statuses = await checkRecentFilesStatus(current);
+    pathsToRemove = new Set(
+      statuses.filter((entry) => entry.status !== "exists").map((entry) => entry.path),
+    );
+  } else {
+    pathsToRemove = new Set(Array.isArray(missingPaths) ? missingPaths : [...missingPaths]);
+  }
+  const removed = [];
+  const remaining = [];
+  for (const path of current) {
+    if (pathsToRemove.has(path)) removed.push(path);
+    else remaining.push(path);
+  }
+  if (removed.length === 0) {
+    return { removed: [], remaining };
+  }
+  configCache.recentFiles = remaining;
+  notifyRecentFilesListeners();
+  await saveConfig();
+  return { removed, remaining: [...remaining] };
+}
+
+export async function clearRecentFiles() {
+  if (!Array.isArray(configCache.recentFiles) || configCache.recentFiles.length === 0) {
+    return false;
+  }
+  configCache.recentFiles = [];
+  notifyRecentFilesListeners();
+  await saveConfig();
+  return true;
+}
+
+export async function relocateRecentFileEntry(oldPath, newPath) {
+  if (!isValidPathString(oldPath) || !isValidPathString(newPath)) {
+    throw new TypeError("Geçersiz dosya yolu.");
+  }
+  let result = null;
+  const run = saveQueue.then(async () => {
+    const response = await backendRelocateRecentFile(oldPath, newPath);
+    if (typeof response?.configJson === "string" && response.configJson.trim()) {
+      const parsed = JSON.parse(response.configJson);
+      if (isPlainObject(parsed)) {
+        applyLoadedConfig(parsed);
+      }
+    }
+    result = {
+      oldPath,
+      newPath,
+      transferredDocumentState: Boolean(response?.transferredDocumentState),
+      transferredReadingAnalytics: Boolean(response?.transferredReadingAnalytics),
+      recentFiles: getConfigRecentFiles(),
+    };
+  });
+  // Hata olsa bile sonraki kaydetme işlemleri kuyruktan düşmez.
+  saveQueue = run.catch(() => {});
+  await run;
+  notifyRecentFilesListeners();
+  return result;
 }
 
 export function getDocumentState(filePath) {

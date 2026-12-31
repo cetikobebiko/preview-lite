@@ -27,6 +27,33 @@
 > and `manipulation::tests`. `architecture.test.js` asserts both the missing
 > handler registration and the missing frontend contract/command string.
 
+> Current-state note — 2026-12-31, Item 37 (Recent Files: Missing/Moved Handling & At-Rest Path Privacy):
+> - Existing platform config commands `read_app_config() -> Result<Option<String>, String>` (`readAppConfig`)
+>   and `write_app_config(contents: String) -> Result<(), String>` (`writeAppConfig`) preserve their
+>   exact wire signatures while encrypting all path-bearing sections (`recentFiles`, `documentStates`,
+>   `readingAnalytics`) at rest inside the backend-owned `_privatePathsVault` envelope in `app_config.json`
+>   (HKDF-SHA256 + ChaCha20 + HMAC-SHA256 Encrypt-then-MAC, 512 B block padding, `<= 1 MiB` total file
+>   size, atomic write with Unix `0o600` / Windows current-user ACL; key stored in
+>   `<app_data_dir>/.vault/app_config.key` with DPAPI on Windows and `0o700`/`0o600` on Unix).
+>   `externalValidation.verapdfPath` remains plain JSON at top level for `external_validation/session.rs`.
+>   Legacy plaintext `app_config.json` is migrated automatically on first `read_app_config`; mixed
+>   vault+plaintext or tampered/unreadable configs fail closed and are quarantined as `0o600`/ACL
+>   `app_config.corrupt-*.json`. Frontend `write_app_config` calls carrying `_privatePathsVault` are rejected.
+> - Two new async (`spawn_blocking`) platform commands are registered in `generate_handler!` and
+>   wired through `contracts.js`, `platform.js`, and `configManager.js` (no PDFium/lopdf in main process):
+>   - `check_recent_files_status(paths: Vec<String>) -> Result<Vec<RecentFileStatusEntry>, String>`
+>     (`checkRecentFilesStatus`, max 64 paths per call, max 4096 bytes per path; `[]` returns `[]`):
+>     performs non-blocking metadata + 0-byte read access checks (`O_NOFOLLOW | O_NONBLOCK` on Unix),
+>     rejects private roots (`temp_root`, `persistent_history_root`, `app_data_dir`) and direct file
+>     symlinks, and returns camelCase `Array<{ path, status: "exists" | "missing" | "unreadable", sizeBytes: number | null, modifiedUnixMs: number | null }>` in input order.
+>   - `relocate_recent_file(old_path: String, new_path: String) -> Result<RelocateRecentFileResult, String>`
+>     (`relocateRecentFile`, JS payload `{ oldPath, newPath }`, each `1..=4096` bytes): validates `newPath`
+>     as an existing readable regular non-symlink file outside private roots without opening PDF content,
+>     then under the config lock atomically updates `recentFiles` (preserving order & deduplicating) and
+>     transfers `documentStates[oldPath]` and `readingAnalytics[oldPath]` to `newPath` (preserving existing
+>     records when `oldPath === newPath` or when `oldPath` has no state), returning camelCase
+>     `{ configJson: string, transferredDocumentState: boolean, transferredReadingAnalytics: boolean }`.
+
 > Current-state note — 2026-12-30, Item 33 (Bionic Reading — Whole-Document & Multi-Page Support):
 > - A new session-native, cancellable snapshot job command
 >   `extract_session_pages_text(jobId, sessionId, expectedContentGeneration, pages: u32[])`

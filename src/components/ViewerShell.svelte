@@ -2,6 +2,7 @@
   import FileTextIcon from "@lucide/svelte/icons/file-text";
   import { Button } from "$lib/components/ui/button";
   import PdfPage from "./PdfPage.svelte";
+  import RecentFilesList from "./RecentFilesList.svelte";
   import {
     DOCUMENT_QUARANTINED,
     pageFailureMessage,
@@ -17,7 +18,15 @@
     secureRedactionState, secureRedaction,
     onSelectFile, onReopenDocument = null, onOpenSearchablePdf = null, onPageIntersect, onSearchHighlightReady,
     onSessionSnapshot, onAppearanceWarnings = null, onCanvasMouseDown, onCanvasMouseMove,
-    onCanvasMouseUp, viewerAreaRef = $bindable(), canvasRefLeft = $bindable(),
+    onCanvasMouseUp,
+    recentFiles = null,
+    onOpenRecentFile = null,
+    onRelocateRecentFile = null,
+    onRemoveRecentFile = null,
+    onPruneMissingRecentFiles = null,
+    onClearRecentFiles = null,
+    onRefreshRecentFiles = null,
+    viewerAreaRef = $bindable(), canvasRefLeft = $bindable(),
   } = $props();
 
   // Per-page props are looked up from values derived once per state change, and
@@ -64,11 +73,22 @@
     <div class="approximate-preview-legend" role="status">APPROXIMATE RGB-DERIVED PREVIEW</div>
   {/if}
   {#if !isPdf && !viewer.activeImageSourcePath}
-    <div class="empty-state m-auto flex flex-col items-center text-center">
+    <div class="empty-state m-auto flex w-full max-w-xl flex-col items-center px-6 py-8 text-center">
       <FileTextIcon class="mb-4 size-14 text-muted-foreground/60" strokeWidth={1.25} />
       <h2 class="text-base font-semibold">Belge açılmadı</h2>
       <p class="mt-1 mb-5 max-w-xs text-[13px] text-muted-foreground">Bir PDF veya görseli bu pencereye sürükleyin ya da bilgisayarınızdan seçin.</p>
       <Button variant="outline" size="sm" onclick={onSelectFile}>Dosya Seç…</Button>
+      {#if recentFiles?.entries?.length > 0}
+        <RecentFilesList
+          {recentFiles}
+          onOpenRecentFile={onOpenRecentFile ?? (() => {})}
+          onRelocateRecentFile={onRelocateRecentFile ?? (() => {})}
+          onRemoveRecentFile={onRemoveRecentFile ?? (() => {})}
+          onPruneMissingRecentFiles={onPruneMissingRecentFiles ?? (() => {})}
+          onClearRecentFiles={onClearRecentFiles ?? (() => {})}
+          onRefreshRecentFiles={onRefreshRecentFiles ?? (() => {})}
+        />
+      {/if}
     </div>
   {:else}
     <!-- No transform transition: visualScale only returns to 1 in the same update that lays out the

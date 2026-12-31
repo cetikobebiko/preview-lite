@@ -1032,6 +1032,59 @@ describe("backend service boundaries", () => {
     expect(allHookReferences).toHaveLength(7);
   });
 
+  it("keeps app_config and recent-files IPC contracts aligned with platform wrappers and active callers", () => {
+    expect(CONTRACTS.readAppConfig.command).toBe("read_app_config");
+    expect(CONTRACTS.readAppConfig.payload).toBeNull();
+
+    expect(CONTRACTS.writeAppConfig.command).toBe("write_app_config");
+    expect(Object.keys(CONTRACTS.writeAppConfig.payload.required)).toEqual(["contents"]);
+
+    expect(CONTRACTS.checkRecentFilesStatus.command).toBe("check_recent_files_status");
+    expect(Object.keys(CONTRACTS.checkRecentFilesStatus.payload.required)).toEqual(["paths"]);
+    expect(CONTRACTS.checkRecentFilesStatus.payload.required.paths).toMatchObject({
+      type: "array",
+      maxItems: 64,
+      items: { type: "string", minLength: 1, maxLength: 4096 },
+    });
+
+    expect(CONTRACTS.relocateRecentFile.command).toBe("relocate_recent_file");
+    expect(Object.keys(CONTRACTS.relocateRecentFile.payload.required)).toEqual(["oldPath", "newPath"]);
+    expect(CONTRACTS.relocateRecentFile.payload.required.oldPath).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: 4096,
+    });
+    expect(CONTRACTS.relocateRecentFile.payload.required.newPath).toMatchObject({
+      type: "string",
+      minLength: 1,
+      maxLength: 4096,
+    });
+
+    const platformSource = readSource(resolve(sourceRoot, "services/backend/platform.js"));
+    const configManagerSource = readSource(resolve(sourceRoot, "configManager.js"));
+    for (const wrapperName of [
+      "readAppConfig",
+      "writeAppConfig",
+      "checkRecentFilesStatus",
+      "relocateRecentFile",
+    ]) {
+      expect(platformSource, `platform.js must export ${wrapperName}`).toMatch(
+        new RegExp(`export\\s+const\\s+${wrapperName}\\b`),
+      );
+      expect(configManagerSource, `configManager.js must invoke ${wrapperName}`).toMatch(
+        new RegExp(`\\b${wrapperName}\\b`),
+      );
+    }
+
+    // The encrypted vault envelope is backend-owned; frontend must never serialize it directly.
+    const frontendNonConfigSources = sourceFiles(sourceRoot)
+      .filter((path) => !path.endsWith(".test.js") && relativePosix(sourceRoot, path) !== "configManager.js")
+      .map((path) => readSource(path))
+      .join("\n");
+    expect(frontendNonConfigSources).not.toContain("_privatePathsVault");
+    expect(configManagerSource).not.toMatch(/_privatePathsVault\s*[:=]/);
+  });
+
   it("CLOSURE-3: locks absence of TLS certificate/hostname verification bypass in production AI code", () => {
     const aiFiles = rustSourceFiles(resolve(rustSourceRoot, "ai"));
     const forbiddenTlsPatterns = [

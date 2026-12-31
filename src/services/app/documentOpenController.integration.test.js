@@ -135,6 +135,7 @@ function createHarness({ initialActive = null, decision = { action: "discard" } 
   };
   const setError = vi.fn();
   const onToast = vi.fn();
+  const onFileNotFound = vi.fn();
   const onDocumentOpened = vi.fn();
   const chooseTransition = vi.fn(async () => decision);
   const getOutline = vi.fn(async () => []);
@@ -170,12 +171,14 @@ function createHarness({ initialActive = null, decision = { action: "discard" } 
     chooseFile: vi.fn(),
     onWarning: vi.fn(),
     onToast,
+    onFileNotFound,
     onDocumentOpened,
   });
 
   return {
     controller,
     onDocumentOpened,
+    onFileNotFound,
     backend,
     candidates,
     documentSession,
@@ -562,5 +565,19 @@ describe("createDocumentOpenController integration boundary", () => {
     expect(harness.viewer.isRendering).toBe(false);
     expect(harness.viewerController.cancelPendingZoom).toHaveBeenCalledOnce();
     expect(harness.viewer.isZooming).toBe(false);
+  });
+
+  it("notifies onFileNotFound when opening fails with a missing-file error", async () => {
+    const harness = createHarness();
+    const notFoundError = Object.assign(new Error("Dosya bulunamadı"), { code: "FILE_NOT_FOUND" });
+    harness.backend.openDocumentSession.mockRejectedValueOnce(notFoundError);
+
+    await expect(harness.controller.requestFile("/gone.pdf")).resolves.toMatchObject({ status: "failed" });
+    expect(harness.onFileNotFound).toHaveBeenCalledExactlyOnceWith("/gone.pdf", notFoundError);
+
+    harness.onFileNotFound.mockClear();
+    harness.backend.openDocumentSession.mockRejectedValueOnce(new Error("PDF corrupted"));
+    await expect(harness.controller.requestFile("/bad.pdf")).resolves.toMatchObject({ status: "failed" });
+    expect(harness.onFileNotFound).not.toHaveBeenCalled();
   });
 });

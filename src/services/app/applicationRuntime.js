@@ -38,6 +38,7 @@ export function createApplicationRuntime({
   viewer,
   ui,
   documentSession,
+  recentFilesState = null,
   asyncPrompt,
   presentationController,
   documentRuntime,
@@ -91,6 +92,7 @@ export function createApplicationRuntime({
     onToast: presentationController.showToast,
     onError: (message, error) => console.warn(message, error),
     readingAnalytics,
+    recentFilesState,
   });
   callbacks.saveSettings = lifecycleController.saveViewerSettings;
 
@@ -171,6 +173,7 @@ export function createApplicationRuntime({
       featureRuntime.destroy();
       documentRuntime.lifecycleController.destroy();
       lifecycleController.stop();
+      recentFilesState?.destroy?.();
       windowLifecycleController.destroy();
       asyncPrompt.cancel();
       presentationController.destroy();

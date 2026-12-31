@@ -3,7 +3,18 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../platform/dialogs.js", () => ({ ask: vi.fn(), open: vi.fn(), save: vi.fn() }));
 vi.mock("../../configManager.js", () => ({
   addRecentFile: vi.fn(async () => undefined),
-  getDocumentState: vi.fn(async () => null),
+  checkRecentFilesStatus: vi.fn(async () => []),
+  clearRecentFiles: vi.fn(async () => true),
+  getDocumentState: vi.fn(() => null),
+  pruneMissingRecentFiles: vi.fn(async () => ({ removed: [], remaining: [] })),
+  relocateRecentFileEntry: vi.fn(async (oldPath, newPath) => ({
+    oldPath,
+    newPath,
+    transferredDocumentState: true,
+    transferredReadingAnalytics: false,
+    recentFiles: [newPath],
+  })),
+  removeRecentFile: vi.fn(async () => true),
   saveDocumentState: vi.fn(async () => undefined),
 }));
 vi.mock("../backend/index.js", async (importOriginal) => ({
@@ -17,9 +28,11 @@ vi.mock("../backend/index.js", async (importOriginal) => ({
 }));
 
 const { createDocumentRuntime } = await import("./documentRuntime.js");
+const { ask, open } = await import("../platform/dialogs.js");
+const { checkRecentFilesStatus } = await import("../../configManager.js");
 const { getSessionPageLabels, getSessionPdfMetadata } = await import("../backend/index.js");
 
-function setup(activeSessionId = "doc-a") {
+function setup(activeSessionId = "doc-a", overrides = {}) {
   const documentSession = {
     activeSessionId,
     contentGeneration: 2,
@@ -28,6 +41,8 @@ function setup(activeSessionId = "doc-a") {
   };
   const viewer = { pageOrder: [0, 1, 2, 3], currentPageIndex: 3, historyStack: [1], forwardStack: [2], activeImageSourcePath: "" };
   const applyPageScopedMutation = vi.fn();
+  const onToast = vi.fn();
+  const onError = vi.fn();
   const runtime = createDocumentRuntime({
     documentSession,
     renderSession: { snapshot: () => ({}) },
@@ -39,12 +54,13 @@ function setup(activeSessionId = "doc-a") {
     getCanvas: () => null,
     getIsMounted: () => true,
     invalidateSearch: vi.fn(),
-    onToast: vi.fn(),
-    onError: vi.fn(),
+    onToast,
+    onError,
     passwordPresentation: { show: vi.fn(), error: vi.fn(), dismiss: vi.fn() },
     applyPageScopedMutation,
+    ...overrides,
   });
-  return { runtime, viewer, documentSession, applyPageScopedMutation };
+  return { runtime, viewer, documentSession, applyPageScopedMutation, onToast, onError };
 }
 
 describe("documentRuntime.applyMutationSnapshot page remapping", () => {
@@ -123,5 +139,80 @@ describe("documentRuntime.applyMutationSnapshot page remapping", () => {
       creator: "C2",
       producer: "",
     }));
+  });
+});
+
+describe("documentRuntime recent-file actions", () => {
+  it("offers relocate or remove when opening a recent file that has gone missing", async () => {
+    const recentFilesState = {
+      markStatus: vi.fn(),
+      remove: vi.fn(async () => true),
+      relocate: vi.fn(async (oldPath, newPath) => ({
+        oldPath,
+        newPath,
+        transferredDocumentState: true,
+        transferredReadingAnalytics: false,
+      })),
+      pruneMissing: vi.fn(async () => ({ removed: ["/gone.pdf"], remaining: [] })),
+      clear: vi.fn(async () => true),
+      refresh: vi.fn(async () => []),
+    };
+    const { runtime, onToast } = setup("doc-a", { recentFilesState });
+
+    // User chooses NOT to relocate, then confirms removal from list.
+    checkRecentFilesStatus.mockResolvedValueOnce([
+      { path: "/gone.pdf", status: "missing", sizeBytes: null, modifiedUnixMs: null },
+    ]);
+    ask.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    const res = await runtime.openRecentFile("/gone.pdf");
+    expect(res).toEqual({ status: "removed", path: "/gone.pdf" });
+    expect(recentFilesState.markStatus).toHaveBeenCalledWith(
+      "/gone.pdf",
+      "missing",
+      expect.objectContaining({ path: "/gone.pdf", status: "missing" }),
+    );
+    expect(recentFilesState.remove).toHaveBeenCalledWith("/gone.pdf");
+    expect(onToast).toHaveBeenCalledWith("Son dosyalardan kaldırıldı: gone.pdf");
+  });
+
+  it("relocates a missing file, preserves state, and reports the toast", async () => {
+    const recentFilesState = {
+      markStatus: vi.fn(),
+      relocate: vi.fn(async (oldPath, newPath) => ({
+        oldPath,
+        newPath,
+        transferredDocumentState: true,
+        transferredReadingAnalytics: true,
+      })),
+    };
+    const { runtime, onToast, onError } = setup("doc-a", { recentFilesState });
+    open.mockResolvedValueOnce("/moved/rapor.pdf");
+
+    const res = await runtime.relocateRecentFile("/old/rapor.pdf");
+    expect(res.status).toBe("relocated");
+    expect(recentFilesState.relocate).toHaveBeenCalledWith("/old/rapor.pdf", "/moved/rapor.pdf");
+    expect(onToast).toHaveBeenCalledWith("Dosya yeni konumuna bağlandı (durum korundu): rapor.pdf");
+    expect(onError).toHaveBeenCalledWith("");
+  });
+
+  it("prunes missing entries and requires confirmation before clearing the recent list", async () => {
+    const recentFilesState = {
+      pruneMissing: vi.fn(async () => ({ removed: ["/a.pdf", "/b.pdf"], remaining: ["/c.pdf"] })),
+      clear: vi.fn(async () => true),
+    };
+    const { runtime, onToast } = setup("doc-a", { recentFilesState });
+
+    await runtime.pruneMissingRecentFiles();
+    expect(onToast).toHaveBeenCalledWith("2 eksik dosya listeden temizlendi.");
+
+    ask.mockResolvedValueOnce(false);
+    expect(await runtime.clearRecentFiles()).toBe(false);
+    expect(recentFilesState.clear).not.toHaveBeenCalled();
+
+    ask.mockResolvedValueOnce(true);
+    expect(await runtime.clearRecentFiles()).toBe(true);
+    expect(recentFilesState.clear).toHaveBeenCalledOnce();
+    expect(onToast).toHaveBeenCalledWith("Son dosyalar listesi temizlendi.");
   });
 });

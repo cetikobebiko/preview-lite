@@ -1,4 +1,8 @@
-import { initConfig, getConfigRecentFiles } from "../../configManager.js";
+import {
+  checkRecentFilesStatus,
+  getConfigRecentFiles,
+  initConfig,
+} from "../../configManager.js";
 import { onDragDropEvent } from "../platform/events.js";
 import { fileBaseName, isOpenableFilePath } from "./openableFiles.js";
 import { normalizeScale } from "./zoomLimits.js";
@@ -19,8 +23,10 @@ export function createApplicationLifecycleController({
   onToast,
   onError,
   readingAnalytics = null,
+  recentFilesState = null,
   initializeConfig = initConfig,
   getRecentFiles = getConfigRecentFiles,
+  checkRecentFiles = checkRecentFilesStatus,
   listenToDragDrop = onDragDropEvent,
 }) {
   let unlistenDragDrop = null;
@@ -57,13 +63,49 @@ export function createApplicationLifecycleController({
     return !stopped && lifecycleEpoch === epoch;
   }
 
-  function installRuntime(epoch) {
+  async function restoreInitialRecentFile(epoch) {
+    const recentList = getRecentFiles() || [];
+    if (recentList.length === 0) return;
+    const firstPath = recentList[0];
+    if (!firstPath) return;
+
+    let firstStatus = "exists";
+    try {
+      if (recentFilesState?.refresh) {
+        const entries = await recentFilesState.refresh();
+        if (!isCurrent(epoch)) return;
+        firstStatus = entries.find((entry) => entry.path === firstPath)?.status ?? "missing";
+      } else if (typeof checkRecentFiles === "function") {
+        const statuses = await checkRecentFiles(recentList);
+        if (!isCurrent(epoch)) return;
+        firstStatus = Array.isArray(statuses)
+          ? (statuses.find((entry) => entry?.path === firstPath)?.status ?? "missing")
+          : "missing";
+      }
+    } catch (error) {
+      if (!isCurrent(epoch)) return;
+      onError("Son dosyaların durumu denetlenemedi", error);
+      return;
+    }
+
+    if (!isCurrent(epoch)) return;
+    if (firstStatus === "exists") {
+      void onOpenFile(firstPath);
+    } else if (firstStatus === "missing") {
+      onToast(`Son açılan dosya bulunamadı (taşınmış veya silinmiş olabilir): ${fileBaseName(firstPath)}`);
+    } else {
+      onToast(`Son açılan dosyaya erişilemiyor: ${fileBaseName(firstPath)}`);
+    }
+  }
+
+  async function installRuntime(epoch) {
     if (!isCurrent(epoch)) return { status: "stopped" };
     restoreSettings();
     readingAnalytics?.start?.();
-    const recent = getRecentFiles()?.[0];
-    if (recent) void onOpenFile(recent);
+    recentFilesState?.syncFromConfig?.();
     subscribeDragDrop(epoch);
+    await restoreInitialRecentFile(epoch);
+    if (!isCurrent(epoch)) return { status: "stopped" };
     running = true;
     return { status: "started" };
   }

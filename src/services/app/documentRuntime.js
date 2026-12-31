@@ -1,8 +1,13 @@
 import { ask, open, save } from "../platform/dialogs.js";
-import { OPENABLE_FILE_EXTENSIONS } from "./openableFiles.js";
+import { fileBaseName, OPENABLE_FILE_EXTENSIONS } from "./openableFiles.js";
 import {
-  addRecentFile,
+  addRecentFile as addConfigRecentFile,
+  checkRecentFilesStatus,
+  clearRecentFiles as clearConfigRecentFiles,
   getDocumentState,
+  pruneMissingRecentFiles as pruneConfigMissingRecentFiles,
+  relocateRecentFileEntry,
+  removeRecentFile as removeConfigRecentFile,
   saveDocumentState,
 } from "../../configManager.js";
 import {
@@ -50,6 +55,7 @@ export function createDocumentRuntime({
   annotation,
   viewerController,
   ui,
+  recentFilesState = null,
   tick,
   getCanvas,
   getIsMounted,
@@ -65,6 +71,10 @@ export function createDocumentRuntime({
     globalThis.document?.getElementById(`page-${physicalIndex}`)?.scrollIntoView(options);
   },
 }) {
+  async function recordRecentFile(filePath) {
+    await addConfigRecentFile(filePath);
+    recentFilesState?.markStatus?.(filePath, "exists");
+  }
   const isPdf = () => Boolean(documentSession.active);
   const activeDisplayPath = () => documentSession.active?.displayPath ?? "";
   const fileName = () => isPdf()
@@ -148,7 +158,7 @@ export function createDocumentRuntime({
       { title: "Kayıt Çakışması", kind: "warning", okLabel: "Farklı Kaydet", cancelLabel: "İptal" },
     ),
     getDefaultFileName: fileName,
-    addRecentFile,
+    addRecentFile: recordRecentFile,
     onSaved: ({ kind }) => onToast(kind === "save_as" ? "Belge farklı kaydedildi." : "Belge kaydedildi."),
     onClearError: () => onError(""),
     onError: ({ kind, error }) => onError(`${kind === "save_as" ? "Farklı kaydetme" : "Kayıt"} başarısız: ${error}`),
@@ -188,7 +198,7 @@ export function createDocumentRuntime({
     chooseTransitionSaveRecovery,
     invalidateSearch,
     restoreDocumentPosition: positionMemory.restore,
-    addRecentFile,
+    addRecentFile: recordRecentFile,
     getOutline: getSessionPdfOutline,
     getMetadata: getSessionPdfMetadata,
     getPageLabels: loadPageLabels,
@@ -201,8 +211,150 @@ export function createDocumentRuntime({
     }),
     setError: onError,
     onToast,
+    onFileNotFound: (missingPath) => {
+      recentFilesState?.markStatus?.(missingPath, "missing");
+    },
     onDocumentOpened,
   });
+
+  async function removeRecentFileAction(filePath) {
+    if (typeof filePath !== "string" || !filePath) return false;
+    const removed = recentFilesState
+      ? await recentFilesState.remove(filePath)
+      : await removeConfigRecentFile(filePath);
+    if (removed) {
+      onToast(`Son dosyalardan kaldırıldı: ${fileBaseName(filePath) || filePath}`);
+    }
+    return removed;
+  }
+
+  async function relocateRecentFileAction(oldPath) {
+    if (typeof oldPath !== "string" || !oldPath) return { status: "invalid" };
+    onError("");
+    let selected;
+    try {
+      selected = await open({
+        title: "Taşınan Dosyayı Seç",
+        multiple: false,
+        filters: [{
+          name: "Desteklenen Belgeler ve Görseller",
+          extensions: [...OPENABLE_FILE_EXTENSIONS],
+        }],
+      });
+    } catch (error) {
+      onError(`Dosya seçimi başarısız: ${error}`);
+      return { status: "error", error };
+    }
+    if (!selected) return { status: "cancelled" };
+    const newPath = typeof selected === "string" ? selected : selected.path;
+    if (!newPath) return { status: "cancelled" };
+
+    try {
+      const relocated = recentFilesState
+        ? await recentFilesState.relocate(oldPath, newPath)
+        : await relocateRecentFileEntry(oldPath, newPath);
+      const preserved = relocated.transferredDocumentState || relocated.transferredReadingAnalytics;
+      const name = fileBaseName(newPath) || newPath;
+      onToast(
+        preserved
+          ? `Dosya yeni konumuna bağlandı (durum korundu): ${name}`
+          : `Dosya yeni konumuna bağlandı: ${name}`,
+      );
+      const openResult = await openController.requestFile(newPath);
+      return { status: "relocated", ...relocated, openResult };
+    } catch (error) {
+      onError(`Dosya yeniden konumlandırılamadı: ${error}`);
+      return { status: "error", error };
+    }
+  }
+
+  async function handleMissingRecentFile(entry) {
+    const filePath = typeof entry === "string" ? entry : entry?.path;
+    if (!filePath) return { status: "invalid" };
+    const status = typeof entry === "object" && entry?.status ? entry.status : "missing";
+    const name = fileBaseName(filePath) || filePath;
+    const promptMessage = status === "unreadable"
+      ? `"${name}" dosyasına erişilemiyor. Yeni konumunu seçmek ister misiniz?`
+      : `"${name}" bulunamadı (taşınmış veya silinmiş olabilir). Yeni konumunu seçmek ister misiniz?`;
+    const shouldRelocate = await ask(promptMessage, {
+      title: "Dosya Bulunamadı",
+      kind: "warning",
+      okLabel: "Yeniden konumlandır…",
+      cancelLabel: "Diğer Seçenekler",
+    });
+    if (shouldRelocate) {
+      return await relocateRecentFileAction(filePath);
+    }
+    const shouldRemove = await ask(
+      `"${name}" son dosyalar listesinden kaldırılsın mı?`,
+      {
+        title: "Listeden Kaldır",
+        kind: "warning",
+        okLabel: "Listeden kaldır",
+        cancelLabel: "İptal",
+      },
+    );
+    if (shouldRemove) {
+      await removeRecentFileAction(filePath);
+      return { status: "removed", path: filePath };
+    }
+    return { status: "cancelled", path: filePath };
+  }
+
+  async function openRecentFileAction(pathOrEntry) {
+    const filePath = typeof pathOrEntry === "string" ? pathOrEntry : pathOrEntry?.path;
+    if (!filePath) return { status: "invalid" };
+    let liveStatus = "exists";
+    try {
+      const results = await checkRecentFilesStatus([filePath]);
+      if (Array.isArray(results) && results.length > 0) {
+        liveStatus = results[0].status;
+        recentFilesState?.markStatus?.(filePath, liveStatus, results[0]);
+      }
+    } catch (error) {
+      console.warn("Son dosya durumu denetlenemedi:", error);
+    }
+    if (liveStatus === "missing" || liveStatus === "unreadable") {
+      return await handleMissingRecentFile({ path: filePath, status: liveStatus });
+    }
+    return await openController.requestFile(filePath);
+  }
+
+  async function pruneMissingRecentFilesAction() {
+    const result = recentFilesState
+      ? await recentFilesState.pruneMissing()
+      : await pruneConfigMissingRecentFiles();
+    if (result.removed.length > 0) {
+      onToast(`${result.removed.length} eksik dosya listeden temizlendi.`);
+    } else {
+      onToast("Temizlenecek eksik dosya yok.");
+    }
+    return result;
+  }
+
+  async function clearRecentFilesAction() {
+    const confirmed = await ask(
+      "Son dosyalar listesindeki tüm kayıtlar temizlensin mi?",
+      {
+        title: "Son Dosyaları Temizle",
+        kind: "warning",
+        okLabel: "Listeyi temizle",
+        cancelLabel: "İptal",
+      },
+    );
+    if (!confirmed) return false;
+    const cleared = recentFilesState
+      ? await recentFilesState.clear()
+      : await clearConfigRecentFiles();
+    if (cleared) {
+      onToast("Son dosyalar listesi temizlendi.");
+    }
+    return cleared;
+  }
+
+  async function refreshRecentFilesAction() {
+    return recentFilesState ? await recentFilesState.refresh() : [];
+  }
 
   async function loadPageLabels(sessionId, contentGeneration, pageCount) {
     return pageLabelsFor(await getSessionPageLabels(sessionId, contentGeneration), pageCount);
@@ -274,6 +426,13 @@ export function createDocumentRuntime({
     saveAs: lifecycleController.saveAs,
     selectFile: openController.selectFile,
     openFile: openController.requestFile,
+    openRecentFile: openRecentFileAction,
+    handleMissingRecentFile,
+    relocateRecentFile: relocateRecentFileAction,
+    removeRecentFile: removeRecentFileAction,
+    pruneMissingRecentFiles: pruneMissingRecentFilesAction,
+    clearRecentFiles: clearRecentFilesAction,
+    refreshRecentFiles: refreshRecentFilesAction,
     savePosition: positionMemory.save,
   });
 }
