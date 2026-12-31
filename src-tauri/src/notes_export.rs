@@ -237,7 +237,7 @@ pub fn export_snapshot(
 pub fn read_page_notes(page: &PdfPage<'_>) -> Vec<Note> {
     let mut text: Option<PdfPageText<'_>> = None;
     let mut notes = Vec::new();
-    for annotation in page.annotations().iter() {
+    for (idx, annotation) in page.annotations().iter().enumerate() {
         let Some(kind) = NoteKind::from_annotation_type(annotation.annotation_type()) else {
             continue;
         };
@@ -250,7 +250,7 @@ pub fn read_page_notes(page: &PdfPage<'_>) -> Vec<Note> {
         } else {
             None
         };
-        let color = crate::annotations::annotation_display_color(&annotation);
+        let color = crate::annotations::annotation_display_color(page, idx, &annotation);
         notes.push(Note {
             kind,
             color: crate::annotations::rgb_to_hex(color.red(), color.green(), color.blue()),

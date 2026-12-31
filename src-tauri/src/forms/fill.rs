@@ -2508,12 +2508,25 @@ mod tests {
         assert_eq!(unenc.stored_value, "Bakı əl ș ț ə");
         // Azeri ə (U+0259) and Romanian ș/ț (U+0219/U+021B) are unencodable in WinAnsi/CP1250/CP1254
         // and must be reported deduplicated in order of appearance.
-        assert_eq!(unenc.undrawn_chars, vec!["ə", "ș", "ț"]);
+        // On patched macOS arm64 Turkish dotless `ı` (U+0131) renders cleanly; on upstream
+        // unpatched Linux/Windows PDFium `ı` is also dropped and reported first.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        assert!(
-            warnings.iter().all(|w| w.field_name != "turkish"),
-            "patched macOS arm64 should draw Turkish glyphs cleanly: {warnings:?}"
-        );
+        {
+            assert_eq!(unenc.undrawn_chars, vec!["ə", "ș", "ț"]);
+            assert!(
+                warnings.iter().all(|w| w.field_name != "turkish"),
+                "patched macOS arm64 should draw Turkish glyphs cleanly: {warnings:?}"
+            );
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            assert!(
+                unenc.undrawn_chars == vec!["ı", "ə", "ș", "ț"]
+                    || unenc.undrawn_chars == vec!["ə", "ș", "ț"],
+                "unexpected undrawn chars on non-macOS-arm64 runtime: {:?}",
+                unenc.undrawn_chars
+            );
+        }
     }
 
     #[test]

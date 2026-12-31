@@ -773,11 +773,19 @@ fn last_annotation_has_appearance_objects(
 
 /// Annotation'ın UI'da gösterilecek rengi.
 ///
-/// `/AP` taşıyan annotation'larda PDFium `FPDFAnnot_GetColor`'ı başarısız döndürür ve
-/// pdfium-render 0.8.37 bu durumda annotation handle'ını page object handle'ı gibi
-/// `FPDFPageObj_Get*Color`'a geçirir. O yola girmemek için AP nesnesi varsa renk
-/// görünüm akışındaki path veya text nesnelerinden okunur.
-pub(crate) fn annotation_display_color(annotation: &PdfPageAnnotation<'_>) -> PdfColor {
+/// `pdfium-render 0.8.37` `PdfPageAnnotation::fill_color()` / `stroke_color()` içinde
+/// `FPDFAnnot_GetColor` başarısız döndüğünde (`/AP` taşıyan ya da `/IC` içermeyen form
+/// widget / link / note annotation'larında) `FPDF_ANNOTATION` handle'ını yanlışlıkla
+/// `FPDF_PAGEOBJECT` olarak cast edip `FPDFPageObj_Get*Color`'a geçirir; bu da Linux/Windows
+/// PDFium runtime'larında `CPDF_ColorState::GetFillColorRef` içinde `SIGSEGV` /
+/// `STATUS_ACCESS_VIOLATION` üretir. Bu nedenle `annotation.fill_color()` / `stroke_color()`
+/// asla çağrılmaz: önce görünüm akışındaki (`/AP`) path/text nesnelerinden renk okunur,
+/// nesne yoksa doğrudan `FPDFAnnot_GetColor` sorgulanır.
+pub(crate) fn annotation_display_color(
+    page: &PdfPage<'_>,
+    annot_index: usize,
+    annotation: &PdfPageAnnotation<'_>,
+) -> PdfColor {
     const FALLBACK: PdfColor = PdfColor::new(0, 0, 0, 255);
     let mut saw_object = false;
     for object in annotation.objects().iter().take(32) {
@@ -800,7 +808,32 @@ pub(crate) fn annotation_display_color(annotation: &PdfPageAnnotation<'_>) -> Pd
     if saw_object {
         return FALLBACK;
     }
-    annotation.fill_color().unwrap_or(FALLBACK)
+    let Ok(index) = std::os::raw::c_int::try_from(annot_index) else {
+        return FALLBACK;
+    };
+    let bindings = page.bindings();
+    let page_handle = bindings.get_handle_from_page(page);
+    let raw_annot = bindings.FPDFPage_GetAnnot(page_handle, index);
+    if raw_annot.is_null() {
+        return FALLBACK;
+    }
+    const COLORTYPE_COLOR: FPDFANNOT_COLORTYPE = 0;
+    const COLORTYPE_INTERIOR_COLOR: FPDFANNOT_COLORTYPE = 1;
+    let mut found = None;
+    for color_type in [COLORTYPE_INTERIOR_COLOR, COLORTYPE_COLOR] {
+        let mut r: std::os::raw::c_uint = 0;
+        let mut g: std::os::raw::c_uint = 0;
+        let mut b: std::os::raw::c_uint = 0;
+        let mut a: std::os::raw::c_uint = 0;
+        if bindings.is_true(
+            bindings.FPDFAnnot_GetColor(raw_annot, color_type, &mut r, &mut g, &mut b, &mut a),
+        ) {
+            found = Some(PdfColor::new(r as u8, g as u8, b as u8, a as u8));
+            break;
+        }
+    }
+    bindings.FPDFPage_CloseAnnot(raw_annot);
+    found.unwrap_or(FALLBACK)
 }
 
 /// İstekteki tip adının pdfium-render'ın okuduğu adı.
@@ -1033,7 +1066,7 @@ pub(crate) fn read_page_annotations(
 
     for i in 0..annots.len() {
         if let Ok(annot) = annots.get(i) {
-            let color = annotation_display_color(&annot);
+            let color = annotation_display_color(&page, i, &annot);
             // `/Rect` PDF user space'tedir; frontend'e görüntü uzayında normalize gider.
             let normalized_rect = annot
                 .bounds()
