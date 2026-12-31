@@ -533,8 +533,8 @@ mod tests {
     fn write_encrypts_paths_at_rest_and_round_trips_logically() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("com.preview.lite");
-        let secret_pdf = "/Users/alice/Confidential-Merger-2026/board-deck.pdf";
-        let secret_pdf_2 = "/Users/alice/Medical/lab-results-private.pdf";
+        let secret_pdf = "/vault-fixture/Confidential-Merger-2026/board-deck.pdf";
+        let secret_pdf_2 = "/vault-fixture/Medical/lab-results-private.pdf";
         let verapdf = "/opt/homebrew/bin/verapdf";
 
         let input = json!({
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn legacy_plaintext_config_migrates_automatically_and_scrubs_disk_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let secret_path = "/Users/bob/TaxReturns/2026-return.pdf";
+        let secret_path = "/vault-fixture/TaxReturns/2026-return.pdf";
         let legacy = json!({
             "recentFiles": [secret_path],
             "documentStates": {
