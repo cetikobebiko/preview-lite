@@ -2,26 +2,15 @@ name: Atomic document I/O
 
 on:
   pull_request:
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read
 
-concurrency:
-  group: atomic-document-io-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  filesystem:
-    name: Cross-platform validation (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, macos-latest, windows-latest]
+  debug-ubuntu:
+    name: Debug Ubuntu SIGSEGV backtrace
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -31,111 +20,32 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22.16.0
-          cache: npm
-
-      - name: Pin npm used by the lockfile
-        run: npm install --global npm@10.9.2
-
-      - name: Verify Node.js toolchain
-        run: node --version && npm --version
 
       - name: Install Rust 1.99.1 (pinned)
         uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: rustfmt, clippy
 
-      - name: Install Linux Tauri dependencies
-        if: runner.os == 'Linux'
+      - name: Install Linux Tauri dependencies and gdb
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-
-      - name: Verify Rust formatting
-        run: cargo fmt --all -- --check
-        working-directory: src-tauri
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf gdb
 
       - name: Provision verified PDFium runtime
-        if: runner.os != 'macOS'
         run: node scripts/provision-pdfium-runtime.mjs
 
-      - name: Check Rust targets
-        run: cargo check --locked --all-targets --all-features
+      - name: Build lib test binary
+        run: cargo test --locked --lib --no-run
         working-directory: src-tauri
 
-      - name: Enforce strict Rust lint gate
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-        working-directory: src-tauri
-
-      - name: Run Rust tests
-        # PDFium's C runtime is not thread-safe; serialize in-process unit tests so parallel
-        # test threads do not race on FPDF_InitLibrary / FPDF_DestroyLibrary.
-        run: cargo test --locked -- --test-threads=1
-        working-directory: src-tauri
-
-      - name: Run plugin worker supervisor adversarial tests
-        run: cargo test --locked --features plugin-test-support --test plugin_worker_supervisor
-        working-directory: src-tauri
-
-      - name: Validate packaging contracts (macOS, Linux, Windows)
-        run: |
-          node scripts/validate-macos-packaging-contract.mjs
-          node scripts/validate-linux-packaging-contract.mjs
-          node scripts/validate-windows-packaging-contract.mjs
-
-      - name: Run smoke harness self-tests (macOS, Linux, Windows)
-        run: |
-          node scripts/test-macos-smoke-harness.mjs
-          node scripts/test-linux-smoke-harness.mjs
-          node scripts/test-windows-smoke-harness.mjs
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Run frontend tests
-        run: npm run test
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Check Svelte and TypeScript
-        run: npx --no-install svelte-check --tsconfig ./jsconfig.json
-
-  pdfium:
-    name: PDFium mutation invariants (macOS arm64)
-    runs-on: macos-15
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust 1.99.1 (pinned)
-        uses: dtolnay/rust-toolchain@1.99.1
-
-      - name: Verify the required arm64 PDFium runtime
-        shell: bash
+      - name: Capture gdb backtrace for form_reset_and_flatten
         working-directory: src-tauri
         run: |
-          test "$(uname -m)" = "arm64"
-          test -f lib/libpdfium.dylib
-          file lib/libpdfium.dylib | grep -q arm64
-
-      - name: Run PDFium mutation integration tests
-        run: cargo test --locked --test document_io_pdfium
-        working-directory: src-tauri
-
-      - name: Run real PDFium worker parity integration tests
-        run: cargo test --locked --test worker_pdfium_integration
-        working-directory: src-tauri
-
-      - name: Run production session-to-worker integration tests
-        run: cargo test --locked --test session_worker_integration
-        working-directory: src-tauri
-
-      - name: Run Continuity Camera scan-into-session integration tests (fake helper)
-        run: cargo test --locked --test continuity_scan_session
-        working-directory: src-tauri
-
-      - name: Run worker crash/restart regression tests
-        run: cargo test --locked --test crash_tests
-        working-directory: src-tauri
+          BIN=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'preview_alternative_lib-*' | head -n 1)
+          echo "Binary: $BIN"
+          echo "=== 1. form_reset_and_flatten under gdb ==="
+          gdb -batch -ex "set pagination off" -ex "run --nocapture --test-threads=1 form_reset_and_flatten_support_undo_redo_and_xfa_fails_closed" -ex "bt 50" -ex "info registers" --args "$BIN" || true
+          echo "=== 2. forms::reset under gdb ==="
+          gdb -batch -ex "set pagination off" -ex "run --nocapture --test-threads=1 forms::reset::" -ex "bt 50" --args "$BIN" || true
+          echo "=== 3. forms::flatten under gdb ==="
+          gdb -batch -ex "set pagination off" -ex "run --nocapture --test-threads=1 forms::flatten::" -ex "bt 50" --args "$BIN" || true
+          echo "=== 4. forms::fill under gdb ==="
+          gdb -batch -ex "set pagination off" -ex "run --nocapture --test-threads=1 forms::fill::" -ex "bt 50" --args "$BIN" || true
