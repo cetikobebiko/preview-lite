@@ -718,7 +718,7 @@ mod tests {
             b"{}".as_slice(),
             &vec![b'a'; PADDING_BUCKET_BYTES - 4],
             &vec![b'b'; PADDING_BUCKET_BYTES - 3],
-            br#"{"recentFiles":["/Users/alice/Confidential/merger-2026.pdf"]}"#.as_slice(),
+            br#"{"recentFiles":["/vault-fixture/Confidential/merger-2026.pdf"]}"#.as_slice(),
         ] {
             let env1 = seal(&key, payload).unwrap();
             let env2 = seal(&key, payload).unwrap();
