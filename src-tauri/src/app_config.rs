@@ -864,6 +864,7 @@ mod tests {
         let private_file = private_root.join("working.pdf");
         fs::write(&private_file, b"%PDF-1.4").unwrap();
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut paths = vec![
             existing.to_string_lossy().to_string(),
             missing.to_string_lossy().to_string(),

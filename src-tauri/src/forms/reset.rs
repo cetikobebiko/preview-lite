@@ -533,6 +533,7 @@ fn reset_and_save(
         ));
     }
 
+    drop(form);
     let affected_pages: Vec<u32> = expected.iter().map(|item| item.page_index).collect();
     let mode = if pdfium_mutated || structural_clears.is_empty() {
         incremental_save::save_mutation_for_pages_with_credential(
@@ -765,9 +766,6 @@ fn reset_combo_box(
             if is_non_interactive_hidden && !try_focus(bindings, form, annot) {
                 return Ok(None);
             }
-            if !current_selected.is_empty() {
-                apply_choice_indices(bindings, form, page, annot, name, option_count, &[])?;
-            }
             replace_text(bindings, form, page, annot, name, wanted)?;
             return Ok(Some((
                 ExpectedResetWidget {
@@ -788,14 +786,12 @@ fn reset_combo_box(
     if is_non_interactive_hidden && !try_focus(bindings, form, annot) {
         return Ok(None);
     }
-    if !current_selected.is_empty() {
-        apply_choice_indices(bindings, form, page, annot, name, option_count, &[])?;
-    }
-    let mut needs_structural_clear = false;
-    if !field_value(bindings, form, annot).is_empty() {
-        if editable {
-            replace_text(bindings, form, page, annot, name, "")?;
-        }
+    // PDFium `FORM_SetIndexSelected(..., false)` ComboBox için desteklenmez; düzenlenebilir
+    // combo metnini `replace_text` ile temizle, düzenlenemeyen combo (veya temizlenemeyen
+    // seçim) için artımlı yapısal temizliğe düş.
+    let mut needs_structural_clear = !editable;
+    if editable {
+        replace_text(bindings, form, page, annot, name, "")?;
         if !field_value(bindings, form, annot).is_empty()
             || !selected_option_indices(bindings, form, annot, option_count).is_empty()
         {

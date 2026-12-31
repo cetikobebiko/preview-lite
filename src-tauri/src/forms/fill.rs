@@ -472,6 +472,7 @@ fn fill_and_save(
         }
     }
 
+    drop(form);
     let affected_pages: Vec<u32> = expected.iter().map(|item| item.page_index).collect();
     let mode = incremental_save::save_mutation_for_pages_with_credential(
         &document,
@@ -1435,8 +1436,9 @@ fn detect_undrawn_glyphs(
 pub(super) struct FormEnvironment<'d> {
     bindings: &'d dyn PdfiumLibraryBindings,
     pub(super) handle: FPDF_FORMHANDLE,
-    // PDFium bu yapının adresini ortam kapanana kadar tutar.
-    _info: Box<FPDF_FORMFILLINFO>,
+    // PDFium bu yapının adresini ortam kapanana kadar tutar; `Box::into_raw` ile Rust'ın
+    // `Box` üzerindeki `noalias` varsayımı ve taşınma riski ortadan kaldırılır.
+    info: *mut FPDF_FORMFILLINFO,
     _document: std::marker::PhantomData<&'d RawDocument<'d>>,
 }
 
@@ -1445,15 +1447,19 @@ impl<'d> FormEnvironment<'d> {
         bindings: &'d dyn PdfiumLibraryBindings,
         document: &'d RawDocument<'_>,
     ) -> Result<Self, DocumentIoFailure> {
-        let mut info = Box::new(form_fill_info());
-        let handle = bindings.FPDFDOC_InitFormFillEnvironment(document.handle, &mut *info);
+        let info = Box::into_raw(Box::new(form_fill_info()));
+        let handle = bindings.FPDFDOC_InitFormFillEnvironment(document.handle, info);
         if handle.is_null() {
+            // SAFETY: `info` was allocated via `Box::into_raw` above and PDFium rejected it.
+            unsafe {
+                drop(Box::from_raw(info));
+            }
             return Err(DocumentIoFailure::preflight("PDF form ortamı kurulamadı"));
         }
         Ok(Self {
             bindings,
             handle,
-            _info: info,
+            info,
             _document: std::marker::PhantomData,
         })
     }
@@ -1462,6 +1468,11 @@ impl<'d> FormEnvironment<'d> {
 impl Drop for FormEnvironment<'_> {
     fn drop(&mut self) {
         self.bindings.FPDFDOC_ExitFormFillEnvironment(self.handle);
+        // SAFETY: `self.info` was created via `Box::into_raw` in `init` and PDFium no longer
+        // accesses it after `FPDFDOC_ExitFormFillEnvironment` completes.
+        unsafe {
+            drop(Box::from_raw(self.info));
+        }
     }
 }
 

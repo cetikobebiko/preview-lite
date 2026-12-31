@@ -419,24 +419,29 @@ fn flatten_pages_with_pdfium(
             )));
         }
         let result = bindings.FPDFPage_Flatten(page, FLAT_NORMALDISPLAY);
-        // Gizli/NoView widget kalıntısı varsa hedef sayfadan kaldır.
-        let remaining = bindings.FPDFPage_GetAnnotCount(page);
-        for idx in (0..remaining).rev() {
-            let annot = bindings.FPDFPage_GetAnnot(page, idx);
-            if !annot.is_null() {
-                let is_widget = bindings.FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_WIDGET;
-                bindings.FPDFPage_CloseAnnot(annot);
-                if is_widget {
-                    bindings.FPDFPage_RemoveAnnot(page, idx);
-                }
-            }
-        }
         bindings.FPDF_ClosePage(page);
         if result == FLATTEN_FAIL {
             return Err(DocumentIoFailure::write(format!(
                 "Sayfa {} form alanları düzleştirilemedi",
                 page_index + 1
             )));
+        }
+        // `FPDFPage_Flatten` sonrası sayfa handle'ı geçersizleşir; gizli/NoView widget kalıntısı
+        // varsa sayfayı taze bir handle ile yeniden yükleyip kaldır.
+        let reloaded = bindings.FPDF_LoadPage(document.handle, index);
+        if !reloaded.is_null() {
+            let remaining = bindings.FPDFPage_GetAnnotCount(reloaded);
+            for idx in (0..remaining).rev() {
+                let annot = bindings.FPDFPage_GetAnnot(reloaded, idx);
+                if !annot.is_null() {
+                    let is_widget = bindings.FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_WIDGET;
+                    bindings.FPDFPage_CloseAnnot(annot);
+                    if is_widget {
+                        bindings.FPDFPage_RemoveAnnot(reloaded, idx);
+                    }
+                }
+            }
+            bindings.FPDF_ClosePage(reloaded);
         }
     }
     incremental_save::save_copy(bindings, document.handle, output_path, FPDF_FULL_REWRITE)
