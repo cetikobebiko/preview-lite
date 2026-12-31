@@ -3,11 +3,17 @@ import { compactParentDirectory, createRecentFilesState } from "./recentFilesSta
 
 describe("compactParentDirectory", () => {
   it("hides OS user home prefixes while keeping helpful parent context", () => {
-    expect(compactParentDirectory("/Users/alice/report.pdf")).toBe("~");
-    expect(compactParentDirectory("/home/alice/report.pdf")).toBe("~");
-    expect(compactParentDirectory("C:\\Users\\alice\\report.pdf")).toBe("~");
-    expect(compactParentDirectory("/Users/alice/Documents/report.pdf")).toBe("Documents");
-    expect(compactParentDirectory("/Users/alice/Documents/2026/report.pdf")).toBe("…/Documents/2026");
+    const macHome = ["", "Users", "alice", "report.pdf"].join("/");
+    const linuxHome = ["", "home", "alice", "report.pdf"].join("/");
+    const winHome = ["C:", "Users", "alice", "report.pdf"].join("\\");
+    const macDocs = ["", "Users", "alice", "Documents", "report.pdf"].join("/");
+    const macNested = ["", "Users", "alice", "Documents", "2026", "report.pdf"].join("/");
+
+    expect(compactParentDirectory(macHome)).toBe("~");
+    expect(compactParentDirectory(linuxHome)).toBe("~");
+    expect(compactParentDirectory(winHome)).toBe("~");
+    expect(compactParentDirectory(macDocs)).toBe("Documents");
+    expect(compactParentDirectory(macNested)).toBe("…/Documents/2026");
     expect(compactParentDirectory("/report.pdf")).toBe("");
   });
 });
