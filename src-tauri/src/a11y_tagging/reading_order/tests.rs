@@ -390,10 +390,9 @@ fn encrypted_reading_order_respects_permissions_and_preserves_encryption() {
         let enc = encrypt(&base, kind, owner, user, Permissions::MODIFIABLE);
         let (_dir, path) = crate::document_structure::test_support::write_temp(&enc);
 
-        let before = crate::pdf_engine::with_pdfium(|pdfium| {
-            inspect_snapshot(pdfium, &path, Some(user))
-        })
-        .unwrap();
+        let before =
+            crate::pdf_engine::with_pdfium(|pdfium| inspect_snapshot(pdfium, &path, Some(user)))
+                .unwrap();
         assert!(before.editable, "{kind}: {:?}", before.reason);
         assert!(before.reason.is_none());
 
@@ -449,7 +448,10 @@ fn encrypted_reading_order_respects_permissions_and_preserves_encryption() {
             .iter()
             .position(|i| i.id.as_deref() == Some(second_id.as_str()))
             .unwrap();
-        assert!(pos_second < pos_first, "{kind}: siblings should have swapped");
+        assert!(
+            pos_second < pos_first,
+            "{kind}: siblings should have swapped"
+        );
     }
 }
 

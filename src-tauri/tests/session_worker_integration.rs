@@ -38,9 +38,7 @@ mod macos_arm64 {
 
     /// Owner password "owner", empty user password: viewers open it without asking.
     fn owner_only_encrypted_pdf(page_count: usize, permissions: lopdf::Permissions) -> Vec<u8> {
-        use lopdf::{
-            dictionary, Document, EncryptionState, EncryptionVersion, Object, Stream,
-        };
+        use lopdf::{dictionary, Document, EncryptionState, EncryptionVersion, Object, Stream};
         let mut document = Document::with_version("1.7");
         let pages_id = document.new_object_id();
         let kids = (0..page_count)

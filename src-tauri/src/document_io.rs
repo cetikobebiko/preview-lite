@@ -3952,8 +3952,10 @@ fn atomic_write_pdf_with_credential_preserves_encryption_and_rejects_silent_decr
 
     let mut plain = Document::with_version("1.7");
     let pages_id = plain.new_object_id();
-    let content_id =
-        plain.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (hi) Tj ET".to_vec()));
+    let content_id = plain.add_object(Stream::new(
+        dictionary! {},
+        b"BT /F1 12 Tf (hi) Tj ET".to_vec(),
+    ));
     let page_id = plain.add_object(dictionary! {
         "Type" => "Page",
         "Parent" => pages_id,
@@ -4038,7 +4040,8 @@ fn atomic_write_pdf_with_credential_preserves_encryption_and_rejects_silent_decr
                 "Title" => lopdf::text_string("Encrypted Commit"),
             });
             inc.new_document.trailer.set("Info", info_id);
-            let mut out = File::create(temp).map_err(|e| DocumentIoFailure::write(e.to_string()))?;
+            let mut out =
+                File::create(temp).map_err(|e| DocumentIoFailure::write(e.to_string()))?;
             inc.save_to(&mut out)
                 .map_err(|e| DocumentIoFailure::write(e.to_string()))?;
             Ok(())

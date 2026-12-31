@@ -963,8 +963,8 @@ impl<'a> FdfParser<'a> {
         }
 
         // `/Length` doğrudan tam sayı ya da önceden ayrıştırılmış dolaylı nesne olabilir.
-        let length_obj = dict_get(&dict, b"Length")
-            .ok_or("FDF stream /Length anahtarı zorunludur")?;
+        let length_obj =
+            dict_get(&dict, b"Length").ok_or("FDF stream /Length anahtarı zorunludur")?;
         let length = match length_obj {
             FdfObj::Int(n) => *n,
             FdfObj::Ref(id) => objects
@@ -1009,9 +1009,7 @@ impl<'a> FdfParser<'a> {
         // Sürüm satırını doğrula (`%FDF-1.2`, `%FDF-1.4`, vb.).
         let ver_start = self.pos + 5;
         let mut ver_end = ver_start;
-        while ver_end < self.bytes.len()
-            && !matches!(self.bytes[ver_end], b'\r' | b'\n')
-        {
+        while ver_end < self.bytes.len() && !matches!(self.bytes[ver_end], b'\r' | b'\n') {
             ver_end += 1;
         }
         let version = std::str::from_utf8(&self.bytes[ver_start..ver_end])
@@ -1309,9 +1307,10 @@ fn parse_fdf_fields(
         if let Some(v_obj) = dict_get(dict, b"V") {
             let v_resolved = doc.resolve(v_obj)?;
             let parsed_vals = match v_resolved {
-                FdfObj::String(_) | FdfObj::Stream { .. } => {
-                    doc.resolve_text_or_stream(v_resolved)?.into_iter().collect()
-                }
+                FdfObj::String(_) | FdfObj::Stream { .. } => doc
+                    .resolve_text_or_stream(v_resolved)?
+                    .into_iter()
+                    .collect(),
                 FdfObj::Name(name) => {
                     vec![String::from_utf8_lossy(name).into_owned()]
                 }
@@ -1588,9 +1587,7 @@ fn parse_fdf_annots(
                         .filter(|s| !s.is_empty())
                 }
             }
-            Some(other) => doc
-                .resolve_text_or_stream(other)?
-                .filter(|s| !s.is_empty()),
+            Some(other) => doc.resolve_text_or_stream(other)?.filter(|s| !s.is_empty()),
             None => None,
         };
         let reply_type = dict_get(dict, b"RT")
@@ -1634,12 +1631,8 @@ fn parse_fdf_annots(
 
         let vertices = match dict_get(dict, b"Vertices") {
             Some(v_obj) => {
-                let vals = fdf_f32_array(
-                    doc,
-                    v_obj,
-                    crate::annotations::MAX_POLYGON_VERTICES * 2,
-                )?
-                .unwrap_or_default();
+                let vals = fdf_f32_array(doc, v_obj, crate::annotations::MAX_POLYGON_VERTICES * 2)?
+                    .unwrap_or_default();
                 if vals.len() % 2 != 0 {
                     return Err("FDF /Vertices nokta çiftlerinden oluşmalı".into());
                 }

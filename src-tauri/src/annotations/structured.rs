@@ -2454,13 +2454,8 @@ pub(crate) fn import_annotations_structured_pass(
         if patch.annot_index >= annots.len() {
             continue;
         }
-        let obj_id = ensure_indirect_annot(
-            &mut writer,
-            page_id,
-            arr_id,
-            &mut annots,
-            patch.annot_index,
-        )?;
+        let obj_id =
+            ensure_indirect_annot(&mut writer, page_id, arr_id, &mut annots, patch.annot_index)?;
         writer.edit(obj_id, |dict| {
             if let Some(rc) = patch.rich_text.as_deref() {
                 dict.set("RC", pdf_text_string(rc));
@@ -2585,10 +2580,7 @@ pub(crate) fn import_annotations_structured_pass(
             }
             AnnotKind::Line => {
                 let rgb = rgb_from_u8(annot.color.unwrap_or([220, 38, 38]));
-                let stroke_width = annot
-                    .width
-                    .unwrap_or(DEFAULT_STROKE_WIDTH)
-                    .clamp(0.5, 24.0);
+                let stroke_width = annot.width.unwrap_or(DEFAULT_STROKE_WIDTH).clamp(0.5, 24.0);
                 let opacity = annot.opacity.unwrap_or(DEFAULT_OPACITY).clamp(0.05, 1.0);
                 let [x1, y1, x2, y2] = annot.line.unwrap_or(annot.rect);
                 let p1 = [x1, y1];
@@ -2650,10 +2642,7 @@ pub(crate) fn import_annotations_structured_pass(
             AnnotKind::Polygon => {
                 let rgb = rgb_from_u8(annot.color.unwrap_or([37, 99, 235]));
                 let fill_rgb = annot.interior_color.map(rgb_from_u8);
-                let stroke_width = annot
-                    .width
-                    .unwrap_or(DEFAULT_STROKE_WIDTH)
-                    .clamp(0.5, 24.0);
+                let stroke_width = annot.width.unwrap_or(DEFAULT_STROKE_WIDTH).clamp(0.5, 24.0);
                 let opacity = annot.opacity.unwrap_or(DEFAULT_OPACITY).clamp(0.05, 1.0);
                 let (ap_rect, ap_id) = build_polygon_ap(
                     &mut writer,

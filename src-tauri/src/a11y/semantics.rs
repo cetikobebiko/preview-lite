@@ -504,8 +504,8 @@ pub(super) fn audit_annotations_and_forms(
                         InheritedLookup::DepthExceeded => {
                             parent_depth_truncated = true;
                             let warn = format!(
-                                "Form field /Parent chain exceeds depth limit {MAX_FORM_FIELD_DEPTH}"
-                            );
+                            "Form field /Parent chain exceeds depth limit {MAX_FORM_FIELD_DEPTH}"
+                        );
                             if !warnings.contains(&warn) {
                                 warnings.push(warn.clone());
                             }

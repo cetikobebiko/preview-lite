@@ -1438,8 +1438,10 @@ mod tests {
 
         let mut plain = Document::with_version("1.7");
         let pages_id = plain.new_object_id();
-        let content_id =
-            plain.add_object(Stream::new(dictionary! {}, b"BT /F1 12 Tf (p0) Tj ET".to_vec()));
+        let content_id = plain.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf (p0) Tj ET".to_vec(),
+        ));
         let page_id = plain.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,

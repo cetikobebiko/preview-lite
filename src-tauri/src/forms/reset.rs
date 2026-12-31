@@ -1824,8 +1824,8 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_form_reset_including_structural_clears_enforces_fill_forms_and_preserves_encryption()
-    {
+    fn encrypted_form_reset_including_structural_clears_enforces_fill_forms_and_preserves_encryption(
+    ) {
         use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
         use lopdf::{EncryptionState, EncryptionVersion, Permissions};
         use std::sync::Arc;
@@ -1979,8 +1979,8 @@ mod tests {
                 let doc = pdfium
                     .load_pdf_from_file(&permitted_path, Some(user_pw))
                     .map_err(|e| e.to_string())?;
-                let widgets = crate::forms::read_page_form_fields(&doc, 0)
-                    .map_err(|e| format!("{e:?}"))?;
+                let widgets =
+                    crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
                 let customer = by_name(&widgets, "customer")[0];
                 assert_eq!(customer.value.as_deref(), Some("DefaultName"));
                 let radios = by_name(&widgets, "color");

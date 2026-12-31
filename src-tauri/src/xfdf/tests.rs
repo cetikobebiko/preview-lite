@@ -126,21 +126,19 @@ fn unsupported_annotations_are_counted_and_skipped() {
 #[test]
 fn malformed_input_is_rejected() {
     assert!(parse("<fdf/>").is_err());
-    assert!(
-        parse("<!DOCTYPE xfdf [<!ENTITY x \"y\">]><xfdf/>")
-            .unwrap_err()
-            .contains("DOCTYPE")
-    );
+    assert!(parse("<!DOCTYPE xfdf [<!ENTITY x \"y\">]><xfdf/>")
+        .unwrap_err()
+        .contains("DOCTYPE"));
     assert!(
         parse("<xfdf><annots><text rect=\"0,0,1,1\"/></annots></xfdf>")
             .unwrap_err()
             .contains("page")
     );
     assert!(parse("<xfdf><annots><text page=\"0\" rect=\"0,0,NaN,1\"/></annots></xfdf>").is_err());
-    assert!(
-        parse("<xfdf><annots><highlight page=\"0\" rect=\"0,0,1,1\" coords=\"1,2,3\"/></annots></xfdf>")
-            .is_err()
-    );
+    assert!(parse(
+        "<xfdf><annots><highlight page=\"0\" rect=\"0,0,1,1\" coords=\"1,2,3\"/></annots></xfdf>"
+    )
+    .is_err());
     assert!(parse("<xfdf><fields><field><value>x</value></field></fields></xfdf>").is_err());
     let huge = "a".repeat(MAX_XFDF_BYTES + 1);
     assert!(parse(&huge).unwrap_err().contains("16 MiB"));
@@ -166,11 +164,11 @@ fn detect_format_auto_detects_fdf_with_bom_and_whitespace_vs_xfdf() {
         detect_format(b"<?xml version=\"1.0\"?><xfdf/>"),
         ExchangeFormat::Xfdf
     );
+    assert_eq!(detect_format(b"\xEF\xBB\xBF<xfdf/>"), ExchangeFormat::Xfdf);
     assert_eq!(
-        detect_format(b"\xEF\xBB\xBF<xfdf/>"),
+        ExchangeFormat::from_option(None).unwrap(),
         ExchangeFormat::Xfdf
     );
-    assert_eq!(ExchangeFormat::from_option(None).unwrap(), ExchangeFormat::Xfdf);
     assert_eq!(
         ExchangeFormat::from_option(Some("xfdf")).unwrap(),
         ExchangeFormat::Xfdf
@@ -252,12 +250,18 @@ fn fdf_write_then_parse_round_trips_annotations_fields_irt_richtext_unicode() {
     assert_eq!(parsed.fields, data.fields);
     assert_eq!(parsed.annotations.len(), data.annotations.len());
     assert_eq!(parsed.annotations[0].contents, data.annotations[0].contents);
-    assert_eq!(parsed.annotations[0].rich_text, data.annotations[0].rich_text);
+    assert_eq!(
+        parsed.annotations[0].rich_text,
+        data.annotations[0].rich_text
+    );
     assert_eq!(
         parsed.annotations[0].default_style,
         data.annotations[0].default_style
     );
-    assert_eq!(parsed.annotations[1].in_reply_to.as_deref(), Some("parent-1"));
+    assert_eq!(
+        parsed.annotations[1].in_reply_to.as_deref(),
+        Some("parent-1")
+    );
     assert_eq!(parsed.annotations[1].reply_type, Some(ReplyType::Reply));
     assert_eq!(parsed.annotations[2].line, data.annotations[2].line);
     assert_eq!(
@@ -321,7 +325,8 @@ fn fdf_parser_rejects_adversarial_and_malformed_inputs() {
     assert!(parse_bytes(cyclic_kids).unwrap_err().contains("döngülü"));
 
     // 5. Deep /Kids exceeding MAX_FIELD_DEPTH (64)
-    let mut deep_fdf = String::from("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ 2 0 R ] >> >>\nendobj\n");
+    let mut deep_fdf =
+        String::from("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ 2 0 R ] >> >>\nendobj\n");
     for i in 2..=(MAX_FIELD_DEPTH + 5) {
         deep_fdf.push_str(&format!(
             "{i} 0 obj\n<< /T (f{i}) /Kids [ {} 0 R ] >>\nendobj\n",
@@ -332,11 +337,9 @@ fn fdf_parser_rejects_adversarial_and_malformed_inputs() {
         "{} 0 obj\n<< /T (leaf) /V (x) >>\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF",
         MAX_FIELD_DEPTH + 6
     ));
-    assert!(
-        parse_bytes(deep_fdf.as_bytes())
-            .unwrap_err()
-            .contains("iç içelik")
-    );
+    assert!(parse_bytes(deep_fdf.as_bytes())
+        .unwrap_err()
+        .contains("iç içelik"));
 
     // 6. Malformed stream (missing /Length or missing endstream)
     let bad_stream = b"%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [] >> >>\nendobj\n2 0 obj\n<< /Length 100 >>\nstream\nabc\nendstream\nendobj\ntrailer << /Root 1 0 R >>\n%%EOF";
@@ -351,7 +354,8 @@ fn fdf_parser_rejects_adversarial_and_malformed_inputs() {
     assert!(parse_bytes(&huge).unwrap_err().contains("16 MiB"));
 
     // 9. Exponential binary DAG bomb in /Kids (40 levels, no /V or /RV) must fail fast!
-    let mut dag_fdf = String::from("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ 2 0 R ] >> >>\nendobj\n");
+    let mut dag_fdf =
+        String::from("%FDF-1.2\n1 0 obj\n<< /FDF << /Fields [ 2 0 R ] >> >>\nendobj\n");
     for i in 2..=41 {
         dag_fdf.push_str(&format!(
             "{i} 0 obj\n<< /Kids [ {} 0 R {} 0 R ] >>\nendobj\n",
@@ -478,12 +482,9 @@ fn fdf_export_and_import_round_trip_forms_with_rich_value_and_unicode() {
         format: ExchangeFormat::Fdf,
     };
     let fdf_bytes = fdf::write_fdf(&fdf_data, "form.pdf");
-    let (_, summary) = import_bytes_report_with_summary(
-        path.to_string_lossy().into_owned(),
-        fdf_bytes,
-        None,
-    )
-    .unwrap();
+    let (_, summary) =
+        import_bytes_report_with_summary(path.to_string_lossy().into_owned(), fdf_bytes, None)
+            .unwrap();
     assert_eq!(summary.format, ExchangeFormat::Fdf);
     assert_eq!(summary.fields, 5);
 
@@ -841,7 +842,8 @@ fn irt_import_links_reply_to_existing_annotation_and_disambiguates_nm_collisions
     )
     .unwrap();
 
-    let exported = parse(&export_snapshot(&path, None, true, false, "collision.pdf").unwrap()).unwrap();
+    let exported =
+        parse(&export_snapshot(&path, None, true, false, "collision.pdf").unwrap()).unwrap();
     assert_eq!(exported.annotations.len(), 4);
     let find = |nm: &str| {
         exported
@@ -886,7 +888,10 @@ fn irt_import_links_reply_to_existing_annotation_and_disambiguates_nm_collisions
     assert_eq!(remapped_reply.author.as_deref(), Some("Carol"));
 }
 
-fn read_enriched_page_annotations(path: &Path, page_index: u32) -> Vec<crate::annotations::AnnotationData> {
+fn read_enriched_page_annotations(
+    path: &Path,
+    page_index: u32,
+) -> Vec<crate::annotations::AnnotationData> {
     let mut items = crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
         let doc = crate::pdf_engine::open_pdfium_doc(pdfium, &path.to_string_lossy(), None)?;
         crate::annotations::read_page_annotations(&doc, page_index)
@@ -947,7 +952,10 @@ fn irt_import_refuses_widget_and_link_as_irt_parents() {
             .unwrap();
         assert_eq!(item.parent_id, None, "{nm} must not link to refused parent");
         assert_eq!(item.parent_nm, None, "{nm} must not link to refused parent");
-        assert_eq!(item.reply_type, None, "{nm} must not carry /RT without /IRT");
+        assert_eq!(
+            item.reply_type, None,
+            "{nm} must not carry /RT without /IRT"
+        );
     }
 }
 
@@ -963,14 +971,12 @@ fn irt_import_rejects_and_skips_cyclic_chains_without_looping() {
         <text page="0" rect="10,10,30,30" name="b" inreplyto="a"><contents>B</contents></text>
     </annots></xfdf>"##;
     let before = std::fs::read(&path).unwrap();
-    assert!(
-        import_report(
-            path.to_string_lossy().into_owned(),
-            pure_cycle.to_string(),
-            None
-        )
-        .is_err()
-    );
+    assert!(import_report(
+        path.to_string_lossy().into_owned(),
+        pure_cycle.to_string(),
+        None
+    )
+    .is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
 
     // Mixed: 1 valid + 1 self-cycle + 2 mutual-cycle -> valid imports, 3 skipped.
@@ -980,12 +986,9 @@ fn irt_import_rejects_and_skips_cyclic_chains_without_looping() {
         <text page="0" rect="10,10,30,30" name="c2" inreplyto="c1"><contents>C2</contents></text>
         <text page="0" rect="50,50,70,70" name="ok"><contents>Geçerli</contents></text>
     </annots></xfdf>"##;
-    let (_, summary) = import_report_with_summary(
-        path.to_string_lossy().into_owned(),
-        mixed.to_string(),
-        None,
-    )
-    .unwrap();
+    let (_, summary) =
+        import_report_with_summary(path.to_string_lossy().into_owned(), mixed.to_string(), None)
+            .unwrap();
     assert_eq!(summary.annotations, 1);
     assert_eq!(summary.skipped_annotations, 3);
 }
@@ -1045,11 +1048,7 @@ fn richtext_round_trip_xfdf_and_fdf_persists_rc_ds_and_derives_plain_contents_fa
             ft.contents.as_deref(),
             Some("Özet: Önemli not\nİkinci satır")
         );
-        assert!(ft
-            .rich_text
-            .as_deref()
-            .unwrap()
-            .contains("<b>Özet:</b>"));
+        assert!(ft.rich_text.as_deref().unwrap().contains("<b>Özet:</b>"));
         assert_eq!(
             ft.default_style.as_deref(),
             Some("font-family: Helvetica; font-size: 12pt; color: #142878")
@@ -1061,7 +1060,11 @@ fn richtext_round_trip_xfdf_and_fdf_persists_rc_ds_and_derives_plain_contents_fa
             .find(|a| a.name.as_deref() == Some("rt-hl-1"))
             .unwrap();
         assert_eq!(hl_out.contents.as_deref(), Some("Vurgulu 1"));
-        assert!(hl_out.rich_text.as_deref().unwrap().contains("<sup>1</sup>"));
+        assert!(hl_out
+            .rich_text
+            .as_deref()
+            .unwrap()
+            .contains("<sup>1</sup>"));
         assert_eq!(hl_out.default_style.as_deref(), Some("font-size: 11pt"));
     }
 }
@@ -1422,9 +1425,10 @@ fn encrypted_xfdf_import_enforces_granular_fill_vs_annotate_permissions_and_pres
             Ok(())
         })
         .unwrap();
-        let exported =
-            parse(&export_snapshot(&fill_only_path, Some(user_pw), false, true, "form.pdf").unwrap())
-                .unwrap();
+        let exported = parse(
+            &export_snapshot(&fill_only_path, Some(user_pw), false, true, "form.pdf").unwrap(),
+        )
+        .unwrap();
         let name_field = exported.fields.iter().find(|f| f.name == "name").unwrap();
         assert_eq!(name_field.values, vec!["Grace Hopper".to_string()]);
         assert!(name_field.rich_value.is_some());

@@ -436,7 +436,11 @@ struct LocaTable<'a> {
 }
 
 impl<'a> LocaTable<'a> {
-    fn parse(data: &'a [u8], index_to_loc_format: i16, num_glyphs: u16) -> Result<Self, SubsetError> {
+    fn parse(
+        data: &'a [u8],
+        index_to_loc_format: i16,
+        num_glyphs: u16,
+    ) -> Result<Self, SubsetError> {
         let is_long = match index_to_loc_format {
             0 => false,
             1 => true,
@@ -509,8 +513,9 @@ fn parse_composite_components(glyph_data: &[u8]) -> Result<Vec<(usize, u16)>, Su
         let flags = read_u16(glyph_data, pos)
             .ok_or(SubsetError::MalformedTable("truncated composite flags"))?;
         let gid_offset = pos + 2;
-        let comp_gid = read_u16(glyph_data, gid_offset)
-            .ok_or(SubsetError::MalformedTable("truncated composite glyphIndex"))?;
+        let comp_gid = read_u16(glyph_data, gid_offset).ok_or(SubsetError::MalformedTable(
+            "truncated composite glyphIndex",
+        ))?;
         components.push((gid_offset, comp_gid));
 
         pos = pos
@@ -522,8 +527,8 @@ fn parse_composite_components(glyph_data: &[u8]) -> Result<Vec<(usize, u16)>, Su
         } else {
             2usize
         };
-        let scale_bits =
-            flags & (COMP_WE_HAVE_A_SCALE | COMP_WE_HAVE_AN_X_AND_Y_SCALE | COMP_WE_HAVE_A_TWO_BY_TWO);
+        let scale_bits = flags
+            & (COMP_WE_HAVE_A_SCALE | COMP_WE_HAVE_AN_X_AND_Y_SCALE | COMP_WE_HAVE_A_TWO_BY_TWO);
         let transform_bytes = match scale_bits {
             0 => 0usize,
             COMP_WE_HAVE_A_SCALE => 2usize,
@@ -621,16 +626,16 @@ impl<'a> HmtxTable<'a> {
         if gid < self.num_hmetrics {
             let off = gid as usize * 4;
             let aw = read_u16(self.data, off).ok_or(SubsetError::MalformedTable("hmtx aw"))?;
-            let lsb = read_i16(self.data, off + 2).ok_or(SubsetError::MalformedTable("hmtx lsb"))?;
+            let lsb =
+                read_i16(self.data, off + 2).ok_or(SubsetError::MalformedTable("hmtx lsb"))?;
             Ok((aw, lsb))
         } else {
             let last_aw_off = (self.num_hmetrics as usize - 1) * 4;
             let aw = read_u16(self.data, last_aw_off)
                 .ok_or(SubsetError::MalformedTable("hmtx last aw"))?;
-            let lsb_off =
-                (self.num_hmetrics as usize) * 4 + (gid - self.num_hmetrics) as usize * 2;
-            let lsb = read_i16(self.data, lsb_off)
-                .ok_or(SubsetError::MalformedTable("hmtx tail lsb"))?;
+            let lsb_off = (self.num_hmetrics as usize) * 4 + (gid - self.num_hmetrics) as usize * 2;
+            let lsb =
+                read_i16(self.data, lsb_off).ok_or(SubsetError::MalformedTable("hmtx tail lsb"))?;
             Ok((aw, lsb))
         }
     }
@@ -747,7 +752,12 @@ fn build_cmap_format4(cp_to_new_gid: &BTreeMap<u32, u16>) -> Result<Vec<u8>, Sub
         .checked_mul(2)
         .ok_or(SubsetError::TooManySegments)?;
     let length_usize = 16usize
-        .checked_add(segments.len().checked_mul(8).ok_or(SubsetError::TooManySegments)?)
+        .checked_add(
+            segments
+                .len()
+                .checked_mul(8)
+                .ok_or(SubsetError::TooManySegments)?,
+        )
         .ok_or(SubsetError::TooManySegments)?;
     let length = u16::try_from(length_usize).map_err(|_| SubsetError::TooManySegments)?;
 
@@ -935,10 +945,7 @@ fn rewrite_name_with_subset_tag(name_table: &[u8], tag: &[u8; 6]) -> Option<Vec<
 
 fn strip_existing_subset_prefix(s: &str) -> &str {
     let bytes = s.as_bytes();
-    if bytes.len() > 7
-        && bytes[6] == b'+'
-        && bytes[..6].iter().all(|b| b.is_ascii_uppercase())
-    {
+    if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase()) {
         &s[7..]
     } else {
         s
@@ -1376,7 +1383,7 @@ mod tests {
             name.extend_from_slice(&0u16.to_be_bytes()); // format 0
             name.extend_from_slice(&2u16.to_be_bytes()); // count
             name.extend_from_slice(&(6u16 + 2 * 12).to_be_bytes()); // stringOffset
-            // Record 0: Mac Roman nameID 6
+                                                                    // Record 0: Mac Roman nameID 6
             name.extend_from_slice(&1u16.to_be_bytes());
             name.extend_from_slice(&0u16.to_be_bytes());
             name.extend_from_slice(&0u16.to_be_bytes());
@@ -1574,13 +1581,7 @@ mod tests {
             composite_glyph(&[(2, 0)]),
             composite_glyph(&[(1, 0)]),
         ];
-        let font = build_synthetic_ttf(
-            &glyphs,
-            &[(500, 0); 3],
-            &[(0x0041, 1)],
-            false,
-            false,
-        );
+        let font = build_synthetic_ttf(&glyphs, &[(500, 0); 3], &[(0x0041, 1)], false, false);
         let chars: BTreeSet<char> = ['A'].into_iter().collect();
         assert_eq!(
             subset_ttf(&font, &chars),
@@ -1651,7 +1652,10 @@ mod tests {
         let chars: BTreeSet<char> = ['A'].into_iter().collect();
 
         assert_eq!(subset_ttf(&[], &chars), Err(SubsetError::InputTooSmall));
-        assert_eq!(subset_ttf(&[0; 11], &chars), Err(SubsetError::InputTooSmall));
+        assert_eq!(
+            subset_ttf(&[0; 11], &chars),
+            Err(SubsetError::InputTooSmall)
+        );
 
         let mut otto = vec![0u8; 64];
         otto[0..4].copy_from_slice(b"OTTO");
@@ -1801,11 +1805,11 @@ mod tests {
         f4.extend_from_slice(&4u16.to_be_bytes()); // searchRange
         f4.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
         f4.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
-        // endCode
+                                                   // endCode
         f4.extend_from_slice(&0x0043u16.to_be_bytes());
         f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
         f4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
-        // startCode
+                                                   // startCode
         f4.extend_from_slice(&0x0041u16.to_be_bytes());
         f4.extend_from_slice(&0xFFFFu16.to_be_bytes());
         // idDelta

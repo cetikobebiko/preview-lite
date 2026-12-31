@@ -1069,7 +1069,12 @@ pub(crate) fn import_pages_report(
                 orig_object_ids_preserved: write_mode != WriteMode::Rewritten,
             })?;
 
-            Ok((page_count + inserted - replace_count, at_index, sizes, fixup))
+            Ok((
+                page_count + inserted - replace_count,
+                at_index,
+                sizes,
+                fixup,
+            ))
         },
         move |document, (expected_count, at_index, sizes, fixup)| {
             let count = u32::from(document.pages().len());
@@ -1243,15 +1248,15 @@ mod tests {
         let output = directory.path().join("out.pdf");
         reorder_incrementally(input.clone(), &[1, 0], 2, &output, None).unwrap();
         let saved = fs::read(&output).unwrap();
-        assert!(saved.starts_with(&input), "incremental prefix must be preserved");
+        assert!(
+            saved.starts_with(&input),
+            "incremental prefix must be preserved"
+        );
         crate::pdf_engine::with_pdfium(|pdfium| -> Result<(), String> {
-            let expected_rev = crate::pdf_permissions::read_mem_document_security(
-                pdfium.bindings(),
-                &input,
-                None,
-            )
-            .unwrap()
-            .0;
+            let expected_rev =
+                crate::pdf_permissions::read_mem_document_security(pdfium.bindings(), &input, None)
+                    .unwrap()
+                    .0;
             crate::pdf_permissions::verify_encryption_preserved(
                 pdfium.bindings(),
                 &output,
@@ -1634,8 +1639,14 @@ mod tests {
                 ReorderMode::OrderedSubset,
             )
             .unwrap_err();
-            assert!(extract_err.contains("sayfa ayıklama desteklenmiyor"), "{extract_err}");
-            assert!(!extract_out.exists(), "ExtractPages must not write decrypted output");
+            assert!(
+                extract_err.contains("sayfa ayıklama desteklenmiyor"),
+                "{extract_err}"
+            );
+            assert!(
+                !extract_out.exists(),
+                "ExtractPages must not write decrypted output"
+            );
 
             // Rotate
             rotate_page_with_password(permitted_str.clone(), 0, 90, Some(user_pw.into())).unwrap();

@@ -301,13 +301,8 @@ impl FixupWriter {
             Object::Dictionary(dict) => {
                 let mut out = Dictionary::new();
                 for (key, value) in dict.iter() {
-                    let cloned = self.clone_from_source(
-                        source,
-                        value,
-                        clone_map,
-                        cloned_count,
-                        depth + 1,
-                    )?;
+                    let cloned =
+                        self.clone_from_source(source, value, clone_map, cloned_count, depth + 1)?;
                     out.set(key.clone(), cloned);
                 }
                 Ok(Object::Dictionary(out))
@@ -318,13 +313,8 @@ impl FixupWriter {
                     if key == b"Length" {
                         continue;
                     }
-                    let cloned = self.clone_from_source(
-                        source,
-                        value,
-                        clone_map,
-                        cloned_count,
-                        depth + 1,
-                    )?;
+                    let cloned =
+                        self.clone_from_source(source, value, clone_map, cloned_count, depth + 1)?;
                     out_dict.set(key.clone(), cloned);
                 }
                 out_dict.set("Length", Object::Integer(stream.content.len() as i64));
@@ -461,7 +451,9 @@ pub(crate) fn apply_post_import_fixup(
             DocumentIoFailure::preflight("Şifreli PDF sayfa ekleme onarımı için parola gerekiyor")
         }
         crate::lopdf_compat::CredentialedLoadError::CredentialRejected => {
-            DocumentIoFailure::preflight("Şifreli PDF sayfa ekleme onarımı için parola doğrulanamadı")
+            DocumentIoFailure::preflight(
+                "Şifreli PDF sayfa ekleme onarımı için parola doğrulanamadı",
+            )
         }
     })?;
 
@@ -554,7 +546,9 @@ pub(crate) fn apply_post_import_fixup(
                 })
                 .map_err(DocumentIoFailure::preflight)?;
             let orig_may_be_encrypted = params.dest_password.is_some()
-                || orig_bytes.windows(b"/Encrypt".len()).any(|w| w == b"/Encrypt");
+                || orig_bytes
+                    .windows(b"/Encrypt".len())
+                    .any(|w| w == b"/Encrypt");
             let orig_doc = crate::lopdf_compat::load_mem_with_options_and_credential(
                 &orig_bytes,
                 LoadOptions {
@@ -714,21 +708,20 @@ pub(crate) fn apply_post_import_fixup(
                     let mut child_dst_id = widget_id;
                     let mut top_dst_id = widget_id;
                     for &src_anc_id in &src_parent_chain {
-                        let dst_anc_id = if let Some(&existing) =
-                            batch_src_to_dst_field.get(&src_anc_id)
-                        {
-                            existing
-                        } else {
-                            let created = clone_source_field_parent(
-                                &mut writer,
-                                &source_doc,
-                                src_anc_id,
-                                &mut src_clone_map,
-                                &mut cloned_object_count,
-                            )?;
-                            batch_src_to_dst_field.insert(src_anc_id, created);
-                            created
-                        };
+                        let dst_anc_id =
+                            if let Some(&existing) = batch_src_to_dst_field.get(&src_anc_id) {
+                                existing
+                            } else {
+                                let created = clone_source_field_parent(
+                                    &mut writer,
+                                    &source_doc,
+                                    src_anc_id,
+                                    &mut src_clone_map,
+                                    &mut cloned_object_count,
+                                )?;
+                                batch_src_to_dst_field.insert(src_anc_id, created);
+                                created
+                            };
                         writer.edit_dict(child_dst_id, |dict| {
                             dict.set("Parent", Object::Reference(dst_anc_id));
                         })?;
@@ -1234,12 +1227,19 @@ fn prune_orphaned_acroform_fields(
     replaced_pages: &HashSet<ObjectId>,
 ) -> Result<(), DocumentIoFailure> {
     let catalog_id = writer.catalog_id()?;
-    let af_entry = match writer.dict(catalog_id).and_then(|c| c.get(b"AcroForm").ok()) {
+    let af_entry = match writer
+        .dict(catalog_id)
+        .and_then(|c| c.get(b"AcroForm").ok())
+    {
         Some(obj) => obj.clone(),
         None => return Ok(()),
     };
     let af_ref = af_entry.as_reference().ok();
-    let Some(af_dict) = writer.resolve(&af_entry).and_then(|o| o.as_dict().ok()).cloned() else {
+    let Some(af_dict) = writer
+        .resolve(&af_entry)
+        .and_then(|o| o.as_dict().ok())
+        .cloned()
+    else {
         return Ok(());
     };
     let Some(fields) = af_dict
@@ -1661,7 +1661,10 @@ fn wire_fallback_parent_chain(
         writer.edit_dict(child_id, |d| {
             d.set("Parent", Object::Reference(target_parent));
         })?;
-        push_unique(batch_children_map.entry(target_parent).or_default(), child_id);
+        push_unique(
+            batch_children_map.entry(target_parent).or_default(),
+            child_id,
+        );
         child_id = target_parent;
         top_id = target_parent;
     }
@@ -1712,10 +1715,7 @@ fn clear_signature_value_up_chain(
             break;
         };
         let has_v = dict.has(b"V");
-        let parent = dict
-            .get(b"Parent")
-            .ok()
-            .and_then(|p| p.as_reference().ok());
+        let parent = dict.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
         if has_v {
             writer.edit_dict(id, |d| {
                 d.remove(b"V");
@@ -2010,8 +2010,8 @@ fn wire_imported_fields_into_acroform(
     // alanlara kaynak belgenin varsayılanını aktar.
     if propagate_da.is_some() || propagate_q.is_some() {
         for &root_id in new_roots {
-            let needs_da = propagate_da.is_some()
-                && writer.dict(root_id).is_some_and(|d| !d.has(b"DA"));
+            let needs_da =
+                propagate_da.is_some() && writer.dict(root_id).is_some_and(|d| !d.has(b"DA"));
             let needs_q =
                 propagate_q.is_some() && writer.dict(root_id).is_some_and(|d| !d.has(b"Q"));
             if needs_da || needs_q {
@@ -2524,7 +2524,10 @@ fn remap_surviving_links_for_replaced_pages(
                 continue;
             }
 
-            let Some(link_dict) = writer.resolve(annot_entry).and_then(|o| o.as_dict().ok()).cloned()
+            let Some(link_dict) = writer
+                .resolve(annot_entry)
+                .and_then(|o| o.as_dict().ok())
+                .cloned()
             else {
                 continue;
             };
@@ -2870,7 +2873,12 @@ mod tests {
         })
     }
 
-    fn make_link_annot(doc: &mut Document, page_id: ObjectId, r: [f32; 4], extra: Dictionary) -> ObjectId {
+    fn make_link_annot(
+        doc: &mut Document,
+        page_id: ObjectId,
+        r: [f32; 4],
+        extra: Dictionary,
+    ) -> ObjectId {
         let mut dict = dictionary! {
             "Type" => "Annot",
             "Subtype" => "Link",
@@ -3227,16 +3235,26 @@ mod tests {
         let c2 = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
 
         let mut p0_annots: Vec<Object> = vec![
-            w_name.into(), w_agree.into(), w_red.into(), w_blue.into(),
-            w_city.into(), w_country.into(), w_btn.into(),
+            w_name.into(),
+            w_agree.into(),
+            w_red.into(),
+            w_blue.into(),
+            w_city.into(),
+            w_country.into(),
+            w_btn.into(),
         ];
         if let Some(sig) = w_sig {
             p0_annots.push(sig.into());
         }
         p0_annots.extend([
             w_o1.into(),
-            l0_explicit.into(), l1_goto.into(), l2_named_str.into(), l3_goto_named.into(),
-            l4_to_p2.into(), l5_uri.into(), l6_gotor.into(),
+            l0_explicit.into(),
+            l1_goto.into(),
+            l2_named_str.into(),
+            l3_goto_named.into(),
+            l4_to_p2.into(),
+            l5_uri.into(),
+            l6_gotor.into(),
         ]);
 
         doc.objects.insert(
@@ -3278,14 +3296,21 @@ mod tests {
             font_dict.set("CustomF", custom_f);
         }
         let mut af_fields: Vec<Object> = vec![
-            w_name.into(), w_agree.into(), radio_parent.into(), addr_root.into(),
-            w_country.into(), w_btn.into(),
+            w_name.into(),
+            w_agree.into(),
+            radio_parent.into(),
+            addr_root.into(),
+            w_country.into(),
+            w_btn.into(),
         ];
         if let Some(sig) = w_sig {
             af_fields.push(sig.into());
         }
         af_fields.extend([
-            spread_parent.into(), w_total.into(), w_tags.into(), w_footer.into(),
+            spread_parent.into(),
+            w_total.into(),
+            w_tags.into(),
+            w_footer.into(),
         ]);
         let acroform = doc.add_object(dictionary! {
             "Fields" => af_fields,
@@ -3340,10 +3365,16 @@ mod tests {
         let (info, p0_fields) = read_fields(&path, 0);
         assert_eq!(info.form_type, FormType::AcroForm);
         assert_eq!(by_name(&p0_fields, "name")[0].value.as_deref(), Some("Ada"));
-        assert_eq!(by_name(&p0_fields, "addr.city")[0].value.as_deref(), Some("Istanbul"));
+        assert_eq!(
+            by_name(&p0_fields, "addr.city")[0].value.as_deref(),
+            Some("Istanbul")
+        );
 
         let (_, dup_p0_fields) = read_fields(&path, 2);
-        assert_eq!(by_name(&dup_p0_fields, "name_2")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(
+            by_name(&dup_p0_fields, "name_2")[0].value.as_deref(),
+            Some("Ada")
+        );
         assert_eq!(by_name(&dup_p0_fields, "agree_2")[0].checked, Some(true));
         let dup_radios = by_name(&dup_p0_fields, "color_2");
         assert_eq!(dup_radios.len(), 2);
@@ -3355,17 +3386,32 @@ mod tests {
             by_name(&dup_p0_fields, "addr_2.city")[0].value.as_deref(),
             Some("Istanbul")
         );
-        assert_eq!(by_name(&dup_p0_fields, "country_2")[0].kind, FormFieldKind::ComboBox);
-        assert_eq!(by_name(&dup_p0_fields, "btn_2")[0].kind, FormFieldKind::PushButton);
-        assert_eq!(by_name(&dup_p0_fields, "sig_slot_2")[0].kind, FormFieldKind::Signature);
+        assert_eq!(
+            by_name(&dup_p0_fields, "country_2")[0].kind,
+            FormFieldKind::ComboBox
+        );
+        assert_eq!(
+            by_name(&dup_p0_fields, "btn_2")[0].kind,
+            FormFieldKind::PushButton
+        );
+        assert_eq!(
+            by_name(&dup_p0_fields, "sig_slot_2")[0].kind,
+            FormFieldKind::Signature
+        );
 
         let (_, dup_p1_fields) = read_fields(&path, 3);
         assert_eq!(
             by_name(&dup_p1_fields, "addr_2.zip")[0].value.as_deref(),
             Some("34000")
         );
-        assert_eq!(by_name(&dup_p1_fields, "total_2")[0].value.as_deref(), Some("100"));
-        assert_eq!(by_name(&dup_p1_fields, "tags_2")[0].kind, FormFieldKind::ListBox);
+        assert_eq!(
+            by_name(&dup_p1_fields, "total_2")[0].value.as_deref(),
+            Some("100")
+        );
+        assert_eq!(
+            by_name(&dup_p1_fields, "tags_2")[0].kind,
+            FormFieldKind::ListBox
+        );
 
         // Fill duplicated fields via PDFium and ensure originals are completely independent!
         let name2_annot = by_name(&dup_p0_fields, "name_2")[0].annot_index;
@@ -3378,7 +3424,9 @@ mod tests {
                     page_index: 2,
                     annot_index: name2_annot,
                     field_name: "name_2".into(),
-                    value: FormFieldValue::Text { text: "Grace".into() },
+                    value: FormFieldValue::Text {
+                        text: "Grace".into(),
+                    },
                 },
                 FormFieldEdit {
                     page_index: 2,
@@ -3390,7 +3438,9 @@ mod tests {
                     page_index: 3,
                     annot_index: zip2_annot,
                     field_name: "addr_2.zip".into(),
-                    value: FormFieldValue::Text { text: "94043".into() },
+                    value: FormFieldValue::Text {
+                        text: "94043".into(),
+                    },
                 },
             ],
             None,
@@ -3403,16 +3453,31 @@ mod tests {
         let (_, dup_p1_after) = read_fields(&path, 3);
         assert_eq!(by_name(&p0_after, "name")[0].value.as_deref(), Some("Ada"));
         assert_eq!(
-            by_name(&p0_after, "color").iter().map(|w| w.checked).collect::<Vec<_>>(),
+            by_name(&p0_after, "color")
+                .iter()
+                .map(|w| w.checked)
+                .collect::<Vec<_>>(),
             vec![Some(true), Some(false)]
         );
-        assert_eq!(by_name(&p1_after, "addr.zip")[0].value.as_deref(), Some("34000"));
-        assert_eq!(by_name(&dup_p0_after, "name_2")[0].value.as_deref(), Some("Grace"));
         assert_eq!(
-            by_name(&dup_p0_after, "color_2").iter().map(|w| w.checked).collect::<Vec<_>>(),
+            by_name(&p1_after, "addr.zip")[0].value.as_deref(),
+            Some("34000")
+        );
+        assert_eq!(
+            by_name(&dup_p0_after, "name_2")[0].value.as_deref(),
+            Some("Grace")
+        );
+        assert_eq!(
+            by_name(&dup_p0_after, "color_2")
+                .iter()
+                .map(|w| w.checked)
+                .collect::<Vec<_>>(),
             vec![Some(false), Some(true)]
         );
-        assert_eq!(by_name(&dup_p1_after, "addr_2.zip")[0].value.as_deref(), Some("94043"));
+        assert_eq!(
+            by_name(&dup_p1_after, "addr_2.zip")[0].value.as_deref(),
+            Some("94043")
+        );
 
         // Verify PDFium link targets on DupP0 (page 2), DupP1 (page 3), and original P0 (page 0).
         let dup_p0_links = read_pdfium_links(&path, 2);
@@ -3432,7 +3497,10 @@ mod tests {
         assert_eq!(dup_p0_links[2].0, Some(3)); // Named /Dest (sec_p1) -> DupP1
         assert_eq!(dup_p0_links[3].0, Some(3)); // /A /GoTo named (sec_p1) -> DupP1
         assert_eq!(dup_p0_links[4].0, Some(4)); // Non-duplicated P2 still lives at index 4!
-        assert_eq!(dup_p0_links[5].1.as_deref(), Some("https://example.com/keep"));
+        assert_eq!(
+            dup_p0_links[5].1.as_deref(),
+            Some("https://example.com/keep")
+        );
         assert_eq!(dup_p0_links[6].1.as_deref(), Some("<GoToR>"));
 
         let dup_p1_links = read_pdfium_links(&path, 3);
@@ -3478,13 +3546,16 @@ mod tests {
         );
         doc.objects.insert(
             pages_id,
-            Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 }),
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 },
+            ),
         );
         let af = doc.add_object(dictionary! {
             "Fields" => vec![w.into()],
             "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv } },
         });
-        let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af });
+        let cat = doc
+            .add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af });
         doc.trailer.set("Root", cat);
         doc.save(&path).unwrap();
 
@@ -3509,7 +3580,9 @@ mod tests {
                 page_index: 1,
                 annot_index: f1[0].annot_index,
                 field_name: "item_2".into(),
-                value: FormFieldValue::Text { text: "edited".into() },
+                value: FormFieldValue::Text {
+                    text: "edited".into(),
+                },
             }],
             None,
         )
@@ -3557,21 +3630,24 @@ mod tests {
         assert!(dr_fonts.has(b"TiRo"));
         assert!(dr_fonts.has(b"CustomF"));
         assert_eq!(
-            resolve_in_doc(&loaded, af.get(b"Q").unwrap()).unwrap().as_i64().unwrap(),
+            resolve_in_doc(&loaded, af.get(b"Q").unwrap())
+                .unwrap()
+                .as_i64()
+                .unwrap(),
             1
         );
-        assert!(
-            resolve_in_doc(&loaded, af.get(b"NeedAppearances").unwrap())
-                .unwrap()
-                .as_bool()
-                .unwrap()
-        );
+        assert!(resolve_in_doc(&loaded, af.get(b"NeedAppearances").unwrap())
+            .unwrap()
+            .as_bool()
+            .unwrap());
         let co = resolve_in_doc(&loaded, af.get(b"CO").unwrap())
             .unwrap()
             .as_array()
             .unwrap();
         assert_eq!(co.len(), 1);
-        let co_field = loaded.get_dictionary(co[0].as_reference().unwrap()).unwrap();
+        let co_field = loaded
+            .get_dictionary(co[0].as_reference().unwrap())
+            .unwrap();
         assert_eq!(
             lopdf::decode_text_string(co_field.get(b"T").unwrap()).unwrap(),
             "total"
@@ -3602,7 +3678,11 @@ mod tests {
             .unwrap()
             .as_array()
             .unwrap();
-        assert_eq!(spread_kids.len(), 1, "unimported page-2 radio kid must be pruned");
+        assert_eq!(
+            spread_kids.len(),
+            1,
+            "unimported page-2 radio kid must be pruned"
+        );
 
         // Verify PDFium reads and fills imported fields!
         let (info, p1_fields) = read_fields(&dest, 1);
@@ -3615,13 +3695,17 @@ mod tests {
                 page_index: 1,
                 annot_index: name_w.annot_index,
                 field_name: "name".into(),
-                value: FormFieldValue::Text { text: "Filled".into() },
+                value: FormFieldValue::Text {
+                    text: "Filled".into(),
+                },
             }],
             None,
         )
         .unwrap();
         assert_eq!(
-            by_name(&read_fields(&dest, 1).1, "name")[0].value.as_deref(),
+            by_name(&read_fields(&dest, 1).1, "name")[0]
+                .value
+                .as_deref(),
             Some("Filled")
         );
 
@@ -3679,7 +3763,9 @@ mod tests {
             );
             doc.objects.insert(
                 pages_id,
-                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 }),
+                Object::Dictionary(
+                    dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 },
+                ),
             );
             let af = doc.add_object(dictionary! {
                 "Fields" => vec![w_name.into(), w_calc.into()],
@@ -3688,7 +3774,9 @@ mod tests {
                 "Q" => 0,
                 "CO" => vec![w_calc.into()],
             });
-            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af });
+            let cat = doc.add_object(
+                dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af },
+            );
             doc.trailer.set("Root", cat);
             doc.save(&dest).unwrap();
         }
@@ -3734,7 +3822,9 @@ mod tests {
             );
             doc.objects.insert(
                 pages_id,
-                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 }),
+                Object::Dictionary(
+                    dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 },
+                ),
             );
             let af = doc.add_object(dictionary! {
                 "Fields" => vec![w_name.into(), w_email.into(), w_calc.into()],
@@ -3743,7 +3833,9 @@ mod tests {
                 "Q" => 2,
                 "CO" => vec![w_calc.into()],
             });
-            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af });
+            let cat = doc.add_object(
+                dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af },
+            );
             doc.trailer.set("Root", cat);
             doc.save(&source).unwrap();
         }
@@ -3815,9 +3907,18 @@ mod tests {
         // Both `name` and `name_2` + `email` are readable & fillable via PDFium.
         let (_, p0_fields) = read_fields(&dest, 0);
         let (_, p1_fields) = read_fields(&dest, 1);
-        assert_eq!(by_name(&p0_fields, "name")[0].value.as_deref(), Some("DestVal"));
-        assert_eq!(by_name(&p1_fields, "name_2")[0].value.as_deref(), Some("SrcVal"));
-        assert_eq!(by_name(&p1_fields, "email")[0].value.as_deref(), Some("a@b.c"));
+        assert_eq!(
+            by_name(&p0_fields, "name")[0].value.as_deref(),
+            Some("DestVal")
+        );
+        assert_eq!(
+            by_name(&p1_fields, "name_2")[0].value.as_deref(),
+            Some("SrcVal")
+        );
+        assert_eq!(
+            by_name(&p1_fields, "email")[0].value.as_deref(),
+            Some("a@b.c")
+        );
 
         fill_form_fields_report(
             dest.to_string_lossy().to_string(),
@@ -3825,13 +3926,25 @@ mod tests {
                 page_index: 1,
                 annot_index: by_name(&p1_fields, "name_2")[0].annot_index,
                 field_name: "name_2".into(),
-                value: FormFieldValue::Text { text: "Updated2".into() },
+                value: FormFieldValue::Text {
+                    text: "Updated2".into(),
+                },
             }],
             None,
         )
         .unwrap();
-        assert_eq!(by_name(&read_fields(&dest, 0).1, "name")[0].value.as_deref(), Some("DestVal"));
-        assert_eq!(by_name(&read_fields(&dest, 1).1, "name_2")[0].value.as_deref(), Some("Updated2"));
+        assert_eq!(
+            by_name(&read_fields(&dest, 0).1, "name")[0]
+                .value
+                .as_deref(),
+            Some("DestVal")
+        );
+        assert_eq!(
+            by_name(&read_fields(&dest, 1).1, "name_2")[0]
+                .value
+                .as_deref(),
+            Some("Updated2")
+        );
     }
 
     #[test]
@@ -3910,7 +4023,16 @@ mod tests {
             });
 
             for (pid, annots) in [
-                (p0, vec![w_p0.into(), l_to_p1.into(), l_goto_p2.into(), l_named_tree.into(), l_named_v11.into()]),
+                (
+                    p0,
+                    vec![
+                        w_p0.into(),
+                        l_to_p1.into(),
+                        l_goto_p2.into(),
+                        l_named_tree.into(),
+                        l_named_v11.into(),
+                    ],
+                ),
                 (p1, vec![w_old_p1.into(), w_shared.into(), w_calc_p1.into()]),
                 (p2, vec![w_p2.into()]),
             ] {
@@ -3982,13 +4104,17 @@ mod tests {
             );
             doc.objects.insert(
                 pages_id,
-                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 }),
+                Object::Dictionary(
+                    dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 },
+                ),
             );
             let af = doc.add_object(dictionary! {
                 "Fields" => vec![w_shared.into(), w_new.into()],
                 "DR" => dictionary! { "Font" => dictionary! { "Helv" => helv } },
             });
-            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af });
+            let cat = doc.add_object(
+                dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af },
+            );
             doc.trailer.set("Root", cat);
             doc.save(&replacement).unwrap();
         }
@@ -4012,7 +4138,10 @@ mod tests {
                 lopdf::decode_text_string(d.get(b"T").unwrap()).unwrap()
             })
             .collect();
-        assert_eq!(field_names, vec!["keep_p0", "keep_p2", "shared_name", "new_p1"]);
+        assert_eq!(
+            field_names,
+            vec!["keep_p0", "keep_p2", "shared_name", "new_p1"]
+        );
         assert!(!af.has(b"CO"), "orphaned calc_p1 must be pruned from /CO");
 
         // Verify surviving links on P0 (explicit, GoTo, inline /Names /Dests, /Dests) via PDFium!
@@ -4072,23 +4201,31 @@ mod tests {
                 "Fields" => vec![sig_field.into()],
                 "SigFlags" => 3,
             });
-            let cat = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af });
+            let cat = doc.add_object(
+                dictionary! { "Type" => "Catalog", "Pages" => pages_id, "AcroForm" => af },
+            );
             doc.trailer.set("Root", cat);
             doc.save(&signed).unwrap();
         }
 
         let original = fs::read(&signed).unwrap();
-        let before_sigs = crate::pdf_engine::with_pdfium(|pdfium| -> Result<Vec<Vec<u8>>, String> {
-            let doc = pdfium.load_pdf_from_file(&signed, None).map_err(|e| e.to_string())?;
-            Ok(doc.signatures().iter().map(|s| s.bytes()).collect())
-        })
-        .unwrap();
+        let before_sigs =
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<Vec<Vec<u8>>, String> {
+                let doc = pdfium
+                    .load_pdf_from_file(&signed, None)
+                    .map_err(|e| e.to_string())?;
+                Ok(doc.signatures().iter().map(|s| s.bytes()).collect())
+            })
+            .unwrap();
         assert_eq!(before_sigs.len(), 1);
 
         // 1. Cross-doc insert of [0, 1] into signed PDF.
         run_import(&signed, Some(&src), vec![0, 1], 2, 0).unwrap();
         let after_insert = fs::read(&signed).unwrap();
-        assert!(after_insert.starts_with(&original), "signed bytes must be preserved");
+        assert!(
+            after_insert.starts_with(&original),
+            "signed bytes must be preserved"
+        );
         assert_eq!(find_xref_inconsistency(&after_insert), None);
 
         let loaded = Document::load_mem(&after_insert).unwrap();
@@ -4097,15 +4234,26 @@ mod tests {
             .as_dict()
             .unwrap();
         assert_eq!(af.get(b"SigFlags").unwrap().as_i64().unwrap(), 3);
-        assert_eq!(by_name(&read_fields(&signed, 2).1, "name")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(
+            by_name(&read_fields(&signed, 2).1, "name")[0]
+                .value
+                .as_deref(),
+            Some("Ada")
+        );
         assert_eq!(read_pdfium_links(&signed, 2)[0].0, Some(3));
 
         // 2. Duplicate signed page 0 itself -> must NOT create a bogus second cryptographic signature!
         run_import(&signed, None, vec![0], 1, 0).unwrap();
         let after_dup = fs::read(&signed).unwrap();
-        assert!(after_dup.starts_with(&original), "signed bytes must still be preserved");
+        assert!(
+            after_dup.starts_with(&original),
+            "signed bytes must still be preserved"
+        );
         let (info, _) = read_fields(&signed, 0);
-        assert_eq!(info.signature_count, 1, "copied sig widget must not duplicate cryptographic /V");
+        assert_eq!(
+            info.signature_count, 1,
+            "copied sig widget must not duplicate cryptographic /V"
+        );
 
         // 3. Corrupt startxref on signed PDF -> fail-closed without rewriting bytes!
         let corrupt = dir.path().join("signed-corrupt.pdf");
@@ -4139,7 +4287,12 @@ mod tests {
         let saved = fs::read(&dest).unwrap();
         assert!(saved.starts_with(&original));
         assert_eq!(find_xref_inconsistency(&saved), None);
-        assert_eq!(by_name(&read_fields(&dest, 1).1, "name")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(
+            by_name(&read_fields(&dest, 1).1, "name")[0]
+                .value
+                .as_deref(),
+            Some("Ada")
+        );
         assert_eq!(read_pdfium_links(&dest, 1)[0].0, Some(2));
     }
 
@@ -4215,14 +4368,22 @@ mod tests {
             );
             doc.objects.insert(
                 pages_id,
-                Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 }),
+                Object::Dictionary(
+                    dictionary! { "Type" => "Pages", "Kids" => vec![p0.into()], "Count" => 1 },
+                ),
             );
 
             // Cyclic /Names /Dests tree
             let n1 = doc.new_object_id();
             let n2 = doc.new_object_id();
-            doc.objects.insert(n1, Object::Dictionary(dictionary! { "Kids" => vec![n2.into()] }));
-            doc.objects.insert(n2, Object::Dictionary(dictionary! { "Kids" => vec![n1.into()] }));
+            doc.objects.insert(
+                n1,
+                Object::Dictionary(dictionary! { "Kids" => vec![n2.into()] }),
+            );
+            doc.objects.insert(
+                n2,
+                Object::Dictionary(dictionary! { "Kids" => vec![n1.into()] }),
+            );
 
             // Cyclic /DR /Font entry
             let cyc_font = doc.new_object_id();
@@ -4313,7 +4474,10 @@ mod tests {
         assert_eq!(dup_links[5].1.as_deref(), Some("https://example.com/keep"));
 
         let (_, dup_fields) = read_fields(&dup_path, 1);
-        assert_eq!(by_name(&dup_fields, "name_2")[0].value.as_deref(), Some("Ada"));
+        assert_eq!(
+            by_name(&dup_fields, "name_2")[0].value.as_deref(),
+            Some("Ada")
+        );
 
         // (b) Unsigned shifted-startxref cross-doc replace: forces WriteMode::Rewritten!
         // Replacing page 1 with source page 0 must prune page 1's orphan fields (`total`, `tags`)
@@ -4334,8 +4498,14 @@ mod tests {
         let (_, p1_fields) = read_fields(&rep_dest, 1);
         let (_, p2_fields) = read_fields(&rep_dest, 2);
         assert_eq!(by_name(&p0_fields, "name")[0].value.as_deref(), Some("Ada"));
-        assert_eq!(by_name(&p1_fields, "name_2")[0].value.as_deref(), Some("Ada"));
-        assert_eq!(by_name(&p2_fields, "footer_note")[0].value.as_deref(), Some("End"));
+        assert_eq!(
+            by_name(&p1_fields, "name_2")[0].value.as_deref(),
+            Some("Ada")
+        );
+        assert_eq!(
+            by_name(&p2_fields, "footer_note")[0].value.as_deref(),
+            Some("End")
+        );
         assert!(by_name(&p1_fields, "total").is_empty());
 
         let loaded = Document::load(&rep_dest).unwrap();
@@ -4367,7 +4537,10 @@ mod tests {
         assert_eq!(copy1_links[2].0, Some(2));
         assert_eq!(copy1_links[3].0, Some(2));
         assert_eq!(copy1_links[4].0, None);
-        assert_eq!(copy1_links[5].1.as_deref(), Some("https://example.com/keep"));
+        assert_eq!(
+            copy1_links[5].1.as_deref(),
+            Some("https://example.com/keep")
+        );
 
         // Batch 0: Src1 (page 2) back-link points to Src0_copy1 (page 1).
         let p1_links = read_pdfium_links(&dest, 2);
@@ -4383,7 +4556,10 @@ mod tests {
         assert_eq!(copy2_links[2].0, Some(2));
         assert_eq!(copy2_links[3].0, Some(2));
         assert_eq!(copy2_links[4].0, None);
-        assert_eq!(copy2_links[5].1.as_deref(), Some("https://example.com/keep"));
+        assert_eq!(
+            copy2_links[5].1.as_deref(),
+            Some("https://example.com/keep")
+        );
 
         // Batch 0 and Batch 1 have independent disambiguated form fields.
         let (_, f1) = read_fields(&dest, 1);

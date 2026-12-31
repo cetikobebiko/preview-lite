@@ -267,12 +267,9 @@ fn read_objects(
     password: Option<&str>,
     pages: &[PageWork],
 ) -> Result<Vec<PageInfo>, DocumentIoFailure> {
-    let document = crate::pdf_engine::open_pdfium_doc(
-        pdfium,
-        source.to_string_lossy().as_ref(),
-        password,
-    )
-    .map_err(preflight)?;
+    let document =
+        crate::pdf_engine::open_pdfium_doc(pdfium, source.to_string_lossy().as_ref(), password)
+            .map_err(preflight)?;
     if usize::from(document.pages().len()) != pages.len() {
         return Err(DocumentIoFailure::invariant(
             "PDFium ve yapı okuyucusu farklı sayıda sayfa görüyor",

@@ -25,14 +25,14 @@ use crate::document_structure::{
     check_page_count_with_permission, read_bounded_bytes, StructureWriter,
     MAX_STRUCTURE_INPUT_BYTES,
 };
-use crate::pdf_permissions::{
-    read_file_security, RequiredPermission, UNPROTECTED_SECURITY_REVISION,
-};
 use crate::forms::fill::{FormFieldEdit, FormFieldValue};
 use crate::forms::{
     decode_pdf_text, pdf_color_array_to_rgb, resolve_obj, FormFieldKind, MAX_STRUCTURAL_DEPTH,
 };
 use crate::incremental_save::{RawDocument, RawPage};
+use crate::pdf_permissions::{
+    read_file_security, RequiredPermission, UNPROTECTED_SECURITY_REVISION,
+};
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use pdfium_render::prelude::*;
 use quick_xml::events::{BytesStart, Event};
@@ -866,7 +866,10 @@ enum Context {
     Other,
 }
 
-pub(crate) fn charge_parsed_bytes(parsed_bytes: &mut usize, additional: usize) -> Result<(), String> {
+pub(crate) fn charge_parsed_bytes(
+    parsed_bytes: &mut usize,
+    additional: usize,
+) -> Result<(), String> {
     *parsed_bytes = parsed_bytes.saturating_add(additional);
     if *parsed_bytes > MAX_PARSED_BYTES {
         return Err("XFDF ayrıştırılan veri sınırı aşıldı".into());
@@ -982,7 +985,8 @@ impl ParseState {
             )?;
             let index = self.field_entries.len();
             self.field_index.insert(name.clone(), index);
-            self.field_entries.push((name, Vec::new(), Some(rich_value)));
+            self.field_entries
+                .push((name, Vec::new(), Some(rich_value)));
         }
         Ok(())
     }
@@ -1284,7 +1288,12 @@ pub(crate) fn annotation_payload_bytes(annotation: &XfdfAnnotation) -> usize {
         .map_or(0, String::len)
         .saturating_add(annotation.rich_text.as_ref().map_or(0, String::len))
         .saturating_add(annotation.default_style.as_ref().map_or(0, String::len))
-        .saturating_add(annotation.default_appearance.as_ref().map_or(0, String::len))
+        .saturating_add(
+            annotation
+                .default_appearance
+                .as_ref()
+                .map_or(0, String::len),
+        )
         .saturating_add(annotation.title.as_ref().map_or(0, String::len))
         .saturating_add(annotation.subject.as_ref().map_or(0, String::len))
         .saturating_add(annotation.name.as_ref().map_or(0, String::len))
@@ -1628,11 +1637,7 @@ fn lopdf_read_f32_array(
     Some(out)
 }
 
-fn lopdf_irt_chain_is_cyclic(
-    doc: &Document,
-    self_id: Option<ObjectId>,
-    irt_id: ObjectId,
-) -> bool {
+fn lopdf_irt_chain_is_cyclic(doc: &Document, self_id: Option<ObjectId>, irt_id: ObjectId) -> bool {
     let mut visited = HashSet::new();
     if let Some(id) = self_id {
         visited.insert(id);
@@ -1792,7 +1797,8 @@ impl<'a> StructuralPageAnnots<'a> {
         if let Ok(Object::Reference(irt_id)) = dict.get(b"IRT") {
             if !lopdf_irt_chain_is_cyclic(self.doc, self_id, *irt_id) {
                 if let Some(&parent_idx) = self.obj_id_to_index.get(irt_id) {
-                    if let Some(parent_nm) = self.nm_by_index.get(parent_idx).and_then(|v| v.clone())
+                    if let Some(parent_nm) =
+                        self.nm_by_index.get(parent_idx).and_then(|v| v.clone())
                     {
                         annotation.in_reply_to = Some(parent_nm);
                         let rt = dict
@@ -2374,11 +2380,7 @@ fn persist_field_rich_values_report(
                 &writer,
             )?;
             let catalog_id = writer.catalog_id()?;
-            let acroform_obj = writer
-                .dict(catalog_id)?
-                .get(b"AcroForm")
-                .ok()
-                .cloned();
+            let acroform_obj = writer.dict(catalog_id)?.get(b"AcroForm").ok().cloned();
             let Some(acroform_obj) = acroform_obj else {
                 writer.finish(temp)?;
                 return Ok((page_count, password_for_write.clone()));
@@ -2528,8 +2530,7 @@ pub(crate) fn import_bytes_report_with_summary(
                     return Err(RequiredPermission::FillForms
                         .denied_message(Some("XFDF/FDF form alanı içe aktarma")));
                 }
-                if !data.annotations.is_empty()
-                    && !permissions.allows(RequiredPermission::Annotate)
+                if !data.annotations.is_empty() && !permissions.allows(RequiredPermission::Annotate)
                 {
                     return Err(RequiredPermission::Annotate
                         .denied_message(Some("XFDF/FDF açıklama içe aktarma")));

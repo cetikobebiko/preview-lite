@@ -1265,8 +1265,15 @@ fn encrypted_pdf_structured_add_reply_delete_and_import_respect_permissions() {
         )
     })
     .unwrap_err();
-    assert_eq!(err_import.stage, DocumentIoStage::Preflight, "{err_import:?}");
-    assert!(err_import.detail.contains("izin vermiyor"), "{err_import:?}");
+    assert_eq!(
+        err_import.stage,
+        DocumentIoStage::Preflight,
+        "{err_import:?}"
+    );
+    assert!(
+        err_import.detail.contains("izin vermiyor"),
+        "{err_import:?}"
+    );
     assert_eq!(fs::read(&restricted_path).unwrap(), restricted);
 
     // 3. Permitted encrypted PDFs (RC4-128, AES-128, AES-256 with ANNOTATABLE): structured add
@@ -1334,26 +1341,27 @@ fn encrypted_pdf_structured_add_reply_delete_and_import_respect_permissions() {
         .unwrap();
 
         // Verify encryption + readback before cascade delete
-        let after_reply = crate::pdf_engine::with_pdfium(|pdfium| -> Result<Vec<AnnotationData>, String> {
-            crate::pdf_permissions::verify_encryption_preserved(
-                pdfium.bindings(),
-                &enc_path,
-                Some(user),
-                expected_rev,
-            )?;
-            crate::pdf_permissions::verify_encryption_preserved(
-                pdfium.bindings(),
-                &enc_path,
-                Some(owner),
-                expected_rev,
-            )?;
-            assert!(pdfium.load_pdf_from_file(&enc_path, None).is_err());
-            let doc = pdfium
-                .load_pdf_from_file(&enc_path, Some(user))
-                .map_err(|e| e.to_string())?;
-            read_page_annotations(&doc, 0)
-        })
-        .unwrap();
+        let after_reply =
+            crate::pdf_engine::with_pdfium(|pdfium| -> Result<Vec<AnnotationData>, String> {
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &enc_path,
+                    Some(user),
+                    expected_rev,
+                )?;
+                crate::pdf_permissions::verify_encryption_preserved(
+                    pdfium.bindings(),
+                    &enc_path,
+                    Some(owner),
+                    expected_rev,
+                )?;
+                assert!(pdfium.load_pdf_from_file(&enc_path, None).is_err());
+                let doc = pdfium
+                    .load_pdf_from_file(&enc_path, Some(user))
+                    .map_err(|e| e.to_string())?;
+                read_page_annotations(&doc, 0)
+            })
+            .unwrap();
         assert_eq!(after_reply.len(), count_before + 3, "{kind}");
 
         // Delete Stamp: cascades to its reply (-2 annotations, leaving FreeText).

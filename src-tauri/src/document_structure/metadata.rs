@@ -412,7 +412,10 @@ mod tests {
             info(&path),
             vec![
                 ("Author".to_string(), "Yazar".to_string()),
-                ("Creator".to_string(), "Antigravity Editör & <v2>".to_string()),
+                (
+                    "Creator".to_string(),
+                    "Antigravity Editör & <v2>".to_string()
+                ),
                 ("Keywords".to_string(), "etiket".to_string()),
                 (
                     "Producer".to_string(),
@@ -444,7 +447,11 @@ mod tests {
         assert_eq!(producer, "Antigravity Üretici \"2026\"");
 
         // Clearing Creator and Producer removes them from both /Info and XMP.
-        set(&path, edit_all("Rapor", "Yazar", "Konu", "etiket", "", "  ")).unwrap();
+        set(
+            &path,
+            edit_all("Rapor", "Yazar", "Konu", "etiket", "", "  "),
+        )
+        .unwrap();
         assert_eq!(
             info(&path),
             vec![
@@ -521,8 +528,14 @@ mod tests {
             .as_reference()
             .unwrap();
         let stream = doc.get_object(meta_ref).unwrap().as_stream().unwrap();
-        assert_eq!(stream.dict.get(b"Type").unwrap().as_name().unwrap(), b"Metadata");
-        assert_eq!(stream.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"XML");
+        assert_eq!(
+            stream.dict.get(b"Type").unwrap().as_name().unwrap(),
+            b"Metadata"
+        );
+        assert_eq!(
+            stream.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"XML"
+        );
         assert!(
             !stream.dict.has(b"Filter"),
             "ISO 32000-2 §14.3.2 metadata stream must be uncompressed"
@@ -551,19 +564,27 @@ mod tests {
         let parsed = crate::pdf_x_readiness::XmpPacket::parse(&stream.content)
             .expect("pdf_x_readiness XmpPacket must parse created XMP");
         assert_eq!(
-            parsed.get("http://purl.org/dc/elements/1.1/", "title").as_deref(),
+            parsed
+                .get("http://purl.org/dc/elements/1.1/", "title")
+                .as_deref(),
             Some("Mevcut Başlık")
         );
         assert_eq!(
-            parsed.get("http://purl.org/dc/elements/1.1/", "creator").as_deref(),
+            parsed
+                .get("http://purl.org/dc/elements/1.1/", "creator")
+                .as_deref(),
             Some("Şule Ağaoğlu")
         );
         assert_eq!(
-            parsed.get("http://ns.adobe.com/xap/1.0/", "CreatorTool").as_deref(),
+            parsed
+                .get("http://ns.adobe.com/xap/1.0/", "CreatorTool")
+                .as_deref(),
             Some("Editör 1.0")
         );
         assert_eq!(
-            parsed.get("http://ns.adobe.com/pdf/1.3/", "Producer").as_deref(),
+            parsed
+                .get("http://ns.adobe.com/pdf/1.3/", "Producer")
+                .as_deref(),
             Some("Üretici 2.0")
         );
 
@@ -644,7 +665,11 @@ mod tests {
         });
         let (_dir, path) = write_temp(&bytes);
 
-        set(&path, edit_all("", "", "", "", "ModernTool", "ModernProducer")).unwrap();
+        set(
+            &path,
+            edit_all("", "", "", "", "ModernTool", "ModernProducer"),
+        )
+        .unwrap();
         let xml = packet(&path);
         assert!(xml.contains("<pdfuaid:part>1</pdfuaid:part>"), "{xml}");
         assert!(
@@ -829,7 +854,11 @@ mod tests {
                 None,
             )
             .unwrap_err();
-            assert_eq!(missing.stage, DocumentIoStage::Preflight, "{kind}: {missing}");
+            assert_eq!(
+                missing.stage,
+                DocumentIoStage::Preflight,
+                "{kind}: {missing}"
+            );
             assert_eq!(std::fs::read(&path).unwrap(), enc);
 
             let wrong = set_metadata_report(
@@ -857,7 +886,10 @@ mod tests {
             )
             .unwrap();
             let after_first = std::fs::read(&path).unwrap();
-            assert!(after_first.starts_with(&enc), "{kind}: incremental prefix lost");
+            assert!(
+                after_first.starts_with(&enc),
+                "{kind}: incremental prefix lost"
+            );
 
             // For EncryptMetadata: false, newly attached XMP stream stays plaintext in raw bytes.
             if kind == "aes128_plain_meta" {
@@ -917,8 +949,9 @@ mod tests {
             .unwrap();
 
             // Verify decrypted XMP packet contains synced entries.
-            let loaded = crate::lopdf_compat::load_mem_with_credential(&after_second, Some(user_pw))
-                .unwrap();
+            let loaded =
+                crate::lopdf_compat::load_mem_with_credential(&after_second, Some(user_pw))
+                    .unwrap();
             let catalog_id = loaded.trailer.get(b"Root").unwrap().as_reference().unwrap();
             let meta_ref = loaded
                 .get_dictionary(catalog_id)

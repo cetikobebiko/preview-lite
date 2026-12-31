@@ -204,8 +204,8 @@ fn handle_command<'a>(
                     )
                 })?,
             };
-            let protected = security_handler_revision
-                != crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION;
+            let protected =
+                security_handler_revision != crate::pdf_permissions::UNPROTECTED_SECURITY_REVISION;
             let document_id = *next_document_id;
             *next_document_id = next_document_id.checked_add(1).ok_or_else(|| {
                 WorkerFailure::new(
@@ -1862,8 +1862,10 @@ mod tests {
             ]),
         );
         let key = [0x42u8; 32];
-        let filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> =
-            BTreeMap::from([(b"StdCF".to_vec(), Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>)]);
+        let filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::from([(
+            b"StdCF".to_vec(),
+            Arc::new(Aes256CryptFilter) as Arc<dyn CryptFilter>,
+        )]);
         let state = EncryptionState::try_from(EncryptionVersion::V5 {
             encrypt_metadata: true,
             crypt_filters: filters,

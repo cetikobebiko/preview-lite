@@ -264,19 +264,19 @@ impl OcrLanguageCache {
         // aşımı yedektir: dolarsa blocking thread arka planda tamamlanır,
         // sonucu cache'e yazılmaz, hata cache'lenir.
         tauri::async_runtime::spawn(async move {
-            let result = match tokio::time::timeout(
-                timeout,
-                tauri::async_runtime::spawn_blocking(probe),
-            )
-            .await
-            {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => Err("Tesseract dil sorgusu beklenmedik biçimde sonlandı".to_string()),
-                Err(_) => Err(format!(
-                    "Tesseract dil sorgusu {} sn içinde tamamlanmadı",
-                    timeout.as_secs()
-                )),
-            };
+            let result =
+                match tokio::time::timeout(timeout, tauri::async_runtime::spawn_blocking(probe))
+                    .await
+                {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(_)) => {
+                        Err("Tesseract dil sorgusu beklenmedik biçimde sonlandı".to_string())
+                    }
+                    Err(_) => Err(format!(
+                        "Tesseract dil sorgusu {} sn içinde tamamlanmadı",
+                        timeout.as_secs()
+                    )),
+                };
             guard.complete(result);
         });
         rx
@@ -948,11 +948,7 @@ pub async fn export_as_searchable_pdf(
     ensure_installed_ocr_language(
         &OCR_LANGUAGE_CACHE,
         &lang,
-        || {
-            Box::new(|| {
-                probe_tesseract_languages(&tesseract_program(), OCR_LANGUAGE_PROBE_TIMEOUT)
-            })
-        },
+        || Box::new(|| probe_tesseract_languages(&tesseract_program(), OCR_LANGUAGE_PROBE_TIMEOUT)),
         OCR_LANGUAGE_PROBE_TIMEOUT + OCR_LANGUAGE_PROBE_GRACE,
         OCR_LANGUAGE_CACHE_TTL,
         OCR_LANGUAGE_FAILURE_RETRY_AFTER,
@@ -1489,13 +1485,7 @@ mod tests {
         // Önceki hazır listeyi doldur.
         assert_eq!(
             cache
-                .get_or_probe_with_options(
-                    || Ok(vec!["eng".into()]),
-                    LONG,
-                    LONG,
-                    LONG,
-                    false,
-                )
+                .get_or_probe_with_options(|| Ok(vec!["eng".into()]), LONG, LONG, LONG, false,)
                 .await
                 .unwrap()
                 .0,
@@ -1609,24 +1599,12 @@ mod tests {
         // Panikleyen sorgu in-flight'ı temizler ve sonraki `force_refresh` çalışır.
         let panic_cache = OcrLanguageCache::new();
         let err = panic_cache
-            .get_or_probe_with_options(
-                || panic!("simulated probe panic"),
-                LONG,
-                LONG,
-                LONG,
-                false,
-            )
+            .get_or_probe_with_options(|| panic!("simulated probe panic"), LONG, LONG, LONG, false)
             .await
             .unwrap_err();
         assert!(err.contains("beklenmedik"), "{err}");
         let recovered = panic_cache
-            .get_or_probe_with_options(
-                || Ok(vec!["eng".into()]),
-                LONG,
-                LONG,
-                LONG,
-                true,
-            )
+            .get_or_probe_with_options(|| Ok(vec!["eng".into()]), LONG, LONG, LONG, true)
             .await
             .unwrap();
         assert_eq!(recovered.0, vec!["eng".to_string()]);

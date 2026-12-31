@@ -1002,7 +1002,9 @@ pub(crate) fn detect_form_fields_report(
         std::slice::from_ref(&path),
         &path,
         password.as_deref(),
-        move |pdfium, temp| detect_and_save(pdfium, &source, write_password.as_deref(), &pages, temp),
+        move |pdfium, temp| {
+            detect_and_save(pdfium, &source, write_password.as_deref(), &pages, temp)
+        },
         verify_saved,
     )
 }
@@ -3496,7 +3498,8 @@ mod tests {
             let doc = pdfium
                 .load_pdf_from_file(&permitted_path, None)
                 .map_err(|e| e.to_string())?;
-            let widgets = crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
+            let widgets =
+                crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
             assert_eq!(widgets.len(), 1);
             assert_eq!(widgets[0].field_name, "name");
             Ok(())
@@ -4226,7 +4229,11 @@ mod tests {
                 None,
             )
             .unwrap_err();
-            assert_eq!(missing.stage, DocumentIoStage::Preflight, "{kind}: {missing}");
+            assert_eq!(
+                missing.stage,
+                DocumentIoStage::Preflight,
+                "{kind}: {missing}"
+            );
             assert_eq!(std::fs::read(&detect_path).unwrap(), enc);
 
             // Detect fields on encrypted PDF.
@@ -4236,7 +4243,10 @@ mod tests {
                 Some(user.to_string()),
             )
             .unwrap();
-            assert!(std::fs::read(&detect_path).unwrap().starts_with(&enc), "{kind}");
+            assert!(
+                std::fs::read(&detect_path).unwrap().starts_with(&enc),
+                "{kind}"
+            );
 
             // Author an extra field + tab order on the same encrypted PDF.
             author_form_fields_report(
@@ -4273,9 +4283,13 @@ mod tests {
                 let doc = pdfium
                     .load_pdf_from_file(&detect_path, Some(user))
                     .map_err(|e| e.to_string())?;
-                let widgets = crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
+                let widgets =
+                    crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
                 assert!(widgets.iter().any(|w| w.field_name == "Name"), "{kind}");
-                assert!(widgets.iter().any(|w| w.field_name == "ExtraCheck"), "{kind}");
+                assert!(
+                    widgets.iter().any(|w| w.field_name == "ExtraCheck"),
+                    "{kind}"
+                );
                 Ok(())
             })
             .unwrap();
@@ -4297,8 +4311,15 @@ mod tests {
             Some("user-pw".to_string()),
         )
         .unwrap_err();
-        assert_eq!(denied_detect.stage, DocumentIoStage::Preflight, "{denied_detect}");
-        assert!(denied_detect.detail.contains("izin vermiyor"), "{denied_detect}");
+        assert_eq!(
+            denied_detect.stage,
+            DocumentIoStage::Preflight,
+            "{denied_detect}"
+        );
+        assert!(
+            denied_detect.detail.contains("izin vermiyor"),
+            "{denied_detect}"
+        );
         assert_eq!(std::fs::read(&restricted_path).unwrap(), restricted);
 
         // 3. Cyclic field tree is still rejected unchanged.

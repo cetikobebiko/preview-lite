@@ -1040,10 +1040,7 @@ mod tests {
                     Some(std::ffi::OsStr::new(size_enum)),
                 )));
             } else {
-                assert!(envs.contains(&(
-                    std::ffi::OsStr::new(WINDOWS_PRINT_PAPER_SIZE_ENV),
-                    None,
-                )));
+                assert!(envs.contains(&(std::ffi::OsStr::new(WINDOWS_PRINT_PAPER_SIZE_ENV), None,)));
             }
         }
     }

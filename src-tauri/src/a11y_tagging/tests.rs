@@ -654,7 +654,11 @@ fn encrypted_documents_auto_tag_when_permitted_and_refuse_when_restricted() {
         let loaded = crate::lopdf_compat::load_mem_with_credential(&updated, Some(user)).unwrap();
         let inspection = crate::a11y::inspect_structure_tree_from_document(&loaded).unwrap();
         assert!(inspection.root.is_some(), "{kind}");
-        assert!(inspection.findings.is_empty(), "{kind}: {:?}", inspection.findings);
+        assert!(
+            inspection.findings.is_empty(),
+            "{kind}: {:?}",
+            inspection.findings
+        );
     }
 }
 

@@ -383,9 +383,7 @@ mod tests {
             "{packet}"
         );
         assert!(
-            packet.contains(
-                "<xmp:CreatorTool>Antigravity Editör &amp; Araç</xmp:CreatorTool>"
-            ),
+            packet.contains("<xmp:CreatorTool>Antigravity Editör &amp; Araç</xmp:CreatorTool>"),
             "{packet}"
         );
         assert!(
@@ -399,13 +397,19 @@ mod tests {
         let mut resolved_props = Vec::new();
         loop {
             match reader.read_resolved_event_into(&mut buf) {
-                Ok((quick_xml::name::ResolveResult::Bound(ns), quick_xml::events::Event::Start(e))) => {
+                Ok((
+                    quick_xml::name::ResolveResult::Bound(ns),
+                    quick_xml::events::Event::Start(e),
+                )) => {
                     resolved_props.push((
                         String::from_utf8_lossy(ns.as_ref()).into_owned(),
                         String::from_utf8_lossy(e.local_name().as_ref()).into_owned(),
                     ));
                 }
-                Ok((quick_xml::name::ResolveResult::Unbound, quick_xml::events::Event::Start(e))) => {
+                Ok((
+                    quick_xml::name::ResolveResult::Unbound,
+                    quick_xml::events::Event::Start(e),
+                )) => {
                     panic!(
                         "unexpected unbound start element: {}",
                         String::from_utf8_lossy(e.name().as_ref())

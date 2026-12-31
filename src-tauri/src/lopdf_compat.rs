@@ -60,8 +60,8 @@ pub(crate) fn load_mem_with_options_and_credential(
             }
         }
     }
-    let document =
-        Document::load_mem_with_options(bytes, options).map_err(|_| CredentialedLoadError::Parse)?;
+    let document = Document::load_mem_with_options(bytes, options)
+        .map_err(|_| CredentialedLoadError::Parse)?;
     if document.is_encrypted() {
         return Err(CredentialedLoadError::CredentialRequired);
     }
@@ -480,12 +480,8 @@ mod tests {
 
         // Malformed bytes with a credential still report Parse (not CredentialRejected).
         assert_eq!(
-            load_mem_with_options_and_credential(
-                b"not-a-pdf",
-                options,
-                Some("fixture-password")
-            )
-            .unwrap_err(),
+            load_mem_with_options_and_credential(b"not-a-pdf", options, Some("fixture-password"))
+                .unwrap_err(),
             CredentialedLoadError::Parse
         );
     }

@@ -647,13 +647,14 @@ fn encrypted_documents_respect_permissions_and_preserve_encryption() {
         let (_dir, path) = crate::document_structure::test_support::write_temp(&enc);
 
         // Missing password fails at Preflight unchanged.
-        let missing = set_page_boxes_report(
-            path.to_string_lossy().to_string(),
-            request.clone(),
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(missing.stage, DocumentIoStage::Preflight, "{kind}: {missing}");
+        let missing =
+            set_page_boxes_report(path.to_string_lossy().to_string(), request.clone(), None)
+                .unwrap_err();
+        assert_eq!(
+            missing.stage,
+            DocumentIoStage::Preflight,
+            "{kind}: {missing}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), enc);
 
         let content_req = edit(
@@ -674,7 +675,9 @@ fn encrypted_documents_respect_permissions_and_preserve_encryption() {
         .unwrap();
         assert!(layout.editable, "{kind}");
         assert!(layout.reason.is_none(), "{kind}: {:?}", layout.reason);
-        let planned = layout.plan.expect("permitted encrypted doc must return plan");
+        let planned = layout
+            .plan
+            .expect("permitted encrypted doc must return plan");
         assert!(planned.accepted, "{kind}: {:?}", planned.errors);
         let expected_crop = planned.pages[0].crop.rect.unwrap();
 

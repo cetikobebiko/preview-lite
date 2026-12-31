@@ -354,8 +354,8 @@ pub(crate) fn chacha20_xor(
 ) -> Result<(), VaultCryptoError> {
     let total_blocks = data.len().div_ceil(64);
     if total_blocks > 0 {
-        let last_offset = u32::try_from(total_blocks - 1)
-            .map_err(|_| VaultCryptoError::CounterOverflow)?;
+        let last_offset =
+            u32::try_from(total_blocks - 1).map_err(|_| VaultCryptoError::CounterOverflow)?;
         if initial_counter.checked_add(last_offset).is_none() {
             return Err(VaultCryptoError::CounterOverflow);
         }
@@ -443,7 +443,8 @@ fn frame_and_pad(plaintext: &[u8]) -> Result<VaultBuffer, VaultCryptoError> {
     if plaintext.len() > MAX_VAULT_PLAINTEXT_BYTES {
         return Err(VaultCryptoError::PlaintextTooLarge);
     }
-    let len_u32 = u32::try_from(plaintext.len()).map_err(|_| VaultCryptoError::PlaintextTooLarge)?;
+    let len_u32 =
+        u32::try_from(plaintext.len()).map_err(|_| VaultCryptoError::PlaintextTooLarge)?;
     let raw_len = plaintext
         .len()
         .checked_add(4)
@@ -688,11 +689,10 @@ mod tests {
     #[test]
     fn rfc8439_chacha20_block_and_encryption_test_vectors() {
         // RFC 8439 §2.3.2
-        let key: [u8; 32] = decode_hex(
-            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-        )
-        .try_into()
-        .unwrap();
+        let key: [u8; 32] =
+            decode_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .try_into()
+                .unwrap();
         let nonce: [u8; 12] = decode_hex("000000090000004a00000000").try_into().unwrap();
         let block = chacha20_block(&key, 1, &nonce);
         assert_eq!(

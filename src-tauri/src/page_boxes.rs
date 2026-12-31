@@ -27,8 +27,8 @@ use crate::document_io::{
     DocumentIoFailure, DocumentIoStage,
 };
 use crate::document_structure::{check_page_count_with_permission, StructureWriter};
-use crate::pdf_permissions::{read_file_security, RequiredPermission};
 use crate::page_geometry::PageFrame;
+use crate::pdf_permissions::{read_file_security, RequiredPermission};
 use lopdf::{Document, Object, ObjectId};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1169,12 +1169,9 @@ fn write(
         RequiredPermission::Modify,
         &writer,
     )?;
-    let document = crate::pdf_engine::open_pdfium_doc(
-        pdfium,
-        source.to_string_lossy().as_ref(),
-        password,
-    )
-    .map_err(DocumentIoFailure::preflight)?;
+    let document =
+        crate::pdf_engine::open_pdfium_doc(pdfium, source.to_string_lossy().as_ref(), password)
+            .map_err(DocumentIoFailure::preflight)?;
     let bindings = pdfium.bindings();
     let view = PdfiumView {
         document: &document,

@@ -2823,6 +2823,9 @@ mod tests {
         assert!(entry.protected);
         assert_eq!(entry.page_count, 3);
         assert_eq!(entry.security_handler_revision, 6);
-        assert_eq!(entry.permissions_bits, crate::pdf_permissions::BIT_FILL_FORMS);
+        assert_eq!(
+            entry.permissions_bits,
+            crate::pdf_permissions::BIT_FILL_FORMS
+        );
     }
 }

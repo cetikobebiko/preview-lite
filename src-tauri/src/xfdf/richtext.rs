@@ -152,9 +152,7 @@ fn sanitize_href(raw: &str) -> Option<String> {
     }
     // Şema önündeki görünmez boşluk/kontrol hilelerine karşı temizlenmiş küçük harfli karşılaştırma.
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://")
-        || lower.starts_with("http://")
-        || lower.starts_with("mailto:")
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
     {
         Some(trimmed.to_string())
     } else {
@@ -573,11 +571,17 @@ mod tests {
         assert!(!clean.contains("alert"), "{clean}");
         assert!(!clean.contains("javascript:"), "{clean}");
         assert!(!clean.contains("url("), "{clean}");
-        assert!(clean.contains("color: #FF0000; font-weight: bold"), "{clean}");
+        assert!(
+            clean.contains("color: #FF0000; font-weight: bold"),
+            "{clean}"
+        );
         assert!(clean.contains("<b>kalın</b>"), "{clean}");
         assert!(clean.contains("<i>italik</i>"), "{clean}");
         assert!(clean.contains("<br/>"), "{clean}");
-        assert!(clean.contains("href=\"https://example.com/doc\""), "{clean}");
+        assert!(
+            clean.contains("href=\"https://example.com/doc\""),
+            "{clean}"
+        );
         assert!(clean.contains("<a>bad-link</a>") || clean.contains("title=\"bad\">bad-link</a>"));
 
         let plain = rich_text_to_plain_text(&clean);
@@ -593,10 +597,10 @@ mod tests {
                 .unwrap_err()
                 .contains("DOCTYPE")
         );
-        assert!(
-            sanitize_rich_text("<?xml-stylesheet type=\"text/xsl\" href=\"evil\"?><body>hi</body>")
-                .is_err()
-        );
+        assert!(sanitize_rich_text(
+            "<?xml-stylesheet type=\"text/xsl\" href=\"evil\"?><body>hi</body>"
+        )
+        .is_err());
         let mut deep = String::new();
         for _ in 0..40 {
             deep.push_str("<span>");
@@ -611,7 +615,9 @@ mod tests {
     #[test]
     fn sanitizes_default_style() {
         assert_eq!(
-            sanitize_default_style("font: Helvetica 12pt; color: #112233; text-align: left; behavior: url(x.htc)"),
+            sanitize_default_style(
+                "font: Helvetica 12pt; color: #112233; text-align: left; behavior: url(x.htc)"
+            ),
             Some("font: Helvetica 12pt; color: #112233; text-align: left".to_string())
         );
         assert_eq!(

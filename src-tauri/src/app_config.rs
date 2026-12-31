@@ -992,7 +992,8 @@ mod tests {
 
         // Valid relocate transfers state + analytics and preserves list slot order.
         let result =
-            relocate_recent_file_in(&cfg_dir, &old_str, &new_str, std::slice::from_ref(&cfg_dir)).unwrap();
+            relocate_recent_file_in(&cfg_dir, &old_str, &new_str, std::slice::from_ref(&cfg_dir))
+                .unwrap();
         assert!(result.transferred_document_state);
         assert!(result.transferred_reading_analytics);
 
@@ -1020,7 +1021,8 @@ mod tests {
 
         // old_path == new_path mevcut kaydı silmeden başarılı döner.
         let same =
-            relocate_recent_file_in(&cfg_dir, &new_str, &new_str, std::slice::from_ref(&cfg_dir)).unwrap();
+            relocate_recent_file_in(&cfg_dir, &new_str, &new_str, std::slice::from_ref(&cfg_dir))
+                .unwrap();
         assert!(!same.transferred_document_state);
         assert!(!same.transferred_reading_analytics);
         let same_json = parse_json(&same.config_json);
@@ -1067,8 +1069,9 @@ mod tests {
         )
         .unwrap();
 
-        let result = relocate_recent_file_in(&cfg_dir, &old_str, &new_str, std::slice::from_ref(&cfg_dir))
-            .unwrap();
+        let result =
+            relocate_recent_file_in(&cfg_dir, &old_str, &new_str, std::slice::from_ref(&cfg_dir))
+                .unwrap();
         assert!(!result.transferred_document_state);
         assert!(!result.transferred_reading_analytics);
         let parsed = parse_json(&result.config_json);

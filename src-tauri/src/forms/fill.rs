@@ -2651,8 +2651,8 @@ mod tests {
                 let doc = pdfium
                     .load_pdf_from_file(&permitted_path, Some(user_pw))
                     .map_err(|e| e.to_string())?;
-                let widgets = crate::forms::read_page_form_fields(&doc, 0)
-                    .map_err(|e| format!("{e:?}"))?;
+                let widgets =
+                    crate::forms::read_page_form_fields(&doc, 0).map_err(|e| format!("{e:?}"))?;
                 assert_eq!(widgets[0].value.as_deref(), Some("Ada Lovelace"));
                 Ok(())
             })

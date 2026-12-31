@@ -745,33 +745,34 @@ mod tests {
             out
         };
 
-        let read_with = |path: &Path, password: Option<&str>| -> Vec<(usize, String, Option<u16>)> {
-            fn walk(
-                bookmark: Option<PdfBookmark<'_>>,
-                depth: usize,
-                out: &mut Vec<(usize, String, Option<u16>)>,
-            ) {
-                let mut current = bookmark;
-                while let Some(bookmark) = current {
-                    out.push((
-                        depth,
-                        bookmark.title().unwrap_or_default(),
-                        bookmark.destination().and_then(|d| d.page_index().ok()),
-                    ));
-                    walk(bookmark.first_child(), depth + 1, out);
-                    current = bookmark.next_sibling();
+        let read_with =
+            |path: &Path, password: Option<&str>| -> Vec<(usize, String, Option<u16>)> {
+                fn walk(
+                    bookmark: Option<PdfBookmark<'_>>,
+                    depth: usize,
+                    out: &mut Vec<(usize, String, Option<u16>)>,
+                ) {
+                    let mut current = bookmark;
+                    while let Some(bookmark) = current {
+                        out.push((
+                            depth,
+                            bookmark.title().unwrap_or_default(),
+                            bookmark.destination().and_then(|d| d.page_index().ok()),
+                        ));
+                        walk(bookmark.first_child(), depth + 1, out);
+                        current = bookmark.next_sibling();
+                    }
                 }
-            }
-            crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
-                let document = pdfium
-                    .load_pdf_from_file(path, password)
-                    .map_err(|e| e.to_string())?;
-                let mut out = Vec::new();
-                walk(document.bookmarks().root(), 0, &mut out);
-                Ok(out)
-            })
-            .unwrap()
-        };
+                crate::pdf_engine::with_pdfium(|pdfium| -> Result<_, String> {
+                    let document = pdfium
+                        .load_pdf_from_file(path, password)
+                        .map_err(|e| e.to_string())?;
+                    let mut out = Vec::new();
+                    walk(document.bookmarks().root(), 0, &mut out);
+                    Ok(out)
+                })
+                .unwrap()
+            };
 
         let base = pdf_with(3, |_, _, _| {});
         let tree = vec![

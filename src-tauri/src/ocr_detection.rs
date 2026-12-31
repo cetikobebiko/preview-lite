@@ -83,10 +83,7 @@ pub(crate) struct PageOcrSignals {
 }
 
 /// PDFium sayfasını sınıflandırır (`detect_scanned_pages` ve `searchable_pdf::plan` ortak girişi).
-pub(crate) fn classify_page(
-    bindings: &dyn PdfiumLibraryBindings,
-    page: FPDF_PAGE,
-) -> PageOcrClass {
+pub(crate) fn classify_page(bindings: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> PageOcrClass {
     classify_signals(&inspect_page_signals(bindings, page))
 }
 
@@ -133,7 +130,10 @@ pub(crate) fn inspect_page_signals(
     }
 }
 
-fn effective_page_frame(bindings: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> Option<PageFrame> {
+fn effective_page_frame(
+    bindings: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+) -> Option<PageFrame> {
     if let Some(frame) = PageFrame::of_page(bindings, page) {
         return Some(frame);
     }
@@ -236,25 +236,24 @@ impl ImageCollector {
                     e: 0.0,
                     f: 0.0,
                 };
-                let form_matrix = if bindings
-                    .is_true(bindings.FPDFPageObj_GetMatrix(object, &mut fs_matrix))
-                {
-                    let parsed = [
-                        f64::from(fs_matrix.a),
-                        f64::from(fs_matrix.b),
-                        f64::from(fs_matrix.c),
-                        f64::from(fs_matrix.d),
-                        f64::from(fs_matrix.e),
-                        f64::from(fs_matrix.f),
-                    ];
-                    if parsed.iter().all(|value| value.is_finite()) {
-                        parsed
+                let form_matrix =
+                    if bindings.is_true(bindings.FPDFPageObj_GetMatrix(object, &mut fs_matrix)) {
+                        let parsed = [
+                            f64::from(fs_matrix.a),
+                            f64::from(fs_matrix.b),
+                            f64::from(fs_matrix.c),
+                            f64::from(fs_matrix.d),
+                            f64::from(fs_matrix.e),
+                            f64::from(fs_matrix.f),
+                        ];
+                        if parsed.iter().all(|value| value.is_finite()) {
+                            parsed
+                        } else {
+                            IDENTITY_MATRIX
+                        }
                     } else {
                         IDENTITY_MATRIX
-                    }
-                } else {
-                    IDENTITY_MATRIX
-                };
+                    };
                 let child_ctm = compose_matrix(ctm, form_matrix);
                 let count = bindings.FPDFFormObj_CountObjects(object).max(0);
                 for index in 0..count {
@@ -758,7 +757,10 @@ mod tests {
     #[test]
     fn text_accumulator_distinguishes_meaningful_text_from_noise_and_handles_cjk() {
         // OCR gürültüsü: yalnız noktalama veya tekil kopuk harfler veya saf rakamlar.
-        assert_eq!(text_stats("| . _ - ~ = / \\ ; : ' \" , . ! ? @ # $ % ^ & *"), (0, 0));
+        assert_eq!(
+            text_stats("| . _ - ~ = / \\ ; : ' \" , . ! ? @ # $ % ^ & *"),
+            (0, 0)
+        );
         let (alnum, words) = text_stats("a b c d e f g h i j k l m n o p q r s t u v");
         assert_eq!(alnum, 22);
         assert_eq!(words, 0);
@@ -850,7 +852,8 @@ mod tests {
 
         // Sayfa 1: yalnızca vektör çizimleri (dikdörtgen + ızgara çizgileri, görsel yok) -> NoImage.
         let mut vector_only = SyntheticPageSpec::a4();
-        vector_only.content = b"0.5 w 50 50 495 742 re S 50 400 m 545 400 l S 300 50 m 300 792 l S".to_vec();
+        vector_only.content =
+            b"0.5 w 50 50 495 742 re S 50 400 m 545 400 l S 300 50 m 300 792 l S".to_vec();
 
         // Sayfa 2: vektör + küçük 80x80 pt logo (~%1.3 alan) -> NoImage.
         let mut small_logo = SyntheticPageSpec::a4();
@@ -879,9 +882,8 @@ mod tests {
         let mut strip_ops = Vec::new();
         for i in 0..10 {
             let y = 40 + i * 76;
-            strip_ops.extend_from_slice(
-                format!("q 595 0 0 76 0 {y} cm /ImStrip Do Q\n").as_bytes(),
-            );
+            strip_ops
+                .extend_from_slice(format!("q 595 0 0 76 0 {y} cm /ImStrip Do Q\n").as_bytes());
         }
         stripped_scan.content = strip_ops;
 

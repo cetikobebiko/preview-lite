@@ -744,14 +744,7 @@ impl<'a> InspectionScanner<'a> {
                     break;
                 }
                 self.xobjects_scanned += 1;
-                self.scan_xobject(
-                    object,
-                    &pdf_name(name),
-                    page_index,
-                    scope,
-                    depth + 1,
-                    stack,
-                );
+                self.scan_xobject(object, &pdf_name(name), page_index, scope, depth + 1, stack);
             }
         }
         if let Some(patterns) = self.resolved_dictionary_entry(dictionary, b"Pattern", scope) {
@@ -762,14 +755,7 @@ impl<'a> InspectionScanner<'a> {
                     break;
                 }
                 self.patterns_scanned += 1;
-                self.scan_pattern(
-                    object,
-                    &pdf_name(name),
-                    page_index,
-                    scope,
-                    depth + 1,
-                    stack,
-                );
+                self.scan_pattern(object, &pdf_name(name), page_index, scope, depth + 1, stack);
             }
         }
         if let Some(shadings) = self.resolved_dictionary_entry(dictionary, b"Shading", scope) {
@@ -780,13 +766,7 @@ impl<'a> InspectionScanner<'a> {
                     break;
                 }
                 self.shadings_scanned += 1;
-                self.scan_shading(
-                    object,
-                    &pdf_name(name),
-                    page_index,
-                    scope,
-                    depth + 1,
-                );
+                self.scan_shading(object, &pdf_name(name), page_index, scope, depth + 1);
             }
         }
 
@@ -1302,13 +1282,7 @@ impl<'a> InspectionScanner<'a> {
         }
     }
 
-    fn scan_font(
-        &mut self,
-        object: &Object,
-        resource_name: String,
-        scope: &str,
-        page_index: u32,
-    ) {
+    fn scan_font(&mut self, object: &Object, resource_name: String, scope: &str, page_index: u32) {
         let (resolved, object_id) = match self.resolve_object(object) {
             Ok(value) => value,
             Err(error) => {
@@ -3256,7 +3230,8 @@ mod tests {
             .scan()
             .unwrap();
         let resource_graph_truncated = scanner.truncated;
-        let usage_stats = content_usage::scan_document_content_usage(&mut scanner, budgets).unwrap();
+        let usage_stats =
+            content_usage::scan_document_content_usage(&mut scanner, budgets).unwrap();
         let page_boxes = std::mem::take(&mut scanner.page_boxes);
         let document_facts = DocumentFacts {
             pdf_version: document.version.clone(),
@@ -3458,7 +3433,8 @@ mod tests {
         );
         document.trailer.set("Root", catalog_id);
 
-        let report = scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+        let report =
+            scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
         assert_usage_invariants(&report);
         assert_eq!(report.summary_status, "findings_detected");
         assert!(!report.truncated);
@@ -3635,7 +3611,8 @@ mod tests {
         );
         document.trailer.set("Root", catalog_id);
 
-        let report = scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+        let report =
+            scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
         assert_usage_invariants(&report);
         assert_eq!(report.coverage.resource_counts.form_xobject_invocations, 2);
 
@@ -3749,7 +3726,8 @@ mod tests {
         );
         document.trailer.set("Root", catalog_id);
 
-        let report = scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
+        let report =
+            scan_and_build_report(&document, content_usage::ContentUsageBudgets::default());
         assert_usage_invariants(&report);
         assert_eq!(report.coverage.resource_counts.inline_images, 2);
 
@@ -4022,8 +4000,10 @@ mod tests {
             let font_id = document.add_object(dictionary! {
                 "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "BrokenStreamFont",
             });
-            let content_id =
-                document.add_object(Stream::new(dictionary! {}, b"<<< broken [ (unclosed".to_vec()));
+            let content_id = document.add_object(Stream::new(
+                dictionary! {},
+                b"<<< broken [ (unclosed".to_vec(),
+            ));
             document.objects.insert(
                 page_id,
                 Object::Dictionary(dictionary! {

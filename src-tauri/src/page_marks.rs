@@ -516,8 +516,7 @@ fn collect_rendered_chars(
                     if template.trim().is_empty() {
                         continue;
                     }
-                    let expanded =
-                        expand(template, number, page_count as usize, bates, spec.date);
+                    let expanded = expand(template, number, page_count as usize, bates, spec.date);
                     for line in expanded.lines() {
                         if !line.trim().is_empty() {
                             chars.extend(line.chars());
@@ -1547,7 +1546,9 @@ mod tests {
             let config = PdfRenderConfig::new()
                 .set_target_width(target_width)
                 .render_form_data(true);
-            let bitmap = page.render_with_config(&config).map_err(|e| e.to_string())?;
+            let bitmap = page
+                .render_with_config(&config)
+                .map_err(|e| e.to_string())?;
             let width = bitmap.width() as u32;
             let height = bitmap.height() as u32;
             let bytes = bitmap.as_rgba_bytes();
@@ -1564,12 +1565,7 @@ mod tests {
         let mut uncompressed_lens = Vec::new();
         for object in doc.objects.values() {
             if let Ok(dict) = object.as_dict() {
-                if dict
-                    .get(b"Type")
-                    .ok()
-                    .and_then(|o| o.as_name().ok())
-                    == Some(b"Font")
-                {
+                if dict.get(b"Type").ok().and_then(|o| o.as_name().ok()) == Some(b"Font") {
                     if let Ok(name) = dict.get(b"BaseFont").and_then(|o| o.as_name()) {
                         base_fonts.push(String::from_utf8_lossy(name).into_owned());
                     }
@@ -1682,15 +1678,39 @@ mod tests {
         let sample = "ğ ş ı İ ö ü ç Ğ Ş Ö Ü Ç 0123456789 ABCxyz";
         apply(
             &path,
-            header([sample, "", "", "", "<<Bates Number#6#7#TR->>", "<<Sayfa 1 / n>>"], false),
+            header(
+                [
+                    sample,
+                    "",
+                    "",
+                    "",
+                    "<<Bates Number#6#7#TR->>",
+                    "<<Sayfa 1 / n>>",
+                ],
+                false,
+            ),
             Vec::new(),
         )
         .unwrap();
 
         let extracted = page_text(&path, 0);
         for expected in [
-            "ğ", "ş", "ı", "İ", "ö", "ü", "ç", "Ğ", "Ş", "Ö", "Ü", "Ç",
-            "0123456789", "ABCxyz", "TR-000007", "Sayfa 1 / 3",
+            "ğ",
+            "ş",
+            "ı",
+            "İ",
+            "ö",
+            "ü",
+            "ç",
+            "Ğ",
+            "Ş",
+            "Ö",
+            "Ü",
+            "Ç",
+            "0123456789",
+            "ABCxyz",
+            "TR-000007",
+            "Sayfa 1 / 3",
         ] {
             assert!(
                 extracted.contains(expected),
@@ -1777,7 +1797,11 @@ mod tests {
 
         // Embedded subset fonts must have distinct BaseFont names (distinct 6-letter subset tags).
         let (base_fonts, ff2_comp, _ff2_raw) = inspect_embedded_fonts(&path_sub);
-        assert_eq!(ff2_comp.len(), 3, "expected 3 separate subset FontFile2 streams");
+        assert_eq!(
+            ff2_comp.len(),
+            3,
+            "expected 3 separate subset FontFile2 streams"
+        );
         let subset_tagged: Vec<&String> = base_fonts
             .iter()
             .filter(|name| {
@@ -1794,7 +1818,10 @@ mod tests {
         // Pixel parity against full-font sequential marks.
         let (_, _, rgba_sub) = render_page_rgba(&path_sub, 0, 1200);
         let (_, _, rgba_full) = render_page_rgba(&path_full, 0, 1200);
-        assert_eq!(rgba_sub, rgba_full, "sequential multi-mark rendering must match full TTF");
+        assert_eq!(
+            rgba_sub, rgba_full,
+            "sequential multi-mark rendering must match full TTF"
+        );
     }
 
     #[test]
@@ -1805,7 +1832,14 @@ mod tests {
         apply(
             &path,
             header(
-                ["Confidential — €100", "", "", "", "Page <<1>> of <<n>>", "<<yyyy-mm-dd>>"],
+                [
+                    "Confidential — €100",
+                    "",
+                    "",
+                    "",
+                    "Page <<1>> of <<n>>",
+                    "<<yyyy-mm-dd>>",
+                ],
                 false,
             ),
             Vec::new(),
@@ -1844,7 +1878,10 @@ mod tests {
             let doc = RawDocument::open_for_mutation(pdfium.bindings(), &path, None)
                 .map_err(|e| format!("{e:?}"))?;
             let res = LoadedFont::load_from_system_bytes(&doc, &fake_cff, &chars);
-            assert!(res.is_err(), "invalid CFF stub should fail cleanly, not panic");
+            assert!(
+                res.is_err(),
+                "invalid CFF stub should fail cleanly, not panic"
+            );
             Ok(())
         })
         .unwrap();

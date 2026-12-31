@@ -433,7 +433,10 @@ fn resolve_object(doc: &Document, object: &Object) -> Result<(Object, Option<Obj
     }
 }
 
-pub(super) fn resolve_object_chain<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Object> {
+pub(super) fn resolve_object_chain<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> Option<&'a Object> {
     let mut current = object;
     let mut visited = HashSet::new();
     for _ in 0..=MAX_REFERENCE_HOPS {
@@ -472,7 +475,10 @@ fn resolve_object_chain_with_id<'a>(
     None
 }
 
-pub(super) fn direct_dictionary<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
+pub(super) fn direct_dictionary<'a>(
+    doc: &'a Document,
+    object: &'a Object,
+) -> Option<&'a Dictionary> {
     let mut current = object;
     let mut visited = HashSet::new();
     for _ in 0..=MAX_REFERENCE_HOPS {
@@ -598,10 +604,7 @@ fn build_node(
     let (actual_text_state, actual_text_preview) = text_value(dictionary.get(b"ActualText").ok());
     let (language_state, language_preview) = text_value(dictionary.get(b"Lang").ok());
     let mcid = dictionary.get(b"MCID").and_then(Object::as_i64).ok();
-    let own_page_id = dictionary
-        .get(b"Pg")
-        .and_then(Object::as_reference)
-        .ok();
+    let own_page_id = dictionary.get(b"Pg").and_then(Object::as_reference).ok();
     let mut findings = Vec::new();
     let mut children = Vec::new();
     if matches!(kind, AccessibilityStructureNodeKind::MarkedContentReference) {
@@ -621,7 +624,8 @@ fn build_node(
                 .mcr_with_stm
                 .push((pending.path.clone(), pending.object_id));
         } else if let Some(mcid_val) = mcid {
-            let effective_pg = own_page_id.or_else(|| parent_elem.and_then(|parent| parent.page_id));
+            let effective_pg =
+                own_page_id.or_else(|| parent_elem.and_then(|parent| parent.page_id));
             if mcid_val < 0 {
                 findings.push(format!("MCR has negative MCID {}", mcid_val));
             } else if let Some(pg_id) = effective_pg {
@@ -662,9 +666,15 @@ fn build_node(
                         .unwrap_or_else(|| pending.path.clone()),
                     owner_page_id: parent_elem.and_then(|parent| parent.page_id),
                     owner_alt_state: parent_elem
-                        .map_or(AccessibilityTextState::Missing, |parent| parent.alt_text_state),
+                        .map_or(AccessibilityTextState::Missing, |parent| {
+                            parent.alt_text_state
+                        }),
                 };
-                index.objr_by_target.entry(*id).or_default().push(info.clone());
+                index
+                    .objr_by_target
+                    .entry(*id)
+                    .or_default()
+                    .push(info.clone());
                 index.all_objrs.push(info);
             }
             _ => findings.push("OBJR is missing a resolvable Obj reference".to_string()),
@@ -1222,10 +1232,7 @@ fn inspect_parent_tree(
             continue;
         };
         if let Ok(nums) = dictionary.get(b"Nums") {
-            let Ok(values) = resolve_object_chain(doc, nums)
-                .unwrap_or(nums)
-                .as_array()
-            else {
+            let Ok(values) = resolve_object_chain(doc, nums).unwrap_or(nums).as_array() else {
                 findings.push(evidence("ParentTree Nums is not an array"));
                 continue;
             };
@@ -1265,9 +1272,7 @@ fn inspect_parent_tree(
                     }
                     _ => {
                         if findings.len() < MAX_EVIDENCE_PER_CHECK {
-                            findings.push(evidence(
-                                "ParentTree key is not a non-negative integer",
-                            ));
+                            findings.push(evidence("ParentTree key is not a non-negative integer"));
                         }
                         None
                     }
@@ -1292,9 +1297,7 @@ fn inspect_parent_tree(
                         Some((Object::Null, _)) => ParentTreeEntry::Null,
                         Some(_) => {
                             if findings.len() < MAX_EVIDENCE_PER_CHECK {
-                                findings.push(evidence(
-                                    "ParentTree value has an unsupported type",
-                                ));
+                                findings.push(evidence("ParentTree value has an unsupported type"));
                             }
                             ParentTreeEntry::Invalid
                         }
@@ -1306,8 +1309,7 @@ fn inspect_parent_tree(
                     Object::Null => ParentTreeEntry::Null,
                     _ => {
                         if findings.len() < MAX_EVIDENCE_PER_CHECK {
-                            findings
-                                .push(evidence("ParentTree value has an unsupported type"));
+                            findings.push(evidence("ParentTree value has an unsupported type"));
                         }
                         ParentTreeEntry::Invalid
                     }
@@ -1321,10 +1323,7 @@ fn inspect_parent_tree(
             }
         }
         if let Ok(kids) = dictionary.get(b"Kids") {
-            match resolve_object_chain(doc, kids)
-                .unwrap_or(kids)
-                .as_array()
-            {
+            match resolve_object_chain(doc, kids).unwrap_or(kids).as_array() {
                 Ok(values) => {
                     if values.len() > MAX_CHILDREN_PER_NODE {
                         findings.push(evidence(format!(
@@ -1370,10 +1369,7 @@ fn inspect_parent_tree(
             continue;
         };
         if let Ok(value) = page.get(b"StructParents") {
-            match resolve_object_chain(doc, value)
-                .unwrap_or(value)
-                .as_i64()
-            {
+            match resolve_object_chain(doc, value).unwrap_or(value).as_i64() {
                 Ok(key) if key >= 0 => match parent_entries.get(&key) {
                     Some(ParentTreeEntry::Array(_)) => {}
                     Some(_) => {
@@ -1446,10 +1442,7 @@ fn inspect_parent_tree(
                         continue;
                     };
                     if let Ok(value) = dictionary.get(b"StructParent") {
-                        match resolve_object_chain(doc, value)
-                            .unwrap_or(value)
-                            .as_i64()
-                        {
+                        match resolve_object_chain(doc, value).unwrap_or(value).as_i64() {
                             Ok(key) if key >= 0 => match parent_entries.get(&key) {
                                 Some(
                                     ParentTreeEntry::StructElem(_) | ParentTreeEntry::DirectDict,
@@ -3251,14 +3244,11 @@ mod tests {
             report.coverage.machine_check_count as usize,
             report.coverage.implemented_check_ids.len()
         );
-        assert!(
-            report
-                .coverage
-                .categories
-                .iter()
-                .any(|category| category.category == "annotations"
-                    && category.status == "partial")
-        );
+        assert!(report
+            .coverage
+            .categories
+            .iter()
+            .any(|category| category.category == "annotations" && category.status == "partial"));
         assert!(report
             .coverage
             .categories

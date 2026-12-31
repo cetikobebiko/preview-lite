@@ -512,7 +512,9 @@ fn read_page_content_bytes(
                 Err(error) => {
                     let is_limit = matches!(
                         error,
-                        lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded { .. })
+                        lopdf::Error::Decompress(
+                            lopdf::DecompressError::MemoryLimitExceeded { .. }
+                        )
                     ) || error.to_string().to_ascii_lowercase().contains("limit");
                     return Err((
                         is_limit,
@@ -668,7 +670,8 @@ fn scan_page_content(
                     ));
                     return scan;
                 }
-                if operators_seen.is_multiple_of(4096) && started.elapsed() >= COOPERATIVE_DEADLINE {
+                if operators_seen.is_multiple_of(4096) && started.elapsed() >= COOPERATIVE_DEADLINE
+                {
                     scan.truncated = true;
                     scan.truncation_warning =
                         Some("Accessibility inspection cooperative deadline reached".to_string());

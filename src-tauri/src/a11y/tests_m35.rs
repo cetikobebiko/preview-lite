@@ -151,7 +151,10 @@ fn mcid_valid_inline_property_artifact_and_nested_non_mcid_pass() {
         .unwrap()
         .as_dict_mut()
         .unwrap()
-        .set("K", vec![Object::Reference(p1_id), Object::Reference(p2_id)]);
+        .set(
+            "K",
+            vec![Object::Reference(p1_id), Object::Reference(p2_id)],
+        );
     let page_parents_id = doc.add_object(Object::Array(vec![
         Object::Reference(p1_id),
         Object::Reference(p2_id),
@@ -231,9 +234,8 @@ fn mcid_detects_orphan_missing_duplicate_unmarked_nested_and_balance_errors() {
         .any(|e| e.message.contains("duplicate MCID 0")));
 
     // 4. Unmarked real content (and non-MCID /Span outside MCID/Artifact)
-    let (doc, _, _, _) = valid_tagged_single_page_doc(
-        b"/P <</MCID 0>> BDC (ok) Tj EMC /Span BMC (unmarked) Tj EMC",
-    );
+    let (doc, _, _, _) =
+        valid_tagged_single_page_doc(b"/P <</MCID 0>> BDC (ok) Tj EMC /Span BMC (unmarked) Tj EMC");
     let report = audit_accessibility_document(&doc);
     let ca = check_by_id(&report, "structure.content-association");
     assert_eq!(ca.result, AccessibilityCheckResult::Fail);
@@ -270,7 +272,10 @@ fn mcid_detects_orphan_missing_duplicate_unmarked_nested_and_balance_errors() {
     let report = audit_accessibility_document(&doc);
     let ca = check_by_id(&report, "structure.content-association");
     assert_eq!(ca.result, AccessibilityCheckResult::Fail);
-    assert!(ca.evidence.iter().any(|e| e.message.contains("nested MCID")));
+    assert!(ca
+        .evidence
+        .iter()
+        .any(|e| e.message.contains("nested MCID")));
     assert!(ca
         .evidence
         .iter()
@@ -335,9 +340,8 @@ fn mcid_form_xobject_and_mcr_stm_are_incomplete_not_false_fail() {
     );
 
     // 2. Form XObject wrapped inside /Artifact -> Pass!
-    let (mut doc, page_id, _, _) = valid_tagged_single_page_doc(
-        b"/P <</MCID 0>> BDC (ok) Tj EMC /Artifact BMC /Fm1 Do EMC",
-    );
+    let (mut doc, page_id, _, _) =
+        valid_tagged_single_page_doc(b"/P <</MCID 0>> BDC (ok) Tj EMC /Artifact BMC /Fm1 Do EMC");
     let fm_id = doc.add_object(Stream::new(
         dictionary! { "Type" => "XObject", "Subtype" => "Form" },
         b"(decorative) Tj".to_vec(),
@@ -918,7 +922,10 @@ fn utf8_multibyte_previews_respect_2048_byte_limit_and_mixed_pages_report_page_i
         .unwrap()
         .as_reference()
         .unwrap();
-    let page2_content = doc.add_object(Stream::new(dictionary! {}, b"BT (Unmarked p2) Tj ET".to_vec()));
+    let page2_content = doc.add_object(Stream::new(
+        dictionary! {},
+        b"BT (Unmarked p2) Tj ET".to_vec(),
+    ));
     let widget2 = doc.add_object(dictionary! {
         "Type" => "Annot",
         "Subtype" => "Widget",

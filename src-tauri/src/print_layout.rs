@@ -363,30 +363,10 @@ pub fn windows_paper(index: usize) -> Option<WindowsPaper> {
             "A4" => (Some("A4"), "psk:ISOA4", 210_000, 297_000),
             "A5" => (Some("A5"), "psk:ISOA5", 148_000, 210_000),
             "A6" => (None, "psk:ISOA6", 105_000, 148_000),
-            "ARCH A (9 x 12 in)" => (
-                None,
-                "psk:NorthAmericaArchitectureASheet",
-                228_600,
-                304_800,
-            ),
-            "ARCH B (12 x 18 in)" => (
-                None,
-                "psk:NorthAmericaArchitectureBSheet",
-                304_800,
-                457_200,
-            ),
-            "ARCH C (18 x 24 in)" => (
-                None,
-                "psk:NorthAmericaArchitectureCSheet",
-                457_200,
-                609_600,
-            ),
-            "ARCH D (24 x 36 in)" => (
-                None,
-                "psk:NorthAmericaArchitectureDSheet",
-                609_600,
-                914_400,
-            ),
+            "ARCH A (9 x 12 in)" => (None, "psk:NorthAmericaArchitectureASheet", 228_600, 304_800),
+            "ARCH B (12 x 18 in)" => (None, "psk:NorthAmericaArchitectureBSheet", 304_800, 457_200),
+            "ARCH C (18 x 24 in)" => (None, "psk:NorthAmericaArchitectureCSheet", 457_200, 609_600),
+            "ARCH D (24 x 36 in)" => (None, "psk:NorthAmericaArchitectureDSheet", 609_600, 914_400),
             "ARCH E1 (30 x 42 in)" => (None, "psk:CustomMediaSize", 762_000, 1_066_800),
             "ARCH E (36 x 48 in)" => (
                 None,
@@ -1458,13 +1438,16 @@ mod tests {
         .unwrap();
         assert_eq!(sheets.len(), 2);
         assert_eq!(sheets[0].size, (612.0, 792.0));
-        assert_eq!(
-            sheet_pages(&sheets),
-            [vec![0, 1, 2, 3, 4, 5], vec![6]]
-        );
+        assert_eq!(sheet_pages(&sheets), [vec![0, 1, 2, 3, 4, 5], vec![6]]);
         // Exact cell boundaries for top-left (0), top-right (1), bottom-right (5).
-        assert_eq!(sheets[0].borders[0], [18.0, 792.0 - 36.0 - 236.0, 300.0, 756.0]);
-        assert_eq!(sheets[0].borders[1], [312.0, 792.0 - 36.0 - 236.0, 594.0, 756.0]);
+        assert_eq!(
+            sheets[0].borders[0],
+            [18.0, 792.0 - 36.0 - 236.0, 300.0, 756.0]
+        );
+        assert_eq!(
+            sheets[0].borders[1],
+            [312.0, 792.0 - 36.0 - 236.0, 594.0, 756.0]
+        );
         assert_eq!(sheets[0].borders[5], [312.0, 36.0, 594.0, 272.0]);
         assert_eq!(sheets[1].borders[0], sheets[0].borders[0]);
 
@@ -1532,10 +1515,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(
-            sheet_pages(&sheets),
-            [vec![0, 0], vec![1, 1, 1, 1]]
-        );
+        assert_eq!(sheet_pages(&sheets), [vec![0, 0], vec![1, 1, 1, 1]]);
         assert_eq!(sheets[0].borders.len(), 2);
         assert_eq!(sheets[1].borders.len(), 4);
         assert_eq!(sheets[0].borders[0], sheets[1].borders[2]);
@@ -1566,9 +1546,19 @@ mod tests {
             },
         };
         let rotated = layout(&[(432.0, 288.0)], &label_4x6).unwrap();
-        assert_eq!(rotated[0].size, (288.0, 432.0), "Auto keeps label sheet portrait");
-        assert_eq!(rotated[0].placed[0].matrix.0[0], 0.0, "landscape page rotated 90 deg");
-        assert!(close(rotated[0].placed[0].matrix.0[1], 1.0), "fills 4x6 at 100% scale");
+        assert_eq!(
+            rotated[0].size,
+            (288.0, 432.0),
+            "Auto keeps label sheet portrait"
+        );
+        assert_eq!(
+            rotated[0].placed[0].matrix.0[0], 0.0,
+            "landscape page rotated 90 deg"
+        );
+        assert!(
+            close(rotated[0].placed[0].matrix.0[1], 1.0),
+            "fills 4x6 at 100% scale"
+        );
         assert!(rotated[0].borders.is_empty());
 
         // Explicit Landscape turns the sheet.
@@ -1581,7 +1571,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(land[0].size, (432.0, 288.0));
-        assert!(close(land[0].placed[0].matrix.0[0], 1.0), "fits upright without rotation");
+        assert!(
+            close(land[0].placed[0].matrix.0[0], 1.0),
+            "fits upright without rotation"
+        );
     }
 
     #[test]
@@ -1622,7 +1615,10 @@ mod tests {
         // Negative / non-finite margins & gaps
         for bad in [-0.1, f64::NAN, f64::INFINITY] {
             let mut mode = label_layout(2, 2, LabelOrder::Horizontal, LabelFill::PerPage, 1);
-            if let Layout::Labels { ref mut margin_top, .. } = mode {
+            if let Layout::Labels {
+                ref mut margin_top, ..
+            } = mode
+            {
                 *margin_top = bad;
             }
             assert!(matches!(
@@ -1697,7 +1693,8 @@ mod tests {
     #[test]
     fn every_paper_has_cups_and_windows_mapping() {
         for (index, (name, (w_pt, h_pt))) in PAPERS.iter().enumerate() {
-            let media = cups_media(index).unwrap_or_else(|| panic!("missing CUPS media for {name}"));
+            let media =
+                cups_media(index).unwrap_or_else(|| panic!("missing CUPS media for {name}"));
             assert!(!media.is_empty());
             let win =
                 windows_paper(index).unwrap_or_else(|| panic!("missing Windows paper for {name}"));

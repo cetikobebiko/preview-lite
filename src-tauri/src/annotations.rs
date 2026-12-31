@@ -1512,9 +1512,7 @@ pub(crate) fn import_annotations_report(
                 }
                 // Önce in_reply_to'yu aynı topluda yeniden adlandırılan ebeveyne yönlendir.
                 if let Some(orig_irt) = annot.in_reply_to.as_ref() {
-                    if let Some(remapped) =
-                        batch_nm_remap.get(&(annot.page, orig_irt.clone()))
-                    {
+                    if let Some(remapped) = batch_nm_remap.get(&(annot.page, orig_irt.clone())) {
                         annot.in_reply_to = Some(remapped.clone());
                     }
                 }
@@ -1674,8 +1672,7 @@ pub(crate) fn import_annotations_report(
                             if let Some(name) = annotation.name.as_deref() {
                                 created.set_string("NM", name)?;
                             }
-                            created
-                                .set_string("M", annotation.date.as_deref().unwrap_or(&now))?;
+                            created.set_string("M", annotation.date.as_deref().unwrap_or(&now))?;
                         }
                         let new_idx = (before as usize) + offset;
                         if annotation.rich_text.is_some()
@@ -1717,9 +1714,7 @@ pub(crate) fn import_annotations_report(
                 let step1_target = if run_step2 {
                     let parent_dir = temp.parent().unwrap_or_else(|| Path::new("."));
                     let tmp = tempfile::NamedTempFile::new_in(parent_dir).map_err(|error| {
-                        DocumentIoFailure::write(format!(
-                            "Ara geçici PDF oluşturulamadı: {error}"
-                        ))
+                        DocumentIoFailure::write(format!("Ara geçici PDF oluşturulamadı: {error}"))
                     })?;
                     let target = tmp.path().to_path_buf();
                     stage1_file = Some(tmp);
@@ -3049,8 +3044,8 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_classic_annotations_and_import_enforce_annotate_permission_and_preserve_encryption()
-    {
+    fn encrypted_classic_annotations_and_import_enforce_annotate_permission_and_preserve_encryption(
+    ) {
         use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
         use lopdf::{Document, EncryptionState, EncryptionVersion, Object, Permissions};
         use std::collections::BTreeMap;
@@ -3251,7 +3246,10 @@ mod tests {
                     .iter()
                     .filter_map(|a| a.contents())
                     .collect();
-                assert!(contents.iter().any(|c| c == "Şifreli Vurgu"), "{contents:?}");
+                assert!(
+                    contents.iter().any(|c| c == "Şifreli Vurgu"),
+                    "{contents:?}"
+                );
                 assert!(contents.iter().any(|c| c == "Not"), "{contents:?}");
                 Ok(())
             })

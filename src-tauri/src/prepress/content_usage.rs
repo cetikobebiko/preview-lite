@@ -235,31 +235,39 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
     }
 
     fn page_resources(&mut self, page_id: ObjectId, page_index: u32) -> Option<ResourceContext> {
-        match self.scanner.find_inherited_with_owner(page_id, b"Resources") {
-            Ok(Some((resources, _source, owner_id))) => match self.scanner.resolve_object(resources)
-            {
-                Ok((Object::Dictionary(dictionary), res_id)) => {
-                    let scope = resource_scope_key(
-                        res_id,
-                        &format!("owner:{} {}", owner_id.0, owner_id.1),
-                    );
-                    Some(ResourceContext { dictionary, scope })
+        match self
+            .scanner
+            .find_inherited_with_owner(page_id, b"Resources")
+        {
+            Ok(Some((resources, _source, owner_id))) => {
+                match self.scanner.resolve_object(resources) {
+                    Ok((Object::Dictionary(dictionary), res_id)) => {
+                        let scope = resource_scope_key(
+                            res_id,
+                            &format!("owner:{} {}", owner_id.0, owner_id.1),
+                        );
+                        Some(ResourceContext { dictionary, scope })
+                    }
+                    Ok((_, _)) => {
+                        self.mark_page_incomplete(
+                            page_index,
+                            format!(
+                                "Page {page_index} Resources is not a dictionary for usage scan"
+                            ),
+                        );
+                        None
+                    }
+                    Err(error) => {
+                        self.mark_page_incomplete(
+                            page_index,
+                            format!(
+                                "Page {page_index} Resources unavailable for usage scan: {error}"
+                            ),
+                        );
+                        None
+                    }
                 }
-                Ok((_, _)) => {
-                    self.mark_page_incomplete(
-                        page_index,
-                        format!("Page {page_index} Resources is not a dictionary for usage scan"),
-                    );
-                    None
-                }
-                Err(error) => {
-                    self.mark_page_incomplete(
-                        page_index,
-                        format!("Page {page_index} Resources unavailable for usage scan: {error}"),
-                    );
-                    None
-                }
-            },
+            }
             Ok(None) => Some(ResourceContext {
                 dictionary: Dictionary::new(),
                 scope: format!("owner:{} {}", page_id.0, page_id.1),
@@ -327,10 +335,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     let Some(part) = self.decode_single_stream(&stream, page_index, "page")? else {
                         return Ok(None);
                     };
-                    if combined
-                        .len()
-                        .saturating_add(part.len())
-                        .saturating_add(1)
+                    if combined.len().saturating_add(part.len()).saturating_add(1)
                         > self.budgets.max_stream_bytes
                     {
                         self.scanner.truncated = true;
@@ -1033,11 +1038,7 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
             self.record_paint_fill(state, resources, page_index);
             return;
         }
-        let Some(cs_obj) = dict
-            .get(b"CS")
-            .or_else(|_| dict.get(b"ColorSpace"))
-            .ok()
-        else {
+        let Some(cs_obj) = dict.get(b"CS").or_else(|_| dict.get(b"ColorSpace")).ok() else {
             self.mark_page_incomplete(
                 page_index,
                 format!("Page {page_index} inline image is missing /CS or /ColorSpace"),
@@ -1353,7 +1354,9 @@ impl<'a, 'b> UsageWalker<'a, 'b> {
                     self.scanner.truncated = true;
                     self.mark_page_incomplete(
                         page_index,
-                        format!("Page {page_index} exceeded per-page Form/Pattern invocation limit"),
+                        format!(
+                            "Page {page_index} exceeded per-page Form/Pattern invocation limit"
+                        ),
                     );
                     return Ok(false);
                 }

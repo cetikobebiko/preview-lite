@@ -1051,8 +1051,8 @@ mod tests {
         let mut quadrants = [[0usize; 2]; 2];
         for (x, y, p) in sheet.enumerate_pixels() {
             if p.0[0] <= 40 && p.0[1] >= 215 && p.0[2] <= 40 {
-                quadrants[usize::from(y >= sheet.height() / 2)][usize::from(x >= sheet.width() / 2)] +=
-                    1;
+                quadrants[usize::from(y >= sheet.height() / 2)]
+                    [usize::from(x >= sheet.width() / 2)] += 1;
             }
         }
         for row in quadrants {
