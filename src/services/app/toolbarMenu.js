@@ -10,7 +10,17 @@ const BADGE_LABELS = {
 
 export const badgeLabel = (badge) => (badge ? BADGE_LABELS[badge] ?? badge : "");
 
-export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction, actions, formInfo = null }) {
+export function buildToolbarMenu({
+  isPdf,
+  hasDocument,
+  viewer,
+  ui,
+  featureUi,
+  onFeatureAction,
+  actions,
+  formInfo = null,
+  recentFiles = null,
+}) {
   const feature = (featureId, label, run, extra = {}, visible = featureUi(featureId).visible) => {
     if (!visible) return null;
     const state = featureUi(featureId);
@@ -89,11 +99,60 @@ export function buildToolbarMenu({ isPdf, hasDocument, viewer, ui, featureUi, on
       ],
     });
   }
+  const buildRecentFilesSubmenu = () => {
+    if (!recentFiles) return null;
+    const entries = Array.isArray(recentFiles.entries) ? recentFiles.entries : [];
+    const hasMissing = Boolean(recentFiles.hasMissing);
+    const submenu = [];
+    if (entries.length === 0) {
+      submenu.push(item("recent-empty", "Son açılan dosya yok", () => {}, { disabled: true }));
+    } else {
+      entries.forEach((entry, index) => {
+        const unavailable = entry.status === "missing" || entry.status === "unreadable";
+        const badge = entry.status === "missing"
+          ? "Bulunamadı"
+          : entry.status === "unreadable"
+            ? "Erişilemiyor"
+            : "";
+        const hint = entry.status === "missing"
+          ? "Dosya taşınmış veya silinmiş — yeniden konumlandırmak veya kaldırmak için tıklayın"
+          : entry.status === "unreadable"
+            ? "Dosyaya erişilemiyor — yeniden konumlandırmak veya kaldırmak için tıklayın"
+            : entry.directory || "";
+        submenu.push(
+          item(
+            `recent-file-${index}`,
+            entry.fileName,
+            () => (unavailable ? actions.onSelectMissingRecentFile?.(entry) : actions.onOpenRecentFile?.(entry)),
+            { badge, hint },
+          ),
+        );
+      });
+      if (hasMissing) {
+        submenu.push(
+          item("recent-prune-missing", "Eksik olanları temizle", () => actions.onPruneMissingRecentFiles?.(), {
+            separatorBefore: true,
+          }),
+        );
+      }
+      submenu.push(
+        item("recent-clear", "Listeyi temizle", () => actions.onClearRecentFiles?.(), {
+          separatorBefore: !hasMissing,
+        }),
+      );
+    }
+    return item("recent-files", "Son dosyalar", () => {}, {
+      submenu,
+      badge: hasMissing ? `${recentFiles.missingCount} eksik` : "",
+    });
+  };
+
   sections.push({
     id: "document",
     label: "Belge",
     items: [
       item("open", "Aç…", actions.onSelectFile, { shortcut: "⌘O" }),
+      buildRecentFilesSubmenu(),
       isPdf ? feature("page_manipulation", "Sayfaları düzenle…", () => ui.openModal("page_organizer"), { id: "page_organizer" }) : null,
       feature("page_manipulation", "Birleştir / Böl…", () => ui.openModal("merge_split"), { id: "merge_split" }),
       isPdf ? item("security", "Güvenlik (parola)…", () => ui.openModal("security")) : null,

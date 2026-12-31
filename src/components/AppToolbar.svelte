@@ -18,12 +18,14 @@
 
   let {
     isPdf, viewer, ui, annotation, fileName, activePdfDisplayPath, featureUi, isDirty,
-    sessionId = "", contentGeneration = 0, formInfo = null,
+    sessionId = "", contentGeneration = 0, formInfo = null, recentFiles = null,
     onFeatureAction, onSelectFile, onGoBack, onGoForward, onPreviousPage, onNextPage, onPageInputChange,
     onRotateLeft, onRotateRight, onFlipH, onFlipV, onZoomOut, onResetZoom, onZoomIn,
     onToggleSinglePage, onToggleBookMode, onToggleDarkMode, onOpenBionic, onRunOcr,
     onSpeak, onStopSpeaking, onSave, onExportImage,
     onResetForm = () => {}, onFlattenForm = () => {},
+    onOpenRecentFile = null, onSelectMissingRecentFile = null,
+    onPruneMissingRecentFiles = null, onClearRecentFiles = null, onRefreshRecentFiles = null,
   } = $props();
 
   const overlayTitleBar = usesOverlayTitleBar();
@@ -36,10 +38,11 @@
     return label && label !== String(viewer.currentPageIndex + 1) ? label : "";
   });
   const menuSections = $derived(buildToolbarMenu({
-    isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction, formInfo,
+    isPdf, hasDocument, viewer, ui, featureUi, onFeatureAction, formInfo, recentFiles,
     actions: {
       onSelectFile, onGoBack, onGoForward, onToggleSinglePage, onToggleBookMode, onToggleDarkMode,
       onOpenBionic, onRunOcr, onSpeak, onStopSpeaking, onResetForm, onFlattenForm,
+      onOpenRecentFile, onSelectMissingRecentFile, onPruneMissingRecentFiles, onClearRecentFiles,
     },
   }));
 
@@ -118,7 +121,7 @@
     {/if}
 
     {#if menuSections.length > 0}
-      <DropdownMenu.Root>
+      <DropdownMenu.Root onOpenChange={(open) => { if (open) onRefreshRecentFiles?.(); }}>
         <DropdownMenu.Trigger
           class={cn(buttonVariants({ variant: "ghost", size: "icon-sm" }), "text-foreground/75 hover:text-foreground")}
           aria-label="Diğer"
@@ -131,7 +134,31 @@
             <DropdownMenu.Group>
               {#if section.label}<DropdownMenu.Label class="text-xs text-muted-foreground">{section.label}</DropdownMenu.Label>{/if}
               {#each section.items as entry (entry.id)}
-                {#if "checked" in entry}
+                {#if entry.submenu}
+                  <DropdownMenu.Sub>
+                    <DropdownMenu.SubTrigger disabled={entry.disabled} title={entry.hint || undefined}>
+                      <span class="flex-1">{entry.label}</span>
+                      {#if entry.badge}<span class="rounded-sm bg-muted px-1.5 text-[10px] text-muted-foreground">{entry.badge}</span>{/if}
+                    </DropdownMenu.SubTrigger>
+                    <DropdownMenu.SubContent class="w-72">
+                      {#each entry.submenu as subEntry (subEntry.id)}
+                        {#if subEntry.separatorBefore}<DropdownMenu.Separator />{/if}
+                        <DropdownMenu.Item
+                          disabled={subEntry.disabled}
+                          title={subEntry.hint || undefined}
+                          onSelect={subEntry.onSelect}
+                        >
+                          <span class="flex-1 truncate">{subEntry.label}</span>
+                          {#if subEntry.badge}
+                            <span class="ml-1.5 shrink-0 rounded-sm bg-amber-500/15 px-1.5 text-[10px] text-amber-700 dark:text-amber-300">
+                              {subEntry.badge}
+                            </span>
+                          {/if}
+                        </DropdownMenu.Item>
+                      {/each}
+                    </DropdownMenu.SubContent>
+                  </DropdownMenu.Sub>
+                {:else if "checked" in entry}
                   <DropdownMenu.CheckboxItem
                     bind:checked={() => entry.checked, () => {}}
                     closeOnSelect

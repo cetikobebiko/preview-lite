@@ -1925,10 +1925,23 @@ export const CONTRACTS = Object.freeze({
     },
   ),
   stopSpeaking: commandWithoutPayload("stop_speaking"),
-  // app_config.json in AppData; Rust validates a JSON object of at most 1 MiB and writes atomically.
+  // app_config.json in AppData; Rust encrypts path-bearing sections at rest and writes atomically.
   readAppConfig: commandWithoutPayload("read_app_config"),
   writeAppConfig: command("write_app_config", {
     contents: stringType,
+  }),
+  // Non-blocking metadata + 0-byte access check for recent files (no PDF parsing; max 64 paths).
+  checkRecentFilesStatus: command("check_recent_files_status", {
+    paths: Object.freeze({
+      type: "array",
+      items: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+      maxItems: 64,
+    }),
+  }),
+  // Atomically rebinds a moved/renamed recent file and transfers its documentStates/readingAnalytics.
+  relocateRecentFile: command("relocate_recent_file", {
+    oldPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
+    newPath: Object.freeze({ type: "string", minLength: 1, maxLength: 4096 }),
   }),
   shareFileMacos: command("share_file_macos", {
     jobId: renderIdentifierType,

@@ -6,6 +6,27 @@ export function isCurrentDocumentSnapshot(documentSession, snapshot) {
     && documentSession.contentGeneration === snapshot.contentGeneration;
 }
 
+const MISSING_FILE_ERROR_CODES = new Set([
+  "FILE_NOT_FOUND",
+  "DOCUMENT_SESSION_SOURCE_NOT_FOUND",
+  "TARGET_NOT_FOUND",
+  "ENOENT",
+]);
+
+export function isMissingFileError(error) {
+  if (!error) return false;
+  const code = error?.cause?.code ?? error?.code ?? "";
+  if (typeof code === "string" && MISSING_FILE_ERROR_CODES.has(code)) return true;
+  const message = String(error?.userMessage ?? error?.message ?? error ?? "").toLowerCase();
+  return (
+    message.includes("bulunamadı") ||
+    message.includes("not found") ||
+    message.includes("no such file") ||
+    message.includes("os error 2") ||
+    message.includes("os error 3")
+  );
+}
+
 /** Owns document-open transaction wiring, recovery retries, and viewer activation sequencing. */
 export function createDocumentOpenController({
   backend, documentSession, documentLifecycleController, viewer, annotation, viewerController,
@@ -13,6 +34,7 @@ export function createDocumentOpenController({
   chooseTransition, chooseTransitionSaveRecovery, invalidateSearch, restoreDocumentPosition,
   addRecentFile, getOutline, getMetadata, getPageLabels = async () => [], setError, chooseFile,
   onWarning = console.warn, onToast = () => {},
+  onFileNotFound = () => {},
   // Plugin on_document_open (fire-and-forget): { sessionId, contentGeneration, pageCount }.
   onDocumentOpened = () => {},
 }) {
@@ -164,6 +186,9 @@ export function createDocumentOpenController({
     const result = extension === "pdf" ? await coordinator.requestPdf(filePath) : await coordinator.requestImage(filePath);
     if (requestId === activeRequestId && result.status !== "commit_outcome_unknown") {
       viewer.isRendering = false;
+    }
+    if (result.status === "failed" && isMissingFileError(result.error)) {
+      onFileNotFound(filePath, result.error);
     }
     return result;
   }

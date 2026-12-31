@@ -35,6 +35,7 @@
   import { createDocumentCompareState } from "./stores/documentCompareState.svelte.js";
   import { createSecureRedactionState } from "./stores/secureRedactionState.svelte.js";
   import { createSanitizationState } from "./stores/sanitizationState.svelte.js";
+  import { createRecentFilesState } from "./stores/recentFilesState.svelte.js";
   import { createUiState } from "./stores/uiState.svelte.js";
   import { createViewerState } from "./stores/viewerState.svelte.js";
 
@@ -58,6 +59,7 @@
   const documentCompareState = createDocumentCompareState();
   const secureRedactionState = createSecureRedactionState();
   const sanitizationState = createSanitizationState();
+  const recentFilesState = createRecentFilesState();
   const prepress = createPrepressState();
   const presentation = createPresentationController({ ui });
 
@@ -85,7 +87,7 @@
     closeDocumentModals: () => { ui.closeModal("bionic"); ui.setPanel("pageOcr", false); },
   });
   const documentRuntime = createDocumentRuntime({
-    documentSession, renderSession, viewer, annotation, ui, tick,
+    documentSession, renderSession, viewer, annotation, ui, recentFilesState, tick,
     viewerController: viewerRuntime.controller,
     getCanvas: () => canvasRefLeft,
     getIsMounted: callbacks.isMounted,
@@ -109,7 +111,7 @@
   });
   callbacks.invalidateSearch = featureRuntime.invalidateSearch;
   const applicationRuntime = createApplicationRuntime({
-    viewer, ui, documentSession, asyncPrompt,
+    viewer, ui, documentSession, recentFilesState, asyncPrompt,
     presentationController: presentation,
     documentRuntime, viewerRuntime, featureRuntime, callbacks,
     getViewerArea: () => viewerAreaRef,
@@ -224,8 +226,13 @@
     fileName={documentRuntime.fileName} activePdfDisplayPath={documentRuntime.activeDisplayPath}
     featureUi={featureRuntime.featureUi} isDirty={documentRuntime.isDirty}
     sessionId={documentSession.activeSessionId ?? ""} contentGeneration={documentSession.contentGeneration}
-    formInfo={formDrafts.formInfo}
+    formInfo={formDrafts.formInfo} recentFiles={recentFilesState}
     onFeatureAction={featureRuntime.runUiAction} onSelectFile={documentRuntime.selectFile}
+    onOpenRecentFile={documentRuntime.openRecentFile}
+    onSelectMissingRecentFile={documentRuntime.handleMissingRecentFile}
+    onPruneMissingRecentFiles={documentRuntime.pruneMissingRecentFiles}
+    onClearRecentFiles={documentRuntime.clearRecentFiles}
+    onRefreshRecentFiles={documentRuntime.refreshRecentFiles}
     onGoBack={viewerRuntime.navigation.goBack} onGoForward={viewerRuntime.navigation.goForward}
     onPreviousPage={viewerRuntime.navigation.goToPrevPage} onNextPage={viewerRuntime.navigation.goToNextPage} onPageInputChange={viewerRuntime.navigation.handlePageInputChange}
     onRotateLeft={viewerRuntime.edits.rotateLeft} onRotateRight={viewerRuntime.edits.rotateRight} onFlipH={viewerRuntime.edits.toggleFlipH} onFlipV={viewerRuntime.edits.toggleFlipV}
@@ -299,6 +306,13 @@
         {secureRedactionState}
         secureRedaction={featureRuntime.secureRedaction}
         onSelectFile={documentRuntime.selectFile}
+        recentFiles={recentFilesState}
+        onOpenRecentFile={documentRuntime.openRecentFile}
+        onRelocateRecentFile={documentRuntime.relocateRecentFile}
+        onRemoveRecentFile={documentRuntime.removeRecentFile}
+        onPruneMissingRecentFiles={documentRuntime.pruneMissingRecentFiles}
+        onClearRecentFiles={documentRuntime.clearRecentFiles}
+        onRefreshRecentFiles={documentRuntime.refreshRecentFiles}
         onReopenDocument={() => void documentRuntime.openFile(documentRuntime.activeDisplayPath)}
         onOpenSearchablePdf={() => ui.openModal("searchable_pdf")}
         onPageIntersect={viewerRuntime.navigation.handlePageIntersect}

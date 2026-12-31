@@ -488,8 +488,35 @@ export async function importXfdf(sessionId, generation, sourcePath) {
   return await sessionBackend.importSessionXfdf(sessionId, generation, sourcePath);
 }
 
-import { getConfigRecentFiles } from "./configManager.js";
+import {
+  checkRecentFilesStatus as checkConfigRecentFilesStatus,
+  clearRecentFiles as clearConfigRecentFiles,
+  getConfigRecentFiles,
+  pruneMissingRecentFiles as pruneConfigMissingRecentFiles,
+  relocateRecentFileEntry,
+  removeRecentFile as removeConfigRecentFile,
+} from "./configManager.js";
 
 export async function getRecentFiles() {
   return getConfigRecentFiles();
+}
+
+export async function checkRecentFilesStatus(paths = getConfigRecentFiles()) {
+  return await checkConfigRecentFilesStatus(paths);
+}
+
+export async function removeRecentFile(filePath) {
+  return await removeConfigRecentFile(filePath);
+}
+
+export async function pruneMissingRecentFiles(missingPaths = null) {
+  return await pruneConfigMissingRecentFiles(missingPaths);
+}
+
+export async function clearRecentFiles() {
+  return await clearConfigRecentFiles();
+}
+
+export async function relocateRecentFile(oldPath, newPath) {
+  return await relocateRecentFileEntry(oldPath, newPath);
 }

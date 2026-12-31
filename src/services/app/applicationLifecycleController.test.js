@@ -24,6 +24,7 @@ describe("applicationLifecycleController", () => {
       readingAnalytics: { start: vi.fn(), stop: vi.fn() },
       initializeConfig: async () => {},
       getRecentFiles: () => [],
+      checkRecentFiles: vi.fn(async (paths) => paths.map((path) => ({ path, status: "exists", sizeBytes: 1, modifiedUnixMs: 1 }))),
       listenToDragDrop: async () => vi.fn(),
       ...overrides,
     });
@@ -295,6 +296,90 @@ describe("applicationLifecycleController", () => {
 
       expect(onError).toHaveBeenCalledExactlyOnceWith("Dosya bırakma dinleyicisi kurulamadı", expect.any(Error));
       controller.stop();
+    });
+  });
+
+  describe("startup recent-file recovery", () => {
+    it("auto-opens the most recent file when status check reports exists", async () => {
+      const onOpenFile = vi.fn();
+      const onToast = vi.fn();
+      const checkRecentFiles = vi.fn(async () => [
+        { path: "/docs/latest.pdf", status: "exists", sizeBytes: 512, modifiedUnixMs: 1 },
+      ]);
+      const controller = createController({
+        getRecentFiles: () => ["/docs/latest.pdf"],
+        checkRecentFiles,
+        onOpenFile,
+        onToast,
+      });
+
+      await expect(controller.start()).resolves.toEqual({ status: "started" });
+      expect(checkRecentFiles).toHaveBeenCalledWith(["/docs/latest.pdf"]);
+      expect(onOpenFile).toHaveBeenCalledExactlyOnceWith("/docs/latest.pdf");
+      expect(onToast).not.toHaveBeenCalled();
+      controller.stop();
+    });
+
+    it("handles a moved or deleted last file gracefully without attempting to open it", async () => {
+      const onOpenFile = vi.fn();
+      const onToast = vi.fn();
+      const checkRecentFiles = vi.fn(async () => [
+        { path: "/docs/tasindi.pdf", status: "missing", sizeBytes: null, modifiedUnixMs: null },
+      ]);
+      const controller = createController({
+        getRecentFiles: () => ["/docs/tasindi.pdf"],
+        checkRecentFiles,
+        onOpenFile,
+        onToast,
+      });
+
+      await expect(controller.start()).resolves.toEqual({ status: "started" });
+      expect(onOpenFile).not.toHaveBeenCalled();
+      expect(onToast).toHaveBeenCalledWith(
+        "Son açılan dosya bulunamadı (taşınmış veya silinmiş olabilir): tasindi.pdf",
+      );
+      controller.stop();
+    });
+
+    it("reports an unreadable last file gracefully without opening it", async () => {
+      const onOpenFile = vi.fn();
+      const onToast = vi.fn();
+      const checkRecentFiles = vi.fn(async () => [
+        { path: "/docs/locked.pdf", status: "unreadable", sizeBytes: null, modifiedUnixMs: null },
+      ]);
+      const controller = createController({
+        getRecentFiles: () => ["/docs/locked.pdf"],
+        checkRecentFiles,
+        onOpenFile,
+        onToast,
+      });
+
+      await expect(controller.start()).resolves.toEqual({ status: "started" });
+      expect(onOpenFile).not.toHaveBeenCalled();
+      expect(onToast).toHaveBeenCalledWith("Son açılan dosyaya erişilemiyor: locked.pdf");
+      controller.stop();
+    });
+
+    it("cancels startup auto-open if stop is called while recent file status is being probed", async () => {
+      let finishProbe;
+      const onOpenFile = vi.fn();
+      const onToast = vi.fn();
+      const checkRecentFiles = vi.fn(() => new Promise((resolve) => { finishProbe = resolve; }));
+      const controller = createController({
+        getRecentFiles: () => ["/docs/slow.pdf"],
+        checkRecentFiles,
+        onOpenFile,
+        onToast,
+      });
+
+      const starting = controller.start();
+      await vi.waitFor(() => expect(checkRecentFiles).toHaveBeenCalledOnce());
+      controller.stop();
+      finishProbe([{ path: "/docs/slow.pdf", status: "exists", sizeBytes: 1, modifiedUnixMs: 1 }]);
+
+      await expect(starting).resolves.toEqual({ status: "stopped" });
+      expect(onOpenFile).not.toHaveBeenCalled();
+      expect(onToast).not.toHaveBeenCalled();
     });
   });
 });

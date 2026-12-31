@@ -11,6 +11,12 @@ export const readAppConfig = () => callBackend("readAppConfig");
 export const writeAppConfig = (contents) =>
   callBackend("writeAppConfig", { contents });
 
+export const checkRecentFilesStatus = (paths) =>
+  callBackend("checkRecentFilesStatus", { paths });
+
+export const relocateRecentFile = (oldPath, newPath) =>
+  callBackend("relocateRecentFile", { oldPath, newPath });
+
 export const shareFileMacos = (sessionId, expectedContentGeneration) =>
   runSessionJob(sessionId, (jobId) =>
     callBackend("shareFileMacos", { jobId, sessionId, expectedContentGeneration }),

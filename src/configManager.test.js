@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const platform = vi.hoisted(() => ({
   readAppConfig: vi.fn(),
   writeAppConfig: vi.fn(),
+  checkRecentFilesStatus: vi.fn(),
+  relocateRecentFile: vi.fn(),
 }));
 vi.mock("./services/backend/platform.js", () => platform);
 
@@ -21,6 +23,12 @@ describe("configManager", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     platform.writeAppConfig.mockResolvedValue(undefined);
+    platform.checkRecentFilesStatus.mockResolvedValue([]);
+    platform.relocateRecentFile.mockResolvedValue({
+      configJson: JSON.stringify({ recentFiles: [], documentStates: {} }),
+      transferredDocumentState: false,
+      transferredReadingAnalytics: false,
+    });
   });
 
   it("loads stored settings through the backend and writes no file on startup", async () => {
@@ -265,6 +273,147 @@ describe("configManager", () => {
       expect(config.getReadingAnalytics("/a.pdf")).toBeNull();
       await config.saveReadingAnalytics("/a.pdf", { totalReadingSeconds: 5, sessionCount: 1, visitedPageCount: 1, visitedPageRanges: "0" });
       expect(config.getReadingAnalytics("/a.pdf")?.totalReadingSeconds).toBe(5);
+    });
+  });
+
+  describe("recent files lifecycle and privacy (Item 37)", () => {
+    it("strips _privatePathsVault on load and never serializes it on write", async () => {
+      const config = await loadConfig({
+        recentFiles: ["/a.pdf"],
+        documentStates: { "/a.pdf": { pageIndex: 2 } },
+        _privatePathsVault: { v: 1, ciphertext: "leak" },
+      });
+
+      await config.addRecentFile("/b.pdf");
+      const written = lastWritten();
+      expect(written).not.toHaveProperty("_privatePathsVault");
+      expect(written.recentFiles).toEqual(["/b.pdf", "/a.pdf"]);
+    });
+
+    it("checks recent file statuses with empty short-circuit, normalization, and 64-path cap", async () => {
+      const config = await loadConfig({ recentFiles: [] });
+
+      expect(await config.checkRecentFilesStatus([])).toEqual([]);
+      expect(platform.checkRecentFilesStatus).not.toHaveBeenCalled();
+
+      platform.checkRecentFilesStatus.mockResolvedValueOnce([
+        { path: "/ok.pdf", status: "exists", sizeBytes: 1024, modifiedUnixMs: 1700000000000 },
+        { path: "/gone.pdf", status: "missing", sizeBytes: null, modifiedUnixMs: null },
+        { path: "/weird.pdf", status: "unexpected", sizeBytes: Number.NaN, modifiedUnixMs: null },
+      ]);
+      const statuses = await config.checkRecentFilesStatus(["/ok.pdf", "", "/gone.pdf", "/weird.pdf"]);
+      expect(platform.checkRecentFilesStatus).toHaveBeenCalledWith(["/ok.pdf", "/gone.pdf", "/weird.pdf"]);
+      expect(statuses).toEqual([
+        { path: "/ok.pdf", status: "exists", sizeBytes: 1024, modifiedUnixMs: 1700000000000 },
+        { path: "/gone.pdf", status: "missing", sizeBytes: null, modifiedUnixMs: null },
+        { path: "/weird.pdf", status: "unreadable", sizeBytes: null, modifiedUnixMs: null },
+      ]);
+
+      const oversized = Array.from({ length: 80 }, (_, index) => `/doc-${index}.pdf`);
+      platform.checkRecentFilesStatus.mockResolvedValueOnce([]);
+      await config.checkRecentFilesStatus(oversized);
+      expect(platform.checkRecentFilesStatus.mock.calls.at(-1)[0]).toHaveLength(config.MAX_STATUS_CHECK_PATHS);
+    });
+
+    it("supports removing a single recent file, pruning missing entries, and clearing the list", async () => {
+      const config = await loadConfig({ recentFiles: ["/a.pdf", "/missing.pdf", "/unreadable.pdf", "/b.pdf"] });
+      const events = [];
+      const unsubscribe = config.subscribeRecentFiles((list) => events.push(list));
+
+      expect(await config.removeRecentFile("/not-in-list.pdf")).toBe(false);
+      expect(platform.writeAppConfig).not.toHaveBeenCalled();
+
+      expect(await config.removeRecentFile("/b.pdf")).toBe(true);
+      expect(config.getConfigRecentFiles()).toEqual(["/a.pdf", "/missing.pdf", "/unreadable.pdf"]);
+      expect(lastWritten().recentFiles).toEqual(["/a.pdf", "/missing.pdf", "/unreadable.pdf"]);
+
+      platform.checkRecentFilesStatus.mockResolvedValueOnce([
+        { path: "/a.pdf", status: "exists", sizeBytes: 10, modifiedUnixMs: 1 },
+        { path: "/missing.pdf", status: "missing", sizeBytes: null, modifiedUnixMs: null },
+        { path: "/unreadable.pdf", status: "unreadable", sizeBytes: null, modifiedUnixMs: null },
+      ]);
+      const pruned = await config.pruneMissingRecentFiles();
+      expect(pruned).toEqual({
+        removed: ["/missing.pdf", "/unreadable.pdf"],
+        remaining: ["/a.pdf"],
+      });
+      expect(lastWritten().recentFiles).toEqual(["/a.pdf"]);
+
+      expect(await config.clearRecentFiles()).toBe(true);
+      expect(config.getConfigRecentFiles()).toEqual([]);
+      expect(await config.clearRecentFiles()).toBe(false);
+      expect(events).toEqual([
+        ["/a.pdf", "/missing.pdf", "/unreadable.pdf"],
+        ["/a.pdf"],
+        [],
+      ]);
+      unsubscribe();
+    });
+
+    it("serializes relocateRecentFileEntry on saveQueue, syncs transferred state, and recovers after error", async () => {
+      const config = await loadConfig({
+        recentFiles: ["/old.pdf", "/other.pdf"],
+        documentStates: { "/old.pdf": { pageIndex: 7, scale: 1.5 } },
+        readingAnalytics: {
+          "/old.pdf": {
+            totalReadingSeconds: 420,
+            sessionCount: 3,
+            visitedPageCount: 8,
+            visitedPageRanges: "0-7",
+            lastReadAt: "2026-12-30T10:00:00.000Z",
+          },
+        },
+      });
+
+      let releasePendingWrite;
+      platform.writeAppConfig.mockImplementationOnce(
+        () => new Promise((resolve) => { releasePendingWrite = resolve; }),
+      );
+      platform.relocateRecentFile.mockResolvedValueOnce({
+        configJson: JSON.stringify({
+          recentFiles: ["/moved/new.pdf", "/other.pdf"],
+          documentStates: { "/moved/new.pdf": { pageIndex: 7, scale: 1.5 } },
+          readingAnalytics: {
+            "/moved/new.pdf": {
+              totalReadingSeconds: 420,
+              sessionCount: 3,
+              visitedPageCount: 8,
+              visitedPageRanges: "0-7",
+              lastReadAt: "2026-12-30T10:00:00.000Z",
+            },
+          },
+        }),
+        transferredDocumentState: true,
+        transferredReadingAnalytics: true,
+      });
+
+      // Start a write, queue relocate behind it, and queue another write after relocate.
+      const pendingSave = config.saveDocumentState("/other.pdf", { pageIndex: 2 });
+      const relocating = config.relocateRecentFileEntry("/old.pdf", "/moved/new.pdf");
+      await Promise.resolve();
+      expect(platform.relocateRecentFile).not.toHaveBeenCalled();
+
+      releasePendingWrite();
+      const [_, result] = await Promise.all([pendingSave, relocating]);
+
+      expect(platform.relocateRecentFile).toHaveBeenCalledExactlyOnceWith("/old.pdf", "/moved/new.pdf");
+      expect(result).toEqual({
+        oldPath: "/old.pdf",
+        newPath: "/moved/new.pdf",
+        transferredDocumentState: true,
+        transferredReadingAnalytics: true,
+        recentFiles: ["/moved/new.pdf", "/other.pdf"],
+      });
+      expect(config.getDocumentState("/old.pdf")).toBeNull();
+      expect(config.getDocumentState("/moved/new.pdf")).toEqual({ pageIndex: 7, scale: 1.5 });
+      expect(config.getReadingAnalytics("/moved/new.pdf")?.totalReadingSeconds).toBe(420);
+
+      // A failed relocate must propagate its error and keep later saves functional.
+      platform.relocateRecentFile.mockRejectedValueOnce(new Error("TARGET_UNREADABLE"));
+      await expect(config.relocateRecentFileEntry("/other.pdf", "/bad.pdf")).rejects.toThrow("TARGET_UNREADABLE");
+
+      await config.addRecentFile("/fresh.pdf");
+      expect(lastWritten().recentFiles[0]).toBe("/fresh.pdf");
     });
   });
 });

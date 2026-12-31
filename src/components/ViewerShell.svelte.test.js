@@ -263,3 +263,44 @@ describe("ViewerShell zoom transform", () => {
     expect(container.style.transition).toBe("");
   });
 });
+
+describe("ViewerShell empty-state recent files", () => {
+  it("shows RecentFilesList in empty state when recent entries are present", () => {
+    const viewer = createViewerState();
+    const view = render(ViewerShell, {
+      props: {
+        isPdf: false,
+        viewer,
+        annotation: { activeTool: "pointer", activeColor: "#fff" },
+        documentSession: { activeSessionId: null, contentGeneration: 0 },
+        searchState: createSearchState(),
+        spreads: [],
+        physicalPageIndex: 0,
+        prepress: { coveragePreview: null, processPreview: null, channels: {} },
+        featureUi: () => ({ visible: true, runnable: true }),
+        errorMsg: "",
+        getActivePrepressPayload: () => null,
+        secureRedactionState: { selectionMode: false, pendingRegions: [] },
+        recentFiles: {
+          entries: [{ path: "/moved.pdf", fileName: "moved.pdf", directory: "Belgeler", status: "missing" }],
+          hasMissing: true,
+          missingCount: 1,
+          checking: false,
+          relocatingPath: null,
+        },
+        onSelectFile: vi.fn(),
+        onPageIntersect: vi.fn(),
+        onSearchHighlightReady: vi.fn(),
+        onSessionSnapshot: vi.fn(),
+        onCanvasMouseDown: vi.fn(),
+        onCanvasMouseMove: vi.fn(),
+        onCanvasMouseUp: vi.fn(),
+      },
+    });
+    flushSync();
+
+    expect(view.getByText("Son dosyalar")).toBeTruthy();
+    expect(view.getByText("moved.pdf")).toBeTruthy();
+    expect(view.getByText("Bulunamadı")).toBeTruthy();
+  });
+});

@@ -208,4 +208,55 @@ describe("toolbar overflow menu", () => {
 
     expect(menu({ isPdf: false, featureUi: gates({ ocr: on() }) }).find("ocr")).toBeUndefined();
   });
+
+  it("builds the Son dosyalar submenu with status badges and missing-file actions", () => {
+    const onOpenRecentFile = vi.fn();
+    const onSelectMissingRecentFile = vi.fn();
+    const onPruneMissingRecentFiles = vi.fn();
+    const onClearRecentFiles = vi.fn();
+
+    const empty = menu({
+      recentFiles: { entries: [], hasMissing: false, missingCount: 0 },
+      actions: { onOpenRecentFile, onSelectMissingRecentFile, onPruneMissingRecentFiles, onClearRecentFiles },
+    });
+    const emptySub = empty.find("recent-files");
+    expect(emptySub.label).toBe("Son dosyalar");
+    expect(emptySub.submenu).toHaveLength(1);
+    expect(emptySub.submenu[0]).toMatchObject({ id: "recent-empty", disabled: true });
+
+    const existingEntry = { path: "/ok.pdf", fileName: "ok.pdf", directory: "Belgeler", status: "exists" };
+    const missingEntry = { path: "/gone.pdf", fileName: "gone.pdf", directory: "Eski", status: "missing" };
+    const unreadableEntry = { path: "/locked.pdf", fileName: "locked.pdf", directory: "Gizli", status: "unreadable" };
+    const populated = menu({
+      recentFiles: {
+        entries: [existingEntry, missingEntry, unreadableEntry],
+        hasMissing: true,
+        missingCount: 2,
+      },
+      actions: { onOpenRecentFile, onSelectMissingRecentFile, onPruneMissingRecentFiles, onClearRecentFiles },
+    });
+    const sub = populated.find("recent-files");
+    expect(sub.badge).toBe("2 eksik");
+    expect(sub.submenu.map((item) => [item.label, item.badge])).toEqual([
+      ["ok.pdf", ""],
+      ["gone.pdf", "Bulunamadı"],
+      ["locked.pdf", "Erişilemiyor"],
+      ["Eksik olanları temizle", ""],
+      ["Listeyi temizle", ""],
+    ]);
+
+    sub.submenu[0].onSelect();
+    expect(onOpenRecentFile).toHaveBeenCalledExactlyOnceWith(existingEntry);
+
+    sub.submenu[1].onSelect();
+    sub.submenu[2].onSelect();
+    expect(onSelectMissingRecentFile).toHaveBeenNthCalledWith(1, missingEntry);
+    expect(onSelectMissingRecentFile).toHaveBeenNthCalledWith(2, unreadableEntry);
+
+    sub.submenu[3].onSelect();
+    expect(onPruneMissingRecentFiles).toHaveBeenCalledOnce();
+
+    sub.submenu[4].onSelect();
+    expect(onClearRecentFiles).toHaveBeenCalledOnce();
+  });
 });
