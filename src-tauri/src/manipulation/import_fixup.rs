@@ -385,7 +385,7 @@ fn swap_into_temp(src: &Path, dst: &Path) -> Result<(), DocumentIoFailure> {
         std::fs::rename(src, dst).map_err(|error| {
             DocumentIoFailure::write(format!("Import fixup çıktısı taşınamadı: {error}"))
         })?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -2248,7 +2248,7 @@ fn walk_dests_name_tree(
         .and_then(|o| resolve_in_doc(doc, o))
         .and_then(|o| o.as_array().ok())
     {
-        for pair in names.chunks_exact(2) {
+        for pair in names.as_chunks::<2>().0 {
             if out.len() >= MAX_NAMED_DESTS {
                 return;
             }
@@ -2774,7 +2774,12 @@ fn remap_dests_tree_node(
         .cloned()
     {
         let mut names_changed = false;
-        for pair in names.chunks_exact_mut(2).take(MAX_NAMED_DESTS) {
+        for pair in names
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(MAX_NAMED_DESTS)
+        {
             if let Some(updated_val) = remap_named_dest_value(writer, &pair[1], replaced_page_remap)
             {
                 pair[1] = updated_val;

@@ -70,7 +70,9 @@ jobs:
         working-directory: src-tauri
 
       - name: Run Rust tests
-        run: cargo test --locked
+        # PDFium's C runtime is not thread-safe; serialize in-process unit tests so parallel
+        # test threads do not race on FPDF_InitLibrary / FPDF_DestroyLibrary in pdfium.dll.
+        run: cargo test --locked -- --test-threads=1
         working-directory: src-tauri
 
       - name: Run plugin worker supervisor adversarial tests

@@ -778,6 +778,9 @@ pub fn run_job(
     let command = stage_large_mutation_command(job_dir, command)?;
     #[cfg(test)]
     {
+        // In unit tests the job worker runs in-process; serialize PDFium FFI across
+        // concurrent async tasks so two threads never race on FPDF_InitLibrary/FPDF_DestroyLibrary.
+        let _pdfium_guard = crate::pdf_engine::lock_pdfium();
         execute_command(
             job_dir,
             &context.snapshot_path,

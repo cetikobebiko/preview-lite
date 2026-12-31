@@ -712,7 +712,7 @@ fn find_newly_freed_in_tail_xref(
     }
     let mut cursor = 0usize;
     let mut freed = Vec::new();
-    for pair in index_pairs.chunks_exact(2) {
+    for pair in index_pairs.as_chunks::<2>().0 {
         let start = u64::try_from(pair[0]).map_err(|_| "XRef /Index negatif".to_string())?;
         let count = u64::try_from(pair[1]).map_err(|_| "XRef /Index sayımı negatif".to_string())?;
         for i in 0..count {

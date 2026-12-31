@@ -1750,7 +1750,12 @@ mod tests {
 
         let mut diff_pixels = 0usize;
         let mut max_channel_diff = 0u8;
-        for (p1, p2) in rgba_sub.chunks_exact(4).zip(rgba_full.chunks_exact(4)) {
+        for (p1, p2) in rgba_sub
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba_full.as_chunks::<4>().0.iter())
+        {
             if p1 != p2 {
                 diff_pixels += 1;
                 for c in 0..4 {

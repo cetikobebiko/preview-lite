@@ -363,7 +363,7 @@ fn render_page_rgb(
     let mut rgb = Vec::with_capacity((bw as usize) * (bh as usize) * 3);
     for row in 0..(bh as usize) {
         let slice = &pixels[row * stride..row * stride + row_bytes];
-        for px in slice.chunks_exact(4) {
+        for px in slice.as_chunks::<4>().0 {
             rgb.push(px[2]);
             rgb.push(px[1]);
             rgb.push(px[0]);

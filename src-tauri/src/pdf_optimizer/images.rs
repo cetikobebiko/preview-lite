@@ -494,7 +494,7 @@ pub(crate) fn resample_8bit(
                 Vec::with_capacity(npix),
                 Vec::with_capacity(npix),
             ];
-            for chunk in px.chunks_exact(4) {
+            for chunk in px.as_chunks::<4>().0 {
                 planes[0].push(chunk[0]);
                 planes[1].push(chunk[1]);
                 planes[2].push(chunk[2]);

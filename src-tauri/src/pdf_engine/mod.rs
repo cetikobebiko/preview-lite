@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 use tauri::State;
 use tokio_util::sync::CancellationToken;
 
-static PDFIUM_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static PDFIUM_MUTEX: parking_lot::ReentrantMutex<()> = parking_lot::ReentrantMutex::new(());
 static CONFIGURED_RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub(crate) fn configure_resource_dir(resource_dir: PathBuf) {
@@ -61,6 +61,11 @@ pub(crate) fn apply_worker_runtime_env(command: &mut std::process::Command) {
     for (key, value) in worker_runtime_env_vars(None) {
         command.env(key, value);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_pdfium() -> parking_lot::ReentrantMutexGuard<'static, ()> {
+    PDFIUM_MUTEX.lock()
 }
 
 pub fn with_pdfium<T, E>(operation: impl FnOnce(&Pdfium) -> Result<T, E>) -> Result<T, E>

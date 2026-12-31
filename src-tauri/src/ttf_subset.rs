@@ -966,8 +966,10 @@ fn prefix_postscript_name_bytes(
                 return None;
             }
             let units: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
                 .collect();
             let decoded = String::from_utf16(&units).ok()?;
             let base = strip_existing_subset_prefix(&decoded);
@@ -996,11 +998,10 @@ fn prefix_postscript_name_bytes(
 /// zero-padded table bytes.
 pub(crate) fn sfnt_checksum(data: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        sum = sum.wrapping_add(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &chunk in chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes(chunk));
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut tail = [0u8; 4];
         tail[..rem.len()].copy_from_slice(rem);

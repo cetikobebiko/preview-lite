@@ -336,7 +336,7 @@ pub(crate) fn decode_image_via_pdfium(
             let mut out = Vec::with_capacity(w_usize.checked_mul(h_usize)?.checked_mul(3)?);
             for y in 0..h_usize {
                 let row = &raw[y * stride..y * stride + w_usize * 3];
-                for px in row.chunks_exact(3) {
+                for px in row.as_chunks::<3>().0 {
                     out.push(px[2]);
                     out.push(px[1]);
                     out.push(px[0]);
@@ -348,7 +348,7 @@ pub(crate) fn decode_image_via_pdfium(
             let mut out = Vec::with_capacity(w_usize.checked_mul(h_usize)?.checked_mul(3)?);
             for y in 0..h_usize {
                 let row = &raw[y * stride..y * stride + w_usize * 4];
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     out.push(px[2]);
                     out.push(px[1]);
                     out.push(px[0]);
@@ -360,7 +360,7 @@ pub(crate) fn decode_image_via_pdfium(
             let mut out = Vec::with_capacity(w_usize.checked_mul(h_usize)?.checked_mul(3)?);
             for y in 0..h_usize {
                 let row = &raw[y * stride..y * stride + w_usize * 4];
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     if px[3] != 255 {
                         return None;
                     }
@@ -377,9 +377,13 @@ pub(crate) fn decode_image_via_pdfium(
     let decoded = match decoded {
         DecodedPixels::Rgb(rgb)
             if collapse_gray_if_achromatic
-                && rgb.chunks_exact(3).all(|p| p[0] == p[1] && p[1] == p[2]) =>
+                && rgb
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .all(|p| p[0] == p[1] && p[1] == p[2]) =>
         {
-            DecodedPixels::Gray(rgb.chunks_exact(3).map(|p| p[0]).collect())
+            DecodedPixels::Gray(rgb.as_chunks::<3>().0.iter().map(|p| p[0]).collect())
         }
         other => other,
     };

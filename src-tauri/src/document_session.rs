@@ -24540,7 +24540,7 @@ mod tests {
         // Deterministic incompressible pseudo-random bytes so the PDF stays >= payload_bytes.
         let mut raw = vec![0_u8; payload_bytes];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-        for chunk in raw.chunks_exact_mut(8) {
+        for chunk in raw.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;

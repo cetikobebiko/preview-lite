@@ -1150,7 +1150,7 @@ mod tests {
         }
         let mut predicted = Vec::with_capacity(size as usize * 6);
         let mut prev_row = [0u8; 5];
-        for row in raw_rows.chunks_exact(5) {
+        for row in raw_rows.as_chunks::<5>().0 {
             predicted.push(2); // PNG Up filter
             for i in 0..5 {
                 predicted.push(row[i].wrapping_sub(prev_row[i]));
