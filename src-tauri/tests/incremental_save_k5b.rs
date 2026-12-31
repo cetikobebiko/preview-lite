@@ -1276,111 +1276,138 @@ async fn session_undo_redo_round_trip_restores_exact_sha256_and_clean_dirty_stat
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
 
-    let opened = document_session::open_document_session(
-        original_path.to_string_lossy().to_string(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    let session_id = opened.session_id;
-    let activation =
-        document_session::prepare_candidate_activation(session_id.clone(), None, None, app.state())
-            .await
-            .unwrap();
-    let committed = document_session::commit_candidate_activation(
-        activation.activation_token,
-        app.state(),
-        app.state(),
-        app.state(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    let snap0 = committed.snapshot;
-    assert!(!snap0.dirty);
+    // Always shut down the PDFium worker before dropping the #[tokio::test] runtime:
+    // on Windows tokio reads the worker's anonymous pipes on blocking-pool threads and
+    // would otherwise wait forever when dropping the runtime.
+    use futures_util::FutureExt as _;
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let opened = document_session::open_document_session(
+            original_path.to_string_lossy().to_string(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let session_id = opened.session_id;
+        let activation = document_session::prepare_candidate_activation(
+            session_id.clone(),
+            None,
+            None,
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let committed = document_session::commit_candidate_activation(
+            activation.activation_token,
+            app.state(),
+            app.state(),
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let snap0 = committed.snapshot;
+        assert!(!snap0.dirty);
 
-    // 1. K5-B compacted mutation via session store.
-    let snap_mut = document_session::rotate_session_page(
-        session_id.clone(),
-        snap0.content_generation,
-        0,
-        90,
-        app.state(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    assert!(snap_mut.dirty);
-    assert!(snap_mut.undo_operation.is_some());
-    assert!(snap_mut.redo_operation.is_none());
+        // 1. K5-B compacted mutation via session store.
+        let snap_mut = document_session::rotate_session_page(
+            session_id.clone(),
+            snap0.content_generation,
+            0,
+            90,
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert!(snap_mut.dirty);
+        assert!(snap_mut.undo_operation.is_some());
+        assert!(snap_mut.redo_operation.is_none());
 
-    // 2. Undo returns to clean state (`dirty == false`).
-    let snap_undo = document_session::undo_session_mutation(
-        session_id.clone(),
-        snap_mut.content_generation,
-        app.state(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    assert!(!snap_undo.dirty, "undo to original state must clear dirty");
-    assert!(snap_undo.undo_operation.is_none());
-    assert!(snap_undo.redo_operation.is_some());
+        // 2. Undo returns to clean state (`dirty == false`).
+        let snap_undo = document_session::undo_session_mutation(
+            session_id.clone(),
+            snap_mut.content_generation,
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert!(!snap_undo.dirty, "undo to original state must clear dirty");
+        assert!(snap_undo.undo_operation.is_none());
+        assert!(snap_undo.redo_operation.is_some());
 
-    // 3. Redo re-applies the K5-B compacted revision (`dirty == true`).
-    let snap_redo = document_session::redo_session_mutation(
-        session_id.clone(),
-        snap_undo.content_generation,
-        app.state(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    assert!(snap_redo.dirty);
-    assert!(snap_redo.undo_operation.is_some());
-    assert!(snap_redo.redo_operation.is_none());
+        // 3. Redo re-applies the K5-B compacted revision (`dirty == true`).
+        let snap_redo = document_session::redo_session_mutation(
+            session_id.clone(),
+            snap_undo.content_generation,
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert!(snap_redo.dirty);
+        assert!(snap_redo.undo_operation.is_some());
+        assert!(snap_redo.redo_operation.is_none());
 
-    // Save As after redo to verify K5-B compaction (small tail on >1 MB image PDF).
-    let redone_copy = dir.path().join("redone-copy.pdf");
-    let snap_saved = document_session::save_document_session_as(
-        session_id.clone(),
-        snap_redo.state_revision,
-        redone_copy.to_string_lossy().to_string(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    assert!(!snap_saved.dirty);
-    let redone_bytes = fs::read(&redone_copy).unwrap();
-    assert!(redone_bytes.starts_with(&original_bytes));
+        // Save As after redo to verify K5-B compaction (small tail on >1 MB image PDF).
+        let redone_copy = dir.path().join("redone-copy.pdf");
+        let snap_saved = document_session::save_document_session_as(
+            session_id.clone(),
+            snap_redo.state_revision,
+            redone_copy.to_string_lossy().to_string(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        assert!(!snap_saved.dirty);
+        let redone_bytes = fs::read(&redone_copy).unwrap();
+        assert!(redone_bytes.starts_with(&original_bytes));
+        assert!(
+            redone_bytes.len() - original_bytes.len() < 10_000,
+            "session K5-B rotate tail should be < 10 KB, got {} bytes",
+            redone_bytes.len() - original_bytes.len()
+        );
+
+        // Undo again and Save As to verify exact original SHA-256 byte-for-byte restoration.
+        let snap_undo2 = document_session::undo_session_mutation(
+            session_id.clone(),
+            snap_saved.content_generation,
+            app.state(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let undone_copy = dir.path().join("undone-copy.pdf");
+        let _ = document_session::save_document_session_as(
+            session_id,
+            snap_undo2.state_revision,
+            undone_copy.to_string_lossy().to_string(),
+            app.state(),
+        )
+        .await
+        .unwrap();
+        let undone_bytes = fs::read(&undone_copy).unwrap();
+        assert_eq!(
+            sha256_hex(&undone_bytes),
+            original_digest,
+            "undo after K5-B mutation must restore exact original SHA-256"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let store = app.state::<document_session::DocumentSessionStore>();
+    let active_tasks = app.state::<ActiveRenderTasks>();
+    let render_service = app.state::<RenderService>();
+    let shutdown = store.shutdown_all_resources(&active_tasks, &render_service);
     assert!(
-        redone_bytes.len() - original_bytes.len() < 10_000,
-        "session K5-B rotate tail should be < 10 KB, got {} bytes",
-        redone_bytes.len() - original_bytes.len()
+        tokio::time::timeout(std::time::Duration::from_secs(60), shutdown)
+            .await
+            .is_ok(),
+        "PDFium worker shutdown timed out"
     );
 
-    // Undo again and Save As to verify exact original SHA-256 byte-for-byte restoration.
-    let snap_undo2 = document_session::undo_session_mutation(
-        session_id.clone(),
-        snap_saved.content_generation,
-        app.state(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    let undone_copy = dir.path().join("undone-copy.pdf");
-    let _ = document_session::save_document_session_as(
-        session_id,
-        snap_undo2.state_revision,
-        undone_copy.to_string_lossy().to_string(),
-        app.state(),
-    )
-    .await
-    .unwrap();
-    let undone_bytes = fs::read(&undone_copy).unwrap();
-    assert_eq!(
-        sha256_hex(&undone_bytes),
-        original_digest,
-        "undo after K5-B mutation must restore exact original SHA-256"
-    );
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
 }
